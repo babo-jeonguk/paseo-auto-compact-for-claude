@@ -19,17 +19,22 @@ import {
 } from "./shared/rpc";
 import { compactSettings } from "./shared/settings";
 
-// Paseo passes only the server; tests hold file steps through `files`.
-export default function contribute(server: PluginServerContext, options: { files?: DurableFiles } = {}) {
+// The plugin's one log sink: the error object itself, so its stack and cause are logged.
+const consoleLog = (subject: string, error: unknown) => console.error("[auto-compact-for-claude]", subject, error);
+
+// Paseo passes only the server; tests hold file steps through `files` and
+// record what is logged through `log`.
+export default function contribute(server: PluginServerContext,
+  options: { files?: DurableFiles; log?: (subject: string, error: unknown) => void } = {}) {
   const settings = server.registerSettings(compactSettings);
   // One lifetime for every durable write: the state store and the observer.
   const writes = createDurableWrites(options.files);
   const observer = createObserver({ writes });
-  const host = createGateway({ observer });
   // Work cut off by shutdown recovers from durable state on next start; see
   // server/report.ts for how its errors are told apart from real ones.
-  const reporter = createReporter(message => console.error("[auto-compact-for-claude]", message));
-  const report = reporter.report;
+  const reporter = createReporter(options.log ?? consoleLog);
+  const report = (error: unknown) => reporter.report("plugin", error);
+  const host = createGateway({ observer, answered: () => reporter.hostAnswered() });
   // The one path every state save takes also feeds this, so screens hear about
   // changes no matter which part of the plugin saved them.
   const changes = createStateChanges();
@@ -41,7 +46,7 @@ export default function contribute(server: PluginServerContext, options: { files
       const state = await settings.read();
       return state.status === "ready" ? state.values : null;
     },
-    onError: report,
+    reporter,
   });
   void scheduler.ready.then(() => scheduler.reconcile(host.connected())).catch(report);
   // Reservations come from native ordinary completion, including when Paseo

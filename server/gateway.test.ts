@@ -15,6 +15,7 @@ import { changes } from "../tests/support/changes";
 import { fakeTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
+import { testReporter } from "../tests/support/report";
 import type {
   PluginHandlerContext,
   PluginHookEvents,
@@ -53,11 +54,14 @@ function fixture(
   outcome: unknown = { kind: "completed" },
   changeSession = false,
   liveItems = items,
-  options: Parameters<typeof createGateway>[0] = {}
+  options: Omit<Parameters<typeof createGateway>[0], "answered"> = {}
 ) {
   const pollMs = options.pollMs ?? 1;
   const clock = testClock(pollMs);
-  const host = createGateway({ timeoutMs: 40, now: clock.now, timers: clock.timers, ...options, pollMs });
+  // Host calls that answered, as the gateway reports them.
+  let answers = 0;
+  const host = createGateway({ timeoutMs: 40, now: clock.now, timers: clock.timers, ...options, pollMs,
+    answered: () => { answers++; } });
   // The clock moves on its own while an attempt polls, so the gateway stops
   // when the test ends, before anything it was given is released.
   scope.defer(() => host.stop());
@@ -130,7 +134,7 @@ function fixture(
     config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ref },
   } as unknown as PluginHandlerContext["paseo"]);
-  return { ...host, ...attempts(host, clock.now), ref, clock, sendCount: () => sends,
+  return { ...host, ...attempts(host, clock.now), ref, clock, sendCount: () => sends, answers: () => answers,
     setAgent: (patch: Record<string, unknown>) => Object.assign(agent, patch) };
 }
 
@@ -220,6 +224,7 @@ test("a reservation whose agent later becomes hidden background is skipped inste
     gateway: host.gateway,
     settings: async () => ({ ...DEFAULT_SETTINGS }),
     now: () => time,
+    reporter: testReporter(scope),
   });
   // It runs on real timers, so it stops however the test ends.
   scope.defer(() => scheduler.stop());
@@ -262,6 +267,8 @@ function observer(result: Receipt | null) {
     startedHere: (_agentId: string, _launchId: string) => true,
     result: async () => result,
     receipt: async () => result,
+    // Nothing an earlier instance left prepared.
+    recoverPrepared: async () => {},
   } as unknown as Observer;
   // A preparation as the observer hands one over: its retirement, and the end
   // of its file work, follow the preparation through the same serial queue.
@@ -986,7 +993,7 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
     const current = await read(id);
     return current?.ledger ? { ...current, ledger: { ...current.ledger, sessionId: `native-${id}` } } : current;
   };
-  const host = createGateway({ observer: native });
+  const host = createGateway({ observer: native, answered: () => {} });
   // It runs on real timers.
   scope.defer(() => host.stop());
   host.attach({
@@ -1085,6 +1092,7 @@ function directoryScheduler(scope: CleanupScope, dir: ReturnType<typeof director
     settings: async () => ({ ...DEFAULT_SETTINGS }),
     now: () => 1_000_000,
     timers,
+    reporter: testReporter(scope),
   });
   scope.defer(() => scheduler.stop());
   return { scheduler, timers, drained, until: signal.until, listing: () => listing,
@@ -1428,16 +1436,16 @@ test("an attempt that ends unknown after a lost live view stays open for reconci
     kind: "manual", state: "requested", createdAt: time, updatedAt: time, result: null, inputFingerprint: "lost-view",
     sendBy: time + 10_000, attempt: 0 }] };
   const queue = createQueue();
-  const errors: unknown[] = [];
+  const reporter = testReporter(scope);
   const worker = createOperationWorker({
     store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
     update: change => queue.run(async () => { const next = structuredClone(state); const value = change(next); state = next; return value; }),
-    gateway: host.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: host.clock.now, timers: host.clock.timers, onError: error => errors.push(error),
+    gateway: host.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: host.clock.now, timers: host.clock.timers, reporter,
   });
   await worker.reconcile();
   worker.stop();
   host.stop();
-  assert.deepEqual(errors, []);
+  assert.deepEqual(reporter.errors, []);
   assert.equal(host.sendCount(), 1);
   assert.equal(state.operations[0].state, "observing", "left for reconciliation, not finished");
   assert.equal(state.operations[0].result, null);
@@ -1685,4 +1693,18 @@ test("the gateway records which preparation of the native request it sends again
   });
   assert.equal(saved[0]?.native?.preparation, "preparation-1");
   assert(saved.every(evidence => evidence.native?.preparation === "preparation-1"));
+});
+
+test("every host call that answers tells the reporter, and one that fails does not", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, []);
+  const before = host.answers();
+  await host.gateway.refresh("a");
+  const answered = host.answers();
+  assert.ok(answered > before, "the conversation's read and the config read answered");
+  const refresh = host.ref.refresh;
+  host.ref.refresh = async () => { throw new Error("Daemon client closed"); };
+  await assert.rejects(host.gateway.refresh("a"), { message: "Daemon client closed" });
+  assert.equal(host.answers(), answered, "a host call that failed is no answer");
+  host.ref.refresh = refresh;
 });

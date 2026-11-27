@@ -538,7 +538,7 @@ test('after a reload the gateway sends nothing to the launch the previous instan
   const f = await fixture(scope);
   // The next plugin instance, on the same data directory.
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
-  const host = createGateway({ observer: next, now: f.now, timers: fakeTimers() });
+  const host = createGateway({ observer: next, now: f.now, timers: fakeTimers(), answered: () => {} });
   scope.defer(() => host.stop());
   let sends = 0;
   let sentOnce!: () => void;

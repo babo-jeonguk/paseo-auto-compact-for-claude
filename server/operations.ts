@@ -8,7 +8,7 @@ import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, OBSER
   type Timers } from "./deadline";
 import { waitAll } from "./group";
 import { automaticBlock } from "./policy";
-import { causesOf } from "./report";
+import { causesOf, type Reporter } from "./report";
 
 export function inputFingerprint(agentId: string, revision: string, target?: CompactTarget) {
   // Preserve omitted legacy target as part of caller intent. Never re-fingerprint
@@ -103,14 +103,14 @@ export function createOperationWorker(options: {
   settings(): Promise<Settings | null>;
   now(): number;
   timers?: Timers;
-  onError(error: unknown): void;
+  reporter: Reporter;
 }) {
   const { store, gateway, settings, now } = options;
   const timers = options.timers ?? systemTimers;
   const owner = randomUUID();
   // Reports: a stopped worker's run can still meet a fault of work it already
   // issued; the reporter keeps the stop itself quiet.
-  const onError = (error: unknown) => options.onError(error);
+  const onError = (error: unknown) => options.reporter.report("operations", error);
   // The worker's one lifetime, which stop() ends. Every await of a run waits on
   // it — reads, state transactions, the dispatch call — as the gateway's waits
   // take the gateway's signal, and a read starts only while it lasts. Every

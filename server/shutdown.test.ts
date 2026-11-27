@@ -9,6 +9,7 @@ import type { Gateway, Observation, State } from "./model";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { HISTORY_RETENTION_MS } from "./retention";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
+import { testReporter, type TestReporter } from "../tests/support/report";
 import { drainer } from "../tests/support/drained";
 import { fakeTimers } from "../tests/support/timers";
 import { heldFiles } from "../tests/support/files";
@@ -26,7 +27,7 @@ const agent: Observation = { agentId: "a", title: null, workspace: "/work", prov
 const native = { id: "op", launchId: "launch", generation: "generation", sessionId: "native-a", revision: 1 };
 
 function instance(scope: CleanupScope, path: string, files?: DurableFiles, gateway: Partial<Gateway> = {},
-  onError?: (error: unknown) => void, options: Partial<Parameters<typeof createScheduler>[0]> = {}) {
+  reporter: TestReporter = testReporter(scope), options: Partial<Parameters<typeof createScheduler>[0]> = {}) {
   const writes = createDurableWrites(files);
   const scheduler = createScheduler({
     store: createCachedStore(createStore(path, writes)),
@@ -35,7 +36,7 @@ function instance(scope: CleanupScope, path: string, files?: DurableFiles, gatew
     settings: async () => ({ ...DEFAULT_SETTINGS }),
     now: () => 1_000_000,
     timers: fakeTimers(),
-    onError,
+    reporter,
     ...options,
   });
   scope.defer(() => scheduler.stop());
@@ -174,7 +175,7 @@ test("a startup recovery held at the file system holds no state change, and its 
   const held = new Promise<void>(resolve => { release = resolve; });
   let reach!: () => void;
   const reached = new Promise<void>(resolve => { reach = resolve; });
-  const reported: unknown[] = [];
+  const reporter = testReporter(scope);
   const failure = new Error("one conversation's request could not be read");
   const next = instance(scope, path, undefined, {
     recover: async (_decide, report) => {
@@ -182,12 +183,12 @@ test("a startup recovery held at the file system holds no state change, and its 
       reach();
       await held;
     },
-  }, error => { reported.push(error); });
+  }, reporter);
   await reached;
   await next.scheduler.ready;
   await next.scheduler.toggle("other", false);
   assert.deepEqual((await stored(path)).disabled, ["other"], "a state change does not wait for the held recovery");
-  assert.deepEqual(reported, [failure]);
+  assert.deepEqual(reporter.errors, [failure]);
   release();
 });
 
@@ -196,7 +197,9 @@ test("a startup recovery held at the file system holds no state change, and its 
 async function plugin(scope: CleanupScope, files: DurableFiles) {
   const home = await paseoHome(scope, "compact-cleanup-");
   const { server, hook } = pluginHost();
-  const cleanup = contribute(server, { files });
+  // What the plugin logs; a test fails on an entry it did not expect.
+  const reporter = testReporter(scope);
+  const cleanup = contribute(server, { files, log: reporter.log });
   let stopping: Promise<void> | undefined;
   const stop = () => stopping ??= cleanup();
   scope.defer(stop);
@@ -207,12 +210,11 @@ async function plugin(scope: CleanupScope, files: DurableFiles) {
   const paseo = { config: { get: async () => ({ config: { providers: {} } }) } };
   const manifest = join(home, "plugin-data", "auto-compact-for-claude", "observers",
     createHash("sha256").update("a").digest("hex"), "current.json");
-  return { open: () => hook<Before>("agent.open.before")({ request }, { paseo }), request, manifest, stop };
+  return { open: () => hook<Before>("agent.open.before")({ request }, { paseo }), request, manifest, stop, reporter };
 }
 
 test("the plugin's stop resolves only once a write it had already issued has landed", async (t) => {
   const scope = cleanupScope(t);
-  t.mock.method(console, "error", () => {});
   const { files, holdRename } = heldFiles();
   const f = await plugin(scope, files);
   const held = holdRename(f.manifest);
@@ -229,7 +231,6 @@ test("the plugin's stop resolves only once a write it had already issued has lan
 
 test("the plugin's stop closes its writes first, so a publication not yet issued never lands", async (t) => {
   const scope = cleanupScope(t);
-  t.mock.method(console, "error", () => {});
   const { files, holdWrite } = heldFiles();
   const f = await plugin(scope, files);
   const held = holdWrite(f.manifest);

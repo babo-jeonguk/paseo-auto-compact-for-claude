@@ -7,6 +7,7 @@ import { changedConversations } from "./state-changes";
 import { cleanupScope } from "../tests/support/scope";
 import { drainer } from "../tests/support/drained";
 import { paseoHome, pluginHost } from "../tests/support/plugin-host";
+import { testReporter } from "../tests/support/report";
 
 type Event = { agentId: string | null; revision: number };
 type Subscribe = (input: { agentId?: string },
@@ -21,7 +22,7 @@ async function plugin(t: TestContext, prefix: string) {
   await paseoHome(scope, prefix);
   const drained = drainer();
   const host = pluginHost();
-  const stopPlugin = contribute(host.server);
+  const stopPlugin = contribute(host.server, { log: testReporter(scope).log });
   let stopped = false;
   const stop = async () => { if (!stopped) { stopped = true; await stopPlugin(); } };
   scope.defer(stop);

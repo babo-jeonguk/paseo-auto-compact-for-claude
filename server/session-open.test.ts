@@ -6,6 +6,8 @@ import type { PluginHookEvents, PluginSessionOpenRequest } from "@getpaseo/plugi
 import contribute from "../index.server";
 import { cleanupScope } from "../tests/support/scope";
 import { paseoHome, pluginHost } from "../tests/support/plugin-host";
+import { testReporter } from "../tests/support/report";
+import { changes } from "../tests/support/changes";
 
 type Before = (input: { request: PluginSessionOpenRequest }, context: unknown) => Promise<PluginSessionOpenRequest>;
 
@@ -17,12 +19,13 @@ const HOOKS = ["agent.turn.before", "agent.turn.after", "agent.permission.before
 test("plugin state or observer failures cannot prevent a Claude session from opening", async (t) => {
   const scope = cleanupScope(t);
   const home = await paseoHome(scope, "compact-session-open-");
-  t.mock.method(console, "error", () => {});
+  const signal = changes();
+  const logged = testReporter(scope, signal.changed);
   const { server, hook } = pluginHost();
   const data = join(home, "plugin-data", "auto-compact-for-claude");
   await mkdir(data, { recursive: true });
   await writeFile(join(data, "state.json"), "{ corrupt");
-  scope.defer(contribute(server));
+  scope.defer(contribute(server, { log: logged.log }));
   const open = hook<Before>("agent.open.before");
   const request = { agentId: "a", workspaceId: "w", provider: "claude",
     purpose: "interactive", reason: "create", cwd: home, title: "Conversation",
@@ -37,13 +40,22 @@ test("plugin state or observer failures cannot prevent a Claude session from ope
   await rm(join(data, "observers"), { recursive: true });
   await writeFile(join(data, "observers"), "not a directory");
   assert.deepEqual(await open({ request }, { paseo }), request);
+  // Each failure is logged once with what it concerns: the unreadable state at
+  // startup and for the conversation, then the observer that could not be set up.
+  await signal.until(() => logged.reports.length >= 3);
+  const entries = logged.reports;
+  assert.deepEqual(entries.map(entry => entry.subject), ["startup", "conversation a", "conversation a"]);
+  assert.match(String((entries[0].error as Error).message), /state is unreadable/);
+  assert.equal(entries[1].error instanceof Error && entries[1].error.message, (entries[0].error as Error).message);
+  assert.notEqual((entries[2].error as Error).message, (entries[0].error as Error).message,
+    "the same unreadable state is not logged twice for the conversation; the observer's failure is");
 });
 
 test("turn-ended hooks use native activity without reading the deprecated timeline snapshot", async (t) => {
   const scope = cleanupScope(t);
   const home = await paseoHome(scope, "compact-empty-timeline-");
   const { server, hook } = pluginHost();
-  scope.defer(contribute(server));
+  scope.defer(contribute(server, { log: testReporter(scope).log }));
   type Ended = PluginHookEvents["agent.turn.after"];
   const ended = hook<(event: Ended, context: unknown) => Promise<void>>("agent.turn.after");
   // The payload the host sends, including the fields the SDK requires.
@@ -79,7 +91,7 @@ test("the plugin registers every hook through addHook under its current name and
   const { server, hooks } = pluginHost();
   // Stop is deferred first, so a failed check below still stops the plugin.
   let stopped = false;
-  const stop = contribute(server);
+  const stop = contribute(server, { log: testReporter(scope).log });
   scope.defer(() => stopped ? undefined : stop());
   assert.deepEqual([...hooks.keys()].sort(), [...HOOKS].sort());
   stopped = true;
@@ -90,9 +102,9 @@ test("the plugin registers every hook through addHook under its current name and
 test("a hook the host refuses to register fails the plugin's start", async (t) => {
   const scope = cleanupScope(t);
   await paseoHome(scope, "compact-hook-refused-");
-  t.mock.method(console, "error", () => {});
+  const logged = testReporter(scope);
   const { server } = pluginHost();
   const refused = new Error("host rejected registration");
   server.addHook = () => { throw refused; };
-  assert.throws(() => contribute(server), error => error === refused);
+  assert.throws(() => contribute(server, { log: logged.log }), error => error === refused);
 });

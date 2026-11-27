@@ -12,6 +12,7 @@ import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "./policy";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
 import { createGroup, waitAll } from "./group";
 import { createQueue } from "./queue";
+import type { Reporter } from "./report";
 
 const jobTarget = (job: { sessionId?: string | null; activityKey?: string | null }): CompactTarget =>
   ({ sessionId: job.sessionId ?? null, activityKey: job.activityKey ?? null });
@@ -98,7 +99,7 @@ export function createScheduler(options: {
   gateway: Gateway;
   settings: () => Promise<Settings | null>;
   now?: () => number;
-  onError?: (error: unknown) => void;
+  reporter: Reporter;
   receipts?: OperationReceipts;
   timers?: Timers;
 }) {
@@ -131,7 +132,7 @@ export function createScheduler(options: {
   const now = options.now ?? Date.now;
   // The reporter keeps the stop itself quiet, but work issued before it can
   // still fail after stop, and that failure is a defect.
-  const onError = (error: unknown) => { options.onError?.(error); };
+  const onError = (error: unknown) => options.reporter.report("scheduler", error);
   const receiptFiles = options.receipts;
   const receipts: OperationReceipts | undefined = receiptFiles && {
     remove: (agentId, operationId) => wait(begin(() => receiptFiles.remove(agentId, operationId))),
@@ -333,7 +334,7 @@ export function createScheduler(options: {
   }
   // The worker bounds its own reads on its own lifetime, so it reads the
   // settings directly rather than through the scheduler's bound.
-  const worker = createOperationWorker({ store, gateway, settings: options.settings, now, onError, timers,
+  const worker = createOperationWorker({ store, gateway, settings: options.settings, now, reporter: options.reporter, timers,
     // A transaction that changes nothing writes nothing.
     update: change => serialize(async () => {
       const state = await store.read(), before = JSON.stringify(state);

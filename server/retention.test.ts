@@ -7,6 +7,7 @@ import { createStore } from "./store";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import type { Gateway, Observation, State, StoredOperation } from "./model";
 import { changes } from "../tests/support/changes";
+import { testReporter } from "../tests/support/report";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 
 const now = HISTORY_RETENTION_MS + 1000;
@@ -63,7 +64,9 @@ async function fixture(scope: CleanupScope) {
     attemptedAt: 500, operationId: old.id, sessionId: "native-a", activityKey: "generation:1" });
   await disk.write(state);
   let time = now, failCommit = false, failRemoval = false, sends = 0, sweeps = 0;
-  const errors: unknown[] = [], removed: string[] = [];
+  const removed: string[] = [];
+  // What the scheduler reports; a test fails on a report it never read.
+  const reporter = testReporter(scope);
   const agent: Observation = { agentId: "a", title: null, workspace: "/work", provider: "claude", revision: old.revision,
     tokens: 500_000, idle: true, eligible: true, sessionId: "native-a", activityKey: "generation:1" };
   const gateway: Gateway = { list: async (observe) => { observe(Promise.resolve(agent)); }, refresh: async () => agent,
@@ -89,7 +92,7 @@ async function fixture(scope: CleanupScope) {
       sweeps++;
     },
   };
-  return { agent, disk, removed, errors, committed,
+  return { agent, disk, removed, get errors() { return reporter.errors; }, committed,
     // Each scheduler runs on real timers, so it stops when the test ends,
     // before the folder its store writes to is removed.
     make() {
@@ -98,7 +101,7 @@ async function fixture(scope: CleanupScope) {
       let scheduler: ReturnType<typeof createScheduler> | undefined;
       scope.defer(() => scheduler?.stop());
       scheduler = createScheduler({ store, gateway, receipts, now: () => time,
-        settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }), onError: error => errors.push(error) });
+        settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }), reporter });
       return scheduler;
     },
     get sends() { return sends; }, get sweeps() { return sweeps; },
@@ -128,6 +131,7 @@ test("offline ticks retry removal failures; successful sweeps run hourly and tol
   f.failRemoval(true);
   const s = f.make(); await s.ready;
   assert(await s.operation("old"));
+  assert.deepEqual(f.errors.map(String), ["Error: receipt busy"], "the failed removal is reported");
   f.failRemoval(false); await s.tick(false);
   assert.equal(await s.operation("old"), null);
   const sweeps = f.sweeps;

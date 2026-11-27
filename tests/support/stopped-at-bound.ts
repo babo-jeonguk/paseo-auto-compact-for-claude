@@ -13,6 +13,7 @@ import { createScheduler } from "../../server/scheduler";
 import { createStore } from "../../server/store";
 import { DEFAULT_SETTINGS } from "../../shared/settings";
 import { cleanupScope } from "./scope";
+import { testReporter } from "./report";
 
 // Longer than the runner's bound, so the bound, not the child's own limit,
 // is what stops the test; shorter than the run the cleanup-scope test gives
@@ -30,6 +31,7 @@ test("holds what a unit test acquires until the runner's bound stops it", async 
   const scheduler = createScheduler({
     store, settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }),
     gateway: { list: async () => {}, refresh: async () => null, compact: async () => ({ status: "completed", detail: "" }) },
+    reporter: testReporter(scope),
   });
   scope.defer(() => scheduler.stop());
   await scheduler.ready;

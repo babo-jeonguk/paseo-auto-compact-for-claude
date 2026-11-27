@@ -49,7 +49,10 @@ export const EVIDENCE_POLL_MS = 50;
 export function createGateway(options: {
   observer?: Observer; now?: () => number; timers?: Timers; timeoutMs?: number; pollMs?: number; dispatchTimeoutMs?: number;
   cleanupTimeoutMs?: number;
-} = {}) {
+  // Called whenever a host call answers, so the reporter can measure how long
+  // the host has been unavailable.
+  answered: () => void;
+}) {
   const { observer } = options;
   const now = options.now ?? Date.now;
   const timers = options.timers ?? systemTimers;

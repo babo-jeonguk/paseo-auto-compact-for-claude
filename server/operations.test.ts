@@ -6,7 +6,8 @@ import { TICK_INTERVAL_MS } from "./scheduler";
 import { dueAt } from "./policy";
 import { changes } from "../tests/support/changes";
 import { fakeTimers } from "../tests/support/timers";
-import { cleanupScope } from "../tests/support/scope";
+import { cleanupScope, type ScopeContext } from "../tests/support/scope";
+import { testReporter } from "../tests/support/report";
 import { drainer } from "../tests/support/drained";
 import { defects } from "../tests/support/defects";
 import { gate, type Gate } from "../tests/support/gate";
@@ -18,7 +19,7 @@ import { Refusal, type CompactOutcome, type ExecutionContext, type Gateway, type
 type Evidence = CompactOutcome | null | ((operation: StoredOperation) => CompactOutcome | null);
 type Hook = (execution: ExecutionContext) => Promise<CompactOutcome>;
 
-function fixture(options: { agents?: string[] } = {}) {
+function fixture(t: ScopeContext, options: { agents?: string[] } = {}) {
   let time = 1000;
   const observations: Record<string, Observation> = {};
   for (const id of options.agents ?? ["a"]) {
@@ -37,7 +38,7 @@ function fixture(options: { agents?: string[] } = {}) {
     operations: (options.agents ?? ["a"]).map(id => operation(`operation-${id}`, id)) };
   let sends = 0, writesFail = false, readsFail = 0;
   let stale: State | null = null;
-  const errors: unknown[] = [], calls: string[] = [], events: string[] = [];
+  const calls: string[] = [], events: string[] = [];
   const hooks = new Map<string, Hook>();
   let evidence: Evidence = null;
   // Stored states and recorded events wake tests waiting for them.
@@ -45,6 +46,9 @@ function fixture(options: { agents?: string[] } = {}) {
   const record = (event: string) => { events.push(event); signal.changed(); };
   // The worker's retry wake-ups run only when a test moves them on.
   const timers = fakeTimers(signal.changed);
+  // What the worker reports; a report wakes the tests waiting for it, and a
+  // test fails on a report it never read.
+  const reporter = testReporter(cleanupScope(t), signal.changed);
   const gateway: Gateway = {
     list: async (observe) => Object.values(observations).forEach(observation => observe(Promise.resolve(observation))),
     refresh: async id => observations[id] ?? null,
@@ -112,10 +116,8 @@ function fixture(options: { agents?: string[] } = {}) {
         if (stale) { const value = stale; stale = null; return structuredClone(value); }
         return structuredClone(state);
       }, write: async next => { state = next; signal.changed(); } },
-    update, settings, now: () => time, timers,
-    // A report wakes the tests waiting for it.
-    onError: error => { errors.push(error); signal.changed(); } });
-  return { make, gateway, errors, calls, events,
+    update, settings, now: () => time, timers, reporter });
+  return { make, gateway, get errors() { return reporter.errors; }, reporter, calls, events,
     // Waits until the condition holds after a stored state or a recorded event.
     until: signal.until,
     record,
@@ -161,8 +163,8 @@ function fixture(options: { agents?: string[] } = {}) {
   };
 }
 
-test("durable requested work is dispatched after restart with the original identity", async () => {
-  const f = fixture(); f.recover();
+test("durable requested work is dispatched after restart with the original identity", async (t) => {
+  const f = fixture(t); f.recover();
   const deadline = f.operation.sendBy;
   await f.make().reconcile();
   assert.equal(f.sends, 1);
@@ -170,8 +172,8 @@ test("durable requested work is dispatched after restart with the original ident
   assert.equal(f.operation.sendBy, deadline);
 });
 
-test("dispatch marker recovery observes without resending and uses matching evidence", async () => {
-  const f = fixture();
+test("dispatch marker recovery observes without resending and uses matching evidence", async (t) => {
+  const f = fixture(t);
   f.operation.state = "dispatching";
   f.operation.evidence = { dispatchStartedAt: 1000 };
   f.recover();
@@ -186,8 +188,8 @@ test("dispatch marker recovery observes without resending and uses matching evid
   assert.equal(f.sends, 0);
 });
 
-test("unconfirmed send remains observable until its fixed deadline, never retried", async () => {
-  const f = fixture();
+test("unconfirmed send remains observable until its fixed deadline, never retried", async (t) => {
+  const f = fixture(t);
   f.gateway.compact = async (_id, _expected, execution) => {
     await execution.checkpoint({ dispatchStartedAt: 1000 });
     return { status: "unknown", detail: "send timed out" };
@@ -202,8 +204,8 @@ test("unconfirmed send remains observable until its fixed deadline, never retrie
   assert.equal(f.operation.attempt, 1);
 });
 
-test("requested work expires disconnected without dispatch", async () => {
-  const f = fixture(), worker = f.make();
+test("requested work expires disconnected without dispatch", async (t) => {
+  const f = fixture(t), worker = f.make();
   await worker.reconcile(false);
   assert.equal(f.operation.state, "requested");
   f.advance(180_001); await worker.reconcile(false);
@@ -211,9 +213,9 @@ test("requested work expires disconnected without dispatch", async () => {
   assert.equal(f.sends, 0);
 });
 
-test("terminal persistence is retried in process and from evidence after restart", async () => {
+test("terminal persistence is retried in process and from evidence after restart", async (t) => {
   for (const restart of [false, true]) {
-    const f = fixture(); let worker = f.make();
+    const f = fixture(t); let worker = f.make();
     f.failTerminal = true;
     await worker.reconcile();
     assert.equal(f.operation.state, "observing");
@@ -230,8 +232,8 @@ test("terminal persistence is retried in process and from evidence after restart
   }
 });
 
-test("faults before the dispatch marker are retried with persisted backoff until the send deadline, then expire unsent", async () => {
-  const f = fixture(), worker = f.make();
+test("faults before the dispatch marker are retried with persisted backoff until the send deadline, then expire unsent", async (t) => {
+  const f = fixture(t), worker = f.make();
   f.gateway.refresh = async () => { throw new Error("disconnected"); };
   await worker.reconcile();
   assert.equal(f.operation.state, "requested");
@@ -247,8 +249,8 @@ test("faults before the dispatch marker are retried with persisted backoff until
   worker.stop();
 });
 
-test("a fault that clears before the send deadline still sends, however many attempts it took", async () => {
-  const f = fixture(), worker = f.make();
+test("a fault that clears before the send deadline still sends, however many attempts it took", async (t) => {
+  const f = fixture(t), worker = f.make();
   const refresh = f.gateway.refresh;
   let faults = 6;
   f.gateway.refresh = async id => { if (faults-- > 0) throw new Error("Claude observer could not be read"); return refresh(id); };
@@ -259,7 +261,7 @@ test("a fault that clears before the send deadline still sends, however many att
 });
 
 test("the worker wakes itself for a retry instead of waiting for the next tick", async (t) => {
-  const f = fixture(), worker = f.make();
+  const f = fixture(t), worker = f.make();
   cleanupScope(t).defer(() => worker.stop());
   const compact = f.gateway.compact;
   f.gateway.compact = async () => { throw new Error("observer preparation timed out"); };
@@ -413,7 +415,7 @@ const stopPoints: Record<string, (f: Fixture) => { worker: ReturnType<Fixture["m
 for (const [at, stopAt] of Object.entries(stopPoints)) {
   test(`a worker stopped at ${at} ends the run at once, writes, sends, releases and arms nothing, and reports only a fault met before`, async (t) => {
     const scope = cleanupScope(t);
-    const f = fixture();
+    const f = fixture(t);
     const drained = drainer();
     f.gateway.release ??= async operation => { f.record(`${operation.id}:released`); };
     const { worker, held, met } = stopAt(f);
@@ -441,8 +443,8 @@ for (const [at, stopAt] of Object.entries(stopPoints)) {
 
 // The run resumes a turn after its claim lands, and a stop can come in between,
 // as one from a callback queued behind the claim does.
-test("a worker stopped as its claim lands starts no host or settings read", async () => {
-  const f = fixture();
+test("a worker stopped as its claim lands starts no host or settings read", async (t) => {
+  const f = fixture(t);
   const reads: string[] = [];
   f.gateway.refresh = async id => { reads.push(`host ${id}`); return f.agent; };
   const worker = f.make(async () => { reads.push("settings"); return { ...DEFAULT_SETTINGS }; });
@@ -459,8 +461,8 @@ test("a worker stopped as its claim lands starts no host or settings read", asyn
   assert.deepEqual([f.sends, defects(f.errors), f.timers.pending], [0, [], 0]);
 });
 
-test("a gateway fault before the dispatch marker is retried; nothing is sent until it passes", async () => {
-  const f = fixture(), worker = f.make();
+test("a gateway fault before the dispatch marker is retried; nothing is sent until it passes", async (t) => {
+  const f = fixture(t), worker = f.make();
   const compact = f.gateway.compact;
   f.gateway.compact = async () => { throw new Error("observer preparation timed out"); };
   await worker.reconcile();
@@ -473,8 +475,8 @@ test("a gateway fault before the dispatch marker is retried; nothing is sent unt
   assert.equal(f.sends, 1);
 });
 
-test("a stale read cannot skip a faulted operation's retry wait", async () => {
-  const f = fixture(), worker = f.make();
+test("a stale read cannot skip a faulted operation's retry wait", async (t) => {
+  const f = fixture(t), worker = f.make();
   const stale = f.snapshot;
   const compact = f.gateway.compact;
   f.gateway.compact = async () => { throw new Error("observer preparation timed out"); };
@@ -497,9 +499,9 @@ test("a stale read cannot skip a faulted operation's retry wait", async () => {
   worker.stop();
 });
 
-test("a refusal ends the attempt without retry and records that nothing was sent", async () => {
+test("a refusal ends the attempt without retry and records that nothing was sent", async (t) => {
   for (const reason of ["Claude is still working", "Compaction already running for this conversation"]) {
-    const f = fixture(), worker = f.make();
+    const f = fixture(t), worker = f.make();
     f.gateway.compact = async () => { throw new Refusal(reason); };
     await worker.reconcile();
     assert.equal(f.operation.state, "failed", reason);
@@ -510,8 +512,8 @@ test("a refusal ends the attempt without retry and records that nothing was sent
   }
 });
 
-test("a failure after the dispatch marker is recorded as sent", async () => {
-  const f = fixture(), worker = f.make();
+test("a failure after the dispatch marker is recorded as sent", async (t) => {
+  const f = fixture(t), worker = f.make();
   f.gateway.compact = async (_id, _expected, execution) => {
     await execution.checkpoint({ dispatchStartedAt: 1000 });
     return { status: "failed", detail: "Compact turn failed" };
@@ -521,8 +523,8 @@ test("a failure after the dispatch marker is recorded as sent", async () => {
   assert.equal(f.operation.result?.code, "failed_after_dispatch");
 });
 
-test("a new worker takes over the claim and fences the earlier one", async () => {
-  const f = fixture();
+test("a new worker takes over the claim and fences the earlier one", async (t) => {
+  const f = fixture(t);
   f.operation.owner = "earlier-worker";
   await f.make().reconcile();
   assert.equal(f.sends, 1);
@@ -530,8 +532,8 @@ test("a new worker takes over the claim and fences the earlier one", async () =>
   assert.equal(f.operation.owner, undefined);
 });
 
-test("stopped workers cannot publish late results over recovered operations", async () => {
-  const f = fixture(), first = f.make();
+test("stopped workers cannot publish late results over recovered operations", async (t) => {
+  const f = fixture(t), first = f.make();
   let release!: (outcome: CompactOutcome) => void;
   // Resolves when the send is held.
   let reached!: () => void;
@@ -551,8 +553,8 @@ test("stopped workers cannot publish late results over recovered operations", as
   assert.equal(f.operation.state, "failed");
 });
 
-test("restarts cannot extend the send deadline", async () => {
-  const f = fixture();
+test("restarts cannot extend the send deadline", async (t) => {
+  const f = fixture(t);
   f.operation.state = "dispatching";
   f.operation.attempt = 7;
   f.advance(180_000);
@@ -562,8 +564,8 @@ test("restarts cannot extend the send deadline", async () => {
   assert.equal(f.sends, 0);
 });
 
-test("checkpointed evidence can finish recovery before host attachment", async () => {
-  const f = fixture();
+test("checkpointed evidence can finish recovery before host attachment", async (t) => {
+  const f = fixture(t);
   f.operation.evidence = { dispatchStartedAt: 1000, boundary: true, turnId: "our-turn" };
   f.operation.state = "observing";
   f.evidence = { status: "completed", detail: "durable evidence" };
@@ -572,8 +574,8 @@ test("checkpointed evidence can finish recovery before host attachment", async (
   assert.equal(f.sends, 0);
 });
 
-test("a send late in its window is observed for the full time from the dispatch marker", async () => {
-  const f = fixture();
+test("a send late in its window is observed for the full time from the dispatch marker", async (t) => {
+  const f = fixture(t);
   f.operation.sendBy = 1000 + 10_000; // e.g. the end of an automatic delivery window
   f.gateway.compact = async (_id, _expected, execution) => {
     f.advance(9_000);
@@ -589,8 +591,8 @@ test("a send late in its window is observed for the full time from the dispatch 
   assert.equal(f.operation.state, "succeeded");
 });
 
-test("observation ends unknown a fixed time after the dispatch marker", async () => {
-  const f = fixture();
+test("observation ends unknown a fixed time after the dispatch marker", async (t) => {
+  const f = fixture(t);
   f.gateway.compact = async (_id, _expected, execution) => {
     await execution.checkpoint({ dispatchStartedAt: 1000 });
     return { status: "unknown", detail: "send unconfirmed" };
@@ -603,9 +605,9 @@ test("observation ends unknown a fixed time after the dispatch marker", async ()
   assert.equal(f.operation.state, "unknown");
 });
 
-test("an unreadable observer or settings is retried, never read as a changed session", async () => {
+test("an unreadable observer or settings is retried, never read as a changed session", async (t) => {
   for (const fault of ["observer", "settings"] as const) {
-    const f = fixture();
+    const f = fixture(t);
     if (fault === "observer") f.gateway.refresh = async () => ({ ...f.agent, activityKey: null, observerUnreadable: true });
     await (fault === "settings" ? f.make(async () => null) : f.make()).reconcile();
     assert.equal(f.operation.state, "requested", fault);
@@ -615,8 +617,8 @@ test("an unreadable observer or settings is retried, never read as a changed ses
   }
 });
 
-test("a finished operation retires its native request, so it cannot claim a later /compact", async () => {
-  const f = fixture();
+test("a finished operation retires its native request, so it cannot claim a later /compact", async (t) => {
+  const f = fixture(t);
   const released: string[] = [];
   f.gateway.release = async operation => { released.push(`${operation.id}:${operation.state}`); };
   f.operation.evidence = { native: { id: "operation-a", launchId: "launch", generation: "generation",
@@ -628,8 +630,8 @@ test("a finished operation retires its native request, so it cannot claim a late
   assert.deepEqual(released, ["operation-a:unknown"]);
 });
 
-test("a fault after the dispatch marker never expires the work as unsent, even past the send deadline", async () => {
-  const f = fixture();
+test("a fault after the dispatch marker never expires the work as unsent, even past the send deadline", async (t) => {
+  const f = fixture(t);
   f.gateway.compact = async (_id, _expected, execution) => {
     f.advance(100_000);
     await execution.checkpoint({ dispatchStartedAt: 101_000 });
@@ -643,8 +645,8 @@ test("a fault after the dispatch marker never expires the work as unsent, even p
   assert.deepEqual(f.errors.map(String), ["Error: EBUSY"]);
 });
 
-test("conversations run independently: a held send does not delay another conversation", async () => {
-  const f = fixture({ agents: ["a", "b"] });
+test("conversations run independently: a held send does not delay another conversation", async (t) => {
+  const f = fixture(t, { agents: ["a", "b"] });
   let releaseA!: () => void;
   const heldA = new Promise<void>(resolve => { releaseA = resolve; });
   f.hook("a", async execution => {
@@ -667,8 +669,8 @@ test("conversations run independently: a held send does not delay another conver
   assert.deepEqual(f.calls.toSorted(), ["a", "b"]);
 });
 
-test("a fault in one conversation is retried without delaying another conversation", async () => {
-  const f = fixture({ agents: ["a", "b"] });
+test("a fault in one conversation is retried without delaying another conversation", async (t) => {
+  const f = fixture(t, { agents: ["a", "b"] });
   f.hook("a", async () => { throw new Error("observer preparation timed out"); });
   const worker = f.make();
   await worker.reconcile();
@@ -685,8 +687,8 @@ test("a fault in one conversation is retried without delaying another conversati
   assert.equal(f.sends, 2, "A is sent once on its retry");
 });
 
-test("an ambiguous send stays observable without delaying another conversation", async () => {
-  const f = fixture({ agents: ["a", "b"] });
+test("an ambiguous send stays observable without delaying another conversation", async (t) => {
+  const f = fixture(t, { agents: ["a", "b"] });
   f.hook("a", async execution => {
     await execution.checkpoint({ dispatchStartedAt: 1000 });
     return { status: "unknown", detail: "send timed out" };
@@ -702,8 +704,8 @@ test("an ambiguous send stays observable without delaying another conversation",
   assert.equal(f.calls.filter(id => id === "a").length, 1, "ambiguous work is never resent");
 });
 
-test("overlapping checkpoints and completions of two conversations keep both evidences and results", async () => {
-  const f = fixture({ agents: ["a", "b"] });
+test("overlapping checkpoints and completions of two conversations keep both evidences and results", async (t) => {
+  const f = fixture(t, { agents: ["a", "b"] });
   let releaseA!: () => void, releaseB!: () => void;
   const gateA = new Promise<void>(resolve => { releaseA = resolve; });
   const gateB = new Promise<void>(resolve => { releaseB = resolve; });
@@ -738,8 +740,8 @@ test("overlapping checkpoints and completions of two conversations keep both evi
   assert.equal(f.operationById("operation-b").result?.code, "completed");
 });
 
-test("concurrent reconciles start each operation only once", async () => {
-  const f = fixture();
+test("concurrent reconciles start each operation only once", async (t) => {
+  const f = fixture(t);
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   f.hook("a", async execution => {
@@ -758,8 +760,8 @@ test("concurrent reconciles start each operation only once", async () => {
   assert.equal(f.calls.filter(id => id === "a").length, 1);
 });
 
-test("restart recovers operations in different phases independently", async () => {
-  const f = fixture({ agents: ["a", "b", "c"] });
+test("restart recovers operations in different phases independently", async (t) => {
+  const f = fixture(t, { agents: ["a", "b", "c"] });
   const b = f.operationById("operation-b"), c = f.operationById("operation-c");
   b.state = "dispatching";
   b.evidence = { dispatchStartedAt: 1000 };
@@ -779,8 +781,8 @@ test("restart recovers operations in different phases independently", async () =
   assert.equal(f.sends, 1);
 });
 
-test("a stopped worker cannot publish late results for any of several operations", async () => {
-  const f = fixture({ agents: ["a", "b"] });
+test("a stopped worker cannot publish late results for any of several operations", async (t) => {
+  const f = fixture(t, { agents: ["a", "b"] });
   let releaseA!: (outcome: CompactOutcome) => void, releaseB!: (outcome: CompactOutcome) => void;
   f.hook("a", async execution => {
     await execution.checkpoint({ dispatchStartedAt: 1000 });
@@ -810,9 +812,9 @@ test("a stopped worker cannot publish late results for any of several operations
   assert.equal(f.operationById("operation-b").result?.message, "native rejection");
 });
 
-test("a confirmed query-restart refusal finishes as failed_after_dispatch after restart without resending", async () => {
+test("a confirmed query-restart refusal finishes as failed_after_dispatch after restart without resending", async (t) => {
   for (const kind of ["manual", "automatic"] as const) {
-    const f = fixture();
+    const f = fixture(t);
     const released: string[] = [];
     f.gateway.release = async operation => { released.push(`${operation.id}:${operation.state}`); };
     f.operation.kind = kind;
@@ -864,8 +866,8 @@ test("a request an earlier instance left prepared is kept only while its operati
 
 // Faults a gateway hands to the run that started its work, as a wait that
 // already ended or a cleanup step would hand them.
-test("a fault an attempt's work met explains the run's fault in place of the deadline that ended its wait", async () => {
-  const f = fixture(), worker = f.make();
+test("a fault an attempt's work met explains the run's fault in place of the deadline that ended its wait", async (t) => {
+  const f = fixture(t), worker = f.make();
   const late = new Error("EACCES: request.json");
   f.hook("a", async execution => {
     // The wait on the work ended at its deadline; the work then failed.
@@ -882,8 +884,8 @@ test("a fault an attempt's work met explains the run's fault in place of the dea
   worker.stop();
 });
 
-test("a fault an attempt's work hands over while the run classifies its own fault is kept with it", async () => {
-  const f = fixture(), worker = f.make();
+test("a fault an attempt's work hands over while the run classifies its own fault is kept with it", async (t) => {
+  const f = fixture(t), worker = f.make();
   let execution: ExecutionContext | undefined;
   f.hook("a", async current => { execution = current; throw new DeadlineExceeded(); });
   // Held as the classification saves the retry.
@@ -904,8 +906,8 @@ test("a fault an attempt's work hands over while the run classifies its own faul
   worker.stop();
 });
 
-test("a fault an attempt's work hands over while its expiry is saved still takes the deadline's place", async () => {
-  const f = fixture(), worker = f.make();
+test("a fault an attempt's work hands over while its expiry is saved still takes the deadline's place", async (t) => {
+  const f = fixture(t), worker = f.make();
   let execution: ExecutionContext | undefined;
   f.hook("a", async current => {
     execution = current;
@@ -927,8 +929,8 @@ test("a fault an attempt's work hands over while its expiry is saved still takes
   worker.stop();
 });
 
-test("a stop that interrupts a run's expiry still reports the fault its work met", async () => {
-  const f = fixture(), worker = f.make();
+test("a stop that interrupts a run's expiry still reports the fault its work met", async (t) => {
+  const f = fixture(t), worker = f.make();
   const late = new Error("EACCES: request.json");
   f.hook("a", async execution => {
     execution.fault(late);
@@ -944,8 +946,8 @@ test("a stop that interrupts a run's expiry still reports the fault its work met
   assert.deepEqual(defects(f.errors), [String(late)], "no later expiry will report it, so the run does");
 });
 
-test("the fault that ends a request is still reported when the expiry's first save fails", async () => {
-  const f = fixture(), worker = f.make();
+test("the fault that ends a request is still reported when the expiry's first save fails", async (t) => {
+  const f = fixture(t), worker = f.make();
   const met = new Error("EACCES: request.json"), disk = new Error("EIO: state file");
   f.hook("a", async () => { f.advance(200_000); throw met; });
   // The expiry's terminal write fails once.
@@ -958,8 +960,8 @@ test("the fault that ends a request is still reported when the expiry's first sa
   worker.stop();
 });
 
-test("a fault an earlier run's work meets after that run ended is reported at once, even while a retry runs", async () => {
-  const f = fixture(), worker = f.make();
+test("a fault an earlier run's work meets after that run ended is reported at once, even while a retry runs", async (t) => {
+  const f = fixture(t), worker = f.make();
   let earlier: ExecutionContext | undefined;
   f.hook("a", async execution => { earlier = execution; throw new Error("EBUSY"); });
   await worker.reconcile();
@@ -985,8 +987,8 @@ test("a fault an earlier run's work meets after that run ended is reported at on
   worker.stop();
 });
 
-test("a cleanup failure is reported when it happens, and leaves the run's outcome alone", async () => {
-  const f = fixture(), worker = f.make();
+test("a cleanup failure is reported when it happens, and leaves the run's outcome alone", async (t) => {
+  const f = fixture(t), worker = f.make();
   const cleanup = new Error("EIO: subscription release");
   f.hook("a", async execution => {
     execution.cleanupFault(cleanup);
@@ -999,8 +1001,8 @@ test("a cleanup failure is reported when it happens, and leaves the run's outcom
   worker.stop();
 });
 
-test("a fault beside a retried run's own is reported at once, and the run's own if the request expires", async () => {
-  const f = fixture(), worker = f.make();
+test("a fault beside a retried run's own is reported at once, and the run's own if the request expires", async (t) => {
+  const f = fixture(t), worker = f.make();
   const thrown = new Error("EBUSY"), beside = new Error("EACCES: request.json");
   f.hook("a", async execution => { execution.fault(beside); throw thrown; });
   await worker.reconcile();
@@ -1012,8 +1014,8 @@ test("a fault beside a retried run's own is reported at once, and the run's own 
   worker.stop();
 });
 
-test("a cleanup failure is reported while its run is still going", async () => {
-  const f = fixture(), worker = f.make();
+test("a cleanup failure is reported while its run is still going", async (t) => {
+  const f = fixture(t), worker = f.make();
   const cleanup = new Error("EIO: subscription release"), held = gate();
   f.hook("a", async execution => {
     execution.cleanupFault(cleanup);
@@ -1030,8 +1032,8 @@ test("a cleanup failure is reported while its run is still going", async () => {
   worker.stop();
 });
 
-test("a failure the work meets while the expiry is saved is the cause, whatever an earlier run carried", async () => {
-  const f = fixture(), worker = f.make();
+test("a failure the work meets while the expiry is saved is the cause, whatever an earlier run carried", async (t) => {
+  const f = fixture(t), worker = f.make();
   const earlier = new Error("EIO: settings");
   f.hook("a", async () => { throw earlier; });
   await worker.reconcile();
@@ -1058,8 +1060,8 @@ test("a failure the work meets while the expiry is saved is the cause, whatever 
   worker.stop();
 });
 
-test("a group of failures counts as its separate failures: one is the cause, the others are reported at once", async () => {
-  const f = fixture(), worker = f.make();
+test("a group of failures counts as its separate failures: one is the cause, the others are reported at once", async (t) => {
+  const f = fixture(t), worker = f.make();
   const publication = new Error("EACCES: request.json"), removal = new Error("EPERM: request.json.tmp");
   f.hook("a", async () => {
     throw new AggregateError([publication, removal], "Durable replacement failed and its temporary file could not be removed");
@@ -1079,8 +1081,8 @@ test("a group of failures counts as its separate failures: one is the cause, the
   assert.equal(f.errors[1], deadline, "the stop reports the cause the request carries; the reporter keeps a deadline quiet");
 });
 
-test("a cleanup failure of a retried run is reported once, whatever a later retry carries", async () => {
-  const f = fixture(), worker = f.make();
+test("a cleanup failure of a retried run is reported once, whatever a later retry carries", async (t) => {
+  const f = fixture(t), worker = f.make();
   const cleanup = new Error("EACCES: retiring the request"), deadline = new DeadlineExceeded(), busy = new Error("EBUSY");
   f.hook("a", async execution => { execution.cleanupFault(cleanup); throw busy; });
   await worker.reconcile();
@@ -1094,8 +1096,8 @@ test("a cleanup failure of a retried run is reported once, whatever a later retr
   assert.equal(f.errors[1], deadline, "the stop reports the cause the request carries; the reporter keeps a deadline quiet");
 });
 
-test("a read already issued when the worker stops still has its failure reported", async () => {
-  const f = fixture(), worker = f.make();
+test("a read already issued when the worker stops still has its failure reported", async (t) => {
+  const f = fixture(t), worker = f.make();
   let fail!: (error: Error) => void;
   let reading!: () => void;
   const started = new Promise<void>(resolve => { reading = resolve; });
@@ -1113,7 +1115,7 @@ test("a read already issued when the worker stops still has its failure reported
 });
 
 test("a pre-send read that fails after its sibling already failed still reaches the error owner", async (t) => {
-  const f = fixture();
+  const f = fixture(t);
   const host = new Error("EIO: host read"), late = new Error("EACCES: settings");
   f.gateway.refresh = async () => { throw host; };
   const settings = gate();
@@ -1125,11 +1127,13 @@ test("a pre-send read that fails after its sibling already failed still reaches 
   await run;
   assert.equal(f.operation.state, "requested", "the fault is retried before the send deadline");
   assert.deepEqual(f.errors, [late], "the failure beside the run's cause is reported once");
+  worker.stop();
+  assert.deepEqual(f.errors, [late, host], "the request's cause is reported when the worker stops before it expires");
 });
 
 test("a refusal grouped with a sibling's failure still ends the attempt at once, and the failure is reported", async (t) => {
   for (const order of ["refusal first", "failure first"] as const) {
-    const f = fixture();
+    const f = fixture(t);
     const refusal = new Refusal("Claude observer could not be set up in this session; reopen it");
     const failure = new Error("EACCES: settings");
     const first = gate();
