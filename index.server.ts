@@ -1,4 +1,4 @@
-import type { PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { createGateway } from "./server/gateway";
 import { createScheduler, TICK_INTERVAL_MS } from "./server/scheduler";
 import { createCachedStore, createStore } from "./server/store";
@@ -21,6 +21,12 @@ import { compactSettings } from "./shared/settings";
 
 // The plugin's one log sink: the error object itself, so its stack and cause are logged.
 const consoleLog = (subject: string, error: unknown) => console.error("[auto-compact-for-claude]", subject, error);
+
+// Paseo forwards only an RPC error's message to the screen that called it and
+// logs nothing, so every request and subscription fails through the boundary
+// in `contribute`: the cause is reported under the subject it concerns, and the
+// screen sees this one message, which names no internal reason.
+const REQUEST_FAILED = "Couldn't complete the request. Try again.";
 
 // Paseo passes only the server; tests hold file steps through `files` and
 // record what is logged through `log`.
@@ -126,43 +132,46 @@ export default function contribute(server: PluginServerContext,
       void scheduler.tick(host.connected()).catch(reportAs("tick"));
     }),
   ];
-  server.handle(sessionRpc, async ({ agentId }, { paseo }) => {
+  // The one boundary every RPC and the state subscription run through. For
+  // each call it attaches the host API, reports a failure with its cause under
+  // the request and its conversation, and rejects with the fixed message; a
+  // success clears what that subject reported before. A subscription's work
+  // stays pending while it is open, so a failed push closes it with the fixed
+  // message, and an abort or a stop ends it quietly.
+  async function guarded<T>(name: string, agentId: string | undefined, { paseo }: PluginHandlerContext,
+    work: () => T | Promise<T>): Promise<T> {
     host.attach(paseo);
-    return { row: await scheduler.session(agentId) };
-  });
-  server.handle(listRpc, async (_input, { paseo }) => {
-    host.attach(paseo);
-    return {
-      rows: await scheduler.list(),
-      providers: await host.providers(),
-      automaticDispatch: true,
-    };
-  });
-  server.handle(toggleRpc, async ({ agentId, enabled }, { paseo }) => {
-    host.attach(paseo);
-    return { changed: await scheduler.toggle(agentId, enabled) };
-  });
-  server.handle(skipRpc, async ({ agentId, revision }, { paseo }) => {
-    host.attach(paseo);
-    return { changed: await scheduler.skip(agentId, revision) };
-  });
-  server.handle(undoSkipRpc, async ({ agentId, revision, skipId }, { paseo }) => {
-    host.attach(paseo);
-    return { changed: await scheduler.undoSkip(agentId, revision, skipId) };
-  });
-  server.handle(compactRpc, async ({ agentId, revision, operationId, target }, { paseo }) => {
-    host.attach(paseo);
-    return scheduler.compactNow(agentId, revision, operationId, target);
-  });
-  server.handle(operationRpc, async ({ operationId }, { paseo }) => {
-    host.attach(paseo);
-    return { operation: await scheduler.operation(operationId) };
-  });
-  // A block body returns undefined: a returned promise would close the
-  // subscription as soon as it settled.
-  server.handle(stateChangedSubscription, (input, { push, signal }) => {
-    changes.subscribe(input, { push, signal });
-  });
+    const subject = agentId === undefined ? name : `${conversationSubject(agentId)} ${name}`;
+    try {
+      const result = await work();
+      reporter.cleared(subject);
+      return result;
+    } catch (error) {
+      reporter.report(subject, error);
+    }
+    // The cause is in the log, not on the error the screen receives.
+    throw new Error(REQUEST_FAILED);
+  }
+  server.handle(sessionRpc, ({ agentId }, context) => guarded(sessionRpc.name, agentId, context,
+    async () => ({ row: await scheduler.session(agentId) })));
+  server.handle(listRpc, (_input, context) => guarded(listRpc.name, undefined, context, async () => ({
+    rows: await scheduler.list(),
+    providers: await host.providers(),
+    automaticDispatch: true,
+  })));
+  server.handle(toggleRpc, ({ agentId, enabled }, context) => guarded(toggleRpc.name, agentId, context,
+    async () => ({ changed: await scheduler.toggle(agentId, enabled) })));
+  server.handle(skipRpc, ({ agentId, revision }, context) => guarded(skipRpc.name, agentId, context,
+    async () => ({ changed: await scheduler.skip(agentId, revision) })));
+  server.handle(undoSkipRpc, ({ agentId, revision, skipId }, context) => guarded(undoSkipRpc.name, agentId, context,
+    async () => ({ changed: await scheduler.undoSkip(agentId, revision, skipId) })));
+  server.handle(compactRpc, ({ agentId, revision, operationId, target }, context) =>
+    guarded(compactRpc.name, agentId, context, () => scheduler.compactNow(agentId, revision, operationId, target)));
+  server.handle(operationRpc, ({ operationId }, context) => guarded(operationRpc.name, undefined, context,
+    async () => ({ operation: await scheduler.operation(operationId) })));
+  server.handle(stateChangedSubscription, (input, context) =>
+    guarded(stateChangedSubscription.name, input.agentId, context,
+      () => changes.subscribe(input, { push: context.push, signal: context.signal })));
   const timer = setInterval(() => {
     // Overlapping ticks are safe: state changes are serialized, the worker never
     // runs one operation twice, and a reservation phase re-checks fresh state.

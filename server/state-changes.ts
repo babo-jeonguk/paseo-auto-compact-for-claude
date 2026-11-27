@@ -55,12 +55,19 @@ type Context = {
 interface Subscriber extends Context {
   agentId?: string;
   onAbort: () => void;
+  open: boolean;
+  resolve(): void;
+  reject(error: unknown): void;
 }
+// How a subscription ends: quietly (abort or stop), or with the failure of a
+// push that was sent while it was open. Wrapped so a rejection with `undefined`
+// is still told apart from a quiet end.
+type End = { error: unknown };
 
 export type StateChanges = {
   saved(before: State | null, after: State): void;
   settingsChanged(): void;
-  subscribe(input: { agentId?: string }, context: Context): void;
+  subscribe(input: { agentId?: string }, context: Context): Promise<void>;
   stop(): void;
 };
 
@@ -72,10 +79,36 @@ export function createStateChanges(): StateChanges {
   let stopped = false;
   const subscribers = new Set<Subscriber>();
 
+  // The one way a subscription ends: removes it, stops listening for its abort,
+  // and settles its promise once. Anything that happens afterwards, such as a
+  // push sent earlier settling late, does nothing.
+  function close(subscriber: Subscriber, failure?: End) {
+    if (!subscriber.open) return;
+    subscriber.open = false;
+    subscribers.delete(subscriber);
+    subscriber.signal.removeEventListener("abort", subscriber.onAbort);
+    if (failure) subscriber.reject(failure.error);
+    else subscriber.resolve();
+  }
+
+  // A push that fails while the subscription is open ends it with that error:
+  // the host closes the screen's subscription, which then knows it is not live.
+  // A rejection after its signal aborted or it was closed is the expected end
+  // of a push already in flight, so it changes nothing. A synchronous throw is
+  // the same failure as a rejected promise.
   function send(subscriber: Subscriber, event: StateEvent) {
-    // The subscriber is gone or disconnected. Its screen falls back to its
-    // safety poll, and a push failure is not a defect of the plugin's state.
-    void Promise.resolve(subscriber.push(event)).catch(() => {});
+    if (!subscriber.open) return;
+    let pushed: Promise<void>;
+    try {
+      pushed = subscriber.push(event);
+    } catch (error) {
+      close(subscriber, { error });
+      return;
+    }
+    void pushed.catch((error: unknown) => {
+      if (subscriber.signal.aborted || !subscriber.open) return;
+      close(subscriber, { error });
+    });
   }
 
   function publish(events: StateEvent["agentId"][]) {
@@ -104,21 +137,24 @@ export function createStateChanges(): StateChanges {
       publish([null]);
     },
     subscribe(input, { push, signal }) {
-      if (stopped || signal.aborted) return;
-      const subscriber: Subscriber = { agentId: input.agentId, push, signal, onAbort: () => {} };
-      subscriber.onAbort = () => subscribers.delete(subscriber);
-      subscribers.add(subscriber);
-      signal.addEventListener("abort", subscriber.onAbort, { once: true });
-      // A subscription made again after a reconnect starts by asking its screen
-      // to read everything, because the host replays nothing missed. It carries
-      // the current revision without moving it on.
-      send(subscriber, { agentId: null, revision });
+      if (stopped || signal.aborted) return Promise.resolve();
+      return new Promise<void>((resolve, reject) => {
+        const subscriber: Subscriber = {
+          agentId: input.agentId, push, signal, open: true, resolve, reject,
+          onAbort: () => close(subscriber),
+        };
+        subscribers.add(subscriber);
+        signal.addEventListener("abort", subscriber.onAbort, { once: true });
+        // A subscription made again after a reconnect starts by asking its
+        // screen to read everything, because the host replays nothing missed.
+        // It carries the current revision without moving it on, and is pushed
+        // while `subscribe` runs, so its failure settles this promise at once.
+        send(subscriber, { agentId: null, revision });
+      });
     },
     stop() {
       stopped = true;
-      for (const subscriber of subscribers)
-        subscriber.signal.removeEventListener("abort", subscriber.onAbort);
-      subscribers.clear();
+      for (const subscriber of [...subscribers]) close(subscriber);
     },
   };
 }
