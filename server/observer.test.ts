@@ -287,7 +287,9 @@ test('a launch still being opened is never pruned, even once it reads as closed'
   const held = holdRename(join(f.parent, 'current.json'));
   const opening = f.observer.prepareSession(f.request, true);
   await held.reached;
-  const fresh = (await readdir(f.parent)).find(name => ![f.manifest.launchId, 'receipts', 'current.json'].includes(name));
+  // The publication's temp file sits beside `current.json` while its rename is held.
+  const fresh = (await readdir(f.parent))
+    .find(name => ![f.manifest.launchId, 'receipts'].includes(name) && !name.startsWith('current.json'));
   assert.ok(fresh, 'the new launch folder exists before its publication lands');
   await writeFile(join(f.parent, fresh, 'ledger.json'), JSON.stringify({ ...f.ledger, launchId: fresh, closed: true }));
   await f.observer.pruneLaunches();
