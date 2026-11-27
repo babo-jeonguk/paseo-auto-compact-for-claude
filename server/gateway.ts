@@ -185,6 +185,24 @@ export function createGateway(options: {
     const wait = <T>(work: Promise<T>) => bounded(work, deadline - now(), timers, execution.fault, stopping.signal);
     const read = <T>(work: Promise<T>) => readWithin(work, deadline, now(), timers, execution.fault, stopping.signal);
     const currentWorker = () => !stopped && execution.current() && now() < deadline;
+    // The attempt's last fault from a report it could not read. It proves nothing
+    // about the outcome, but the attempt's owner hears it once at the end. A
+    // wait's own deadline or stop is that wait's end, not a fault.
+    let lastFault: { error: unknown } | undefined;
+    const keep = (error: unknown) => {
+      if (error instanceof DeadlineExceeded || error instanceof Stopped) return;
+      lastFault = { error };
+    };
+    // A native read other than a stop is no evidence; its fault is kept and the
+    // next check reads again.
+    const observe = async <T>(work: Promise<T>) => {
+      try { return await read(work); }
+      catch (error) {
+        if (error instanceof Stopped) throw error;
+        keep(error);
+        return null;
+      }
+    };
     const ref = requireApi().agents.ref(agentId);
     busy.add(agentId);
     const id = execution.id;
@@ -277,7 +295,7 @@ export function createGateway(options: {
       // Invalidating the evidence ends it at once instead of after observation.
       if (operation && staleLaunch(agentId, operation.launchId)) {
         ownershipLost = true;
-        await checkpoint(true).catch(() => {});
+        await checkpoint(true);
         return { status: "unknown", detail: "Observer changed at dispatch boundary; no automatic retry" };
       }
       armed = true;
@@ -288,11 +306,11 @@ export function createGateway(options: {
       // the attempt's owner through bounded().
       await bounded(send, Math.min(options.dispatchTimeoutMs ?? SEND_TIMEOUT_MS, deadline - now()), timers, execution.fault,
         stopping.signal)
-        .catch(() => {});
+        .catch(keep);
       while (currentWorker()) {
         await checkpoint();
-        const native = operation ? await read(observer!.receipt(agentId, evidence.native!)) ??
-          await read(observer!.result(agentId, operation)) : null;
+        const native = operation ? await observe(observer!.receipt(agentId, evidence.native!)) ??
+          await observe(observer!.result(agentId, operation)) : null;
         if (native && native.status !== "completed") return native;
         // With an observer, history is only worth reading once Claude reports
         // completion; without one, the command turn's end is the other half.
@@ -301,7 +319,7 @@ export function createGateway(options: {
           lastRefetch = now();
           const at = losses;
           // A failed or late read is evidence of nothing; the next poll reads again.
-          const found = await wait(history(agentId, id)).catch(() => null);
+          const found = await wait(history(agentId, id)).catch(error => { keep(error); return null; });
           // A page read across another loss may belong to the replaced epoch, so
           // it pins neither a turn nor a boundary. The next poll reads history again.
           if (found && losses === at) pinned = found;
@@ -312,7 +330,14 @@ export function createGateway(options: {
           return { status: "failed", detail: "Compact turn failed or was cancelled; no automatic retry" };
         if (proven && (operation ? native?.status === "completed" : ended?.outcome.kind === "completed")) {
           const at = losses;
-          const after = await wait(gateway.refresh(agentId));
+          // An observer fault in this check says nothing about the session, but
+          // it is still the attempt's fault, and the wait must not hide it.
+          const refreshed = gateway.refresh(agentId).then(observation => {
+            const reading = observation?.observer;
+            if (reading?.kind === "fault") execution.fault(reading.error);
+            return observation;
+          });
+          const after = await wait(refreshed);
           if (after?.sessionId !== before.sessionId)
             return { status: "failed", detail: "Claude session changed during compaction" };
           await checkpoint(true);
@@ -327,11 +352,18 @@ export function createGateway(options: {
       }
       return { status: "unknown", detail: "Compaction completion unconfirmed; no automatic retry" };
     } catch (error) {
-      if (sent) return { status: "unknown", detail: "Compaction completion unconfirmed; no automatic retry" };
+      // The marker exists, so the outcome is at least unknown; the failure is
+      // still the attempt's fault unless it is a wait's own end.
+      if (sent) {
+        if (!(error instanceof DeadlineExceeded || error instanceof Stopped)) execution.fault(error);
+        return { status: "unknown", detail: "Compaction completion unconfirmed; no automatic retry" };
+      }
       // Before sending, refusals and faults alike are the worker's to classify.
       throw error;
     } finally {
       armed = false;
+      // Faults the attempt heard but did not act on are its owner's, once.
+      if (lastFault) execution.fault(lastFault.error);
       if (pending.get(agentId) === entry) {
         completions.delete(agentId);
         pending.delete(agentId);
