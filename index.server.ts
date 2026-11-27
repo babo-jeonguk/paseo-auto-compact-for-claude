@@ -44,6 +44,7 @@ export default function contribute(server: PluginServerContext,
     store: createCachedStore(createStore(undefined, writes), changes.saved),
     gateway: host.gateway,
     receipts: { remove: observer.removeReceipt, sweep: observer.sweepReceipts },
+    pruneLaunches: observer.pruneLaunches,
     settings: async () => {
       const state = await settings.read();
       reporter.hostAnswered();

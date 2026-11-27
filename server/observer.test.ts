@@ -261,9 +261,10 @@ test('cleanup removes closed or long-idle launches, judges an unreadable one by 
   const current = JSON.parse(await readFile(join(f.parent, 'current.json'), 'utf8')).launchId;
   const everything = (await readdir(f.parent)).filter(name => name !== 'current.json').sort();
   assert(everything.includes('closed') && everything.includes('idle'), 'opening a session prunes nothing');
-  await f.observer.pruneLaunches();
+  const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
+  assert.equal(causesOf(failure).length, 2, 'each ledger that could not be read still reaches the cleanup\'s owner');
   const remaining = (await readdir(f.parent)).filter(name => name !== 'current.json').sort();
-  assert.deepEqual(remaining, [current, 'preparing', 'receipts', 'recent', 'unreadable-recent'].sort(),
+  assert.deepEqual(remaining, [current, f.manifest.launchId, 'preparing', 'receipts', 'recent', 'unreadable-recent'].sort(),
     'the active launch is kept; an old launch is pruned by its age even when its ledger cannot be read');
   assert(other.env.CLAUDE_CODE_PLUGIN_DIRS.includes('observers'));
   assert.equal((await readdir(join(f.home, 'plugin-data/auto-compact-for-claude/observers'))).length, 2);

@@ -157,6 +157,21 @@ export function createScheduler(options: {
   };
   const queue = createQueue();
   let nextCleanupAt = -Infinity;
+  // Launch pruning has its own hourly clock: it runs outside the state queue,
+  // and a failure is reported without bringing the next pruning forward.
+  let nextLaunchPruneAt = -Infinity;
+  const pruneLaunches = async () => {
+    const prune = options.pruneLaunches;
+    if (!prune) return;
+    const at = now();
+    if (at < nextLaunchPruneAt) return;
+    nextLaunchPruneAt = at + HISTORY_SWEEP_INTERVAL_MS;
+    try {
+      await wait(begin(() => prune()));
+    } catch (error) {
+      report("launch pruning", error);
+    }
+  };
   // The state queue. A transaction's caller waits on the lifetime, so one
   // queued behind a held transaction ends at once on stop; the queue itself
   // follows the transaction, whose reads and writes then refuse.
@@ -407,8 +422,10 @@ export function createScheduler(options: {
   // must not hold every later state change, and a stop ends the wait. It may
   // run alongside the worker's first pass, which is safe because the observer
   // leaves this instance's own preparations alone and serializes every write of
-  // a request file. Each failure is reported on its own.
+  // a request file. Each failure is reported on its own. Launch pruning is the
+  // same kind of startup work and starts beside it.
   const ready = serialize(recover).then(state => {
+    void pruneLaunches();
     if (!gateway.recover) return;
     void wait(begin(() => gateway.recover!(
       request => leftoverRetirement(request, state.operations.find(operation => operation.id === request.id)))))
@@ -911,10 +928,10 @@ export function createScheduler(options: {
     // of every conversation is handled in the same tick.
     tick: async (connected = true) => {
       await serialize(cleanup);
-      // Reconcile and the reservation pass run side by side; one combinator
-      // waits for both and delivers either failure, so neither is unhandled
-      // while the other runs.
-      await waitAll([worker.reconcile(connected), reserveDue(connected)]);
+      // Reconcile, the reservation pass and launch pruning run side by side;
+      // each of the first two rejects with its own failure, pruning reports its
+      // own and resolves, so neither is unhandled while the others run.
+      await waitAll([worker.reconcile(connected), reserveDue(connected), pruneLaunches()]);
     },
   };
 }

@@ -108,6 +108,9 @@ const ManifestSchema = z.object({ launchId: z.string().uuid(), build: z.string()
   preparedAt: z.number().finite().optional() });
 // Ledgers and receipts are small; anything larger is not one of ours.
 const MAX_FILE_BYTES = 32_768;
+// A running observer refreshes its ledger every few seconds, so a launch left
+// idle this long belongs to an ended process.
+const LAUNCH_IDLE_MS = 24 * 60 * 60_000;
 // The input-counting, command-guard, cancellation, clock-step and restart-refusal
 // fixes keep the same ledger and reservation contract, as do comment-only edits.
 // The per-preparation check keeps that contract too: its new checkedPreparation
@@ -201,6 +204,9 @@ export function createObserver(options: { home?: string; now?: () => number; wri
   const writes = options.writes ?? createDurableWrites();
   // The observer launch this plugin instance last started for each agent.
   const launchesStartedHere = new Map<string, string>();
+  // Launches whose preparation has not settled: pruning leaves them alone
+  // until the manifest names them or the preparation ends.
+  const openingLaunches = new Set<string>();
   // Conversations whose session preparation failed in this instance: a running
   // Claude cannot load the observer afterwards, so the next open is the repair.
   const setupFailed = new Set<string>();
@@ -298,23 +304,29 @@ export function createObserver(options: { home?: string; now?: () => number; wri
       ledger.sessionId ?? '', ledger.ordinaryEndedAt, now());
     return { kind: 'ledger', directory, ledger: { ...ledger, cache, cacheDeadline: cache?.deadline ?? null } };
   }
-  // Each open writes a new launch. A running observer refreshes its ledger every
-  // few seconds, so a closed or day-old launch belongs to an ended process.
-  async function prune(parent: string, keep: string) {
-    for (const entry of await readdir(parent, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.name === keep || entry.name === 'receipts') continue;
-      const directory = join(parent, entry.name), path = join(directory, 'ledger.json');
-      try {
-        // A launch still being prepared may not have its ledger yet.
-        const info = await lstat(path).catch(() => lstat(directory));
-        const closed = info.isFile() && info.size <= MAX_FILE_BYTES &&
-          JSON.parse(await readFile(path, 'utf8')).closed === true;
-        if (!closed && now() - info.mtimeMs < 24 * 60 * 60_000) continue;
-      } catch { continue; }
-      await rm(directory, { recursive: true, force: true }).catch(() => {});
-      // A pruned launch is never the active one, which is all recovery reads.
-      forgetAt(directory);
-    }
+  // A launch belongs to an ended process once its ledger is closed or it has
+  // been idle a day. A ledger that cannot be read is judged by its file's age;
+  // one that is gone by its folder's.
+  // Whether a launch other than the active one is due for removal: closed, or
+  // idle for a day by its ledger's file time (its folder's when it has no
+  // ledger). A ledger that cannot be read is judged by its file's age too, and
+  // its fault is returned for the cleanup's owner rather than dropped.
+  async function dueForRemoval(directory: string): Promise<{ due: boolean; fault?: unknown }> {
+    const path = join(directory, 'ledger.json');
+    const idle = async () => {
+      let modifiedAt: number;
+      try { modifiedAt = (await lstat(path)).mtimeMs; }
+      catch (error) {
+        if (!missing(error)) throw error;
+        modifiedAt = (await lstat(directory)).mtimeMs;
+      }
+      return now() - modifiedAt >= LAUNCH_IDLE_MS;
+    };
+    let ledger;
+    try { ledger = await readObserverFile(path, LedgerSchema, { inPlace: true, placeholder: true }); }
+    catch (fault) { return { due: await idle(), fault }; }
+    if (ledger.kind === 'value' && ledger.value.closed) return { due: true };
+    return { due: ledger.kind === 'absent' ? await idle() : now() - ledger.modifiedAt >= LAUNCH_IDLE_MS };
   }
   function reason(ledger: Ledger | undefined, agent: Observation, dueAt = now()): Blocked | null {
     if (!ledger || ledger.sessionId !== agent.sessionId)
@@ -387,36 +399,39 @@ export function createObserver(options: { home?: string; now?: () => number; wri
       // work. This also finds receipts orphaned before the native checkpoint,
       // or recreated by a late save from an already-open older observer.
       const protectedFiles = new Set(retained.map(operation => receiptPath(operation.agentId, operation.id)));
-      const parents = await readdir(base, { withFileTypes: true }).catch(error => {
-        if (error.code === 'ENOENT') return [];
+      const parents = await readdir(base, { withFileTypes: true }).catch((error: unknown) => {
+        if (missing(error)) return [];
         throw error;
       });
+      // A fault (a link, an oversized or unreadable file) is collected so the
+      // other orphans still go; the sweep hands every failure over at its end.
+      const failures: unknown[] = [];
       let removed = 0;
-      for (const parent of parents) {
+      sweep: for (const parent of parents) {
         if (!parent.isDirectory() || !/^[a-f0-9]{64}$/.test(parent.name)) continue;
         const directory = await receiptDirectory(join(base, parent.name));
         if (!directory) continue;
-        for (const entry of await readdir(directory, { withFileTypes: true })) {
-          if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-          const path = join(directory, entry.name);
+        for (const name of await readdir(directory)) {
+          if (!name.endsWith('.json')) continue;
+          const path = join(directory, name);
           if (protectedFiles.has(path)) continue;
-          try {
-            const info = await lstat(path);
-            if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_FILE_BYTES) continue;
-            let timestamp = info.mtimeMs;
-            try {
-              const receipt = ReceiptSchema.safeParse(JSON.parse(await readFile(path, 'utf8')));
-              if (receipt.success && receiptName(receipt.data.id) === entry.name)
-                timestamp = receipt.data.observedAt;
-            } catch { /* Old empty or partial orphan: use filesystem age. */ }
-            if (timestamp > cutoff) continue;
-            await rm(path, { force: true });
-            if (++removed >= 100) return;
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          let receipt;
+          try { receipt = await readObserverFile(path, ReceiptSchema, { inPlace: true, placeholder: true }); }
+          catch (error) { failures.push(error); continue; }
+          // A placeholder, torn or misnamed receipt has only its file's time.
+          const timestamp = receipt.kind === 'value' && receiptName(receipt.value.id) === name
+            ? receipt.value.observedAt : receipt.kind === 'absent' ? null : receipt.modifiedAt;
+          if (timestamp === null || timestamp > cutoff) continue;
+          try { await rm(path, { force: true }); }
+          catch (error) {
+            if (!missing(error)) failures.push(error);
+            continue;
           }
+          // At most this many removals per pass; the next pass goes on.
+          if (++removed >= 100) break sweep;
         }
       }
+      if (failures.length) throw failureOf(failures);
     },
     async prepareSession(request: PluginSessionOpenRequest, eligible: boolean): Promise<PluginSessionOpenRequest> {
       if (!eligible || request.purpose !== 'interactive') return request;
@@ -427,30 +442,34 @@ export function createObserver(options: { home?: string; now?: () => number; wri
       try {
         const prepared = await sessions.run(parent, () => writes.run(async () => {
           const launchId = randomUUID();
-          const directory = join(parent, launchId), mod = join(directory, 'mod');
-          await mkdir(join(mod, '.claude-plugin'), { recursive: true, mode: 0o700 });
-          await mkdir(join(mod, 'hooks'), { recursive: true, mode: 0o700 });
-          const receipts = join(parent, 'receipts');
-          await mkdir(receipts, { recursive: true, mode: 0o700 });
-          const configuration = { launchId, ledger: join(directory, 'ledger.json'), request: join(directory, 'request.json'), receipts };
-          await writeFile(configuration.ledger, '{}', { mode: 0o600, flag: 'wx' });
-          await writeFile(configuration.request, '{}', { mode: 0o600, flag: 'wx' });
-          await writeFile(join(mod, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'paseo-auto-compact-observer', version: '1.0.0',
-            description: 'Observe conversation activity and compaction for Paseo Auto Compact' }), { mode: 0o600 });
-          await writeFile(join(mod, 'hooks', 'hooks.json'), JSON.stringify({ modules: ['./register.mjs'] }), { mode: 0o600 });
-          await writeFile(join(mod, 'hooks', 'register.mjs'), observerAsset.source + '\nexport function register(on) { registerObserver(on, ' +
-            JSON.stringify(configuration) + '); }\n', { mode: 0o600 });
-          // The preparation time is durable so a restarted plugin reads a
-          // placeholder ledger the same way (see placeholderReason).
-          await writes.replace(join(parent, 'current.json'), JSON.stringify({ launchId, build: observerAsset.version, preparedAt: now() }));
-          launchesStartedHere.set(request.agentId, launchId);
-          // Best effort: a failed prune only leaves stale launch directories on disk,
-          // and the launch must proceed.
-          await prune(parent, launchId).catch(() => {});
-          const existing = request.env.CLAUDE_CODE_PLUGIN_DIRS?.split(delimiter)
-            .filter(path => path && !path.startsWith(parent + sep));
-          return { ...request, env: { ...request.env,
-            CLAUDE_CODE_PLUGIN_DIRS: [...(existing ?? []), mod].join(delimiter) } };
+          // Pruning keeps this launch while its preparation is in flight, even
+          // before the manifest names it.
+          openingLaunches.add(launchId);
+          try {
+            const directory = join(parent, launchId), mod = join(directory, 'mod');
+            await mkdir(join(mod, '.claude-plugin'), { recursive: true, mode: 0o700 });
+            await mkdir(join(mod, 'hooks'), { recursive: true, mode: 0o700 });
+            const receipts = join(parent, 'receipts');
+            await mkdir(receipts, { recursive: true, mode: 0o700 });
+            const configuration = { launchId, ledger: join(directory, 'ledger.json'), request: join(directory, 'request.json'), receipts };
+            await writeFile(configuration.ledger, '{}', { mode: 0o600, flag: 'wx' });
+            await writeFile(configuration.request, '{}', { mode: 0o600, flag: 'wx' });
+            await writeFile(join(mod, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'paseo-auto-compact-observer', version: '1.0.0',
+              description: 'Observe conversation activity and compaction for Paseo Auto Compact' }), { mode: 0o600 });
+            await writeFile(join(mod, 'hooks', 'hooks.json'), JSON.stringify({ modules: ['./register.mjs'] }), { mode: 0o600 });
+            await writeFile(join(mod, 'hooks', 'register.mjs'), observerAsset.source + '\nexport function register(on) { registerObserver(on, ' +
+              JSON.stringify(configuration) + '); }\n', { mode: 0o600 });
+            // The preparation time is durable so a restarted plugin reads a
+            // placeholder ledger the same way (see placeholderReason).
+            await writes.replace(join(parent, 'current.json'), JSON.stringify({ launchId, build: observerAsset.version, preparedAt: now() }));
+            launchesStartedHere.set(request.agentId, launchId);
+            const existing = request.env.CLAUDE_CODE_PLUGIN_DIRS?.split(delimiter)
+              .filter(path => path && !path.startsWith(parent + sep));
+            return { ...request, env: { ...request.env,
+              CLAUDE_CODE_PLUGIN_DIRS: [...(existing ?? []), mod].join(delimiter) } };
+          } finally {
+            openingLaunches.delete(launchId);
+          }
         }));
         // A successful open forgets the failure: this session can load it now.
         setupFailed.delete(request.agentId);
@@ -466,7 +485,54 @@ export function createObserver(options: { home?: string; now?: () => number; wri
     // closed or a day idle; rejects with every folder it could not read or
     // remove, once every conversation has been tried.
     async pruneLaunches(): Promise<void> {
-      throw new Error(`not implemented: ${base}`);
+      const parents = await readdir(base, { withFileTypes: true }).catch((error: unknown) => {
+        if (missing(error)) return [];
+        throw error;
+      });
+      await waitAll(parents.map(async entry => {
+        if (!/^[a-f0-9]{64}$/.test(entry.name)) return;
+        const parent = join(base, entry.name);
+        const failures: unknown[] = [];
+        try {
+          // Never traverse a linked agent directory.
+          let info: Awaited<ReturnType<typeof lstat>>;
+          try { info = await lstat(parent); }
+          catch (error) {
+            if (missing(error)) return;
+            throw error;
+          }
+          if (!info.isDirectory() || info.isSymbolicLink()) return;
+          // Not knowing the active launch would risk removing it.
+          const manifest = await readObserverFile(join(parent, 'current.json'), ManifestSchema,
+            { inPlace: false, placeholder: false });
+          const active = manifest.kind === 'value' ? manifest.value.launchId : null;
+          for (const launch of await readdir(parent, { withFileTypes: true })) {
+            if (!launch.isDirectory() || launch.name === 'receipts' || launch.name === active ||
+                openingLaunches.has(launch.name)) continue;
+            const directory = join(parent, launch.name);
+            let due: boolean;
+            try {
+              const decision = await dueForRemoval(directory);
+              if ('fault' in decision) failures.push(decision.fault);
+              due = decision.due;
+            } catch (error) { failures.push(error); continue; }
+            if (!due) continue;
+            // A launch published or prepared since the enumeration is active now.
+            try {
+              const current = await readObserverFile(join(parent, 'current.json'), ManifestSchema,
+                { inPlace: false, placeholder: false });
+              if (current.kind === 'value' && current.value.launchId === launch.name) continue;
+            } catch (error) { failures.push(error); continue; }
+            if (openingLaunches.has(launch.name)) continue;
+            try { await rm(directory, { recursive: true, force: true }); }
+            catch (error) { failures.push(error); continue; }
+            // Only a launch that is gone stops being this instance's to forget.
+            forgetAt(directory);
+          }
+        } catch (error) { failures.push(error); }
+        if (failures.length)
+          throw failureOf(failures.map(failure => new SubjectFailure(`observer folder ${entry.name}`, failure)));
+      }));
     },
     // In memory, so it never fails: whether this instance started that launch.
     startedHere: (agentId: string, launchId: string) => launchesStartedHere.get(agentId) === launchId,
