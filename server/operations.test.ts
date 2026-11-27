@@ -1203,3 +1203,20 @@ test("an observer fault on the dispatch read is the run's cause as itself, and a
   assert.equal(g.operation.result?.code, "failed_before_dispatch");
   assert.equal(g.sends, 0);
 });
+
+test("a dispatch read that fulfills with an observer fault after its bound still reaches the run's owner", async (t) => {
+  const f = fixture(t);
+  const eacces = new Error("EACCES: ledger");
+  const held = gate();
+  f.gateway.refresh = async () => { await held.pass(); return { ...f.agent, observer: { kind: "fault", error: eacces } }; };
+  const worker = f.make();
+  const run = worker.reconcile();
+  await held.reached;
+  await f.until(() => f.timers.pendingWithin(INSPECT_TIMEOUT_MS) > 0);
+  await f.timers.tick(INSPECT_TIMEOUT_MS);
+  await run;
+  assert.equal(f.operation.state, "requested", "the read timed out and is retried");
+  held.release();
+  await f.until(() => f.errors.includes(eacces));
+  assert.deepEqual(f.errors, [eacces], "the late fault is the work's own failure, handed over as it arrives");
+});

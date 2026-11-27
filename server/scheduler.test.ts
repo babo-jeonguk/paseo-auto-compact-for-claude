@@ -2984,3 +2984,67 @@ test("the settings list ends at one deadline, however late a listing page hands 
   assert.ok(causesOf(error).every(cause => cause instanceof DeadlineExceeded),
     "a conversation handed over just before the deadline does not extend it");
 });
+
+// An observation whose observer could not be read for a real reason.
+const faulty = (f: ReturnType<typeof fixture>, error: Error) => { f.agents[0].observer = { kind: "fault", error }; };
+const reportsOf = (f: ReturnType<typeof fixture>) =>
+  f.reporter.reports.map(({ subject, error }) => [subject, String(error)]);
+
+test("a status read of a session whose observer has a real fault returns its Check compact row and reports the fault once", async (t) => {
+  const f = fixture(t), s = f.make(); await s.ready;
+  faulty(f, new Error("EACCES: ledger"));
+  const row = await s.session("a");
+  assert.deepEqual([row?.status, row?.blockedReason], ["blocked", "observer_fault"], "the row, not a refresh failure");
+  assert.equal(row && "observer" in row, false, "the row carries no server-side reason");
+  assert.deepEqual(reportsOf(f), [["conversation a", "Error: EACCES: ledger"]]);
+});
+
+test("the settings list shows a session whose observer has a real fault, even with unknown usage, and reports it", async (t) => {
+  const f = fixture(t), s = f.make(); await s.ready;
+  faulty(f, new Error("EACCES: ledger"));
+  f.agents[0].tokens = null;
+  const rows = await s.list();
+  assert.deepEqual(rows.map(row => [row.agentId, row.status, row.blockedReason]), [["a", "blocked", "observer_fault"]]);
+  assert.deepEqual(reportsOf(f), [["conversation a", "Error: EACCES: ledger"]]);
+});
+
+test("a reservation that meets an observer fault stays scheduled, and the fault is reported", async (t) => {
+  const f = fixture(t), s = f.make(); await s.ready;
+  await s.observedTurn(f.agents[0]);
+  f.advance(55 * 60_000);
+  faulty(f, new Error("EACCES: ledger"));
+  await s.tick();
+  assert.equal(f.state.jobs[0].status, "scheduled", "reading nothing is never taken as a change");
+  assert.equal(f.calls, 0);
+  assert.deepEqual(reportsOf(f), [["conversation a", "Error: EACCES: ledger"]]);
+});
+
+test("an observer fault takes precedence over an ended reservation, but not over a running or uncertain compaction", async (t) => {
+  const f = fixture(t), s = f.make(); await s.ready;
+  await s.observedTurn(f.agents[0]);
+  await s.skip("a", f.agents[0].revision!);
+  faulty(f, new Error("EACCES: ledger"));
+  assert.equal((await s.session("a"))?.blockedReason, "observer_fault", "a skipped reservation shows the fault");
+  assert.deepEqual(reportsOf(f), [["conversation a", "Error: EACCES: ledger"]]);
+  f.state.operations.push({ id: "op", agentId: "a", revision: f.agents[0].revision!, target: { sessionId: "native-a", activityKey: null },
+    kind: "manual", state: "unknown", createdAt: f.time, updatedAt: f.time, inputFingerprint: null,
+    result: { code: "unknown", message: "unconfirmed" } });
+  f.state.jobs[0] = { ...f.state.jobs[0], status: "unknown", detail: "unconfirmed", operationId: "op" };
+  assert.equal((await s.session("a"))?.status, "unknown", "an uncertain compaction keeps its own explanation");
+  assert.equal(reportsOf(f).length, 2, "each read that meets the fault hands it to the reporter, which logs it once");
+});
+
+test("a session read whose observer fault arrives after the read's bound still reports it", async (t) => {
+  const f = fixture(t), s = f.make(); await s.ready;
+  const held = gate();
+  f.holdRefresh("a", held.pass);
+  const status = failureOf(s.session("a"));
+  await held.reached;
+  await readBound(f);
+  await f.timers.tick(INSPECT_TIMEOUT_MS);
+  assert.ok(causesOf(await status).some(cause => cause instanceof DeadlineExceeded), "the read timed out");
+  faulty(f, new Error("EACCES: ledger"));
+  held.release();
+  await f.until(() => f.reporter.reports.length > 0);
+  assert.deepEqual(reportsOf(f), [["conversation a", "Error: EACCES: ledger"]], "the late observation's fault still reaches the log");
+});
