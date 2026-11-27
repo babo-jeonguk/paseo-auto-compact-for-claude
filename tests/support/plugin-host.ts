@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { CleanupScope } from "./scope";
+import type { Settings } from "../../shared/settings";
 
 type Handler = (payload: never, context: never) => unknown;
 
@@ -21,14 +22,15 @@ export async function paseoHome(scope: CleanupScope, prefix: string) {
 // A plugin host with only the current registration API. It records each hook,
 // RPC and subscription handler the plugin adds, how often each hook's cleanup
 // ran, and the plugin's settings listeners, which `settingsChanged()` calls as
-// the host does when the settings change.
-export function pluginHost() {
+// the host does when the settings change. With `settings`, the plugin's
+// settings read as ready with those values; without, they are still loading.
+export function pluginHost(settings?: Settings) {
   const hooks = new Map<string, { handler: Handler; stops: number }>();
   const handlers = new Map<string, Handler>();
   const settingsListeners = new Set<() => unknown>();
   const server = {
     registerSettings: () => ({
-      read: async () => ({ status: "loading" }),
+      read: async () => settings ? { status: "ready", revision: "1", values: settings } : { status: "loading" },
       subscribe: (listener: () => unknown) => {
         settingsListeners.add(listener);
         return () => { settingsListeners.delete(listener); };

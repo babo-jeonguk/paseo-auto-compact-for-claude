@@ -8,6 +8,8 @@ import { cleanupScope } from "../tests/support/scope";
 import { paseoHome, pluginHost } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
 import { changes } from "../tests/support/changes";
+import { DEFAULT_SETTINGS } from "../shared/settings";
+import { sessionRpc } from "../shared/rpc";
 
 type Before = (input: { request: PluginSessionOpenRequest }, context: unknown) => Promise<PluginSessionOpenRequest>;
 
@@ -107,4 +109,46 @@ test("a hook the host refuses to register fails the plugin's start", async (t) =
   const refused = new Error("host rejected registration");
   server.addHook = () => { throw refused; };
   assert.throws(() => contribute(server, { log: logged.log }), error => error === refused);
+});
+
+type Session = (input: { agentId: string }, context: { paseo: unknown }) => Promise<{ row: { blockedReason?: string } | null }>;
+// A conversation as the host's agent refresh returns it.
+const hostAgent = (home: string) => ({ agent: { id: "a", provider: "claude", cwd: home, title: null, labels: {}, status: "idle",
+  activeTurn: null, pendingPermissions: [], lastUserMessageAt: new Date(1000).toISOString(),
+  persistence: { sessionId: "native-a" }, lastUsage: { contextWindowUsedTokens: 210_000 } } });
+
+test("a request whose work fails is logged with its cause under the request, and its caller gets one fixed message", async (t) => {
+  const scope = cleanupScope(t);
+  await paseoHome(scope, "compact-rpc-failure-");
+  const logged = testReporter(scope);
+  const { server, handler } = pluginHost(DEFAULT_SETTINGS);
+  scope.defer(contribute(server, { log: logged.log }));
+  const failure = new Error("EIO: host refresh");
+  const paseo = { config: { get: async () => ({ config: { providers: {} } }) },
+    agents: { ref: () => ({ refresh: async () => { throw failure; } }) } };
+  await assert.rejects(handler<Session>(sessionRpc.name)({ agentId: "a" }, { paseo }),
+    { message: "Couldn't complete the request. Try again." }, "no internal reason reaches the screen");
+  assert.deepEqual(logged.reports, [{ subject: "conversation a auto-compact.session", error: failure }]);
+});
+
+test("a session whose observer could not be set up when it opened shows Check compact", async (t) => {
+  const scope = cleanupScope(t);
+  const home = await paseoHome(scope, "compact-setup-failure-");
+  const logged = testReporter(scope);
+  const { server, hook, handler } = pluginHost(DEFAULT_SETTINGS);
+  scope.defer(contribute(server, { log: logged.log }));
+  // An observer folder that cannot be created: the session opens without it.
+  const data = join(home, "plugin-data", "auto-compact-for-claude");
+  await mkdir(data, { recursive: true });
+  await writeFile(join(data, "observers"), "not a directory");
+  const request = { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create", cwd: home,
+    title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {} } as PluginSessionOpenRequest;
+  const paseo = { config: { get: async () => ({ config: { providers: {} } }) },
+    agents: { ref: () => ({ refresh: async () => hostAgent(home) }) } };
+  assert.deepEqual(await hook<Before>("agent.open.before")({ request }, { paseo }), request);
+  // The cleanup and launch pruning meet the same broken folder at startup and log it under their own subjects.
+  assert.equal(logged.reports.filter(entry => entry.subject === "conversation a").length, 1,
+    "the failed setup is logged once, when it happens");
+  const { row } = await handler<Session>(sessionRpc.name)({ agentId: "a" }, { paseo });
+  assert.equal(row?.blockedReason, "observer_fault", "not the advice to start a new session");
 });
