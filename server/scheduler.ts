@@ -120,6 +120,17 @@ export function createScheduler(options: {
   // fenced: a failure of work issued before the stop still reaches the reporter.
   const report = (subject: string, error: unknown) => options.reporter.report(subject, error);
   const reportAs = (subject: string) => (error: unknown) => report(subject, error);
+  // An observation's observer reading is the scheduler's to report as soon as
+  // the raw read lands, even after a bounded wait on it ended; a reading with
+  // no observer problem clears the cause the last fault left.
+  const intake = (observation: Promise<Observation | null>) =>
+    observation.then(agent => {
+      const reading = agent?.observer;
+      if (agent && reading?.kind === "fault") report(conversationSubject(agent.agentId), reading.error);
+      else if (agent && reading?.kind !== "torn" && reading?.kind !== "setup")
+        options.reporter.cleared(conversationSubject(agent.agentId));
+      return agent;
+    });
   const lifetime = createLifetime(timers, reportAs("scheduler"));
   const { live, wait, begin } = lifetime;
   // Every write passes through syncJobs, the only writer of jobs' attempt fields.
@@ -135,7 +146,7 @@ export function createScheduler(options: {
     },
   };
   const settings = () => wait(begin(() => options.settings()), INSPECT_TIMEOUT_MS);
-  const refresh = (id: string) => wait(begin(() => gateway.refresh(id)), INSPECT_TIMEOUT_MS);
+  const refresh = (id: string) => wait(intake(begin(() => gateway.refresh(id))), INSPECT_TIMEOUT_MS);
   const now = options.now ?? Date.now;
   const receiptFiles = options.receipts;
   const receipts: OperationReceipts | undefined = receiptFiles && {
@@ -216,7 +227,7 @@ export function createScheduler(options: {
     return {
       observe(agentId: string, observation: Promise<Observation | null>) {
         const subject = conversationSubject(agentId);
-        reads.push(wait(observation, boundOf(), error => fail(subject, error))
+        reads.push(wait(intake(observation), boundOf(), error => fail(subject, error))
           .catch((error: unknown) => { fail(subject, error); return null; }));
       },
       // Whether the listing itself completed.
@@ -411,6 +422,9 @@ export function createScheduler(options: {
     const operations = state.operations.filter(operation => operation.agentId === agent.agentId);
     const latestOperation = operations.at(-1) ?? null;
     const activeOperation = operations.find(operationPending) ?? null;
+    // The observer's own read failed; a status row says so unless a compaction
+    // is running, which keeps its own explanation.
+    const observerFault = agent.observer?.kind === "fault" || agent.observer?.kind === "setup";
     const enabled = !state.disabled.includes(agent.agentId);
     let status: Row["status"] = "blocked";
     let detail = "Waiting for an observed ordinary turn to finish";
@@ -430,10 +444,14 @@ export function createScheduler(options: {
       status === "scheduled" ||
       status === "blocked" ||
       status === "disabled" ||
-      status === "busy"
+      status === "busy" ||
+      (observerFault && !activeOperation &&
+        (status === "expired" || status === "skipped" || status === "completed"))
     ) {
       if (!config) {
         block({ reason: "settings_unreadable", detail: "Settings unreadable" });
+      } else if (observerFault) {
+        block({ reason: "observer_fault", detail: "Claude observer cannot read this session’s activity" });
       } else if (agent.tokens === null) {
         block({ reason: "context_usage_unknown", detail: "Context usage unknown; no compaction will be sent" });
       } else if (

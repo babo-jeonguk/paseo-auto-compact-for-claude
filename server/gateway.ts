@@ -220,7 +220,7 @@ export function createGateway(options: {
         turn = turns.hold(agentId);
         await read(turn.ready);
       }
-      const before = readable(await read(gateway.refresh(agentId)));
+      const before = await read(gateway.refresh(agentId).then(readable));
       if (!before?.sessionId || !before.idle || !before.eligible ||
           (expected && !unchanged({ revision: expected.revision, target: targetOf(expected) }, before)))
         throw new Refusal("Claude session unavailable, busy or changed");
@@ -253,7 +253,7 @@ export function createGateway(options: {
       // rejection then is that release's result, not a fault of the read.
       await readWithin(answered(subscription.ready), deadline, now(), timers,
         error => { if (!releasing) execution.fault(error); }, stopping.signal);
-      const current = readable(await read(gateway.refresh(agentId)));
+      const current = await read(gateway.refresh(agentId).then(readable));
       // Running out of time is a fault the worker retries until the send
       // deadline; before then, a worker that is no longer current has stopped.
       if (now() > startBy || now() >= deadline) throw new Error("Send deadline passed before send");

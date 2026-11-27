@@ -312,7 +312,7 @@ export function createOperationWorker(options: {
       // Reading nothing is not evidence of change: an unreadable host, observer
       // or setting is thrown as a fault and retried; only a reading that shows a
       // change ends the attempt.
-      const [agent, config] = await waitAll([read(() => gateway.refresh(operation.agentId)).then(readable), read(() => settings())]);
+      const [agent, config] = await waitAll([read(() => gateway.refresh(operation.agentId).then(readable)), read(() => settings())]);
       if (!config) throw new Error("Compact settings could not be read");
       const allowed = async () => {
         const [latest, state] = await waitAll([read(() => settings()), read(() => store.read())]);
