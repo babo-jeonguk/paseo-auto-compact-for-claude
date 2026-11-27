@@ -8,11 +8,11 @@ import { observerAsset } from './observer-assets.generated';
 import { Refusal, samePreparation, type NativeOperation, type Observation, type StoredOperation } from './model';
 import type { Blocked } from '../shared/rpc';
 import { createCacheReader } from './cache';
-import { CLOCK_STEP_TOLERANCE_MS } from './deadline';
+import { CLOCK_STEP_TOLERANCE_MS, Stopped } from './deadline';
 import { createDurableWrites, type DurableWrites } from './durable';
 import type { LeftoverDecision } from './model';
 import { createKeyedQueue } from './queue';
-import { waitAll } from './group';
+import { failureOf, waitAll } from './group';
 import { SubjectFailure } from './report';
 
 // Must equal QUERY_RESTARTED_REFUSAL in server/observer-source.mjs.
@@ -57,9 +57,8 @@ export type ObserverRead =
 // What an observation carries: the read, or the fault that read threw.
 export type ObserverReading = ObserverRead | { kind: 'fault'; error: unknown };
 // The one rule for "Claude is still working" in a ledger.
-export const claudeWorking = (ledger: Pick<Ledger, 'activeTurns' | 'pendingInputs' | 'compact'>): boolean => {
-  throw new Error(`not implemented: ${ledger.pendingInputs}`);
-};
+export const claudeWorking = (ledger: Pick<Ledger, 'activeTurns' | 'pendingInputs' | 'compact'>): boolean =>
+  ledger.activeTurns.length > 0 || ledger.pendingInputs > 0 || ledger.compact?.status === 'running';
 const ReceiptSchema = z.object({
   id: z.string(), launchId: z.string(), generation: z.string(), sessionId: z.string().nullable(),
   revision: z.number().int(), status: z.enum(['completed', 'failed', 'unknown']),
@@ -73,10 +72,6 @@ const ReceiptSchema = z.object({
 const RequestSchema = z.object({
   id: z.string().optional(), preparation: z.string().optional(), status: z.string().optional(),
 }).passthrough();
-// The one reader of request.json. A file that is not one of ours throws, so no
-// retirement rewrites it; only a missing file is absence.
-const readRequest = async (path: string) =>
-  RequestSchema.parse(JSON.parse(await readFile(path, 'utf8')));
 type NativeRecord = {
   id: string | null; launchId: string; generation: string; sessionId: string | null;
   revision: number; status: 'running' | 'completed' | 'failed' | 'unknown'; reason?: string | null;
@@ -155,6 +150,50 @@ export function placeholderReason(preparedAt: number, agent: Pick<Observation, '
 const missing = (error: unknown): boolean =>
   typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
 
+// What reading one of the observer's files found. `placeholder` and `torn` are
+// states normal operation produces; everything else that goes wrong is thrown
+// with the cause that explains it.
+type ObserverFile<T> =
+  | { kind: 'absent' }
+  | { kind: 'placeholder'; modifiedAt: number }
+  | { kind: 'torn'; modifiedAt: number }
+  | { kind: 'value'; value: T; modifiedAt: number };
+const unreadable = (path: string, cause: unknown) =>
+  new Error(`Claude observer file could not be read: ${path}`, { cause });
+// The one reader of the observer's files. A fault keeps its cause so nothing
+// treats a permission error, a schema drift or a defect as "not written yet".
+async function readObserverFile<S extends z.ZodType>(path: string, schema: S,
+  { inPlace, placeholder }: { inPlace: boolean; placeholder: boolean }): Promise<ObserverFile<z.output<S>>> {
+  let info: Awaited<ReturnType<typeof lstat>>;
+  try { info = await lstat(path); }
+  catch (error) {
+    if (missing(error)) return { kind: 'absent' };
+    throw unreadable(path, error);
+  }
+  // Nothing in normal operation makes a link or an oversized file of ours.
+  if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_FILE_BYTES)
+    throw new Error(`Claude observer file is not a regular file within ${MAX_FILE_BYTES} bytes: ${path}`);
+  let text: string;
+  try { text = await readFile(path, 'utf8'); }
+  catch (error) {
+    if (missing(error)) return { kind: 'absent' };
+    throw unreadable(path, error);
+  }
+  let raw: unknown;
+  try { raw = JSON.parse(text); }
+  catch (error) {
+    // A file the Mod rewrites in place can be caught mid-write; the others are
+    // replaced whole, so a parse error there is a real fault.
+    if (inPlace && error instanceof SyntaxError) return { kind: 'torn', modifiedAt: info.mtimeMs };
+    throw unreadable(path, error);
+  }
+  if (placeholder && raw && typeof raw === 'object' && !Array.isArray(raw) && Object.keys(raw).length === 0)
+    return { kind: 'placeholder', modifiedAt: info.mtimeMs };
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) throw unreadable(path, parsed.error);
+  return { kind: 'value', value: parsed.data, modifiedAt: info.mtimeMs };
+}
+
 export function createObserver(options: { home?: string; now?: () => number; writes?: DurableWrites } = {}) {
   const base = join(options.home ?? process.env.PASEO_HOME ?? join(homedir(), '.paseo'),
     'plugin-data', 'auto-compact-for-claude', 'observers');
@@ -162,6 +201,9 @@ export function createObserver(options: { home?: string; now?: () => number; wri
   const writes = options.writes ?? createDurableWrites();
   // The observer launch this plugin instance last started for each agent.
   const launchesStartedHere = new Map<string, string>();
+  // Conversations whose session preparation failed in this instance: a running
+  // Claude cannot load the observer afterwards, so the next open is the repair.
+  const setupFailed = new Set<string>();
   // The request this instance last published to each conversation, keyed by
   // the conversation's hashed directory, until it is retired. Such a request is
   // its attempt's to retire, never a leftover from an earlier instance. The
@@ -202,33 +244,59 @@ export function createObserver(options: { home?: string; now?: () => number; wri
   const retiredRecord = (id: string, preparation: string | undefined, status: 'settled' | 'cancelled') =>
     ({ id, ...(preparation !== undefined ? { preparation } : {}), status });
   // Settled requests must not intercept later ordinary/manual compaction. An
-  // unobserved send remains cancelled so a late PreCompact cannot run it.
-  async function retiredStatus(directory: string, id: string, preparation: string | undefined, sent: boolean) {
-    // The ledger can be caught mid-write; then only a durable receipt can prove consumption.
-    const ledger = await readFile(join(directory, 'ledger.json'), 'utf8')
-      .then(text => LedgerSchema.safeParse(JSON.parse(text)))
-      .catch(() => null);
+  // unobserved send remains cancelled so a late PreCompact cannot run it. Both
+  // sources are read for a sent request; a failure of either is kept for the
+  // retirement's owner, while an absent, placeholder or torn file proves nothing.
+  async function retiredStatus(directory: string, id: string, preparation: string | undefined, sent: boolean):
+    Promise<{ status: 'settled' | 'cancelled'; failures: unknown[] }> {
+    if (!sent) return { status: 'settled', failures: [] };
+    const failures: unknown[] = [];
+    let consumed = false;
+    try {
+      const ledger = await readObserverFile(join(directory, 'ledger.json'), LedgerSchema,
+        { inPlace: true, placeholder: true });
+      consumed = ledger.kind === 'value' && ledger.value.compact?.id === id &&
+        samePreparation(ledger.value.compact.preparation, preparation);
+    } catch (error) { failures.push(error); }
     // A durable receipt also proves Claude already consumed this request, even
     // if later activity overwrote ledger.compact before release ran.
-    const recorded = await readFile(join(directory, '..', 'receipts', receiptName(id)), 'utf8')
-      .then(text => {
-        const parsed = ReceiptSchema.safeParse(JSON.parse(text));
-        return parsed.success && parsed.data.id === id &&
-          samePreparation(parsed.data.preparation, preparation);
-      })
-      .catch(() => false);
-    const consumed = (ledger?.success && ledger.data.compact?.id === id &&
-        samePreparation(ledger.data.compact.preparation, preparation)) || recorded;
-    return !sent || consumed ? 'settled' as const : 'cancelled' as const;
+    try {
+      const recorded = await readObserverFile(join(directory, '..', 'receipts', receiptName(id)), ReceiptSchema,
+        { inPlace: true, placeholder: true });
+      consumed ||= recorded.kind === 'value' && recorded.value.id === id &&
+        samePreparation(recorded.value.preparation, preparation);
+    } catch (error) { failures.push(error); }
+    return { status: consumed ? 'settled' : 'cancelled', failures };
   }
-  // null means there is no usable observer: none launched, an incompatible,
-  // closed or unsafe launch, or a heartbeat older than a minute. Failing to read
-  // one is different and is thrown, so nothing treats a busy or half-written
-  // file as proof that the observer is gone. A ledger still holding the
-  // session-open placeholder is neither: it returns `ledger: null` with the
-  // time its launch was prepared (see placeholderReason).
+  // What reading a conversation's observer found. `none` means there is no
+  // usable observer: none launched, an incompatible, closed or unsafe launch,
+  // or a heartbeat older than a minute. Failing to read one is different and is
+  // thrown, so nothing treats a busy or half-written file as proof that the
+  // observer is gone (see readObserverFile).
   async function read(agentId: string): Promise<ObserverRead> {
-    throw new Error(`not implemented: ${agentId} ${compatibleBuilds.size} ${CLOCK_STEP_TOLERANCE_MS} ${typeof cacheWindow}`);
+    // Before touching any file, so a failed setup wins over an earlier launch
+    // still on disk.
+    if (setupFailed.has(agentId)) return { kind: 'setup' };
+    const parent = agentDirectory(agentId);
+    const manifest = await readObserverFile(join(parent, 'current.json'), ManifestSchema,
+      { inPlace: false, placeholder: false });
+    if (manifest.kind !== 'value' || !compatibleBuilds.has(manifest.value.build)) return { kind: 'none' };
+    const directory = join(parent, manifest.value.launchId);
+    const ledgerFile = await readObserverFile(join(directory, 'ledger.json'), LedgerSchema,
+      { inPlace: true, placeholder: true });
+    if (ledgerFile.kind === 'absent') return { kind: 'none' };
+    if (ledgerFile.kind === 'placeholder')
+      // Launches from earlier releases recorded no preparation time; the
+      // placeholder is written then and never touched until the observer writes.
+      return { kind: 'placeholder', directory, preparedAt: manifest.value.preparedAt ?? ledgerFile.modifiedAt };
+    if (ledgerFile.kind === 'torn') return { kind: 'torn', directory };
+    const ledger = ledgerFile.value;
+    if (ledger.launchId !== manifest.value.launchId || ledger.closed ||
+        now() < ledger.updatedAt - CLOCK_STEP_TOLERANCE_MS || now() - ledger.updatedAt > 60_000)
+      return { kind: 'none' };
+    const cache = await cacheWindow(ledger.cacheRequest, ledger.transcriptPath,
+      ledger.sessionId ?? '', ledger.ordinaryEndedAt, now());
+    return { kind: 'ledger', directory, ledger: { ...ledger, cache, cacheDeadline: cache?.deadline ?? null } };
   }
   // Each open writes a new launch. A running observer refreshes its ledger every
   // few seconds, so a closed or day-old launch belongs to an ended process.
@@ -251,8 +319,7 @@ export function createObserver(options: { home?: string; now?: () => number; wri
   function reason(ledger: Ledger | undefined, agent: Observation, dueAt = now()): Blocked | null {
     if (!ledger || ledger.sessionId !== agent.sessionId)
       return { reason: 'observer_missing', detail: 'Claude observer unavailable; start a new conversation session' };
-    if (ledger.activeTurns.length || ledger.pendingInputs || ledger.compact?.status === 'running')
-      return { reason: 'claude_working', detail: 'Claude is still working' };
+    if (claudeWorking(ledger)) return { reason: 'claude_working', detail: 'Claude is still working' };
     if (ledger.cacheDeadline === null) return { reason: 'waiting_for_reply', detail: 'Waiting for an ordinary reply' };
     if (now() >= ledger.cacheDeadline - 30_000) return { reason: 'cache_window_passed', detail: 'Cache window passed' };
     if (dueAt >= ledger.cacheDeadline - 30_000) return { reason: 'idle_delay_exceeds_cache',
@@ -270,20 +337,32 @@ export function createObserver(options: { home?: string; now?: () => number; wri
     choose: (request: { id: string; preparation?: string }) => { sent: boolean } | null) {
     const path = join(directory, 'request.json');
     return writes.run(async () => {
-      let request: Awaited<ReturnType<typeof readRequest>>;
-      try { request = await readRequest(path); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      const file = await readObserverFile(path, RequestSchema, { inPlace: false, placeholder: true });
+      if (file.kind === 'absent') {
         forgetAt(directory);
         return;
       }
+      // A placeholder holds nothing prepared; a torn request is impossible for
+      // a file replaced whole, so both leave the file as it is.
+      if (file.kind !== 'value') return;
+      const request = file.value;
       if (request.status !== 'prepared' || typeof request.id !== 'string') return;
       const { id, preparation } = request;
       const decision = choose({ id, ...(preparation !== undefined ? { preparation } : {}) });
       if (decision === null) return;
-      // Once it lands, the file names no prepared request.
-      await writes.replace(path, JSON.stringify(retiredRecord(id, preparation,
-        await retiredStatus(directory, id, preparation, decision.sent))), () => forgetAt(directory));
+      const { status, failures } = await retiredStatus(directory, id, preparation, decision.sent);
+      // Without proof, a source that could not be read is why the retirement
+      // cannot decide; the request stays prepared for its owner to retry.
+      if (status === 'cancelled' && failures.length) throw failureOf(failures);
+      try {
+        // Once it lands, the file names no prepared request.
+        await writes.replace(path, JSON.stringify(retiredRecord(id, preparation, status)), () => forgetAt(directory));
+      } catch (writeError) {
+        throw failureOf([writeError, ...failures]);
+      }
+      // The retirement happened; its owner still learns why one source could
+      // not be read.
+      if (failures.length) throw failureOf(failures);
     });
   }
   function retirePrepared(directory: string,
@@ -345,38 +424,56 @@ export function createObserver(options: { home?: string; now?: () => number; wri
       // One preparation of a conversation at a time, so its launches, and the
       // current.json publication of each, land in call order: a delayed earlier
       // publication cannot replace a newer active launch.
-      return sessions.run(parent, () => writes.run(async () => {
-        const launchId = randomUUID();
-        const directory = join(parent, launchId), mod = join(directory, 'mod');
-        await mkdir(join(mod, '.claude-plugin'), { recursive: true, mode: 0o700 });
-        await mkdir(join(mod, 'hooks'), { recursive: true, mode: 0o700 });
-        const receipts = join(parent, 'receipts');
-        await mkdir(receipts, { recursive: true, mode: 0o700 });
-        const configuration = { launchId, ledger: join(directory, 'ledger.json'), request: join(directory, 'request.json'), receipts };
-        await writeFile(configuration.ledger, '{}', { mode: 0o600, flag: 'wx' });
-        await writeFile(configuration.request, '{}', { mode: 0o600, flag: 'wx' });
-        await writeFile(join(mod, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'paseo-auto-compact-observer', version: '1.0.0',
-          description: 'Observe conversation activity and compaction for Paseo Auto Compact' }), { mode: 0o600 });
-        await writeFile(join(mod, 'hooks', 'hooks.json'), JSON.stringify({ modules: ['./register.mjs'] }), { mode: 0o600 });
-        await writeFile(join(mod, 'hooks', 'register.mjs'), observerAsset.source + '\nexport function register(on) { registerObserver(on, ' +
-          JSON.stringify(configuration) + '); }\n', { mode: 0o600 });
-        // The preparation time is durable so a restarted plugin reads a
-        // placeholder ledger the same way (see placeholderReason).
-        await writes.replace(join(parent, 'current.json'), JSON.stringify({ launchId, build: observerAsset.version, preparedAt: now() }));
-        launchesStartedHere.set(request.agentId, launchId);
-        // Best effort: a failed prune only leaves stale launch directories on disk,
-        // and the launch must proceed.
-        await prune(parent, launchId).catch(() => {});
-        const existing = request.env.CLAUDE_CODE_PLUGIN_DIRS?.split(delimiter)
-          .filter(path => path && !path.startsWith(parent + sep));
-        return { ...request, env: { ...request.env,
-          CLAUDE_CODE_PLUGIN_DIRS: [...(existing ?? []), mod].join(delimiter) } };
-      }));
+      try {
+        const prepared = await sessions.run(parent, () => writes.run(async () => {
+          const launchId = randomUUID();
+          const directory = join(parent, launchId), mod = join(directory, 'mod');
+          await mkdir(join(mod, '.claude-plugin'), { recursive: true, mode: 0o700 });
+          await mkdir(join(mod, 'hooks'), { recursive: true, mode: 0o700 });
+          const receipts = join(parent, 'receipts');
+          await mkdir(receipts, { recursive: true, mode: 0o700 });
+          const configuration = { launchId, ledger: join(directory, 'ledger.json'), request: join(directory, 'request.json'), receipts };
+          await writeFile(configuration.ledger, '{}', { mode: 0o600, flag: 'wx' });
+          await writeFile(configuration.request, '{}', { mode: 0o600, flag: 'wx' });
+          await writeFile(join(mod, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'paseo-auto-compact-observer', version: '1.0.0',
+            description: 'Observe conversation activity and compaction for Paseo Auto Compact' }), { mode: 0o600 });
+          await writeFile(join(mod, 'hooks', 'hooks.json'), JSON.stringify({ modules: ['./register.mjs'] }), { mode: 0o600 });
+          await writeFile(join(mod, 'hooks', 'register.mjs'), observerAsset.source + '\nexport function register(on) { registerObserver(on, ' +
+            JSON.stringify(configuration) + '); }\n', { mode: 0o600 });
+          // The preparation time is durable so a restarted plugin reads a
+          // placeholder ledger the same way (see placeholderReason).
+          await writes.replace(join(parent, 'current.json'), JSON.stringify({ launchId, build: observerAsset.version, preparedAt: now() }));
+          launchesStartedHere.set(request.agentId, launchId);
+          // Best effort: a failed prune only leaves stale launch directories on disk,
+          // and the launch must proceed.
+          await prune(parent, launchId).catch(() => {});
+          const existing = request.env.CLAUDE_CODE_PLUGIN_DIRS?.split(delimiter)
+            .filter(path => path && !path.startsWith(parent + sep));
+          return { ...request, env: { ...request.env,
+            CLAUDE_CODE_PLUGIN_DIRS: [...(existing ?? []), mod].join(delimiter) } };
+        }));
+        // A successful open forgets the failure: this session can load it now.
+        setupFailed.delete(request.agentId);
+        return prepared;
+      } catch (error) {
+        // The plugin's own stop refuses the work; it is not this session's
+        // observer failing to set up.
+        if (!(error instanceof Stopped)) setupFailed.add(request.agentId);
+        throw error;
+      }
     },
     // In memory, so it never fails: whether this instance started that launch.
     startedHere: (agentId: string, launchId: string) => launchesStartedHere.get(agentId) === launchId,
+    // The observation already holds what reading the observer found, so this
+    // reads nothing: a fault is reported, never thrown.
     readiness(agent: Observation, dueAt?: number): Blocked | null {
-      throw new Error(`not implemented: ${agent.agentId} ${dueAt}`);
+      const current = agent.observer;
+      if (current?.kind === 'setup' || current?.kind === 'fault')
+        return { reason: 'observer_fault', detail: 'Claude observer cannot read this session’s activity' };
+      if (current?.kind === 'torn')
+        return { reason: 'observer_unreadable', detail: 'Claude observer status unavailable; retrying' };
+      if (current?.kind === 'placeholder') return placeholderReason(current.preparedAt, agent);
+      return reason(current?.kind === 'ledger' ? current.ledger : undefined, agent, dueAt);
     },
     // Preparing a conversation's native request: `ready` is its outcome, and
     // `retire(sent)` retires exactly this preparation once its file work has
@@ -393,8 +490,17 @@ export function createObserver(options: { home?: string; now?: () => number; wri
       let target: { directory: string } | null = null;
       const ready = requests.run(key, async () => {
         const current = await read(agent.agentId);
-        if (current.kind !== 'ledger') throw new Error(`not implemented: preparing over ${current.kind}`);
-        if (current.ledger.sessionId !== agent.sessionId) throw new Refusal('Claude observer unavailable');
+        if (current.kind === 'setup')
+          throw new Refusal('Claude observer could not be set up in this session; reopen it');
+        if (current.kind === 'torn') throw new Error('Claude observer could not be read mid-write');
+        if (current.kind === 'placeholder') {
+          const placeholder = placeholderReason(current.preparedAt, agent);
+          // A starting observer is a fault: retried until the send deadline.
+          if (placeholder.reason === 'observer_starting') throw new Error(placeholder.detail);
+          throw new Refusal(placeholder.detail);
+        }
+        if (current.kind !== 'ledger' || current.ledger.sessionId !== agent.sessionId)
+          throw new Refusal('Claude observer unavailable');
         const { ledger, directory } = current;
         if (claudeWorking(ledger)) throw new Refusal('Claude is still working');
         if (requireCache) { const blocked = reason(ledger, agent); if (blocked) throw new Refusal(blocked.detail); }
@@ -428,18 +534,17 @@ export function createObserver(options: { home?: string; now?: () => number; wri
       return { ready, retire, settled: () => requests.idle(key) };
     },
     async receipt(agentId: string, operation: NativeOperation) {
-      try {
-        const path = receiptPath(agentId, operation.id);
-        const info = await lstat(path);
-        if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_FILE_BYTES) return null;
-        const receipt = ReceiptSchema.parse(JSON.parse(await readFile(path, 'utf8')));
-        const matched = matchNativeRecord(receipt, operation);
-        return matched ? { ...matched, observedAt: receipt.observedAt } : null;
-      } catch { return null; }
+      const file = await readObserverFile(receiptPath(agentId, operation.id), ReceiptSchema,
+        { inPlace: true, placeholder: true });
+      // Absent, not yet written, or caught mid-write: no answer yet.
+      if (file.kind !== 'value') return null;
+      const matched = matchNativeRecord(file.value, operation);
+      return matched ? { ...matched, observedAt: file.value.observedAt } : null;
     },
     async result(agentId: string, operation: NativeOperation) {
       const current = await read(agentId);
-      if (current.kind !== 'ledger') throw new Error(`not implemented: a result over ${current.kind}`);
+      // No ledger (or a torn one) is no answer yet; a fault is the caller's.
+      if (current.kind !== 'ledger') return null;
       const { ledger } = current;
       if (ledger.launchId !== operation.launchId)
         return { status: 'unknown' as const, detail: 'Claude observer changed or became unavailable' };
@@ -478,8 +583,10 @@ export function createObserver(options: { home?: string; now?: () => number; wri
           // Never traverse a linked agent directory.
           const info = await lstat(parent);
           if (!info.isDirectory() || info.isSymbolicLink()) return;
-          const manifest = ManifestSchema.parse(JSON.parse(await readFile(join(parent, 'current.json'), 'utf8')));
-          const directory = join(parent, manifest.launchId);
+          const manifest = await readObserverFile(join(parent, 'current.json'), ManifestSchema,
+            { inPlace: false, placeholder: false });
+          if (manifest.kind !== 'value') return;
+          const directory = join(parent, manifest.value.launchId);
           await retirePrepared(directory, request => {
             // A request this instance prepared belongs to its own attempt and
             // is left alone.

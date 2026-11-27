@@ -113,6 +113,8 @@ export function sessionPresentation(row: Row, settings: Settings, now: number): 
       return check("Compact settings could not be read. Open Settings to check them.");
     case "observer_missing":
       return check("Automatic compaction is unavailable in this session. Reopen the conversation session with a Claude executable and settings that can load the observer.");
+    case "observer_fault":
+      return check("Automatic compaction can’t read this session’s activity. Reopen the conversation session; if that doesn’t help, check the plugin log.");
     case "observer_not_supported":
       return check("Automatic compaction is unavailable in this session. Reopen the conversation session.");
     case "idle_delay_exceeds_cache":

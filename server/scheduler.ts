@@ -36,7 +36,7 @@ type ReservationOutcome = { kind: "expired" | "skipped"; detail: string } |
   { kind: "blocked"; detail: string; reason: BlockedReason } |
   { kind: "reserve"; agent: Observation; config: Settings };
 // Readings that say nothing yet about the session: a reservation stays as it is.
-const TRANSIENT: readonly BlockedReason[] = ["observer_starting", "observer_unreadable"];
+const TRANSIENT: readonly BlockedReason[] = ["observer_starting", "observer_unreadable", "observer_fault"];
 type Decision = { candidate: Candidate; outcome: ReservationOutcome };
 
 // The periodic pass that fires due reservations and moves pending operations
@@ -469,8 +469,12 @@ export function createScheduler(options: {
       const { ttlMinutes, source } = agent.cache;
       detail += `; ${ttlMinutes}-minute cache ${source === 'default' ? 'assumed (TTL unavailable)' : `from ${source}`}`;
     }
+    // The row carries what the screen shows. The observer's reading stays on
+    // the server: a fault in it can hold a file system error and its path.
+    const shown: Observation = { ...agent };
+    delete shown.observer;
     return {
-      ...agent,
+      ...shown,
       enabled,
       target: targetOf(agent),
       activeOperation: activeOperation ? publicOperation(activeOperation) : null,

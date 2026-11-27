@@ -83,7 +83,11 @@ export class Refusal extends Error {}
 // torn read or a fault is thrown as a fault to retry (the fault itself, so its
 // cause is kept), and an observer that could not be set up is a refusal.
 export function readable<T extends Observation | null>(agent: T): T {
-  throw new Error(`not implemented: ${agent?.agentId}`);
+  const reading = agent?.observer;
+  if (reading?.kind === "torn") throw new Error("Claude observer could not be read mid-write");
+  if (reading?.kind === "fault") throw reading.error;
+  if (reading?.kind === "setup") throw new Refusal("Claude observer could not be set up in this session; reopen it");
+  return agent;
 }
 
 // A record and a request or evidence belong to the same preparation unless both
