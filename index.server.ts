@@ -5,7 +5,7 @@ import { createCachedStore, createStore } from "./server/store";
 import { createStateChanges } from "./server/state-changes";
 import { createObserver } from "./server/observer";
 import { createDurableWrites, type DurableFiles } from "./server/durable";
-import { createReporter } from "./server/report";
+import { createReporter, conversationSubject } from "./server/report";
 import { claudeProvider } from "./shared/providers";
 import {
   compactRpc,
@@ -33,7 +33,9 @@ export default function contribute(server: PluginServerContext,
   // Work cut off by shutdown recovers from durable state on next start; see
   // server/report.ts for how its errors are told apart from real ones.
   const reporter = createReporter(options.log ?? consoleLog);
-  const report = (error: unknown) => reporter.report("plugin", error);
+  // Every report names what it concerns, so a recurring cause is logged once
+  // for that subject.
+  const reportAs = (subject: string) => (error: unknown) => reporter.report(subject, error);
   const host = createGateway({ observer, answered: () => reporter.hostAnswered() });
   // The one path every state save takes also feeds this, so screens hear about
   // changes no matter which part of the plugin saved them.
@@ -44,11 +46,12 @@ export default function contribute(server: PluginServerContext,
     receipts: { remove: observer.removeReceipt, sweep: observer.sweepReceipts },
     settings: async () => {
       const state = await settings.read();
+      reporter.hostAnswered();
       return state.status === "ready" ? state.values : null;
     },
     reporter,
   });
-  void scheduler.ready.then(() => scheduler.reconcile(host.connected())).catch(report);
+  void scheduler.ready.then(() => scheduler.reconcile(host.connected())).catch(reportAs("startup"));
   // Reservations come from native ordinary completion, including when Paseo
   // reports a premature turn end during overlapping compaction/input. Turn ends
   // observe one agent, the tick watches reservations and pending operations,
@@ -58,7 +61,7 @@ export default function contribute(server: PluginServerContext,
       host.attach(paseo);
       host.started(event);
       if (!host.ownTurn(event.agent.id, event.turnId))
-        void scheduler.invalidate(event.agent.id).catch(report);
+        void scheduler.invalidate(event.agent.id).catch(reportAs(conversationSubject(event.agent.id)));
     }),
     server.addHook("agent.turn.after", async (event, { paseo }) => {
       host.attach(paseo);
@@ -69,7 +72,8 @@ export default function contribute(server: PluginServerContext,
       // The event carries no history; observe native activity instead. The
       // scheduler deduplicates the unchanged activity identity a manual compact
       // produces.
-      void scheduler.observe({ kind: "agent", agentId: event.agent.id }).catch(report);
+      void scheduler.observe({ kind: "agent", agentId: event.agent.id })
+        .catch(reportAs(conversationSubject(event.agent.id)));
     }),
     ...(
       [
@@ -81,30 +85,44 @@ export default function contribute(server: PluginServerContext,
     ).map((name) =>
       server.addHook(name, async (event: { agent: { id: string } }, { paseo }: PluginHookContext) => {
         host.attach(paseo);
-        void scheduler.invalidate(event.agent.id).catch(report);
+        const subject = conversationSubject(event.agent.id);
+        void scheduler.invalidate(event.agent.id).catch(reportAs(subject));
+        // A permission event keeps the conversation; archive and close end it.
+        if (name === "agent.archive.after" || name === "agent.close.after") reporter.ended(subject);
       })
     ),
     server.addHook("agent.create.after", async (_event, { paseo }) => host.attach(paseo)),
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
       host.attach(paseo);
+      const subject = conversationSubject(request.agentId);
       // Plugin failures must not keep a conversation from opening; without an
       // observer the controls ask the user to reopen the session.
       if (request.purpose === "interactive")
-        await scheduler.invalidate(request.agentId).catch(report);
+        await scheduler.invalidate(request.agentId).catch(reportAs(subject));
       // Add a Claude Mod to this session's environment; never rewrite provider
       // commands or configure, discover, adopt or share another plugin's runtime.
+      // The config read and the preparation are reported separately: a host
+      // failure is not an observer setup failure, and is not remembered.
+      let providers: Record<string, unknown>;
       try {
         const { config } = await paseo.config.get();
-        return await observer.prepareSession(request, claudeProvider(config.providers, request.provider));
+        providers = config.providers;
       } catch (error) {
-        report(error);
+        reporter.report(subject, error);
+        return request;
+      }
+      reporter.hostAnswered();
+      try {
+        return await observer.prepareSession(request, claudeProvider(providers, request.provider));
+      } catch (error) {
+        reporter.report(subject, error);
         return request;
       }
     }),
     settings.subscribe(() => {
       // Settings move no saved state, so the store cannot report the change.
       changes.settingsChanged();
-      void scheduler.tick(host.connected()).catch(report);
+      void scheduler.tick(host.connected()).catch(reportAs("tick"));
     }),
   ];
   server.handle(sessionRpc, async ({ agentId }, { paseo }) => {
@@ -148,8 +166,8 @@ export default function contribute(server: PluginServerContext,
     // Overlapping ticks are safe: state changes are serialized, the worker never
     // runs one operation twice, and a reservation phase re-checks fresh state.
     // Operation recovery must progress even when native discovery fails/hangs.
-    void scheduler.tick(host.connected()).catch(report);
-    if (host.connected()) void scheduler.observe({ kind: "periodic" }).catch(report);
+    void scheduler.tick(host.connected()).catch(reportAs("tick"));
+    if (host.connected()) void scheduler.observe({ kind: "periodic" }).catch(reportAs("observation"));
   }, TICK_INTERVAL_MS);
   return async () => {
     // Paseo asks the plugin to stop, then awaits this cleanup before it closes

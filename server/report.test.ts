@@ -119,3 +119,12 @@ test("after shutdown began, a defect of work already issued is logged once howev
   assert.deepEqual(lines.map(line => [line.subject, (line.error as Error).message]),
     [["shutdown", "EIO: rename"], ["shutdown", "EACCES: rm"]]);
 });
+
+test("after shutdown began, a group is still taken apart by subject, so a stop inside it stays quiet", () => {
+  const { reporter: r, lines } = reporter();
+  r.dispose();
+  const defect = new TypeError("bad read of b");
+  r.report("observation", new AggregateError([new SubjectFailure(conversationSubject("a"), new Stopped()),
+    new SubjectFailure(conversationSubject("b"), defect)]));
+  assert.deepEqual(lines, [{ subject: "conversation b", error: defect }]);
+});

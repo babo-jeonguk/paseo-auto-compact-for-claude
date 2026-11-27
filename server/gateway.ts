@@ -71,6 +71,9 @@ export function createGateway(options: {
     if (!api) throw new Error("Waiting for a conversation lifecycle event or plugin request");
     return api;
   };
+  // A host call that answers tells the reporter, so an outage is measured from
+  // the host's last answer. A rejection is not an answer and passes through.
+  const answered = <T>(work: Promise<T>) => work.then(value => { options.answered(); return value; });
   // Paseo reopens a stale plugin session immediately before its next prompt. A
   // /compact prepared against the previous Mod launch would run in the new
   // launch without its request ID, splitting native completion from the durable
@@ -78,7 +81,7 @@ export function createGateway(options: {
   const staleLaunch = (agentId: string, launchId: string) =>
     !!observer && !observer.startedHere(agentId, launchId);
   async function observation(agent: Agent, providers?: Record<string, unknown>): Promise<Observation> {
-    providers ??= (await requireApi().config.get()).config.providers;
+    providers ??= (await answered(requireApi().config.get())).config.providers;
     const tokens = agent.lastUsage?.contextWindowUsedTokens;
     const eligible = claudeProvider(providers, agent.provider) && !agent.archivedAt && !agent.internal &&
       agent.background !== true &&
@@ -116,11 +119,11 @@ export function createGateway(options: {
   }
   const gateway: Gateway = {
     async list(observe) {
-      const { config } = await requireApi().config.get();
+      const { config } = await answered(requireApi().config.get());
       let cursor: string | undefined;
       do {
-        const page = await requireApi().agents.list({ filter: { includeBackground: true },
-          page: { limit: 200, ...(cursor ? { cursor } : {}) } });
+        const page = await answered(requireApi().agents.list({ filter: { includeBackground: true },
+          page: { limit: 200, ...(cursor ? { cursor } : {}) } }));
         // Observations run while later pages are listed. The caller handles
         // each one from the moment it is handed over (the Gateway.list contract).
         for (const { agent } of page.entries) {
@@ -130,7 +133,7 @@ export function createGateway(options: {
       } while (cursor);
     },
     async refresh(id) {
-      const current = await requireApi().agents.ref(id).refresh();
+      const current = await answered(requireApi().agents.ref(id).refresh());
       return current ? observation(current.agent) : null;
     },
     ...(observer ? {
@@ -164,7 +167,7 @@ export function createGateway(options: {
     },
   };
   const history = async (agentId: string, id: string) =>
-    pinnedCommand((await requireApi().agents.ref(agentId).timeline.refetch({ limit: 200 })).entries, id);
+    pinnedCommand((await answered(requireApi().agents.ref(agentId).timeline.refetch({ limit: 200 }))).entries, id);
   async function compact(agentId: string, expected: Observation | undefined, automatic: boolean,
     guard: DispatchGuard | undefined, execution: ExecutionContext): ReturnType<Gateway["compact"]> {
     if (stopped) throw new Error("Plugin stopped");
@@ -245,7 +248,7 @@ export function createGateway(options: {
       // The Paseo client rejects readiness it never reached once the
       // subscription is released, which only this attempt's cleanup does: a
       // rejection then is that release's result, not a fault of the read.
-      await readWithin(subscription.ready, deadline, now(), timers,
+      await readWithin(answered(subscription.ready), deadline, now(), timers,
         error => { if (!releasing) execution.fault(error); }, stopping.signal);
       const current = readable(await read(gateway.refresh(agentId)));
       // Running out of time is a fault the worker retries until the send
@@ -276,7 +279,7 @@ export function createGateway(options: {
       }
       armed = true;
       sent = true;
-      const send = ref.send("/compact", { messageId: id });
+      const send = answered(ref.send("/compact", { messageId: id }));
       // A rejection/timeout may still mean delivery. Inspect evidence until the
       // original deadline; a rejection after the send's own wait ended goes to
       // the attempt's owner through bounded().
@@ -373,8 +376,8 @@ export function createGateway(options: {
     async providers() {
       const current = requireApi();
       const [{ entries }, { config }] = await waitAll([
-        current.providers.snapshot(),
-        current.config.get(),
+        answered(current.providers.snapshot()),
+        answered(current.config.get()),
       ]);
       return entries
         .filter((entry) => claudeProvider(config.providers, entry.provider))

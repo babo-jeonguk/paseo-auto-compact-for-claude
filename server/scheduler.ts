@@ -12,7 +12,7 @@ import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "./policy";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
 import { createGroup, waitAll } from "./group";
 import { createQueue } from "./queue";
-import type { Reporter } from "./report";
+import { conversationSubject, type Reporter } from "./report";
 
 const jobTarget = (job: { sessionId?: string | null; activityKey?: string | null }): CompactTarget =>
   ({ sessionId: job.sessionId ?? null, activityKey: job.activityKey ?? null });
@@ -111,9 +111,12 @@ export function createScheduler(options: {
   // work, and that I/O starts only while it lasts. Every side effect goes
   // through one owner that does nothing once it has ended: state writes
   // (`store`), receipt removals and sweeps (`receipts`), and submissions to the
-  // worker, whose own lifetime ends with this one. Reports (`onError`) are not
+  // worker, whose own lifetime ends with this one. Every report names what it
+  // concerns, so a recurring cause is logged once per subject. Reports are not
   // fenced: a failure of work issued before the stop still reaches the reporter.
-  const lifetime = createLifetime(timers, error => onError(error));
+  const report = (subject: string, error: unknown) => options.reporter.report(subject, error);
+  const reportAs = (subject: string) => (error: unknown) => report(subject, error);
+  const lifetime = createLifetime(timers, reportAs("scheduler"));
   const { live, wait, begin } = lifetime;
   // Every write passes through syncJobs, the only writer of jobs' attempt fields.
   // A stopped scheduler cannot write: it would put back state that a newer
@@ -130,9 +133,6 @@ export function createScheduler(options: {
   const settings = () => wait(begin(() => options.settings()), INSPECT_TIMEOUT_MS);
   const refresh = (id: string) => wait(begin(() => gateway.refresh(id)), INSPECT_TIMEOUT_MS);
   const now = options.now ?? Date.now;
-  // The reporter keeps the stop itself quiet, but work issued before it can
-  // still fail after stop, and that failure is a defect.
-  const onError = (error: unknown) => options.reporter.report("scheduler", error);
   const receiptFiles = options.receipts;
   const receipts: OperationReceipts | undefined = receiptFiles && {
     remove: (agentId, operationId) => wait(begin(() => receiptFiles.remove(agentId, operationId))),
@@ -202,7 +202,7 @@ export function createScheduler(options: {
     // arrives later goes to the error owner as it arrives.
     let completed = false;
     const fail = (error: unknown) => {
-      if (completed) onError(error);
+      if (completed) report("observation", error);
       else failures.push(error);
     };
     // Each observation is handled at handover: its bounded wait keeps the raw
@@ -325,12 +325,12 @@ export function createScheduler(options: {
     if (at < nextCleanupAt && nextCleanupAt <= at + HISTORY_SWEEP_INTERVAL_MS) return;
     try {
       const state = await store.read();
-      const result = await pruneOperationHistory(state, at, receipts, onError);
+      const result = await pruneOperationHistory(state, at, receipts, reportAs("cleanup"));
       if (result.changed) await store.write(state);
       // Only sweep orphans after the authoritative state commit succeeds.
       await receipts.sweep(state.operations, at - HISTORY_RETENTION_MS);
       nextCleanupAt = result.backlog ? -Infinity : at + HISTORY_SWEEP_INTERVAL_MS;
-    } catch (error) { onError(error); }
+    } catch (error) { report("cleanup", error); }
   }
   // The worker bounds its own reads on its own lifetime, so it reads the
   // settings directly rather than through the scheduler's bound.
@@ -354,7 +354,7 @@ export function createScheduler(options: {
     if (!gateway.recover) return;
     void wait(begin(() => gateway.recover!(
       request => leftoverRetirement(request, state.operations.find(operation => operation.id === request.id)),
-      onError))).catch(onError);
+      reportAs("recovery")))).catch(reportAs("recovery"));
   });
 
   async function view(
@@ -550,7 +550,7 @@ export function createScheduler(options: {
         }
         return { candidate, outcome: { kind: "reserve", agent, config: latest } };
       } catch (error) {
-        onError(error);
+        report(conversationSubject(candidate.agentId), error);
         return null;
       }
     }
@@ -612,7 +612,7 @@ export function createScheduler(options: {
         const decision = await inspect(candidate);
         if (decision) reserved = await apply(decision);
       } catch (error) {
-        onError(error);
+        report(conversationSubject(candidate.agentId), error);
       } finally {
         inspecting.delete(candidate.agentId);
       }
@@ -683,7 +683,7 @@ export function createScheduler(options: {
             // when a later page fails or hangs or the list outlasts its wait.
             observed.push(observation.catch((error: unknown) => {
               incomplete = true;
-              onError(error);
+              report("list", error);
               return null;
             }));
           });
@@ -846,7 +846,7 @@ export function createScheduler(options: {
       // Paseo plugin RPCs have a shorter deadline than a real Claude
       // compaction can take. Persist running before acknowledging the request,
       // then let the existing session polling observe the final outcome.
-      void worker.reconcile().catch(onError);
+      void worker.reconcile().catch(reportAs("operations"));
       return {
         status: "running" as const,
         detail: "Compaction requested; waiting for completed compaction boundary",
