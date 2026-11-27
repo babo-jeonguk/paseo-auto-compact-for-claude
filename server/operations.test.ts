@@ -427,8 +427,9 @@ for (const [at, stopAt] of Object.entries(stopPoints)) {
     worker.stop();
     assert.equal(f.timers.pending, 0, `${at}: stopping ends every wait and clears its timer`);
     // The run ends while its step is still held; one still waiting fails here,
-    // at the runner's bound.
-    await run;
+    // at the runner's bound. A scan stopped at its state read ends with the stop.
+    const outcome = await run.then(() => null, (error: unknown) => error);
+    assert.ok(outcome === null || outcome instanceof Stopped, `${at}: the run ends by stopping, not ${String(outcome)}`);
     await worker.idle();
     held.release();
     // What the released step does next has run once the queued callbacks have.
@@ -1162,14 +1163,19 @@ test("a finished operation's release that fails is reported under its operation;
   for (const release of ["fails", "outlasts its wait"] as const) {
     const f = fixture(t);
     const denied = new Error("EACCES: request.json");
-    f.gateway.release = release === "fails" ? async () => { throw denied; } : () => new Promise<never>(() => {});
+    f.gateway.release = async () => {
+      f.record("released");
+      if (release === "fails") throw denied;
+      await new Promise<never>(() => {});
+    };
     f.operation.evidence = { native: { id: "operation-a", launchId: "launch", generation: "generation",
       sessionId: "native", revision: 1 }, dispatchStartedAt: 1000 };
     f.operation.state = "observing";
     f.advance(180_000);
     const run = f.make().reconcile();
     if (release === "outlasts its wait") {
-      await f.until(() => f.timers.pendingWithin(INSPECT_TIMEOUT_MS) > 0);
+      // The release's own bounded wait is armed once the release has started.
+      await f.until(() => f.events.includes("released") && f.timers.pendingWithin(INSPECT_TIMEOUT_MS) > 0);
       await f.timers.tick(INSPECT_TIMEOUT_MS);
     }
     await run;

@@ -132,12 +132,18 @@ export function createOperationWorker(options: {
   // retirement, because its durable writes have closed (the plugin's stop closes
   // them first); a request left prepared is retired by the next instance's
   // startup recovery, and until then the observer checks at most one /compact
-  // against it. A release that fails while it is waited on is not reported,
-  // since the operation has already ended; one that fails after its wait ended
-  // goes to the error owner, as every late failure does.
+  // against it. The wait's own deadline or stop is expected; any other failure
+  // is reported under the operation, whether it arrives while the wait is open
+  // or after it ended.
   const release = async (operation: StoredOperation) => {
-    if (live() && operation.evidence?.native && gateway.release)
-      await wait(gateway.release(operation), INSPECT_TIMEOUT_MS).catch(() => {});
+    if (!live() || !operation.evidence?.native || !gateway.release) return;
+    const fault = (error: unknown) => {
+      if (!(error instanceof DeadlineExceeded || error instanceof Stopped))
+        reportOperation(operation.id, error);
+    };
+    try {
+      await wait(gateway.release(operation), INSPECT_TIMEOUT_MS, fault);
+    } catch (error) { fault(error); }
   };
   // Outcomes whose terminal write failed; they are written again, never re-earned.
   const outcomes = new Map<string, Ending>();
@@ -215,9 +221,9 @@ export function createOperationWorker(options: {
   // reconcile the scheduler makes after saving it.
   async function reconcile(connected = true) {
     lastConnected = connected;
-    let state: State;
-    try { state = await wait(begin(() => store.read())); }
-    catch (error) { return reportShared(error); }
+    // A state read that fails rejects: the caller (the tick, the retry
+    // wake-up, Compact now or startup) reports it once.
+    const state = await wait(begin(() => store.read()));
     const started: Promise<void>[] = [];
     for (const candidate of state.operations.filter(operationPending)) {
       if (active.has(candidate.id)) continue;

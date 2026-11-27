@@ -10,9 +10,13 @@ import { createOperationWorker, leftoverRetirement, recoverOperations, inputFing
   publicOperation, sameActivity, syncJobs } from "./operations";
 import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "./policy";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
-import { createGroup, waitAll } from "./group";
+import { createGroup, failureOf, waitAll } from "./group";
 import { createQueue } from "./queue";
-import { conversationSubject, type Reporter } from "./report";
+import { conversationSubject, hostUnavailable, SubjectFailure, type Reporter } from "./report";
+
+// A failure is the plugin's own stop, or a conversation's stop inside its subject.
+const stopOnly = (failure: unknown): boolean =>
+  failure instanceof SubjectFailure ? stopOnly(failure.cause) : failure instanceof Stopped;
 
 const jobTarget = (job: { sessionId?: string | null; activityKey?: string | null }): CompactTarget =>
   ({ sessionId: job.sessionId ?? null, activityKey: job.activityKey ?? null });
@@ -194,31 +198,57 @@ export function createScheduler(options: {
     target.attention ||= source.attention;
     for (const id of source.agentIds) target.agentIds.add(id);
   };
+  // The observations a listing hands over, collected for the observation pass
+  // and the Settings list alike. Each read is waited on within the bound its
+  // user gives (`boundOf`, asked at handover). A failure met before the
+  // collection completes is delivered with it, a conversation's under that
+  // conversation; one that arrives later, even of a read handed over after
+  // completion, is reported as it arrives, the listing's own under
+  // `listingSubject`.
+  function collector(boundOf: () => number, listingSubject: string) {
+    const reads: Promise<Observation | null>[] = [];
+    const failures: unknown[] = [];
+    let completed = false;
+    const fail = (subject: string | null, error: unknown) => {
+      if (completed) report(subject ?? listingSubject, error);
+      else failures.push(subject === null ? error : new SubjectFailure(subject, error));
+    };
+    return {
+      observe(agentId: string, observation: Promise<Observation | null>) {
+        const subject = conversationSubject(agentId);
+        reads.push(wait(observation, boundOf(), error => fail(subject, error))
+          .catch((error: unknown) => { fail(subject, error); return null; }));
+      },
+      // Whether the listing itself completed.
+      async listing(work: Promise<void>) {
+        try { await wait(work, boundOf(), error => fail(null, error)); return true; }
+        catch (error) { fail(null, error); return false; }
+      },
+      // A failure of the collector's user, such as saving what was read.
+      fail: (error: unknown) => fail(null, error),
+      // Once every read handed over so far has ended: what was read, and every
+      // failure met meanwhile.
+      async complete() {
+        const agents = (await waitAll(reads)).filter((agent): agent is Observation => agent !== null);
+        completed = true;
+        return { agents, failures: failures.splice(0) };
+      },
+    };
+  }
   async function runPlan(plan: Plan, group: ReturnType<typeof createGroup>) {
     const seq = ++reads;
-    const waits: Promise<Observation | null>[] = [];
-    const failures: unknown[] = [];
-    // Failures available when the pass completes are delivered with it; one that
-    // arrives later goes to the error owner as it arrives.
-    let completed = false;
-    const fail = (error: unknown) => {
-      if (completed) report("observation", error);
-      else failures.push(error);
-    };
+    // Each conversation's read is bounded on its own, so one conversation's
+    // timeout does not hide another's result.
+    const collection = collector(() => INSPECT_TIMEOUT_MS, "observation");
     // Each observation is handled at handover: its bounded wait keeps the raw
     // read in the group until it ends, and its failure joins this pass.
-    const observe = (_agentId: string, observation: Promise<Observation | null>) => {
-      waits.push(wait(group.track(observation), INSPECT_TIMEOUT_MS).catch((error: unknown) => {
-        fail(error);
-        return null;
-      }));
-    };
+    const observe = (agentId: string, observation: Promise<Observation | null>) =>
+      collection.observe(agentId, group.track(observation));
     let listed = true;
     if (plan.full) {
       // A listing page that fails or times out records nothing of this scan, but
       // observations it already handed over still deliver their failures.
-      try { await wait(group.track(begin(() => gateway.list(observe))), INSPECT_TIMEOUT_MS); }
-      catch (error) { listed = false; fail(error); }
+      listed = await collection.listing(group.track(begin(() => gateway.list(observe))));
     } else {
       const ids = new Set(plan.agentIds);
       if (plan.attention) {
@@ -234,25 +264,22 @@ export function createScheduler(options: {
       // are read one by one instead of paging the whole directory.
       for (const id of ids) observe(id, begin(() => gateway.refresh(id)));
     }
-    // Each observation is bounded on its own, so one conversation's timeout does
-    // not hide another's result. Only a successful listing records anything.
-    const agents = (await waitAll(waits))
-      .filter((agent): agent is Observation => agent !== null);
+    const { agents, failures } = await collection.complete();
+    // Only a successful listing records anything.
     if (listed) {
       for (const agent of agents) fence(agent.agentId, seq);
       const entries = agents.flatMap(agent =>
         agent.activityKey && agent.observedEndedAt != null
           ? [{ agent, endedAt: agent.observedEndedAt, seq }] : []);
+      // A failed save does not hide the pass's read failures either.
       try { if (entries.length) await observedTurns(entries); }
-      catch (error) { fail(error); }
+      catch (error) { failures.push(error); }
     }
-    completed = true;
-    if (failures.length) {
-      // A pass ended only by the plugin's own stop reports that stop; any other
-      // failure is delivered with the group, even beside a stop.
-      if (failures.every(failure => failure instanceof Stopped)) throw failures[0];
-      throw new AggregateError(failures, "Observation pass failed");
-    }
+    if (failures.length === 0) return;
+    // A pass ended only by the plugin's own stop ends with the stop; any other
+    // failure is delivered with the rest, even beside a stop.
+    if (failures.every(stopOnly)) throw new Stopped();
+    throw failureOf(failures);
   }
   // One pass holds the conversation reads it started, and any raw host work
   // they left behind, until it ends or a full scan interval passes.
@@ -304,7 +331,19 @@ export function createScheduler(options: {
   }
   async function recover() {
     const state = await store.read();
-    const config = await settings().catch(() => null);
+    // A stop ends recovery; the host not answering means the settings are not
+    // ready; any other failure is reported once and recovery goes on without them.
+    let config: Settings | null;
+    try {
+      config = await settings();
+    } catch (error) {
+      if (error instanceof Stopped) throw error;
+      if (hostUnavailable(error)) config = null;
+      else {
+        report("recovery", error);
+        config = null;
+      }
+    }
     recoverOperations(state, now());
     for (const job of state.jobs) {
       if (config && !terminal(job) && job.status !== "running" && now() >= due(job, config)) {
@@ -323,14 +362,20 @@ export function createScheduler(options: {
     if (!receipts) return;
     const at = now();
     if (at < nextCleanupAt && nextCleanupAt <= at + HISTORY_SWEEP_INTERVAL_MS) return;
+    const failures: unknown[] = [];
     try {
       const state = await store.read();
       const result = await pruneOperationHistory(state, at, receipts);
+      // A history save that fails still delivers the removals already collected.
+      failures.push(...result.failed);
       if (result.changed) await store.write(state);
       // Only sweep orphans after the authoritative state commit succeeds.
       await receipts.sweep(state.operations, at - HISTORY_RETENTION_MS);
       nextCleanupAt = result.backlog ? -Infinity : at + HISTORY_SWEEP_INTERVAL_MS;
-    } catch (error) { report("cleanup", error); }
+    } catch (error) { failures.push(error); }
+    // One pass's failures are one report; a thrown failure above leaves the
+    // next pass due, so the removals it could not save are retried.
+    if (failures.length) report("cleanup", failureOf(failures));
   }
   // The worker bounds its own reads on its own lifetime, so it reads the
   // settings directly rather than through the scheduler's bound.
@@ -672,31 +717,18 @@ export function createScheduler(options: {
       return agent?.eligible ? view(agent, current, config) : null;
     },
     list: async () => {
-      const [state, config, agents] = await waitAll([
-        readState(),
-        settings(),
-        wait(begin(async () => {
-          const observed: Promise<Observation | null>[] = [];
-          let incomplete = false;
-          await gateway.list((_agentId, observation) => {
-            // Every observation defect reaches the reporter as itself, even
-            // when a later page fails or hangs or the list outlasts its wait.
-            observed.push(observation.catch((error: unknown) => {
-              incomplete = true;
-              report("list", error);
-              return null;
-            }));
-          });
-          const agents = (await waitAll(observed)).filter((agent): agent is Observation => agent !== null);
-          return { agents, incomplete };
-        }), INSPECT_TIMEOUT_MS).then(listing => {
-          // The list's own result, not a failure of its work, so it is raised
-          // after the wait: an incomplete list fails at once, after its
-          // failures were reported, and the screen keeps its Retry.
-          if (listing.incomplete) throw new Error("Conversation list incomplete: an observation failed");
-          return listing.agents;
-        }),
-      ]);
+      // The listing and every observation it hands over share one deadline,
+      // so a page that answers late cannot extend the list.
+      const deadline = now() + INSPECT_TIMEOUT_MS;
+      const collection = collector(() => deadline - now(), "list");
+      const collected = (async () => {
+        await collection.listing(begin(() => gateway.list(collection.observe)));
+        const { agents, failures } = await collection.complete();
+        // The list fails with its conversations' causes, which the caller logs.
+        if (failures.length) throw failureOf(failures);
+        return agents;
+      })();
+      const [state, config, agents] = await waitAll([readState(), settings(), collected]);
       return waitAll(
         agents
           .filter(

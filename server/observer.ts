@@ -12,6 +12,8 @@ import { CLOCK_STEP_TOLERANCE_MS } from './deadline';
 import { createDurableWrites, type DurableWrites } from './durable';
 import type { LeftoverDecision } from './model';
 import { createKeyedQueue } from './queue';
+import { waitAll } from './group';
+import { SubjectFailure } from './report';
 
 // Must equal QUERY_RESTARTED_REFUSAL in server/observer-source.mjs.
 export const QUERY_RESTARTED_REFUSAL = 'query_restarted';
@@ -130,6 +132,11 @@ export function placeholderReason(preparedAt: number, agent: Pick<Observation, '
     ? { reason: 'observer_missing', detail: 'Claude observer did not load in this session; reopen it' }
     : { reason: 'observer_starting', detail: 'Claude observer starting; waiting for a completed reply' };
 }
+
+// A file or folder that is not there is the same as one with nothing to do;
+// any other error is a failure worth reporting.
+const missing = (error: unknown): boolean =>
+  typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
 
 export function createObserver(options: { home?: string; now?: () => number; writes?: DurableWrites } = {}) {
   const base = join(options.home ?? process.env.PASEO_HOME ?? join(homedir(), '.paseo'),
@@ -484,7 +491,34 @@ export function createObserver(options: { home?: string; now?: () => number; wri
     // it so that it can no longer claim a later /compact. A request this
     // instance prepared belongs to its own attempt and is left alone.
     async recoverPrepared(decide: LeftoverDecision): Promise<void> {
-      throw new Error(`not implemented: ${typeof decide}`);
+      const parents = await readdir(base, { withFileTypes: true }).catch(error => {
+        if (missing(error)) return [];
+        throw error;
+      });
+      // Each conversation is tried on its own; one that cannot be read is
+      // delivered under its folder once every conversation has been tried.
+      await waitAll(parents.map(async entry => {
+        if (!/^[a-f0-9]{64}$/.test(entry.name)) return;
+        const parent = join(base, entry.name);
+        try {
+          // Never traverse a linked agent directory.
+          const info = await lstat(parent);
+          if (!info.isDirectory() || info.isSymbolicLink()) return;
+          const manifest = ManifestSchema.parse(JSON.parse(await readFile(join(parent, 'current.json'), 'utf8')));
+          const directory = join(parent, manifest.launchId);
+          await retirePrepared(directory, request => {
+            // A request this instance prepared belongs to its own attempt and
+            // is left alone.
+            const own = issued.get(parent);
+            if (own?.directory === directory && own.preparation === request.preparation) return null;
+            return decide(request);
+          });
+        } catch (error) {
+          // A missing manifest or launch is a conversation with nothing prepared.
+          if (missing(error)) return;
+          throw new SubjectFailure(`observer folder ${entry.name}`, error);
+        }
+      }));
     },
     async release(agentId: string, operation: Pick<NativeOperation, 'id' | 'launchId' | 'preparation'>, sent: boolean) {
       const directory = join(agentDirectory(agentId), operation.launchId);

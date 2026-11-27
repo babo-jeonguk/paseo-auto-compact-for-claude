@@ -1118,8 +1118,8 @@ test("a scan whose later listing page fails stays single-flight until reads star
   assert.deepEqual(dir.calls.slice(from), [], "b is not read while a's read from the failed scan still runs");
   releaseA();
   const failed = await scan;
-  assert.ok(failed instanceof AggregateError && failed.errors.some(cause => cause instanceof Error &&
-    cause.message === "page failed"), "the scan fails with its listing page");
+  // The listing page's failure is the pass's only one, so it arrives as itself.
+  assert.ok(failed instanceof Error && failed.message === "page failed", "the scan fails with its listing page");
   await next;
   // The gateway asks the host for b as the scheduler starts b's read, so a
   // start in the moment after the release is recorded before a's observation.

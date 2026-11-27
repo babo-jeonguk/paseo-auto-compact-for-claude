@@ -1937,8 +1937,8 @@ test("a refresh that fails does not end single-flight while a sibling refresh is
   // a fails at once; the merged pass reports it when b's read times out.
   await readBound(f, () => heldB);
   await f.timers.tick(INSPECT_TIMEOUT_MS);
-  await assert.rejects(merged[0], (error: unknown) => error instanceof AggregateError &&
-    error.errors.some(cause => cause instanceof Error && cause.message === "host failed for a"));
+  await assert.rejects(merged[0], (error: unknown) =>
+    causesOf(error).some(cause => cause instanceof Error && cause.message === "host failed for a"));
   const from = f.hostCalls.length;
   const again = s.observe({ kind: "agent", agentId: "b" });
   await f.drained();
@@ -2292,8 +2292,8 @@ test("one conversation's failed refresh does not drop another conversation's fin
   const merged = [s.observe({ kind: "agent", agentId: "a" }), s.observe({ kind: "agent", agentId: "b" })];
   release();
   await full;
-  await assert.rejects(merged[1], (error: unknown) => error instanceof AggregateError &&
-    error.errors.some(cause => cause instanceof Error && cause.message === "host failed for a"), "the failure is still reported");
+  await assert.rejects(merged[1], (error: unknown) =>
+    causesOf(error).some(cause => cause instanceof Error && cause.message === "host failed for a"), "the failure is still delivered");
   assert.deepEqual(reserved(f), ["b"], "b's finished reply is reserved without waiting for a full scan");
 });
 
@@ -2863,8 +2863,9 @@ test("a settings list that outlasts its bound reports an observation's failure a
   const outcome = failureOf(s.list());
   await page.reached;
   await readBound(f);
-  await f.timers.tick(INSPECT_TIMEOUT_MS);
-  assert.ok(await outcome instanceof DeadlineExceeded, "the list fails at its bound, so the screen offers Retry");
+  await elapse(f, INSPECT_TIMEOUT_MS);
+  assert.ok(causesOf(await outcome).every(cause => cause instanceof DeadlineExceeded),
+    "the list fails at its bound, so the screen offers Retry");
   fail(observation);
   page.release();
   await f.drained();
@@ -2987,10 +2988,10 @@ test("the settings list ends at one deadline, however late a listing page hands 
   const outcome = failureOf(s.list());
   await page.reached;
   await readBound(f);
-  await f.timers.tick(INSPECT_TIMEOUT_MS - 1);
+  await elapse(f, INSPECT_TIMEOUT_MS - 1);
   page.release();
   await f.drained();
-  await f.timers.tick(1);
+  await elapse(f, 1);
   const error = await outcome;
   assert.ok(causesOf(error).every(cause => cause instanceof DeadlineExceeded),
     "a conversation handed over just before the deadline does not extend it");
