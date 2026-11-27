@@ -10,7 +10,7 @@ import { createOperationWorker, leftoverRetirement, recoverOperations, inputFing
   publicOperation, sameActivity, syncJobs } from "./operations";
 import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "./policy";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
-import { createGroup } from "./group";
+import { createGroup, waitAll } from "./group";
 import { createQueue } from "./queue";
 
 const jobTarget = (job: { sessionId?: string | null; activityKey?: string | null }): CompactTarget =>
@@ -143,6 +143,10 @@ export function createScheduler(options: {
   // queued behind a held transaction ends at once on stop; the queue itself
   // follows the transaction, whose reads and writes then refuse.
   const serialize = <T>(fn: () => Promise<T>): Promise<T> => wait(queue.run(fn));
+  // A request's own state read, waited on for at most one read's bound: the
+  // reads a status or list request combines each end within it, so the request
+  // fails within it too. The read itself still holds the queue until it ends.
+  const readState = () => wait(queue.run(() => store.read()), INSPECT_TIMEOUT_MS);
   let nextFullScanAt = -Infinity;
   // Reads run outside the state transaction, so order observations by when they
   // were read: the newest read wins per conversation. A restart clears this
@@ -231,7 +235,7 @@ export function createScheduler(options: {
     }
     // Each observation is bounded on its own, so one conversation's timeout does
     // not hide another's result. Only a successful listing records anything.
-    const agents = (await Promise.all(waits))
+    const agents = (await waitAll(waits))
       .filter((agent): agent is Observation => agent !== null);
     if (listed) {
       for (const agent of agents) fence(agent.agentId, seq);
@@ -601,7 +605,7 @@ export function createScheduler(options: {
         return reserved;
       });
     }
-    await Promise.all(candidates.map(async (candidate) => {
+    await waitAll(candidates.map(async (candidate) => {
       let reserved = false;
       try {
         const decision = await inspect(candidate);
@@ -652,8 +656,8 @@ export function createScheduler(options: {
     // A status read also records the reply it sees, in its own transaction.
     session: async (agentId: string) => {
       const seq = ++reads;
-      const [state, config, agent] = await Promise.all([
-        serialize(() => store.read()),
+      const [state, config, agent] = await waitAll([
+        readState(),
         settings(),
         refresh(agentId),
       ]);
@@ -667,8 +671,8 @@ export function createScheduler(options: {
       return agent?.eligible ? view(agent, current, config) : null;
     },
     list: async () => {
-      const [state, config, agents] = await Promise.all([
-        serialize(() => store.read()),
+      const [state, config, agents] = await waitAll([
+        readState(),
         settings(),
         wait(begin(async () => {
           const observed: Promise<Observation | null>[] = [];
@@ -682,7 +686,7 @@ export function createScheduler(options: {
               return null;
             }));
           });
-          const agents = (await Promise.all(observed)).filter((agent): agent is Observation => agent !== null);
+          const agents = (await waitAll(observed)).filter((agent): agent is Observation => agent !== null);
           return { agents, incomplete };
         }), INSPECT_TIMEOUT_MS).then(listing => {
           // The list's own result, not a failure of its work, so it is raised
@@ -692,7 +696,7 @@ export function createScheduler(options: {
           return listing.agents;
         }),
       ]);
-      return Promise.all(
+      return waitAll(
         agents
           .filter(
             (agent) =>
@@ -713,7 +717,7 @@ export function createScheduler(options: {
         return true;
       }),
     skip: async (agentId: string, revision: string) => {
-      const [config, agent] = await Promise.all([settings(), refresh(agentId)]);
+      const [config, agent] = await waitAll([settings(), refresh(agentId)]);
       return serialize(async () => {
         const state = await store.read();
         const job = state.jobs.find(
@@ -732,7 +736,7 @@ export function createScheduler(options: {
       });
     },
     undoSkip: async (agentId: string, revision: string, skipId: string) => {
-      const [config, agent] = await Promise.all([settings(), refresh(agentId)]);
+      const [config, agent] = await waitAll([settings(), refresh(agentId)]);
       return serialize(async () => {
         const state = await store.read();
         const job = state.jobs.find(entry => entry.agentId === agentId);
@@ -766,7 +770,7 @@ export function createScheduler(options: {
       if (early) return early;
       // Host and observer reads stay outside the state queue: one conversation's
       // slow inspection must not delay another conversation's state changes.
-      const [config, agent] = await Promise.all([settings(), refresh(agentId)]);
+      const [config, agent] = await waitAll([settings(), refresh(agentId)]);
       type CompactAnswer = NonNullable<ReturnType<typeof storedAnswer>> |
         { status: "blocked"; detail: string; operationId: null; operation: null; code: "blocked" } |
         { status: Job["status"]; detail: string; operationId: string | null;
@@ -856,9 +860,10 @@ export function createScheduler(options: {
     // of every conversation is handled in the same tick.
     tick: async (connected = true) => {
       await serialize(cleanup);
-      const started = [worker.reconcile(connected)];
-      await reserveDue(connected);
-      await Promise.all(started);
+      // Reconcile and the reservation pass run side by side; one combinator
+      // waits for both and delivers either failure, so neither is unhandled
+      // while the other runs.
+      await waitAll([worker.reconcile(connected), reserveDue(connected)]);
     },
   };
 }

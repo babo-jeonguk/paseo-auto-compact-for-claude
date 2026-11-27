@@ -8,6 +8,7 @@ import {
 import { createScheduler, FULL_SCAN_INTERVAL_MS, TICK_INTERVAL_MS } from "./scheduler";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, Stopped, type Timers } from "./deadline";
 import { DELIVERY_WINDOW_MS } from "./policy";
+import { causesOf as everyCause } from "./report";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, type OperationReceipts } from "./retention";
 import { changes } from "../tests/support/changes";
 import { fakeTimers, undefinedHandleTimers } from "../tests/support/timers";
@@ -2663,7 +2664,9 @@ for (const [at, stopAt] of Object.entries(schedulerStopPoints)) {
     // The call ends while its step is still held; one still waiting fails
     // here, at the runner's bound.
     const outcome = await settled;
-    assert.ok(outcome === null || outcome instanceof Stopped, `${at}: the call ends by stopping, not ${String(outcome)}`);
+    // A call whose combined reads all stopped ends with each read's stop.
+    assert.ok(outcome === null || everyCause(outcome).every(cause => cause instanceof Stopped),
+      `${at}: the call ends by stopping, not ${String(outcome)}`);
     assert.equal(f.timers.pending, 0, `${at}: the ended call armed nothing on its way out`);
     await s.idle();
     held.release();
@@ -2707,7 +2710,8 @@ test("a stopped scheduler starts no read, write, host call or timer for a call m
   ];
   for (const [name, call] of calls) {
     const outcome = await call().then(() => null, (error: unknown) => error);
-    assert.ok(outcome === null || outcome instanceof Stopped, `${name} ends by stopping, not ${String(outcome)}`);
+    assert.ok(outcome === null || everyCause(outcome).every(cause => cause instanceof Stopped),
+      `${name} ends by stopping, not ${String(outcome)}`);
   }
   await f.drained();
   const { reads, writes, lists, settings, readiness, refreshes } = f.counts;
@@ -2852,7 +2856,7 @@ test("a settings list that outlasts its bound reports an observation's failure a
   assert.deepEqual(f.errors, [observation], "only the observation's own failure is reported, not the list's");
 });
 
-test("an incomplete settings list fails at once, without waiting for a held state read", async () => {
+test("an incomplete settings list fails at its state read's bound when that read is held", async () => {
   const f = fixture();
   const s = f.make();
   await s.ready;
@@ -2862,9 +2866,12 @@ test("an incomplete settings list fails at once, without waiting for a held stat
   let settled = false;
   const outcome = failureOf(s.list()).then(error => { settled = true; return error; });
   await read.reached;
-  await f.drained();
-  assert.equal(settled, true, "the list fails as soon as its own listing is incomplete");
-  assert.ok(await outcome instanceof Error, "so the screen offers Retry");
+  await readBound(f);
+  assert.equal(settled, false, "the list waits for every read it combined");
+  await f.timers.tick(INSPECT_TIMEOUT_MS);
+  const error = await outcome;
+  assert.ok(causesOf(error).some(cause => cause instanceof DeadlineExceeded), "the held state read ends at its bound");
+  assert.equal(causesOf(error).length, 2, "and the incomplete listing is delivered beside it, so the screen offers Retry");
   assert.deepEqual(f.errors, [observation]);
   read.release();
 });

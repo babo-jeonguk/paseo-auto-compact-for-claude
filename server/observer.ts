@@ -12,6 +12,7 @@ import { CLOCK_STEP_TOLERANCE_MS } from './deadline';
 import { createDurableWrites, type DurableWrites } from './durable';
 import type { LeftoverDecision } from './model';
 import { createKeyedQueue } from './queue';
+import { waitAll } from './group';
 
 // Must equal QUERY_RESTARTED_REFUSAL in server/observer-source.mjs.
 export const QUERY_RESTARTED_REFUSAL = 'query_restarted';
@@ -491,7 +492,7 @@ export function createObserver(options: { home?: string; now?: () => number; wri
       // Each conversation runs on its own: a held or unreadable request file
       // neither holds another conversation's recovery nor has its failure
       // reported as anybody else's.
-      await Promise.all(parents.map(async entry => {
+      await waitAll(parents.map(async entry => {
         if (!/^[a-f0-9]{64}$/.test(entry.name)) return;
         const parent = join(base, entry.name);
         try {

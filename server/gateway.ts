@@ -7,6 +7,7 @@ import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVA
 import { claudeProvider } from "../shared/providers";
 import { SESSION_RESUME_REQUIRED } from "../shared/rpc";
 import { createKeyedQueue } from "./queue";
+import { waitAll } from "./group";
 export { claudeProvider } from "../shared/providers";
 
 type Api = PluginHandlerContext["paseo"];
@@ -345,7 +346,7 @@ export function createGateway(options: {
         }
       };
       releasing = true;
-      await Promise.all([
+      await waitAll([
         retirement && cleanup(retirement),
         subscription && cleanup(Promise.resolve(subscription.release())),
       ]);
@@ -368,7 +369,7 @@ export function createGateway(options: {
     },
     async providers() {
       const current = requireApi();
-      const [{ entries }, { config }] = await Promise.all([
+      const [{ entries }, { config }] = await waitAll([
         current.providers.snapshot(),
         current.config.get(),
       ]);

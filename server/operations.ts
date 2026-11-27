@@ -6,6 +6,7 @@ import { Refusal, readable, samePreparation, unchanged, type CompactOutcome, typ
 import type { Settings } from "../shared/settings";
 import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, OBSERVATION_MS, readWithin, Stopped, systemTimers,
   type Timers } from "./deadline";
+import { waitAll } from "./group";
 import { automaticBlock } from "./policy";
 import { causesOf } from "./report";
 
@@ -220,7 +221,7 @@ export function createOperationWorker(options: {
       active.set(candidate.id, task);
       started.push(task);
     }
-    await Promise.all(started);
+    await waitAll(started);
   }
   async function run(candidate: StoredOperation, connected: boolean) {
     let claimed: StoredOperation | undefined;
@@ -284,10 +285,10 @@ export function createOperationWorker(options: {
       // Reading nothing is not evidence of change: an unreadable host, observer
       // or setting is thrown as a fault and retried; only a reading that shows a
       // change ends the attempt.
-      const [agent, config] = await Promise.all([read(() => gateway.refresh(operation.agentId)).then(readable), read(() => settings())]);
+      const [agent, config] = await waitAll([read(() => gateway.refresh(operation.agentId)).then(readable), read(() => settings())]);
       if (!config) throw new Error("Compact settings could not be read");
       const allowed = async () => {
-        const [latest, state] = await Promise.all([read(() => settings()), read(() => store.read())]);
+        const [latest, state] = await waitAll([read(() => settings()), read(() => store.read())]);
         if (!latest) throw new Error("Compact settings could not be read");
         return !!agent && operation.reservationEndedAt !== undefined &&
           now() <= (operation.deliveryExpiresAt ?? Infinity) &&
@@ -342,6 +343,9 @@ export function createOperationWorker(options: {
       // failure the run met can no longer become a cause, so it is reported
       // now, as is the cause of a run that does not hand it to its request:
       // dropping either would hide a defect.
+      // A combined read can group a refusal with other failures; the refusal
+      // still decides the attempt, and those failures still reach their owner.
+      const refusal = causesOf(error).find((cause): cause is Refusal => cause instanceof Refusal);
       const settle = () => {
         const met = [...causesOf(error).filter(failure => !(failure instanceof Refusal)), ...joined.splice(0)];
         const at = Math.max(0, met.findIndex(fault => !bound(fault)));
@@ -354,12 +358,13 @@ export function createOperationWorker(options: {
       };
       if (!claimed || outcomes.has(claimed.id)) return report();
       const id = claimed.id;
-      let next: "not-classified" | "refused" | "expired" | number;
+      // A refusal among the causes is the classification itself.
+      let next: "not-classified" | Refusal | "expired" | number;
       try {
         next = await update(state => {
           const current = state.operations.find(entry => entry.id === id);
           if (!held(current) || current.evidence?.dispatchStartedAt !== undefined) return "not-classified" as const;
-          if (error instanceof Refusal) return "refused" as const;
+          if (refusal) return refusal;
           if (expiredUnsent(current)) return "expired" as const;
           // Never wait past the send deadline: the expiry is reported on time.
           const delay = Math.min(1_000 * 2 ** Math.max(0, (current.attempt ?? 1) - 1) + Math.floor(Math.random() * 500),
@@ -377,9 +382,13 @@ export function createOperationWorker(options: {
       }
       if (next === "not-classified") return report();
       try {
-        // A refusal is not a fault, but a fault that joined it still is: it is
-        // reported as the run ends.
-        if (next === "refused") return await finish(id, { status: "failed", detail: (error as Refusal).message }, late);
+        // A refusal is not a fault, but a fault that joined it still is: with no
+        // cause handed over, every other failure is reported as the run ends.
+        if (next instanceof Refusal) {
+          const settled = settle();
+          if (settled && !bound(settled.cause)) onError(settled.cause);
+          return await finish(id, { status: "failed", detail: next.message }, late);
+        }
         // Handed over before the terminal write, so a failed save keeps it for
         // the expiry written again later. It is reported if the request
         // expires, and never again by this run.
@@ -406,5 +415,5 @@ export function createOperationWorker(options: {
   },
   // Resolves once the runs in flight now have ended, including those a stopped
   // worker is still finishing, so a caller can see what they left behind.
-  idle: () => Promise.all([...active.values()]).then(() => {}) };
+  idle: () => waitAll([...active.values()]).then(() => {}) };
 }
