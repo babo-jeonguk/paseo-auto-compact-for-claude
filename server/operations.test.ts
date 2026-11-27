@@ -609,7 +609,7 @@ test("observation ends unknown a fixed time after the dispatch marker", async (t
 test("an unreadable observer or settings is retried, never read as a changed session", async (t) => {
   for (const fault of ["observer", "settings"] as const) {
     const f = fixture(t);
-    if (fault === "observer") f.gateway.refresh = async () => ({ ...f.agent, activityKey: null, observerUnreadable: true });
+    if (fault === "observer") f.gateway.refresh = async () => ({ ...f.agent, activityKey: null, observer: { kind: "torn", directory: "/unused" } });
     await (fault === "settings" ? f.make(async () => null) : f.make()).reconcile();
     assert.equal(f.operation.state, "requested", fault);
     assert.equal(f.operation.attempt, 1, fault);
@@ -1183,4 +1183,23 @@ test("a finished operation's release that fails is reported under its operation;
     assert.deepEqual(f.reporter.reports, release === "fails" ? [{ subject: "operation operation-a", error: denied }] : [],
       `${release}: a request left prepared by a failed release is visible`);
   }
+});
+
+test("an observer fault on the dispatch read is the run's cause as itself, and a failed setup ends the attempt at once", async (t) => {
+  const f = fixture(t);
+  const eacces = Object.assign(new Error("EACCES: ledger"), { code: "EACCES" });
+  f.gateway.refresh = async () => ({ ...f.agent, observer: { kind: "fault", error: eacces } });
+  const worker = f.make();
+  await worker.reconcile();
+  assert.equal(f.operation.state, "requested", "a fault is retried until the send deadline");
+  f.advance(180_000);
+  await worker.reconcile();
+  assert.equal(f.operation.state, "expired");
+  assert.deepEqual(f.errors, [eacces], "the request's cause is the underlying error itself");
+  const g = fixture(t);
+  g.gateway.refresh = async () => ({ ...g.agent, observer: { kind: "setup" } });
+  await g.make().reconcile();
+  assert.equal(g.operation.state, "failed", "a session whose observer could not be set up is refused at once");
+  assert.equal(g.operation.result?.code, "failed_before_dispatch");
+  assert.equal(g.sends, 0);
 });

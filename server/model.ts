@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { CompactOperationSchema, StatusSchema, type Blocked, type CompactTarget, type Row } from "../shared/rpc";
 import type { CacheWindow } from './cache';
+import type { ObserverReading } from './observer';
 
 export type Status = Row["status"];
 export interface Observation {
@@ -18,8 +19,9 @@ export interface Observation {
   activityKey?: string | null;
   observedEndedAt?: number | null;
   cache?: CacheWindow | null;
-  // The observer exists but could not be read just now (see observer.read).
-  observerUnreadable?: boolean;
+  // What reading the conversation's observer found, a real fault included (see
+  // ObserverReading); absent where no observer is read.
+  observer?: ObserverReading;
   // The host reopens this session before its next prompt, because a plugin
   // instance before this one started its observer. Until an ordinary message
   // has done that, nothing is compacted there.
@@ -77,11 +79,11 @@ export type CompactOutcome = { status: "completed" | "failed" | "unknown"; detai
 // the send deadline. The worker alone makes this distinction.
 export class Refusal extends Error {}
 
-// Displays may show an unreadable observer as none; dispatch must not act on
-// that, so it throws a fault to retry instead.
+// Dispatch never acts on an observation whose observer could not be read: a
+// torn read or a fault is thrown as a fault to retry (the fault itself, so its
+// cause is kept), and an observer that could not be set up is a refusal.
 export function readable<T extends Observation | null>(agent: T): T {
-  if (agent?.observerUnreadable) throw new Error("Claude observer could not be read");
-  return agent;
+  throw new Error(`not implemented: ${agent?.agentId}`);
 }
 
 // A record and a request or evidence belong to the same preparation unless both
@@ -150,7 +152,7 @@ export interface Gateway {
     execution: ExecutionContext
   ): Promise<CompactOutcome>;
   /** Automatic dispatch observes native activity; TTL may use the disclosed default. */
-  readiness?: (expected: Observation, dueAt?: number) => Promise<Blocked | null>;
+  readiness?: (expected: Observation, dueAt?: number) => Blocked | null;
   automatic?: (
     expected: Observation,
     guard: DispatchGuard | undefined,

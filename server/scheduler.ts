@@ -451,11 +451,8 @@ export function createScheduler(options: {
       } else if (agent.resumeRequired) {
         block({ reason: "resume_required", detail: SESSION_RESUME_REQUIRED });
       } else if (gateway.readiness) {
-        const readiness = gateway.readiness;
-        const blocked = await wait(begin(() => readiness(
-          agent,
-          job && config ? due(job, config) : undefined
-        )), INSPECT_TIMEOUT_MS);
+        // The observation already holds what was read, so this reads nothing.
+        const blocked = gateway.readiness(agent, job && config ? due(job, config) : undefined);
         if (blocked) block(blocked);
       }
     }
@@ -557,7 +554,7 @@ export function createScheduler(options: {
       try {
         const agent = await refresh(candidate.agentId);
         // An unreadable observer is not a changed session: keep the reservation.
-        if (agent?.observerUnreadable) return null;
+        if (agent?.observer && ["torn", "fault", "setup"].includes(agent.observer.kind)) return null;
         if (
           !agent ||
           !unchanged({ revision: candidate.revision, target: jobTarget(candidate) }, agent) ||
@@ -574,10 +571,7 @@ export function createScheduler(options: {
         if (agent.resumeRequired) {
           return { candidate, outcome: { kind: "blocked", reason: "resume_required", detail: SESSION_RESUME_REQUIRED } };
         }
-        const readiness = gateway.readiness;
-        const blocked = readiness
-          ? await wait(begin(() => readiness(agent, dueAt(candidate.endedAt, phaseConfig))), INSPECT_TIMEOUT_MS)
-          : null;
+        const blocked = gateway.readiness ? gateway.readiness(agent, dueAt(candidate.endedAt, phaseConfig)) : null;
         // Like an unreadable observation above: not a change, so keep the reservation.
         if (blocked && TRANSIENT.includes(blocked.reason)) return null;
         if (blocked) return { candidate, outcome: { kind: "blocked", ...blocked } };
@@ -817,7 +811,7 @@ export function createScheduler(options: {
         // First, which activity the request is about: without it nothing can be answered.
         const unidentified = !agent
           ? UNAVAILABLE
-          : agent.observerUnreadable
+          : agent.observer?.kind === "torn" || agent.observer?.kind === "fault"
           ? "Claude observer status unavailable. Try again"
           : agent.revision !== revision
           ? "The conversation changed. Refresh and try again"

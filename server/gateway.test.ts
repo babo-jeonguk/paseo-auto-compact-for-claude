@@ -255,7 +255,7 @@ function observer(result: Receipt | null) {
     sessionId: 'native-a', revision: 1, preparedAt: Date.now(), expiresAt: Date.now() + 30000,
     directory: '/unused', status: 'prepared', requireCache: true } as unknown as Prepared;
   const native = {
-    read: async () => ({ directory: '/unused', ledger: {
+    read: async () => ({ kind: 'ledger' as const, directory: '/unused', ledger: {
       version: 1 as const, launchId: 'launch', generation: 'generation', sessionId: 'native-a',
       updatedAt: Date.now(), revision: 1, activeTurns: [], pendingInputs: 0, ordinaryEndedAt: 1000,
       ordinaryRevision: 1, cacheDeadline: Date.now() + 300000, compact: null, closed: false,
@@ -263,7 +263,7 @@ function observer(result: Receipt | null) {
     prepareSession: async (request: never) => request,
     prepare: (_agent: unknown, _cache: boolean, _expires: number, id: string) =>
       preparation(async () => ({ ...operation, id })),
-    readiness: async () => null,
+    readiness: () => null,
     startedHere: (_agentId: string, _launchId: string) => true,
     result: async () => result,
     receipt: async () => result,
@@ -442,15 +442,31 @@ test('a send that starts just before its deadline is still observed in full', as
   assert.equal(host.sendCount(), 1);
 });
 
-test('an unreadable observer is reported on the observation and is a fault before sending', async (t) => {
+test('an observer read that fails travels on the observation with its error, and is that same fault before sending', async (t) => {
   const scope = cleanupScope(t);
   const native = observer(null);
-  native.read = async () => { throw new Error('Claude observer could not be read'); };
+  const fault = new Error('Claude observer file could not be read', { cause: Object.assign(new Error('EACCES'), { code: 'EACCES' }) });
+  native.read = async () => { throw fault; };
   const host = fixture(scope, [], undefined, false, [], { observer: native });
-  const agent = (await host.gateway.refresh('a'))!;
-  assert.equal(agent.observerUnreadable, true);
-  await assert.rejects(host.gateway.compact('a', agent), /could not be read/);
+  const agent = await host.gateway.refresh('a');
+  assert.deepEqual(agent?.observer, { kind: 'fault', error: fault }, 'the observation keeps the error, cause and all');
+  await assert.rejects(host.gateway.compact('a', agent ?? undefined), error => error === fault,
+    'the dispatch guard rethrows the fault itself, so the worker\'s cause keeps the underlying error');
   assert.equal(host.sendCount(), 0);
+});
+
+test('an observer read caught mid-write is a fault to retry before sending, and one that could not be set up is a refusal', async (t) => {
+  const scope = cleanupScope(t);
+  for (const [kind, expected] of [['torn', 'fault'], ['setup', 'refusal']] as const) {
+    const native = observer(null);
+    native.read = async () => (kind === 'torn' ? { kind, directory: '/unused' } : { kind });
+    const host = fixture(scope, [], undefined, false, [], { observer: native });
+    const agent = await host.gateway.refresh('a');
+    assert.equal(agent?.observer?.kind, kind);
+    await assert.rejects(host.gateway.compact('a', agent ?? undefined), (error: unknown) =>
+      (error instanceof Refusal) === (expected === 'refusal'), `${kind}: a ${expected}`);
+    assert.equal(host.sendCount(), 0);
+  }
 });
 
 test('a session whose observer this plugin instance did not start never receives a send until it resumes', async (t) => {
@@ -490,7 +506,7 @@ test('observer ownership is rechecked at the dispatch boundary, in memory, and e
 
 test('an absent or unreadable observer is not misreported as a session awaiting reload, and reading it never throws', async (t) => {
   const scope = cleanupScope(t);
-  for (const read of [async () => null, async () => { throw new Error('Claude observer could not be read'); }]) {
+  for (const read of [async () => ({ kind: 'none' as const }), async () => { throw new Error('Claude observer could not be read'); }]) {
     const native = observer(null);
     native.read = read;
     native.startedHere = () => false;
@@ -512,7 +528,7 @@ test('idle pending input is distinguished from an active reply without allowing 
   let activeTurns: string[] = [];
   native.read = async (id) => {
     const current = await read(id);
-    return current?.ledger ? { ...current, ledger: { ...current.ledger, pendingInputs, activeTurns,
+    return current.kind === 'ledger' ? { ...current, ledger: { ...current.ledger, pendingInputs, activeTurns,
       ordinaryEndedAt: 1000 } } : current;
   };
   const host = fixture(scope, [], undefined, false, [], { observer: native });
@@ -929,9 +945,10 @@ test("recovery requires both the native receipt and the exact message's command 
 test('native activity identity survives compaction without restoring its scheduling window', async (t) => {
   const scope = cleanupScope(t);
   const native = observer(null);
-  const initial = (await native.read('a'))!;
-  let ledger = initial.ledger!;
-  native.read = async () => ({ directory: initial.directory, ledger });
+  const initial = await native.read('a');
+  assert.ok(initial.kind === 'ledger');
+  let ledger = initial.ledger;
+  native.read = async () => ({ kind: 'ledger', directory: initial.directory, ledger });
   const host = fixture(scope, [], undefined, false, [], { observer: native });
   const before = await host.gateway.refresh('a');
   assert(before?.activityKey);
@@ -991,7 +1008,7 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
     if (slow.includes(id)) await new Promise(() => {});
     await holdRead(id);
     const current = await read(id);
-    return current?.ledger ? { ...current, ledger: { ...current.ledger, sessionId: `native-${id}` } } : current;
+    return current.kind === 'ledger' ? { ...current, ledger: { ...current.ledger, sessionId: `native-${id}` } } : current;
   };
   const host = createGateway({ observer: native, answered: () => {} });
   // It runs on real timers.

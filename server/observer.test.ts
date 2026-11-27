@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdir, readFile, readdir, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, readdir, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join, delimiter, dirname } from 'node:path';
 import { createObserver, QUERY_RESTARTED_REFUSAL } from './observer';
 import { CLOCK_STEP_TOLERANCE_MS } from './deadline';
@@ -19,6 +19,19 @@ import { fakeTimers } from '../tests/support/timers';
 import { drainer } from '../tests/support/drained';
 import { defects } from '../tests/support/defects';
 import type { PluginHandlerContext } from '@getpaseo/plugin/server';
+
+// What a status read sees: the observation carries what reading the observer
+// found, a fault included, as the gateway hands it over.
+const ready = async (observer: ReturnType<typeof createObserver>, agent: Observation, dueAt?: number) =>
+  observer.readiness({ ...agent, observer: await observer.read(agent.agentId)
+    .catch((error: unknown) => ({ kind: 'fault' as const, error })) }, dueAt);
+const kindOf = async (observer: ReturnType<typeof createObserver>, agentId = 'a') => (await observer.read(agentId)).kind;
+// The ledger a read found, which the test requires.
+async function ledgerOf(observer: ReturnType<typeof createObserver>, agentId = 'a') {
+  const current = await observer.read(agentId);
+  assert.ok(current.kind === 'ledger', `a ledger is read, not ${current.kind}`);
+  return current.ledger;
+}
 
 async function fixture(scope: CleanupScope, files?: DurableFiles) {
   const home = await scope.folder('compact-observer-');
@@ -61,7 +74,7 @@ test('observer session preparation preserves provider environment and ignores hi
   assert.equal(f.prepared.env.OTHER, 'preserved');
   assert.equal((f.prepared as typeof f.request).title, 'Conversation');
   assert.deepEqual((f.prepared as typeof f.request).labels, { retained: 'yes' });
-  const launch = (await f.observer.read('a'))!.ledger!.launchId;
+  const launch = (await ledgerOf(f.observer)).launchId;
   assert.equal(f.observer.startedHere('a', launch), true);
   assert.equal(createObserver({ home: f.home, now: () => 1_000_000 }).startedHere('a', launch), false,
     'a later plugin instance did not start this launch');
@@ -70,10 +83,10 @@ test('observer session preparation preserves provider environment and ignores hi
   assert.equal(await f.observer.prepareSession(f.request, false), f.request);
   const history = { ...f.request, purpose: 'history' as const };
   assert.equal(await f.observer.prepareSession(history, true), history);
-  assert.equal(await f.observer.readiness(f.agent, 1_060_000), null);
-  assert.match((await f.observer.readiness(f.agent, 4_600_000))!.detail, /exceeds/);
+  assert.equal(await ready(f.observer, f.agent, 1_060_000), null);
+  assert.match((await ready(f.observer, f.agent, 4_600_000))!.detail, /exceeds/);
   f.advance(61_000);
-  assert.match((await f.observer.readiness(f.agent))!.detail, /unavailable/);
+  assert.match((await ready(f.observer, f.agent))!.detail, /unavailable/);
 });
 
 // Observer builds that open sessions may still run: releases, and main for
@@ -109,22 +122,22 @@ test('the compatible pre-fix observer stays readable during rollout; unknown bui
   const manifestPath = join(f.parent, 'current.json');
   for (const build of READABLE_BUILDS) {
     await writeFile(manifestPath, JSON.stringify({ ...f.manifest, build }));
-    assert(await f.observer.read('a'));
+    assert.equal(await kindOf(f.observer), 'ledger');
     f.ledger.pendingInputs = 1; await f.save();
     await assert.rejects(f.observer.prepare(f.agent, false, 1_030_000).ready, /still working/);
   }
   await writeFile(manifestPath, JSON.stringify({ ...f.manifest, build: 'unknown-build' }));
-  assert.equal(await f.observer.read('a'), null);
+  assert.equal(await kindOf(f.observer), 'none');
 });
 
 test('observer rejects mismatched sessions, busy native work, default TTL fallback and changed generations', async (t) => {
   const f = await fixture(cleanupScope(t));
-  assert.match((await f.observer.readiness({ ...f.agent, sessionId: 'other' }))!.detail, /unavailable/);
+  assert.match((await ready(f.observer, { ...f.agent, sessionId: 'other' }))!.detail, /unavailable/);
   f.ledger.activeTurns = ['background']; await f.save();
   await assert.rejects(f.observer.prepare(f.agent, true, 1_030_000).ready, /still working/);
   f.ledger.activeTurns = []; f.ledger.transcriptPath = '/missing-transcript'; await f.save();
-  assert.equal(await f.observer.readiness(f.agent, 1_000_000 + 55 * 60_000), null);
-  assert.equal((await f.observer.read('a'))?.ledger?.cache?.source, 'default');
+  assert.equal(await ready(f.observer, f.agent, 1_000_000 + 55 * 60_000), null);
+  assert.equal((await ledgerOf(f.observer)).cache?.source, 'default');
   const manual = await f.observer.prepare(f.agent, false, 1_030_000).ready;
   f.ledger.generation = 'reloaded'; await f.save();
   assert.equal(await f.observer.result('a', manual), null,
@@ -141,14 +154,14 @@ test('a ledger written just before a WSL clock step back stays readable; a far-f
   const f = await fixture(cleanupScope(t));
   // A heartbeat saved at 1_001_800, then the system clock stepped back 1.8 s.
   f.ledger.updatedAt = 1_001_800; await f.save();
-  assert(await f.observer.read('a'));
-  assert.equal(await f.observer.readiness(f.agent, 1_060_000), null);
+  assert.equal(await kindOf(f.observer), 'ledger');
+  assert.equal(await ready(f.observer, f.agent, 1_060_000), null);
   const manual = await f.observer.prepare(f.agent, false, 1_030_000).ready;
   assert.equal(manual.preparedAt, 1_000_000);
   f.ledger.updatedAt = 1_010_000; await f.save();
-  assert(await f.observer.read('a'), 'the tolerance is inclusive');
+  assert.equal(await kindOf(f.observer), 'ledger', 'the tolerance is inclusive');
   f.ledger.updatedAt = 1_010_001; await f.save();
-  assert.equal(await f.observer.read('a'), null);
+  assert.equal(await kindOf(f.observer), 'none');
 });
 
 test('the observer and the server use the same clock-step tolerance', async () => {
@@ -292,35 +305,135 @@ test('receipt cleanup protects retained work, collects old orphans and never fol
   assert.equal(await readFile(join(external, 'valuable.json'), 'utf8'), '{}');
 });
 
-test('an observer that cannot be read is a fault, not an absent observer', async (t) => {
+test('a ledger caught mid-write is waited for, a malformed one is a fault, and a missing or stale one is absence', async (t) => {
   const f = await fixture(cleanupScope(t));
-  assert(await f.observer.read('a'));
-  // Half-written ledger: thrown, so dispatch retries instead of treating it as gone.
+  assert.equal(await kindOf(f.observer), 'ledger');
+  // Half-written ledger: the Mod rewrites it in place, so a parse error is a torn read.
   await writeFile(join(f.directory, 'ledger.json'), '{"version":1,');
-  await assert.rejects(f.observer.read('a'), /could not be read/);
-  await assert.rejects(f.observer.prepare(f.agent, false, Date.now() + 30_000, 'op-1').ready, /could not be read/);
-  assert.deepEqual(await f.observer.readiness(f.agent),
-    { reason: 'observer_unreadable', detail: 'Claude observer status unavailable; retrying' });
-  // Content that parses but is not a ledger is malformed too, even JSON null.
-  await writeFile(join(f.directory, 'ledger.json'), 'null');
-  await assert.rejects(f.observer.read('a'), /could not be read/);
+  assert.equal(await kindOf(f.observer), 'torn');
   await assert.rejects(f.observer.prepare(f.agent, false, Date.now() + 30_000, 'op-1').ready,
-    (error: Error) => error.constructor.name !== 'Refusal' && /could not be read/.test(error.message));
-  assert.equal((await f.observer.readiness(f.agent))?.reason, 'observer_unreadable');
+    (error: unknown) => !(error instanceof Refusal) && error instanceof Error && /could not be read/.test(error.message),
+    'dispatch retries instead of treating it as gone');
+  assert.deepEqual(await ready(f.observer, f.agent),
+    { reason: 'observer_unreadable', detail: 'Claude observer status unavailable; retrying' });
+  // Content that parses but is not a ledger, even JSON null, is a real fault with the schema error as its cause.
+  await writeFile(join(f.directory, 'ledger.json'), 'null');
+  const fault = await f.observer.read('a').then(() => null, (error: unknown) => error);
+  assert.ok(fault instanceof Error && fault.cause instanceof Error, 'the fault keeps what was wrong as its cause');
+  await assert.rejects(f.observer.prepare(f.agent, false, Date.now() + 30_000, 'op-1').ready,
+    (error: unknown) => !(error instanceof Refusal));
+  assert.equal((await ready(f.observer, f.agent))?.reason, 'observer_fault');
   // A genuinely missing or stale observer is absence, and a refusal at dispatch.
   await f.save();
   f.advance(60_001);
-  assert.equal(await f.observer.read('a'), null);
-  await assert.rejects(f.observer.prepare(f.agent, false, Date.now() + 30_000, 'op-1').ready,
-    (error: Error) => error.constructor.name === 'Refusal');
+  assert.equal(await kindOf(f.observer), 'none');
+  await assert.rejects(f.observer.prepare(f.agent, false, Date.now() + 30_000, 'op-1').ready, Refusal);
   await rm(join(f.parent, 'current.json'));
-  assert.equal(await f.observer.read('a'), null);
+  assert.equal(await kindOf(f.observer), 'none');
+});
+
+// A path the test makes unreadable for this process. POSIX permissions alone
+// do that, so the case runs where they exist and the process is not root.
+const unreadable = process.platform === 'win32' || process.getuid?.() === 0
+  ? 'no permission bit chmod can clear here' : false;
+const causeCode = (error: unknown): unknown => {
+  for (let current = error; current instanceof Error; current = current.cause)
+    if ('code' in current) return current.code;
+  return undefined;
+};
+
+test('a permission fault on the ledger, the request or a receipt keeps its underlying error', { skip: unreadable }, async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready;
+  const receipt = join(f.parent, 'receipts', 'op-1.json');
+  await writeFile(receipt, JSON.stringify({ id: 'op-1', launchId: operation.launchId, generation: operation.generation,
+    sessionId: operation.sessionId, revision: operation.revision, status: 'completed', reason: null, observedAt: 1_000_050 }));
+  await chmod(receipt, 0);
+  assert.equal(causeCode(await f.observer.receipt('a', operation).then(() => null, (error: unknown) => error)), 'EACCES');
+  await chmod(join(f.directory, 'request.json'), 0);
+  assert.equal(causeCode(await f.observer.cancel(operation, false).then(() => null, (error: unknown) => error)), 'EACCES',
+    'a retirement that cannot read its request fails with why');
+  await chmod(join(f.directory, 'ledger.json'), 0);
+  assert.equal(causeCode(await f.observer.read('a').then(() => null, (error: unknown) => error)), 'EACCES');
+  assert.equal((await ready(f.observer, f.agent))?.reason, 'observer_fault');
+});
+
+test('the active-launch manifest and the native request are replaced whole, so a parse error there is a fault', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready;
+  await writeFile(join(f.directory, 'request.json'), '{"id":"op-1",');
+  await assert.rejects(f.observer.cancel(operation, true), (error: unknown) =>
+    error instanceof Error && (error instanceof SyntaxError || error.cause instanceof SyntaxError));
+  await writeFile(join(f.parent, 'current.json'), '{"launchId":');
+  await assert.rejects(f.observer.read('a'), (error: unknown) => error instanceof Error && error.cause instanceof SyntaxError);
+});
+
+test('an observer file that is a link or over the size limit is a fault, not absence', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const ledger = join(f.directory, 'ledger.json');
+  await writeFile(ledger, JSON.stringify({ ...f.ledger, padding: 'x'.repeat(40_000) }));
+  await assert.rejects(f.observer.read('a'), Error, 'an oversized ledger');
+  await rm(ledger);
+  await f.save();
+  await rename(ledger, `${ledger}.target`);
+  await symlink(`${ledger}.target`, ledger);
+  await assert.rejects(f.observer.read('a'), Error, 'a linked ledger');
+  const operation = { id: 'op-1', launchId: f.manifest.launchId, generation: 'generation-1', sessionId: 'native-a', revision: 1 };
+  await writeFile(join(f.parent, 'receipts', 'op-1.json'), 'x'.repeat(40_000));
+  await assert.rejects(f.observer.receipt('a', operation), Error, 'an oversized receipt');
+});
+
+test('a receipt caught mid-write is no answer yet, and a torn ledger is no result yet', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const operation = await f.observer.prepare(f.agent, true, 1_030_000, 'op-1').ready;
+  await writeFile(join(f.parent, 'receipts', 'op-1.json'), '{"id":"op-1","launch');
+  assert.equal(await f.observer.receipt('a', operation), null);
+  await writeFile(join(f.directory, 'ledger.json'), '{"version":1,');
+  assert.equal(await f.observer.result('a', operation), null);
+});
+
+test('retiring a request that was never sent reads neither the ledger nor the receipt', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready;
+  // A ledger that would fault if it were read.
+  await writeFile(join(f.directory, 'ledger.json'), 'null');
+  await f.observer.cancel(operation, false);
+  assert.equal((await requestFile(f.directory)).status, 'settled');
+});
+
+test('a retirement proven by its receipt still delivers the fault of the ledger it could not read', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const operation = await f.observer.prepare(f.agent, true, 1_030_000, 'op-1').ready;
+  await writeFile(join(f.parent, 'receipts', 'op-1.json'), JSON.stringify({ id: 'op-1', launchId: operation.launchId,
+    generation: operation.generation, sessionId: operation.sessionId, revision: operation.revision, status: 'completed',
+    reason: null, observedAt: 1_000_050, preparation: operation.preparation }));
+  await writeFile(join(f.directory, 'ledger.json'), 'null');
+  const failure = await f.observer.cancel(operation, true).then(() => null, (error: unknown) => error);
+  assert.equal((await requestFile(f.directory)).status, 'settled', 'the receipt proves Claude consumed it');
+  assert.ok(failure instanceof Error, 'and the ledger fault still reaches the retirement\'s owner');
+});
+
+test('a session whose observer could not be set up reads so until it opens again, over an earlier launch on disk', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const receipts = join(f.parent, 'receipts');
+  // The receipts folder replaced by a file: setting up the next launch fails.
+  await rm(receipts, { recursive: true });
+  await writeFile(receipts, 'not a folder');
+  await assert.rejects(f.observer.prepareSession(f.request, true));
+  assert.equal(await kindOf(f.observer), 'setup', 'the failure wins over the earlier launch still on disk');
+  assert.equal((await ready(f.observer, f.agent))?.reason, 'observer_fault');
+  await assert.rejects(f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready, Refusal,
+    'a request there is refused at once: a running Claude cannot load the observer afterwards');
+  assert.equal(await kindOf(createObserver({ home: f.home, now: f.now })), 'ledger', 'another instance did not see it fail');
+  await rm(receipts);
+  await f.observer.prepareSession(f.request, true);
+  assert.equal(await kindOf(f.observer), 'placeholder', 'a successful open forgets the failure');
 });
 
 test('every observer readiness answer carries its blocked reason code', async (t) => {
   const f = await fixture(cleanupScope(t));
-  const code = async (agent = f.agent, dueAt?: number) => (await f.observer.readiness(agent, dueAt))?.reason;
-  assert.equal(await f.observer.readiness(f.agent, 1_060_000), null);
+  const code = async (agent = f.agent, dueAt?: number) => (await ready(f.observer, agent, dueAt))?.reason;
+  assert.equal(await ready(f.observer, f.agent, 1_060_000), null);
   assert.equal(await code(f.agent, 4_600_000), 'idle_delay_exceeds_cache');
   assert.equal(await code({ ...f.agent, sessionId: 'other' }), 'observer_missing');
   f.ledger.pendingInputs = 1; await f.save();
@@ -346,23 +459,23 @@ test('a placeholder ledger is a starting observer until a turn completes after t
   const preparedAt = 1_005_000;
   const before = { ...f.agent, revision: new Date(preparedAt - 1).toISOString() };
   f.advance(30_000);
-  assert.equal((await f.observer.readiness(before))?.reason, 'observer_starting');
-  assert.equal((await f.observer.read('a'))?.ledger, null, 'a placeholder is neither a fault nor absence');
+  assert.equal((await ready(f.observer, before))?.reason, 'observer_starting');
+  assert.equal(await kindOf(f.observer), 'placeholder', 'a placeholder is neither a fault nor absence');
   // Starting is a fault at dispatch, retried until the send deadline, never a refusal.
   await assert.rejects(f.observer.prepare(before, false, 1_100_000).ready,
     (error: Error) => error.constructor.name !== 'Refusal');
   // A turn that started after preparation and is still running proves nothing yet.
   const running = { ...f.agent, idle: false, revision: new Date(preparedAt + 1).toISOString() };
-  assert.equal((await f.observer.readiness(running))?.reason, 'observer_starting');
+  assert.equal((await ready(f.observer, running))?.reason, 'observer_starting');
   // Once that turn has finished, an attached observer would have written.
   const finished = { ...running, idle: true };
-  assert.equal((await f.observer.readiness(finished))?.reason, 'observer_missing');
+  assert.equal((await ready(f.observer, finished))?.reason, 'observer_missing');
   await assert.rejects(f.observer.prepare(finished, false, 1_100_000).ready,
     (error: Error) => error.constructor.name === 'Refusal');
   // The decision is read from disk, so a restarted plugin gives the same answers.
   const restarted = createObserver({ home: f.home, now: () => 1_035_000 });
-  assert.equal((await restarted.readiness(before))?.reason, 'observer_starting');
-  assert.equal((await restarted.readiness(finished))?.reason, 'observer_missing');
+  assert.equal((await ready(restarted, before))?.reason, 'observer_starting');
+  assert.equal((await ready(restarted, finished))?.reason, 'observer_missing');
 });
 
 test('a placeholder from a launch prepared before preparation times were recorded uses its file time', async (t) => {
@@ -374,9 +487,9 @@ test('a placeholder from a launch prepared before preparation times were recorde
   const present = Date.now();
   await utimes(join(f.parent, launchId, 'ledger.json'), new Date(present), new Date(present));
   const reader = createObserver({ home: f.home, now: () => present + 1_000 });
-  assert.equal((await reader.readiness({ ...f.agent, revision: new Date(present - 1_000).toISOString() }))?.reason,
+  assert.equal((await ready(reader, { ...f.agent, revision: new Date(present - 1_000).toISOString() }))?.reason,
     'observer_starting');
-  assert.equal((await reader.readiness({ ...f.agent, revision: new Date(present + 500).toISOString() }))?.reason,
+  assert.equal((await ready(reader, { ...f.agent, revision: new Date(present + 500).toISOString() }))?.reason,
     'observer_missing');
 });
 

@@ -198,9 +198,9 @@ function fixture(t: ScopeContext, automatic = true) {
       readHold = { when, held };
       return held;
     },
-    // Answers readiness checks with `check`, counting each one as it starts.
+    // Answers readiness checks with `check`, counting each one.
     readiness(check: NonNullable<Gateway["readiness"]>) {
-      gateway.readiness = async (...args) => { counts.readiness++; return check(...args); };
+      gateway.readiness = (...args) => { counts.readiness++; return check(...args); };
     },
     // Holds the next state write once it has started; `carries` is the state it
     // lands once released.
@@ -993,7 +993,7 @@ test("a known short TTL or expired cache prevents automatic dispatch", async (t)
   const f = fixture(t);
   let blocked: Blocked | null = { reason: "idle_delay_exceeds_cache",
     detail: "Idle delay exceeds the 5-minute cache window (transcript)" };
-  f.gateway.readiness = async () => blocked;
+  f.gateway.readiness = () => blocked;
   const scheduler = f.make();
   await scheduler.ready;
   await scheduler.observedTurn(f.agents[0]);
@@ -1035,7 +1035,7 @@ test("policy changes during asynchronous observation prevent an automatic reserv
     { ...DEFAULT_SETTINGS, disabledProviders: ["claude"] },
   ]) {
     const f = fixture(t);
-    f.gateway.readiness = async () => {
+    f.gateway.readiness = () => {
       f.config = config;
       return null;
     };
@@ -1356,7 +1356,7 @@ test("an unreadable observer keeps an automatic reservation instead of cancellin
   await s.observedTurn(f.agents[0]);
   f.advance(55 * 60_000);
   const refresh = f.gateway.refresh;
-  f.gateway.refresh = async id => ({ ...(await refresh(id))!, activityKey: null, observerUnreadable: true });
+  f.gateway.refresh = async id => ({ ...(await refresh(id))!, activityKey: null, observer: { kind: "torn", directory: "/unused" } });
   await s.tick();
   assert.equal(f.state.jobs[0].status, "scheduled");
   assert.equal(f.calls, 0);
@@ -1392,11 +1392,11 @@ test("unreadable settings during inspection keep an automatic reservation instea
   const f = fixture(t), s = f.make(); await s.ready;
   await s.observedTurn(f.agents[0]);
   f.advance(55 * 60_000);
-  f.gateway.readiness = async () => { f.config = null; return null; };
+  f.gateway.readiness = () => { f.config = null; return null; };
   await s.tick();
   assert.equal(f.state.jobs[0].status, "scheduled");
   assert.equal(f.calls, 0);
-  f.gateway.readiness = async () => null;
+  f.gateway.readiness = () => null;
   f.config = { ...DEFAULT_SETTINGS };
   await s.tick();
   await waitForStatus(f, "completed");
@@ -2395,10 +2395,10 @@ test("every blocked row the scheduler builds carries its reason code; other rows
   delete f.agents[0].resumeRequired;
   for (const reason of ["observer_starting", "observer_missing", "observer_unreadable", "claude_working",
     "waiting_for_reply", "cache_window_passed", "idle_delay_exceeds_cache"] as const) {
-    f.gateway.readiness = async () => ({ reason, detail: "worded freely" });
+    f.gateway.readiness = () => ({ reason, detail: "worded freely" });
     assert.deepEqual([(await row()).status, (await row()).blockedReason], ["blocked", reason]);
   }
-  f.gateway.readiness = async () => null;
+  f.gateway.readiness = () => null;
   f.agents[0].idle = false;
   assert.deepEqual([(await row()).status, (await row()).blockedReason], ["busy", undefined]);
 
@@ -2407,16 +2407,16 @@ test("every blocked row the scheduler builds carries its reason code; other rows
   assert.equal((await other.session("a"))!.blockedReason, "observer_not_supported");
 });
 
-test("a starting or briefly unreadable observer keeps an automatic reservation untouched", async (t) => {
-  for (const reason of ["observer_starting", "observer_unreadable"] as const) {
+test("a starting, briefly unreadable or faulty observer keeps an automatic reservation untouched", async (t) => {
+  for (const reason of ["observer_starting", "observer_unreadable", "observer_fault"] as const) {
     const f = fixture(t), s = f.make(); await s.ready;
     await s.observedTurn(f.agents[0]);
     f.advance(55 * 60_000);
-    f.gateway.readiness = async () => ({ reason, detail: "not yet" });
+    f.gateway.readiness = () => ({ reason, detail: "not yet" });
     await s.tick();
     assert.equal(f.state.jobs[0].status, "scheduled");
     assert.equal(f.calls, 0);
-    f.gateway.readiness = async () => null;
+    f.gateway.readiness = () => null;
     await s.tick();
     await waitForStatus(f, "completed");
     assert.equal(f.calls, 1);
@@ -2427,15 +2427,15 @@ test("a blocked reservation stores its reason code with its detail and shows it 
   const f = fixture(t), s = f.make(); await s.ready;
   await s.observedTurn(f.agents[0]);
   f.advance(55 * 60_000);
-  f.gateway.readiness = async () => ({ reason: "observer_missing", detail: "Claude observer unavailable" });
+  f.gateway.readiness = () => ({ reason: "observer_missing", detail: "Claude observer unavailable" });
   await s.tick();
   assert.deepEqual([f.state.jobs[0].status, f.state.jobs[0].blockedReason], ["blocked", "observer_missing"]);
   // A policy change found during inspection is stored with its own code.
-  f.gateway.readiness = async () => { f.config = { ...DEFAULT_SETTINGS, idleMinutes: 56 }; return null; };
+  f.gateway.readiness = () => { f.config = { ...DEFAULT_SETTINGS, idleMinutes: 56 }; return null; };
   await s.tick();
   assert.deepEqual([f.state.jobs[0].status, f.state.jobs[0].blockedReason], ["blocked", "policy_changed"]);
   f.config = { ...DEFAULT_SETTINGS };
-  f.gateway.readiness = async () => null;
+  f.gateway.readiness = () => null;
   const row = (await s.session("a"))!;
   assert.deepEqual([row.status, row.detail, row.blockedReason],
     ["blocked", "Automation policy or idle delay changed before dispatch", "policy_changed"]);
@@ -2454,7 +2454,7 @@ type Stopping = { s: Scheduler; run: Promise<unknown>; held: { reached: Promise<
 // A scheduler holding a reservation for "a", not yet due.
 // Its readiness checks are counted, so a late one shows.
 async function scheduled(f: ReturnType<typeof fixture>) {
-  f.readiness(async () => null);
+  f.readiness(() => null);
   const s = f.make();
   await s.ready;
   await s.observedTurn(f.agents[0]);
@@ -2545,12 +2545,6 @@ const schedulerStopPoints: Record<string, (f: ReturnType<typeof fixture>) => Pro
     f.holdRefresh("a", held.pass);
     return { s, held, run: s.tick() };
   },
-  "a due conversation's readiness check": async f => {
-    const s = await due(f);
-    const held = gate();
-    f.readiness(async () => { await held.pass(); return null; });
-    return { s, held, run: s.tick() };
-  },
   "a due conversation's second settings read": async f => {
     const s = await due(f);
     const held = gate();
@@ -2615,12 +2609,6 @@ const schedulerStopPoints: Record<string, (f: ReturnType<typeof fixture>) => Pro
     await s.ready;
     const held = gate();
     f.holdRefresh("a", held.pass);
-    return { s, held, run: s.session("a") };
-  },
-  "a status row's readiness check": async f => {
-    const s = await scheduled(f);
-    const held = gate();
-    f.readiness(async () => { await held.pass(); return null; });
     return { s, held, run: s.session("a") };
   },
   "the conversation list's listing": async f => {

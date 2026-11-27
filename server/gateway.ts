@@ -1,7 +1,7 @@
 import type { PluginHandlerContext, PluginHookEvents } from "@getpaseo/plugin/server";
 import { Refusal, readable, targetOf, unchanged, type Gateway, type Observation, type DispatchGuard, type ExecutionContext,
   type LeftoverDecision, type OperationEvidence, type StoredOperation } from "./model";
-import type { createObserver } from "./observer";
+import type { createObserver, Ledger } from "./observer";
 import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVATION_MS, observationEndBy, pause, readWithin,
   SEND_TIMEOUT_MS, Stopped, systemTimers, type Timers } from "./deadline";
 import { claudeProvider } from "../shared/providers";
@@ -86,9 +86,8 @@ export function createGateway(options: {
     const eligible = claudeProvider(providers, agent.provider) && !agent.archivedAt && !agent.internal &&
       agent.background !== true &&
       !agent.providerUnavailable && !agent.labels["paseo.parent-agent-id"] && agent.status !== "closed";
-    let observerUnreadable = false;
-    const native = (eligible
-      ? await observer?.read(agent.id).catch(() => { observerUnreadable = true; return null; }) : null)?.ledger;
+    const notRead = (): Ledger | undefined => { throw new Error("not implemented: the observation's observer reading"); };
+    const native = eligible && observer ? notRead() : undefined;
     const matched = native?.sessionId === agent.persistence?.sessionId ? native : undefined;
     const permission = agent.pendingPermissions.length > 0 || agent.attentionReason === 'permission';
     const inputIdleSince = agent.status === 'idle' && !agent.activeTurn && !permission &&
@@ -113,7 +112,6 @@ export function createGateway(options: {
         ? `${matched.launchId}:${matched.generation}:${matched.revision}` : null,
       observedEndedAt: matched?.ordinaryEndedAt ?? null,
       cache: matched?.cache ?? null,
-      ...(observerUnreadable ? { observerUnreadable } : {}),
       ...(native && staleLaunch(agent.id, native.launchId) ? { resumeRequired: true } : {}),
     };
   }

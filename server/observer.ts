@@ -41,8 +41,25 @@ const LedgerSchema = z.object({
     preparation: z.string().optional(),
     prepared: PreparedIdentitySchema.nullable().optional() }).nullable(),
 });
-type Ledger = z.infer<typeof LedgerSchema> & { cache: Awaited<ReturnType<ReturnType<typeof createCacheReader>>>;
+export type Ledger = z.infer<typeof LedgerSchema> & { cache: Awaited<ReturnType<ReturnType<typeof createCacheReader>>>;
   cacheDeadline: number | null };
+// What reading a conversation's observer found. `none`: no usable observer (no
+// launch, an incompatible, closed or stale one, or no ledger yet); `setup`: the
+// observer could not be set up when this instance last opened the session;
+// `placeholder`: the ledger session open wrote, not yet replaced; `torn`: the
+// ledger was caught mid-write. A real fault is thrown with its cause instead.
+export type ObserverRead =
+  | { kind: 'none' }
+  | { kind: 'setup' }
+  | { kind: 'placeholder'; directory: string; preparedAt: number }
+  | { kind: 'torn'; directory: string }
+  | { kind: 'ledger'; directory: string; ledger: Ledger };
+// What an observation carries: the read, or the fault that read threw.
+export type ObserverReading = ObserverRead | { kind: 'fault'; error: unknown };
+// The one rule for "Claude is still working" in a ledger.
+export const claudeWorking = (ledger: Pick<Ledger, 'activeTurns' | 'pendingInputs' | 'compact'>): boolean => {
+  throw new Error(`not implemented: ${ledger.pendingInputs}`);
+};
 const ReceiptSchema = z.object({
   id: z.string(), launchId: z.string(), generation: z.string(), sessionId: z.string().nullable(),
   revision: z.number().int(), status: z.enum(['completed', 'failed', 'unknown']),
@@ -210,39 +227,8 @@ export function createObserver(options: { home?: string; now?: () => number; wri
   // file as proof that the observer is gone. A ledger still holding the
   // session-open placeholder is neither: it returns `ledger: null` with the
   // time its launch was prepared (see placeholderReason).
-  async function read(agentId: string): Promise<{ ledger: Ledger; directory: string } |
-    { ledger: null; directory: string; preparedAt: number } | null> {
-    // Reading and parsing together: a missing file is absence, anything else a fault.
-    const load = async <T>(work: () => Promise<T>) => {
-      try { return await work(); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-        throw new Error('Claude observer could not be read', { cause: error });
-      }
-    };
-    const parent = agentDirectory(agentId);
-    const manifest = await load(async () =>
-      ManifestSchema.parse(JSON.parse(await readFile(join(parent, 'current.json'), 'utf8'))));
-    if (!manifest || !compatibleBuilds.has(manifest.build)) return null;
-    const directory = join(parent, manifest.launchId);
-    const path = join(directory, 'ledger.json');
-    const info = await load(() => lstat(path));
-    if (!info || !info.isFile() || info.isSymbolicLink() || info.size > MAX_FILE_BYTES) return null;
-    // A missing file is absence; its contents are read and parsed separately so
-    // a ledger holding JSON null stays a malformed ledger rather than absence.
-    const text = await load(async () => readFile(path, 'utf8'));
-    if (text === null) return null;
-    const raw: unknown = await load(async () => JSON.parse(text));
-    if (raw && typeof raw === 'object' && !Array.isArray(raw) && Object.keys(raw).length === 0)
-      // Launches from earlier releases recorded no preparation time; the
-      // placeholder is written then and never touched until the observer writes.
-      return { ledger: null, directory, preparedAt: manifest.preparedAt ?? info.mtimeMs };
-    const ledger = await load(async () => LedgerSchema.parse(raw));
-    if (!ledger || ledger.launchId !== manifest.launchId || ledger.closed ||
-        now() < ledger.updatedAt - CLOCK_STEP_TOLERANCE_MS || now() - ledger.updatedAt > 60_000) return null;
-    const cache = await cacheWindow(ledger.cacheRequest, ledger.transcriptPath,
-      ledger.sessionId ?? '', ledger.ordinaryEndedAt, now());
-    return { ledger: { ...ledger, cache, cacheDeadline: cache?.deadline ?? null }, directory };
+  async function read(agentId: string): Promise<ObserverRead> {
+    throw new Error(`not implemented: ${agentId} ${compatibleBuilds.size} ${CLOCK_STEP_TOLERANCE_MS} ${typeof cacheWindow}`);
   }
   // Each open writes a new launch. A running observer refreshes its ledger every
   // few seconds, so a closed or day-old launch belongs to an ended process.
@@ -389,13 +375,8 @@ export function createObserver(options: { home?: string; now?: () => number; wri
     },
     // In memory, so it never fails: whether this instance started that launch.
     startedHere: (agentId: string, launchId: string) => launchesStartedHere.get(agentId) === launchId,
-    async readiness(agent: Observation, dueAt?: number): Promise<Blocked | null> {
-      // A status display; an unreadable observer is reported, never thrown.
-      const current = await read(agent.agentId).catch(() => undefined);
-      if (current === undefined)
-        return { reason: 'observer_unreadable', detail: 'Claude observer status unavailable; retrying' };
-      if (current?.ledger === null) return placeholderReason(current.preparedAt, agent);
-      return reason(current?.ledger, agent, dueAt);
+    readiness(agent: Observation, dueAt?: number): Blocked | null {
+      throw new Error(`not implemented: ${agent.agentId} ${dueAt}`);
     },
     // Preparing a conversation's native request: `ready` is its outcome, and
     // `retire(sent)` retires exactly this preparation once its file work has
@@ -412,16 +393,10 @@ export function createObserver(options: { home?: string; now?: () => number; wri
       let target: { directory: string } | null = null;
       const ready = requests.run(key, async () => {
         const current = await read(agent.agentId);
-        if (current?.ledger === null) {
-          const placeholder = placeholderReason(current.preparedAt, agent);
-          // A starting observer is a fault: retried until the send deadline.
-          if (placeholder.reason === 'observer_starting') throw new Error(placeholder.detail);
-          throw new Refusal(placeholder.detail);
-        }
-        if (!current || current.ledger.sessionId !== agent.sessionId) throw new Refusal('Claude observer unavailable');
+        if (current.kind !== 'ledger') throw new Error(`not implemented: preparing over ${current.kind}`);
+        if (current.ledger.sessionId !== agent.sessionId) throw new Refusal('Claude observer unavailable');
         const { ledger, directory } = current;
-        if (ledger.activeTurns.length || ledger.pendingInputs || ledger.compact?.status === 'running')
-          throw new Refusal('Claude is still working');
+        if (claudeWorking(ledger)) throw new Refusal('Claude is still working');
         if (requireCache) { const blocked = reason(ledger, agent); if (blocked) throw new Refusal(blocked.detail); }
         const request = { id, preparation, launchId: ledger.launchId, generation: ledger.generation,
           sessionId: ledger.sessionId, revision: ledger.revision, preparedAt: now(), expiresAt,
@@ -463,10 +438,9 @@ export function createObserver(options: { home?: string; now?: () => number; wri
       } catch { return null; }
     },
     async result(agentId: string, operation: NativeOperation) {
-      // Polled after sending: a read failure means "no answer yet", never an outcome.
-      const current = await read(agentId).catch(() => null);
-      const ledger = current?.ledger;
-      if (!ledger) return null; // transient/partial ledger reads are not terminal evidence
+      const current = await read(agentId);
+      if (current.kind !== 'ledger') throw new Error(`not implemented: a result over ${current.kind}`);
+      const { ledger } = current;
       if (ledger.launchId !== operation.launchId)
         return { status: 'unknown' as const, detail: 'Claude observer changed or became unavailable' };
       // A new generation in the same launch may be restarting the Claude query
