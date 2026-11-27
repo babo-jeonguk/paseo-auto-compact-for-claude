@@ -2887,3 +2887,31 @@ test("a host read already issued when the scheduler stops still has its failure 
   await f.drained();
   assert.deepEqual(defects(f.errors), [String(defect)], "the read's own failure is still handed on");
 });
+
+test("a status, list, skip, undo or Compact now request delivers every read that failed, not only the first", async (t) => {
+  const requests: [string, (s: ReturnType<ReturnType<typeof fixture>["make"]>, revision: string) => Promise<unknown>][] = [
+    ["status", s => s.session("a")],
+    ["list", s => s.list()],
+    ["skip", (s, revision) => s.skip("a", revision)],
+    ["undo", (s, revision) => s.undoSkip("a", revision, "skip-1")],
+    ["compact now", (s, revision) => s.compactNow("a", revision)],
+  ];
+  for (const [name, request] of requests) {
+    const f = fixture();
+    const s = f.make();
+    cleanupScope(t).defer(() => s.stop());
+    await s.ready;
+    const host = new Error(`EIO: ${name} host read`), settings = new Error(`EACCES: ${name} settings`);
+    // The host read fails at once; the settings read fails only after it.
+    if (name === "list") f.gateway.list = async () => { throw host; };
+    else f.holdRefresh("a", async () => { throw host; });
+    const held = gate();
+    f.holdSettings(0, async () => { await held.pass(); throw settings; });
+    const outcome = failureOf(request(s, f.agents[0].revision!));
+    await held.reached;
+    held.release();
+    const error = await outcome;
+    assert.ok(error instanceof AggregateError, `${name}: both failures arrive as one group`);
+    assert.deepEqual(new Set(error.errors), new Set([host, settings]), `${name}: the later failure is not lost`);
+  }
+});

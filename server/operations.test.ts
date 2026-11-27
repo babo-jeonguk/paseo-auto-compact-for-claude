@@ -1111,3 +1111,38 @@ test("a read already issued when the worker stops still has its failure reported
   assert.deepEqual(defects(f.errors), [String(defect)], "besides the stop itself, only the read's own failure is handed on");
   assert.equal(f.sends, 0);
 });
+
+test("a pre-send read that fails after its sibling already failed still reaches the error owner", async (t) => {
+  const f = fixture();
+  const host = new Error("EIO: host read"), late = new Error("EACCES: settings");
+  f.gateway.refresh = async () => { throw host; };
+  const settings = gate();
+  const worker = f.make(async () => { await settings.pass(); throw late; });
+  cleanupScope(t).defer(() => worker.stop());
+  const run = worker.reconcile();
+  await settings.reached;
+  settings.release();
+  await run;
+  assert.equal(f.operation.state, "requested", "the fault is retried before the send deadline");
+  assert.deepEqual(f.errors, [late], "the failure beside the run's cause is reported once");
+});
+
+test("a refusal grouped with a sibling's failure still ends the attempt at once, and the failure is reported", async (t) => {
+  for (const order of ["refusal first", "failure first"] as const) {
+    const f = fixture();
+    const refusal = new Refusal("Claude observer could not be set up in this session; reopen it");
+    const failure = new Error("EACCES: settings");
+    const first = gate();
+    f.gateway.refresh = async () => { if (order === "failure first") await first.pass(); throw refusal; };
+    const worker = f.make(async () => { if (order === "refusal first") await first.pass(); throw failure; });
+    cleanupScope(t).defer(() => worker.stop());
+    const run = worker.reconcile();
+    await first.reached;
+    first.release();
+    await run;
+    assert.equal(f.operation.state, "failed", `${order}: a refusal is not retried`);
+    assert.equal(f.operation.result?.code, "failed_before_dispatch", `${order}: nothing was sent`);
+    assert.equal(f.operation.result?.message, refusal.message, `${order}: the refusal gives the reason`);
+    assert.deepEqual(f.errors, [failure], `${order}: the failure beside it is reported once`);
+  }
+});

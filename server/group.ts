@@ -41,3 +41,15 @@ export function createGroup(): {
     },
   };
 }
+
+// The failure of several works: the only one as itself, several as one group
+// in the order given.
+export function failureOf(failures: readonly unknown[]): unknown {
+  throw new Error(`not implemented: ${failures.length}`);
+}
+
+// Waits for every work and resolves with their values in order; if any failed,
+// rejects with failureOf() of every failure, once every work has ended.
+export function waitAll<const T extends readonly unknown[]>(works: T): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  throw new Error(`not implemented: ${works.length}`);
+}
