@@ -12,7 +12,7 @@ import { drainer } from "../tests/support/drained";
 import { defects } from "../tests/support/defects";
 import { gate, type Gate } from "../tests/support/gate";
 import { DEFAULT_SETTINGS, type Settings } from "../shared/settings";
-import { DeadlineExceeded, Stopped } from "./deadline";
+import { DeadlineExceeded, INSPECT_TIMEOUT_MS, Stopped } from "./deadline";
 import { Refusal, type CompactOutcome, type ExecutionContext, type Gateway, type Observation,
   type State, type StoredOperation } from "./model";
 
@@ -50,7 +50,7 @@ function fixture(t: ScopeContext, options: { agents?: string[] } = {}) {
   // test fails on a report it never read.
   const reporter = testReporter(cleanupScope(t), signal.changed);
   const gateway: Gateway = {
-    list: async (observe) => Object.values(observations).forEach(observation => observe(Promise.resolve(observation))),
+    list: async (observe) => Object.values(observations).forEach(observation => observe(observation.agentId, Promise.resolve(observation))),
     refresh: async id => observations[id] ?? null,
     compact: async (id, _expected, execution) => {
       calls.push(id);
@@ -1148,5 +1148,33 @@ test("a refusal grouped with a sibling's failure still ends the attempt at once,
     assert.equal(f.operation.result?.code, "failed_before_dispatch", `${order}: nothing was sent`);
     assert.equal(f.operation.result?.message, refusal.message, `${order}: the refusal gives the reason`);
     assert.deepEqual(f.errors, [failure], `${order}: the failure beside it is reported once`);
+  }
+});
+
+test("a reconcile whose state read fails rejects with it and reports nothing itself", async (t) => {
+  const f = fixture(t);
+  f.failReads = 1;
+  await assert.rejects(f.make().reconcile(), { message: "EBUSY" });
+  assert.deepEqual(f.errors, [], "its caller owns the failure, so it is logged once");
+});
+
+test("a finished operation's release that fails is reported under its operation; its own deadline is not", async (t) => {
+  for (const release of ["fails", "outlasts its wait"] as const) {
+    const f = fixture(t);
+    const denied = new Error("EACCES: request.json");
+    f.gateway.release = release === "fails" ? async () => { throw denied; } : () => new Promise<never>(() => {});
+    f.operation.evidence = { native: { id: "operation-a", launchId: "launch", generation: "generation",
+      sessionId: "native", revision: 1 }, dispatchStartedAt: 1000 };
+    f.operation.state = "observing";
+    f.advance(180_000);
+    const run = f.make().reconcile();
+    if (release === "outlasts its wait") {
+      await f.until(() => f.timers.pendingWithin(INSPECT_TIMEOUT_MS) > 0);
+      await f.timers.tick(INSPECT_TIMEOUT_MS);
+    }
+    await run;
+    assert.equal(f.operation.state, "unknown", `${release}: the operation has ended either way`);
+    assert.deepEqual(f.reporter.reports, release === "fails" ? [{ subject: "operation operation-a", error: denied }] : [],
+      `${release}: a request left prepared by a failed release is visible`);
   }
 });

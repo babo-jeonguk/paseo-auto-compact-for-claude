@@ -10,6 +10,7 @@ import { DEFAULT_SETTINGS } from "../shared/settings";
 import { HISTORY_RETENTION_MS } from "./retention";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { testReporter, type TestReporter } from "../tests/support/report";
+import { changes } from "../tests/support/changes";
 import { drainer } from "../tests/support/drained";
 import { fakeTimers } from "../tests/support/timers";
 import { heldFiles } from "../tests/support/files";
@@ -168,28 +169,30 @@ test("startup recovery decides against the operations left after history cleanup
   assert.deepEqual((await stored(path)).operations, []);
 });
 
-test("a startup recovery held at the file system holds no state change, and its failures are reported", async (t) => {
+test("a startup recovery held at the file system holds no state change, and its failures are reported once it ends", async (t) => {
   const scope = cleanupScope(t);
   const path = join(await scope.folder("compact-shutdown-"), "state.json");
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   let reach!: () => void;
   const reached = new Promise<void>(resolve => { reach = resolve; });
-  const reporter = testReporter(scope);
+  const signal = changes();
+  const reporter = testReporter(scope, signal.changed);
   const failure = new Error("one conversation's request could not be read");
   const next = instance(scope, path, undefined, {
-    recover: async (_decide, report) => {
-      report(failure);
+    recover: async () => {
       reach();
       await held;
+      throw failure;
     },
   }, reporter);
   await reached;
   await next.scheduler.ready;
   await next.scheduler.toggle("other", false);
   assert.deepEqual((await stored(path)).disabled, ["other"], "a state change does not wait for the held recovery");
-  assert.deepEqual(reporter.errors, [failure]);
   release();
+  await signal.until(() => reporter.reports.length > 0);
+  assert.deepEqual(reporter.reports, [{ subject: "recovery", error: failure }]);
 });
 
 // The plugin itself, as Paseo runs it: the cleanup contribute() returns is the

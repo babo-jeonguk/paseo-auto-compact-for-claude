@@ -12,7 +12,6 @@ import { CLOCK_STEP_TOLERANCE_MS } from './deadline';
 import { createDurableWrites, type DurableWrites } from './durable';
 import type { LeftoverDecision } from './model';
 import { createKeyedQueue } from './queue';
-import { waitAll } from './group';
 
 // Must equal QUERY_RESTARTED_REFUSAL in server/observer-source.mjs.
 export const QUERY_RESTARTED_REFUSAL = 'query_restarted';
@@ -484,36 +483,8 @@ export function createObserver(options: { home?: string; now?: () => number; wri
     // recovered after a restart, may leave its native request prepared. Retire
     // it so that it can no longer claim a later /compact. A request this
     // instance prepared belongs to its own attempt and is left alone.
-    async recoverPrepared(decide: LeftoverDecision, report: (error: unknown) => void) {
-      const parents = await readdir(base, { withFileTypes: true }).catch(error => {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-        throw error;
-      });
-      // Each conversation runs on its own: a held or unreadable request file
-      // neither holds another conversation's recovery nor has its failure
-      // reported as anybody else's.
-      await waitAll(parents.map(async entry => {
-        if (!/^[a-f0-9]{64}$/.test(entry.name)) return;
-        const parent = join(base, entry.name);
-        try {
-          // Never traverse a linked agent directory.
-          const info = await lstat(parent);
-          if (!info.isDirectory() || info.isSymbolicLink()) return;
-          const manifest = ManifestSchema.parse(JSON.parse(await readFile(join(parent, 'current.json'), 'utf8')));
-          const directory = join(parent, manifest.launchId);
-          await retirePrepared(directory, request => {
-            // A request this instance prepared belongs to its own attempt and
-            // is left alone.
-            const own = issued.get(parent);
-            if (own?.directory === directory && own.preparation === request.preparation) return null;
-            return decide(request);
-          });
-        } catch (error) {
-          // A missing manifest or launch is a conversation with nothing prepared.
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-          report(error);
-        }
-      }));
+    async recoverPrepared(decide: LeftoverDecision): Promise<void> {
+      throw new Error(`not implemented: ${typeof decide}`);
     },
     async release(agentId: string, operation: Pick<NativeOperation, 'id' | 'launchId' | 'preparation'>, sent: boolean) {
       const directory = join(agentDirectory(agentId), operation.launchId);

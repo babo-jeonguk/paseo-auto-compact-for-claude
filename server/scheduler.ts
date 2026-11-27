@@ -207,7 +207,7 @@ export function createScheduler(options: {
     };
     // Each observation is handled at handover: its bounded wait keeps the raw
     // read in the group until it ends, and its failure joins this pass.
-    const observe = (observation: Promise<Observation | null>) => {
+    const observe = (_agentId: string, observation: Promise<Observation | null>) => {
       waits.push(wait(group.track(observation), INSPECT_TIMEOUT_MS).catch((error: unknown) => {
         fail(error);
         return null;
@@ -232,7 +232,7 @@ export function createScheduler(options: {
       if (ids.size === 0) return;
       // Paseo cannot list agents by ID, so conversations that need attention
       // are read one by one instead of paging the whole directory.
-      for (const id of ids) observe(begin(() => gateway.refresh(id)));
+      for (const id of ids) observe(id, begin(() => gateway.refresh(id)));
     }
     // Each observation is bounded on its own, so one conversation's timeout does
     // not hide another's result. Only a successful listing records anything.
@@ -325,7 +325,7 @@ export function createScheduler(options: {
     if (at < nextCleanupAt && nextCleanupAt <= at + HISTORY_SWEEP_INTERVAL_MS) return;
     try {
       const state = await store.read();
-      const result = await pruneOperationHistory(state, at, receipts, reportAs("cleanup"));
+      const result = await pruneOperationHistory(state, at, receipts);
       if (result.changed) await store.write(state);
       // Only sweep orphans after the authoritative state commit succeeds.
       await receipts.sweep(state.operations, at - HISTORY_RETENTION_MS);
@@ -353,8 +353,8 @@ export function createScheduler(options: {
   const ready = serialize(recover).then(state => {
     if (!gateway.recover) return;
     void wait(begin(() => gateway.recover!(
-      request => leftoverRetirement(request, state.operations.find(operation => operation.id === request.id)),
-      reportAs("recovery")))).catch(reportAs("recovery"));
+      request => leftoverRetirement(request, state.operations.find(operation => operation.id === request.id)))))
+      .catch(reportAs("recovery"));
   });
 
   async function view(
@@ -678,7 +678,7 @@ export function createScheduler(options: {
         wait(begin(async () => {
           const observed: Promise<Observation | null>[] = [];
           let incomplete = false;
-          await gateway.list((observation) => {
+          await gateway.list((_agentId, observation) => {
             // Every observation defect reaches the reporter as itself, even
             // when a later page fails or hangs or the list outlasts its wait.
             observed.push(observation.catch((error: unknown) => {

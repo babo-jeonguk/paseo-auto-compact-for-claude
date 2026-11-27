@@ -142,7 +142,7 @@ export interface Gateway {
   // every page is read; rejects if the config read or a listing page fails. Each
   // observation settles on its own, so one slow or failing read does not hide
   // the others.
-  list(observe: (observation: Promise<Observation>) => void): Promise<void>;
+  list(observe: (agentId: string, observation: Promise<Observation>) => void): Promise<void>;
   refresh(agentId: string): Promise<Observation | null>;
   compact(
     agentId: string,
@@ -159,6 +159,7 @@ export interface Gateway {
   inspect?: (operation: StoredOperation) => Promise<CompactOutcome | null>;
   /** Retire a finished operation's native request; best effort. */
   release?: (operation: StoredOperation) => Promise<void>;
-  /** Retire native requests an earlier plugin instance left prepared, as `decide` says. */
-  recover?: (decide: LeftoverDecision, report: (error: unknown) => void) => Promise<void>;
+  /** Retire native requests an earlier plugin instance left prepared, as `decide` says; rejects with every
+   * conversation's failure once all have been tried. */
+  recover?: (decide: LeftoverDecision) => Promise<void>;
 }

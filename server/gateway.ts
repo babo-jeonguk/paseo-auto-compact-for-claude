@@ -127,7 +127,7 @@ export function createGateway(options: {
         // Observations run while later pages are listed. The caller handles
         // each one from the moment it is handed over (the Gateway.list contract).
         for (const { agent } of page.entries) {
-          observe(observation(agent, config.providers));
+          observe(agent.id, observation(agent, config.providers));
         }
         cursor = page.pageInfo.hasMore ? page.pageInfo.nextCursor ?? undefined : undefined;
       } while (cursor);
@@ -149,8 +149,7 @@ export function createGateway(options: {
       // Startup retires what an earlier instance left prepared, as the
       // scheduler's leftover decision says; each conversation's failure is the
       // scheduler's to report.
-      recover: async (decide: LeftoverDecision, report: (error: unknown) => void) =>
-        observer.recoverPrepared(decide, report),
+      recover: async (decide: LeftoverDecision) => observer.recoverPrepared(decide),
     } : {}),
     compact: (id, expected, execution) => compact(id, expected, false, undefined, execution),
     async inspect(operation) {

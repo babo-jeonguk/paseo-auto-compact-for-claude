@@ -12,6 +12,7 @@ import { createDurableWrites, type DurableFiles } from './durable';
 import { createGateway } from './gateway';
 import { Refusal } from './model';
 import { Stopped } from './deadline';
+import { causesOf, SubjectFailure } from './report';
 import { SESSION_RESUME_REQUIRED } from '../shared/rpc';
 import { heldFiles } from '../tests/support/files';
 import { fakeTimers } from '../tests/support/timers';
@@ -581,25 +582,22 @@ test('requests an earlier instance left prepared are retired as decided, once, a
   const left = await f.observer.prepare(f.agent, false, 1_030_000, 'left').ready;
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
   const offered: unknown[] = [];
-  const reported: unknown[] = [];
-  const report = (error: unknown) => { reported.push(error); };
-  await next.recoverPrepared(request => { offered.push(request); return { sent: false }; }, report);
+  await next.recoverPrepared(request => { offered.push(request); return { sent: false }; });
   assert.deepEqual(offered, [{ id: 'left', preparation: left.preparation }]);
   assert.deepEqual(await requestFile(f.directory), { id: 'left', preparation: left.preparation, status: 'settled' });
-  await next.recoverPrepared(() => assert.fail('a retired request is not offered again'), report);
+  await next.recoverPrepared(() => assert.fail('a retired request is not offered again'));
   // A preparation this instance made is its own attempt's to retire.
   const own = await next.prepare(f.agent, false, 1_030_000, 'own').ready;
-  await next.recoverPrepared(() => assert.fail('an own preparation is not a leftover'), report);
+  await next.recoverPrepared(() => assert.fail('an own preparation is not a leftover'));
   assert.equal((await requestFile(f.directory)).preparation, own.preparation);
   // A leftover still needed for observation stays prepared; one that may have
   // been sent is retired as sent, here without any record that Claude consumed it.
   const kept = await f.observer.prepare(f.agent, false, 1_030_000, 'observed').ready;
   const later = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
-  await later.recoverPrepared(() => null, report);
+  await later.recoverPrepared(() => null);
   assert.equal((await requestFile(f.directory)).status, 'prepared');
-  await later.recoverPrepared(() => ({ sent: true }), report);
+  await later.recoverPrepared(() => ({ sent: true }));
   assert.deepEqual(await requestFile(f.directory), { id: 'observed', preparation: kept.preparation, status: 'cancelled' });
-  assert.deepEqual(reported, []);
 });
 
 test('a native record from another preparation of the same operation settles nothing; one naming none still does', async (t) => {
@@ -640,9 +638,7 @@ test('a retirement counts only a record of its own preparation as Claude having 
   // Startup recovery retires a leftover by the same rule.
   const third = await f.observer.prepare(f.agent, true, 1_030_000, 'operation').ready;
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
-  const reported: unknown[] = [];
-  await next.recoverPrepared(() => ({ sent: true }), error => { reported.push(error); });
-  assert.deepEqual(reported, []);
+  await next.recoverPrepared(() => ({ sent: true }));
   assert.deepEqual(await requestFile(f.directory), { id: 'operation', preparation: third.preparation, status: 'cancelled' });
 });
 
@@ -676,9 +672,9 @@ test('a request that does not validate is never rewritten by a retirement or rec
   await assert.rejects(f.observer.cancel(operation, false));
   assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), malformed);
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
-  const reported: unknown[] = [];
-  await next.recoverPrepared(() => ({ sent: false }), error => { reported.push(error); });
-  assert.equal(reported.length, 1);
+  const failure = await next.recoverPrepared(() => ({ sent: false })).then(() => null, (error: unknown) => error);
+  assert.ok(failure instanceof SubjectFailure, 'the conversation\'s failure is delivered, naming its observer folder');
+  assert.match(failure.subject, /^observer folder [a-f0-9]{64}$/);
   assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), malformed);
 });
 
@@ -691,7 +687,7 @@ async function leftover(f: Awaited<ReturnType<typeof fixture>>, agentId: string)
   return directory;
 }
 
-test('recovery reports each conversation it cannot read and still retires the others', async (t) => {
+test('recovery tries every conversation, then delivers each one it could not read under its own folder', async (t) => {
   const f = await fixture(cleanupScope(t));
   const good = await leftover(f, 'good');
   for (const agentId of ['b', 'c']) {
@@ -699,11 +695,14 @@ test('recovery reports each conversation it cannot read and still retires the ot
     await writeFile(join(directory, '..', 'current.json'), '{ unreadable');
   }
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
-  const reported: unknown[] = [];
-  await next.recoverPrepared(() => ({ sent: false }), error => { reported.push(error); });
-  assert.equal(reported.length, 2, 'each failure is reported on its own');
-  assert(reported.every(error => error instanceof SyntaxError));
-  assert.equal((await requestFile(good)).status, 'settled');
+  const failure = await next.recoverPrepared(() => ({ sent: false })).then(() => null, (error: unknown) => error);
+  const failures = causesOf(failure);
+  assert.equal(failures.length, 2, 'both conversations are delivered together');
+  assert.equal(new Set(failures.map(each => each instanceof SubjectFailure && each.subject)).size, 2, 'each under its own folder');
+  // The unreadable manifest is somewhere in each failure's cause chain.
+  const chain = (error: unknown): unknown[] => error instanceof Error ? [error, ...chain(error.cause)] : [error];
+  assert(failures.every(each => chain(each).some(cause => cause instanceof SyntaxError)));
+  assert.equal((await requestFile(good)).status, 'settled', 'and the readable conversation was still retired');
 });
 
 test('a conversation whose retirement is held does not hold another conversation\'s', async (t) => {
@@ -714,8 +713,7 @@ test('a conversation whose retirement is held does not hold another conversation
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites(files) });
   const heldFirst = holdRename(join(first, 'request.json'));
   const heldSecond = holdRename(join(second, 'request.json'));
-  const reported: unknown[] = [];
-  const recovering = next.recoverPrepared(() => ({ sent: false }), error => { reported.push(error); });
+  const recovering = next.recoverPrepared(() => ({ sent: false }));
   // Both reach their own write while neither has landed.
   await Promise.all([heldFirst.reached, heldSecond.reached]);
   heldSecond.release();
@@ -725,7 +723,6 @@ test('a conversation whose retirement is held does not hold another conversation
   heldFirst.release();
   await recovering;
   assert.equal((await requestFile(first)).status, 'settled');
-  assert.deepEqual(reported, []);
 });
 
 test('across a reload, a retirement the stopped instance had issued lands before the next instance prepares the same request', async (t) => {
@@ -748,8 +745,7 @@ test('across a reload, a retirement the stopped instance had issued lands before
   await stopping;
   assert.deepEqual(defects(f.torndown), [], 'the issued retirement landed');
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
-  await next.recoverPrepared(() => assert.fail('the stopped instance already retired its request'),
-    () => assert.fail('nothing fails'));
+  await next.recoverPrepared(() => assert.fail('the stopped instance already retired its request'));
   const second = await next.prepare(f.agent, false, 1_030_000, 'operation').ready;
   const request = await requestFile(f.directory);
   assert.equal(request.status, 'prepared', 'the next instance\'s preparation of the same request is intact');
@@ -877,10 +873,7 @@ test('a request this instance issued stays its own after its retirement and a ne
   const second = f.observer.prepare(f.agent, false, 1_030_000, 'second');
   assert.equal(await second.ready.then(() => null, (error: unknown) => error), failure);
   await second.retire(false);
-  const reported: unknown[] = [];
-  await f.observer.recoverPrepared(() => assert.fail('a request this instance issued is not a leftover'),
-    error => { reported.push(error); });
-  assert.deepEqual(reported, []);
+  await f.observer.recoverPrepared(() => assert.fail('a request this instance issued is not a leftover'));
   const request = await requestFile(f.directory);
   assert.equal(request.status, 'prepared');
   assert.equal(request.preparation, issued.preparation);

@@ -8,7 +8,7 @@ import {
 import { createScheduler, FULL_SCAN_INTERVAL_MS, TICK_INTERVAL_MS } from "./scheduler";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, Stopped, type Timers } from "./deadline";
 import { DELIVERY_WINDOW_MS } from "./policy";
-import { causesOf as everyCause } from "./report";
+import { causesOf as everyCause, SubjectFailure } from "./report";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, type OperationReceipts } from "./retention";
 import { changes } from "../tests/support/changes";
 import { fakeTimers, undefinedHandleTimers } from "../tests/support/timers";
@@ -122,7 +122,7 @@ function fixture(t: ScopeContext, automatic = true) {
         }
         for (const agent of listed) {
           hostCalls.push(`listed ${agent.agentId}`);
-          observe((async () => {
+          observe(agent.agentId, (async () => {
             try {
               await listedHolds.get(agent.agentId)?.();
               return agent;
@@ -2730,21 +2730,26 @@ test("a stopped scheduler starts no read, write, host call or timer for a call m
   assert.deepEqual([f.calls, f.receiptCalls.length, defects(f.errors).length, f.timers.pending], [0, 0, 0, 0]);
 });
 
-// What a pass delivers: every failure it met by the time it completes, in one
-// group, and each later one to the error owner as it arrives.
+// What a pass delivers: every failure it met by the time it completes, each
+// conversation's under that conversation, and each later one to the error
+// owner as it arrives.
 const failureOf = (outcome: Promise<unknown>) => outcome.then(() => null, (error: unknown) => error);
 const causesOf = (error: unknown) => {
-  assert.ok(error instanceof AggregateError, `the pass fails with every failure it met, not ${String(error)}`);
-  return error.errors;
+  assert.ok(error instanceof Error, `the pass fails with every failure it met, not ${String(error)}`);
+  return everyCause(error).map(cause => cause instanceof SubjectFailure ? cause.cause : cause);
 };
+// The subject each delivered failure is attributed to, or null for the pass's own.
+const subjectsOf = (error: unknown) => everyCause(error).map(cause => cause instanceof SubjectFailure ? cause.subject : null);
 
 test("an observation pass delivers every failure it met, not only the first", async (t) => {
   const f = fixture(t);
   const s = f.make();
   await s.ready;
   const first = new Error("EIO: a"), second = new Error("EIO: b");
-  f.gateway.list = async observe => { observe(Promise.reject(first)); observe(Promise.reject(second)); };
-  assert.deepEqual(causesOf(await failureOf(s.observe({ kind: "full" }))), [first, second]);
+  f.gateway.list = async observe => { observe("a", Promise.reject(first)); observe("b", Promise.reject(second)); };
+  const failure = await failureOf(s.observe({ kind: "full" }));
+  assert.deepEqual(causesOf(failure), [first, second]);
+  assert.deepEqual(subjectsOf(failure), ["conversation a", "conversation b"], "each under the conversation it belongs to");
   assert.deepEqual(f.errors, [], "on-time failures go to the caller, not also to the owner");
 });
 
@@ -2753,7 +2758,7 @@ test("a pass with an observation that times out and one that fails delivers both
   const s = f.make();
   await s.ready;
   const fault = new Error("EACCES: ledger");
-  f.gateway.list = async observe => { observe(new Promise<never>(() => {})); observe(Promise.reject(fault)); };
+  f.gateway.list = async observe => { observe("a", new Promise<never>(() => {})); observe("b", Promise.reject(fault)); };
   const outcome = failureOf(s.observe({ kind: "full" }));
   await readBound(f);
   await f.timers.tick(INSPECT_TIMEOUT_MS);
@@ -2770,7 +2775,7 @@ test("a listing or observation that fails after the pass stopped waiting on it r
   let failListing!: (error: Error) => void;
   let failRead!: (error: Error) => void;
   f.gateway.list = observe => {
-    observe(new Promise<never>((_resolve, reject) => { failRead = reject; }));
+    observe("a", new Promise<never>((_resolve, reject) => { failRead = reject; }));
     return new Promise<never>((_resolve, reject) => { failListing = reject; });
   };
   const outcome = failureOf(s.observe({ kind: "full" }));
@@ -2782,7 +2787,8 @@ test("a listing or observation that fails after the pass stopped waiting on it r
   failListing(listing);
   failRead(read);
   await f.drained();
-  assert.deepEqual(f.errors, [listing, read], "each late failure is handed to the owner as it arrives");
+  assert.deepEqual(f.reporter.reports, [{ subject: "observation", error: listing }, { subject: "conversation a", error: read }],
+    "each late failure is handed to the owner as it arrives, the read's under its conversation");
 });
 
 test("an observation that starts and fails after its pass completed reaches the error owner", async (t) => {
@@ -2791,7 +2797,7 @@ test("an observation that starts and fails after its pass completed reaches the 
   await s.ready;
   const page = gate();
   const late = new Error("EIO: ledger read on a later page");
-  f.gateway.list = async observe => { await page.pass(); observe(Promise.reject(late)); };
+  f.gateway.list = async observe => { await page.pass(); observe("b", Promise.reject(late)); };
   const outcome = failureOf(s.observe({ kind: "full" }));
   await page.reached;
   await readBound(f);
@@ -2809,8 +2815,8 @@ test("a full scan whose listing page fails records nothing, and still delivers t
   await s.ready;
   const read = new Error("EIO: ledger of b"), page = new Error("listing page failed");
   f.gateway.list = async observe => {
-    observe(Promise.resolve(structuredClone(f.agents[0])));
-    observe(Promise.reject(read));
+    observe("a", Promise.resolve(structuredClone(f.agents[0])));
+    observe("b", Promise.reject(read));
     throw page;
   };
   const causes = causesOf(await failureOf(s.observe({ kind: "full" })));
@@ -2819,7 +2825,7 @@ test("a full scan whose listing page fails records nothing, and still delivers t
   assert.deepEqual(reserved(f), [], "a partial full scan records nothing");
 });
 
-test("an observation that fails while the settings list is still paging is reported, and the list fails", async (t) => {
+test("the settings list fails with the failures of the conversations it could not read, and reports none itself", async (t) => {
   for (const later of ["ends", "fails"] as const) {
     const f = fixture(t);
     const s = f.make();
@@ -2827,19 +2833,19 @@ test("an observation that fails while the settings list is still paging is repor
     const page = gate();
     const observation = new Error("EIO: ledger"), listing = new Error("listing page failed");
     f.gateway.list = async observe => {
-      observe(Promise.reject(observation));
+      observe("b", Promise.reject(observation));
       await page.pass();
       if (later === "fails") throw listing;
     };
     const outcome = failureOf(s.list());
     await page.reached;
     await f.drained();
-    assert.deepEqual(f.errors, [observation], `${later}: the failure is reported while paging goes on`);
     page.release();
     const error = await outcome;
-    assert.ok(error instanceof Error, `${later}: the list fails, so the screen offers Retry`);
-    if (later === "fails") assert.equal(error, listing, "a failed listing takes precedence");
-    assert.deepEqual(f.errors, [observation], `${later}: the observation's failure is reported once`);
+    assert.deepEqual(causesOf(error), later === "fails" ? [observation, listing] : [observation],
+      `${later}: the list's failure carries the conversation's cause${later === "fails" ? " and the listing's" : ""}`);
+    assert.equal(subjectsOf(error)[0], "conversation b", `${later}: under the conversation it belongs to`);
+    assert.deepEqual(f.errors, [], `${later}: the list reports nothing; its caller's boundary logs the failure`);
   }
 });
 
@@ -2851,7 +2857,7 @@ test("a settings list that outlasts its bound reports an observation's failure a
   const observation = new Error("EIO: ledger");
   let fail!: (error: Error) => void;
   f.gateway.list = async observe => {
-    observe(new Promise<never>((_resolve, reject) => { fail = reject; }));
+    observe("b", new Promise<never>((_resolve, reject) => { fail = reject; }));
     await page.pass();
   };
   const outcome = failureOf(s.list());
@@ -2862,7 +2868,8 @@ test("a settings list that outlasts its bound reports an observation's failure a
   fail(observation);
   page.release();
   await f.drained();
-  assert.deepEqual(f.errors, [observation], "only the observation's own failure is reported, not the list's");
+  assert.deepEqual(f.reporter.reports, [{ subject: "conversation b", error: observation }],
+    "only the observation's own failure is reported, under its conversation, not the list's");
 });
 
 test("an incomplete settings list fails at its state read's bound when that read is held", async (t) => {
@@ -2870,7 +2877,7 @@ test("an incomplete settings list fails at its state read's bound when that read
   const s = f.make();
   await s.ready;
   const observation = new Error("EIO: ledger");
-  f.gateway.list = async observe => { observe(Promise.reject(observation)); };
+  f.gateway.list = async observe => { observe("b", Promise.reject(observation)); };
   const read = f.holdRead();
   let settled = false;
   const outcome = failureOf(s.list()).then(error => { settled = true; return error; });
@@ -2880,8 +2887,9 @@ test("an incomplete settings list fails at its state read's bound when that read
   await f.timers.tick(INSPECT_TIMEOUT_MS);
   const error = await outcome;
   assert.ok(causesOf(error).some(cause => cause instanceof DeadlineExceeded), "the held state read ends at its bound");
-  assert.equal(causesOf(error).length, 2, "and the incomplete listing is delivered beside it, so the screen offers Retry");
-  assert.deepEqual(f.errors, [observation]);
+  assert.deepEqual(causesOf(error).filter(cause => !(cause instanceof DeadlineExceeded)), [observation],
+    "and the conversation's failure is delivered beside it, so the screen offers Retry");
+  assert.deepEqual(f.errors, []);
   read.release();
 });
 
@@ -2930,4 +2938,60 @@ test("a status, list, skip, undo or Compact now request delivers every read that
     assert.ok(error instanceof AggregateError, `${name}: both failures arrive as one group`);
     assert.deepEqual(new Set(error.errors), new Set([host, settings]), `${name}: the later failure is not lost`);
   }
+});
+
+test("a tick delivers its reconcile's failure while its reservation pass still sends what is due", async (t) => {
+  const f = fixture(t);
+  const s = f.make();
+  await s.ready;
+  await s.observedTurn(f.agents[0]);
+  f.advance(55 * 60_000);
+  // The reconcile's state read is the tick's first; it fails.
+  const read = f.store.read;
+  const failure = new Error("EBUSY: state");
+  let failed = false;
+  f.store.read = async () => { if (!failed) { failed = true; throw failure; } return read(); };
+  const outcome = failureOf(s.tick());
+  assert.equal(await outcome, failure, "the tick rejects with the reconcile's failure, which is no longer lost");
+  await waitForStatus(f, "completed");
+  assert.deepEqual(f.sent, ["a"], "the reservation pass ran beside it");
+  assert.deepEqual(f.errors, [], "the reconcile reports nothing itself; the tick's caller does");
+});
+
+test("a startup settings read that fails for a reason other than the host is reported, and recovery goes on", async (t) => {
+  for (const [kind, failure] of [["defect", new TypeError("settings parse broke")],
+    ["host not answering", new DeadlineExceeded()]] as const) {
+    const f = fixture(t);
+    // A reservation already past its due time, which unreadable settings leave alone.
+    await f.store.write({ version: 1, disabled: [], operations: [], jobs: [{ agentId: "a", revision: f.agents[0].revision!,
+      endedAt: f.time - 60 * 60_000, status: "scheduled", detail: "due", activityKey: "k", sessionId: "native-a" }] });
+    f.holdSettings(0, async () => { throw failure; });
+    const s = f.make();
+    await s.ready;
+    assert.equal(f.state.jobs[0].status, "scheduled", `${kind}: recovery went on as if the settings were not ready`);
+    assert.deepEqual(f.reporter.reports, kind === "defect" ? [{ subject: "recovery", error: failure }] : [],
+      `${kind}: ${kind === "defect" ? "the defect is reported" : "the host not answering is no defect"}`);
+  }
+});
+
+test("the settings list ends at one deadline, however late a listing page hands over its conversation", async (t) => {
+  const f = fixture(t);
+  const s = f.make();
+  await s.ready;
+  const page = gate();
+  f.gateway.list = async observe => {
+    observe("a", new Promise<never>(() => {}));
+    await page.pass();
+    observe("b", new Promise<never>(() => {}));
+  };
+  const outcome = failureOf(s.list());
+  await page.reached;
+  await readBound(f);
+  await f.timers.tick(INSPECT_TIMEOUT_MS - 1);
+  page.release();
+  await f.drained();
+  await f.timers.tick(1);
+  const error = await outcome;
+  assert.ok(causesOf(error).every(cause => cause instanceof DeadlineExceeded),
+    "a conversation handed over just before the deadline does not extend it");
 });

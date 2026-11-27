@@ -1028,7 +1028,7 @@ test("the full list still observes every agent, but reads native ledgers only fo
   // Each observation is handled from the moment it is handed over, as the
   // gateway's contract asks of its caller.
   const listed: Promise<{ agent: import("./model").Observation } | { error: unknown }>[] = [];
-  await host.gateway.list((observation) => {
+  await host.gateway.list((_agentId, observation) => {
     listed.push(observation.then(agent => ({ agent }), (error: unknown) => ({ error })));
   });
   const outcomes = await Promise.all(listed);
@@ -1056,8 +1056,8 @@ test("each listed agent's observation settles on its own, so a slow or failing o
   // Each outcome is captured as its observation is handed over, so c's
   // failure, which can arrive while later pages are listed, is never unhandled.
   const listed: Promise<{ agent: string } | { error: string }>[] = [];
-  await host.gateway.list((observation) => {
-    listed.push(observation.then(agent => ({ agent: agent.agentId }), (error: unknown) => ({ error: String(error) })));
+  await host.gateway.list((agentId, observation) => {
+    listed.push(observation.then(agent => ({ agent: agent.agentId }), (error: unknown) => ({ error: `${agentId}: ${String(error)}` })));
   });
   assert.equal(dir.listCalls, Math.ceil((3 + INELIGIBLE.length) / 2), "every page is listed without waiting for b");
   assert.equal(listed.length, 3 + INELIGIBLE.length, "b is still listed");
@@ -1066,7 +1066,7 @@ test("each listed agent's observation settles on its own, so a slow or failing o
   assert.deepEqual(results.flatMap(result => "agent" in result ? [result.agent] : []), ["a", ...INELIGIBLE],
     "every other observation is returned");
   assert.deepEqual(results.flatMap(result => "error" in result ? [result.error] : []),
-    ["Error: observer failed for c"], "c's failure is returned with them");
+    ["c: Error: observer failed for c"], "c's failure is returned with them, handed over under c");
   host.stop();
 });
 
@@ -1086,8 +1086,8 @@ function directoryScheduler(scope: CleanupScope, dir: ReturnType<typeof director
     store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
     // The scheduler handles each observation as it is handed over; recording a
     // fulfilled one is a step of that same chain.
-    gateway: { ...host.gateway, list: observe => (listing = host.gateway.list(observation => {
-      observe(observation.then(agent => { dir.calls.push(`observed ${agent.agentId}`); return agent; }));
+    gateway: { ...host.gateway, list: observe => (listing = host.gateway.list((agentId, observation) => {
+      observe(agentId, observation.then(agent => { dir.calls.push(`observed ${agent.agentId}`); return agent; }));
     })) },
     settings: async () => ({ ...DEFAULT_SETTINGS }),
     now: () => 1_000_000,
