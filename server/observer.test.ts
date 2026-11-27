@@ -33,6 +33,16 @@ async function ledgerOf(observer: ReturnType<typeof createObserver>, agentId = '
   return current.ledger;
 }
 
+// A path the test makes unreadable for this process. POSIX permissions alone
+// do that, so the case runs where they exist and the process is not root.
+const unreadable = process.platform === 'win32' || process.getuid?.() === 0
+  ? 'no permission bit chmod can clear here' : false;
+const causeCode = (error: unknown): unknown => {
+  for (let current = error; current instanceof Error; current = current.cause)
+    if ('code' in current) return current.code;
+  return undefined;
+};
+
 async function fixture(scope: CleanupScope, files?: DurableFiles) {
   const home = await scope.folder('compact-observer-');
   let time = 1_000_000;
@@ -224,33 +234,86 @@ test('release caught in the middle of a ledger write still retires the request',
   assert.equal(await status(), 'settled');
 });
 
-test('opening a session removes closed or long-idle launches of that conversation only', async (t) => {
+test('cleanup removes closed or long-idle launches, judges an unreadable one by its age, and keeps each active one', async (t) => {
   const f = await fixture(cleanupScope(t));
   const day = 24 * 60 * 60_000;
   // File times before 1970 are not applied on Windows; use a present-day clock.
   const present = Date.now();
   f.advance(present);
   const ago = (ms: number) => new Date(1_000_000 + present - ms);
-  const launch = async (id: string, ledger: object, ageMs: number) => {
+  const launch = async (id: string, ledger: object | string, ageMs: number) => {
     const directory = join(f.parent, id);
     await mkdir(join(directory, 'mod'), { recursive: true });
-    await writeFile(join(directory, 'ledger.json'), JSON.stringify(ledger));
+    await writeFile(join(directory, 'ledger.json'), typeof ledger === 'string' ? ledger : JSON.stringify(ledger));
     await utimes(join(directory, 'ledger.json'), ago(ageMs), ago(ageMs));
   };
   await launch('closed', { ...f.ledger, closed: true }, 0);
   await launch('idle', { ...f.ledger }, day + 1);
   await launch('never-started', {}, day + 1);
   await launch('recent', { ...f.ledger }, day - 60_000);
+  await launch('unreadable-old', 'null', day + 1);
+  await launch('unreadable-recent', 'null', day - 60_000);
   await mkdir(join(f.parent, 'preparing'));
   await mkdir(join(f.parent, 'abandoned'));
   await utimes(join(f.parent, 'abandoned'), ago(day + 1), ago(day + 1));
   const other = await f.observer.prepareSession({ ...f.request, agentId: 'b' }, true);
   await f.observer.prepareSession(f.request, true);
   const current = JSON.parse(await readFile(join(f.parent, 'current.json'), 'utf8')).launchId;
+  const everything = (await readdir(f.parent)).filter(name => name !== 'current.json').sort();
+  assert(everything.includes('closed') && everything.includes('idle'), 'opening a session prunes nothing');
+  await f.observer.pruneLaunches();
   const remaining = (await readdir(f.parent)).filter(name => name !== 'current.json').sort();
-  assert.deepEqual(remaining, [current, f.manifest.launchId, 'preparing', 'receipts', 'recent'].sort());
+  assert.deepEqual(remaining, [current, 'preparing', 'receipts', 'recent', 'unreadable-recent'].sort(),
+    'the active launch is kept; an old launch is pruned by its age even when its ledger cannot be read');
   assert(other.env.CLAUDE_CODE_PLUGIN_DIRS.includes('observers'));
   assert.equal((await readdir(join(f.home, 'plugin-data/auto-compact-for-claude/observers'))).length, 2);
+});
+
+test('a conversation whose active launch cannot be read is left alone, and its fault is delivered', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  f.ledger.closed = true; await f.save();
+  await f.observer.prepareSession(f.request, true);
+  await writeFile(join(f.parent, 'current.json'), '{"launchId":');
+  const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
+  assert.ok(failure instanceof SubjectFailure && /^observer folder [a-f0-9]{64}$/.test(failure.subject),
+    'the fault comes back under its conversation\'s folder');
+  assert((await readdir(f.parent)).includes(f.manifest.launchId), 'not knowing the active launch, nothing is removed');
+});
+
+test('a launch still being opened is never pruned, even once it reads as closed', async (t) => {
+  const { files, holdRename } = heldFiles();
+  const f = await fixture(cleanupScope(t), files);
+  const held = holdRename(join(f.parent, 'current.json'));
+  const opening = f.observer.prepareSession(f.request, true);
+  await held.reached;
+  const fresh = (await readdir(f.parent)).find(name => ![f.manifest.launchId, 'receipts', 'current.json'].includes(name));
+  assert.ok(fresh, 'the new launch folder exists before its publication lands');
+  await writeFile(join(f.parent, fresh, 'ledger.json'), JSON.stringify({ ...f.ledger, launchId: fresh, closed: true }));
+  await f.observer.pruneLaunches();
+  assert((await readdir(f.parent)).includes(fresh), 'the launch being published is kept');
+  held.release();
+  await opening;
+});
+
+test('launch folders that cannot be removed are delivered once pruning has gone on with the rest', { skip: unreadable }, async (t) => {
+  const f = await fixture(cleanupScope(t));
+  f.ledger.closed = true; await f.save();
+  await f.observer.prepareSession({ ...f.request, agentId: 'b' }, true);
+  await f.observer.prepareSession(f.request, true);
+  // b's folder can no longer have entries removed.
+  const bParent = (await readdir(join(f.home, 'plugin-data/auto-compact-for-claude/observers')))
+    .map(name => join(f.home, 'plugin-data/auto-compact-for-claude/observers', name)).find(path => path !== f.parent);
+  assert.ok(bParent);
+  const bLaunch = JSON.parse(await readFile(join(bParent, 'current.json'), 'utf8')).launchId;
+  const stale = join(bParent, 'stale');
+  await mkdir(stale);
+  await writeFile(join(stale, 'ledger.json'), JSON.stringify({ ...f.ledger, launchId: 'stale', closed: true }));
+  await chmod(bParent, 0o500);
+  cleanupScope(t).defer(() => chmod(bParent, 0o700));
+  const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
+  assert.equal(causeCode(failure), 'EACCES', 'the removal failure comes back with its cause');
+  assert(!(await readdir(f.parent)).includes(f.manifest.launchId), 'a\'s closed launch was still removed');
+  assert((await readdir(bParent)).includes(bLaunch));
 });
 
 test('durable receipts survive closed-launch pruning and require every native identity field', async (t) => {
@@ -263,6 +326,7 @@ test('durable receipts survive closed-launch pruning and require every native id
   await writeFile(path, JSON.stringify(receipt));
   f.ledger.closed = true; await f.save();
   await f.observer.prepareSession(f.request, true);
+  await f.observer.pruneLaunches();
   assert.equal((await f.observer.receipt('a', operation))?.status, 'completed');
   for (const patch of [{ id: 'foreign' }, { launchId: 'foreign' }, { generation: 'foreign' },
     { revision: operation.revision + 1 }, { sessionId: 'foreign' }]) {
@@ -305,6 +369,20 @@ test('receipt cleanup protects retained work, collects old orphans and never fol
   assert.equal(await readFile(join(external, 'valuable.json'), 'utf8'), '{}');
 });
 
+test('a receipt that cannot be read is delivered once the sweep has gone on with the other orphans', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const receipts = join(f.parent, 'receipts');
+  const old = { id: 'orphan', launchId: f.manifest.launchId, generation: 'generation-1', sessionId: 'native-a',
+    revision: 1, status: 'completed', reason: null, observedAt: 100 };
+  await writeFile(join(receipts, 'orphan.json'), JSON.stringify(old));
+  // A receipt that is a link is no file of ours.
+  await writeFile(join(f.home, 'elsewhere.json'), JSON.stringify({ ...old, id: 'linked' }));
+  await symlink(join(f.home, 'elsewhere.json'), join(receipts, 'linked.json'));
+  await assert.rejects(f.observer.sweepReceipts([], 1000), /not a regular file/);
+  assert.deepEqual((await readdir(receipts)).sort(), ['linked.json'], 'the readable orphan was still collected');
+  assert.equal(await readFile(join(f.home, 'elsewhere.json'), 'utf8'), JSON.stringify({ ...old, id: 'linked' }));
+});
+
 test('a ledger caught mid-write is waited for, a malformed one is a fault, and a missing or stale one is absence', async (t) => {
   const f = await fixture(cleanupScope(t));
   assert.equal(await kindOf(f.observer), 'ledger');
@@ -332,15 +410,6 @@ test('a ledger caught mid-write is waited for, a malformed one is a fault, and a
   assert.equal(await kindOf(f.observer), 'none');
 });
 
-// A path the test makes unreadable for this process. POSIX permissions alone
-// do that, so the case runs where they exist and the process is not root.
-const unreadable = process.platform === 'win32' || process.getuid?.() === 0
-  ? 'no permission bit chmod can clear here' : false;
-const causeCode = (error: unknown): unknown => {
-  for (let current = error; current instanceof Error; current = current.cause)
-    if ('code' in current) return current.code;
-  return undefined;
-};
 
 test('a permission fault on the ledger, the request or a receipt keeps its underlying error', { skip: unreadable }, async (t) => {
   const f = await fixture(cleanupScope(t));

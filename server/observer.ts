@@ -462,6 +462,12 @@ export function createObserver(options: { home?: string; now?: () => number; wri
         throw error;
       }
     },
+    // Each conversation's launches other than its active one, removed once
+    // closed or a day idle; rejects with every folder it could not read or
+    // remove, once every conversation has been tried.
+    async pruneLaunches(): Promise<void> {
+      throw new Error(`not implemented: ${base}`);
+    },
     // In memory, so it never fails: whether this instance started that launch.
     startedHere: (agentId: string, launchId: string) => launchesStartedHere.get(agentId) === launchId,
     // The observation already holds what reading the observer found, so this

@@ -105,6 +105,8 @@ export function createScheduler(options: {
   now?: () => number;
   reporter: Reporter;
   receipts?: OperationReceipts;
+  // Removes launch folders that are no longer needed (the observer's pruneLaunches).
+  pruneLaunches?: () => Promise<void>;
   timers?: Timers;
 }) {
   const { gateway } = options;

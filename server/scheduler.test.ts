@@ -153,11 +153,23 @@ function fixture(t: ScopeContext, automatic = true) {
       await receiptHolds.get("sweep")?.pass();
     },
   };
-  const make = (options: { receipts?: boolean; timers?: Timers } = {}) =>
+  // Launch prunings as they start; the next one is held or fails when a test says so.
+  let launchPrunes = 0;
+  let launchPrune: { held?: Gate; error?: Error } = {};
+  const pruneLaunches = async () => {
+    launchPrunes++;
+    signal.changed();
+    const next = launchPrune;
+    launchPrune = {};
+    await next.held?.pass();
+    if (next.error) throw next.error;
+  };
+  const make = (options: { receipts?: boolean; launches?: boolean; timers?: Timers } = {}) =>
     createScheduler({
       store,
       reporter,
       ...options.receipts ? { receipts } : {},
+      ...options.launches ? { pruneLaunches } : {},
       gateway,
       settings: async () => {
         counts.settings++;
@@ -216,6 +228,10 @@ function fixture(t: ScopeContext, automatic = true) {
       return held;
     },
     receiptCalls,
+    get launchPrunes() { return launchPrunes; },
+    // Holds the next launch pruning once it has started.
+    holdLaunchPrune(): Gate { const held = gate(); launchPrune = { held }; return held; },
+    failLaunchPrune(error: Error) { launchPrune = { error }; },
     // What was reported so far; reading it is the test's check.
     get errors() { return reporter.errors; },
     reporter,
@@ -3047,4 +3063,34 @@ test("a session read whose observer fault arrives after the read's bound still r
   held.release();
   await f.until(() => f.reporter.reports.length > 0);
   assert.deepEqual(reportsOf(f), [["conversation a", "Error: EACCES: ledger"]], "the late observation's fault still reaches the log");
+});
+
+test("launch folders are pruned at startup and then hourly, outside the state queue", async (t) => {
+  const f = fixture(t);
+  const held = f.holdLaunchPrune();
+  const s = f.make({ launches: true });
+  await s.ready;
+  await held.reached;
+  assert.equal(await s.toggle("a", false), true, "a held pruning holds no state change");
+  held.release();
+  await s.tick();
+  assert.equal(f.launchPrunes, 1, "not again within the hour");
+  f.advance(HISTORY_SWEEP_INTERVAL_MS);
+  await s.tick();
+  await f.until(() => f.launchPrunes === 2);
+});
+
+test("a launch pruning that fails is reported under its subject and waits for the next hourly cleanup", async (t) => {
+  const f = fixture(t);
+  const denied = new Error("EACCES: launch folder");
+  f.failLaunchPrune(denied);
+  const s = f.make({ launches: true });
+  await s.ready;
+  await f.until(() => f.reporter.reports.length > 0);
+  assert.deepEqual(f.reporter.reports, [{ subject: "launch pruning", error: denied }]);
+  await s.tick();
+  assert.equal(f.launchPrunes, 1, "a failure does not bring the next pruning forward");
+  f.advance(HISTORY_SWEEP_INTERVAL_MS);
+  await s.tick();
+  await f.until(() => f.launchPrunes === 2);
 });
