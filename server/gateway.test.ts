@@ -1725,3 +1725,98 @@ test("every host call that answers tells the reporter, and one that fails does n
   assert.equal(host.answers(), answered, "a host call that failed is no answer");
   host.ref.refresh = refresh;
 });
+
+// The completed boundary of the attempt's own command turn.
+const COMPLETED = [{ type: "compaction", status: "completed", trigger: "manual" }];
+
+test("a send the host rejects is handed to the attempt's owner once, and the outcome stays unconfirmed", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, []);
+  const rejected = new Error("host rejected the send");
+  host.ref.send = async () => { throw rejected; };
+  const attempt = host.gateway.compact("a");
+  await host.clock.armed(40);
+  await host.clock.tick(40);
+  assert.equal((await attempt).status, "unknown", "a rejection may still mean delivery");
+  assert.deepEqual(host.faults, [rejected], "the host's rejection is visible, once");
+});
+
+test("a send that only outlasts its own wait is no fault of the attempt", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, [], undefined, false, [], { dispatchTimeoutMs: 10 });
+  host.ref.send = () => new Promise<never>(() => {});
+  const attempt = host.gateway.compact("a");
+  await host.clock.armed(10);
+  await host.clock.tick(10);
+  await host.clock.armed(30);
+  await host.clock.tick(30);
+  assert.equal((await attempt).status, "unknown");
+  assert.deepEqual(host.faults, [], "the send's own deadline is expected");
+});
+
+test("an observer result or receipt that cannot be read is kept while observation goes on to its evidence", async (t) => {
+  const scope = cleanupScope(t);
+  const native = observer({ status: "completed", detail: "Native PostCompact" });
+  const unreadable = new Error("Claude observer file could not be read: receipt");
+  native.receipt = async () => { throw unreadable; };
+  const host = fixture(scope, COMPLETED, undefined, false, undefined, { observer: native });
+  const outcome = await host.gateway.compact("a");
+  assert.equal(outcome.status, "completed", "the ledger's answer is still read beside the faulty receipt");
+  assert.deepEqual(host.faults, [unreadable], "the attempt's last fault is handed over once, not once per poll");
+});
+
+test("history reads that fail after a lost live view hand over only their last fault", async (t) => {
+  const scope = cleanupScope(t);
+  let time = Date.now();
+  const native = observer({ status: "completed", detail: "Native PostCompact" });
+  const host = fixture(scope, [], undefined, false, [], { observer: native, timeoutMs: 120_000, now: () => time });
+  const send = host.ref.send;
+  let emit!: (message: unknown) => void;
+  const subscribe = host.ref.timeline.subscribe;
+  host.ref.timeline.subscribe = listener => { emit = listener; return subscribe(listener); };
+  host.ref.send = async (text, options) => {
+    await send(text, options);
+    emit({ agentId: "a", event: { type: "subscription_restored" }, subscriptionId: "s" });
+  };
+  let reads = 0;
+  host.ref.timeline.refetch = async () => { reads++; throw new Error(`history read ${reads} failed`); };
+  const attempt = host.gateway.compact("a", undefined, {
+    id: "history", sendBy: time + 30_000, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+  });
+  scope.defer(() => { time += 120_000; });
+  await host.clock.until(() => reads >= 1);
+  time += 1_000;
+  await host.clock.until(() => reads >= 2);
+  time += 120_000;
+  assert.equal((await attempt).status, "unknown");
+  assert.equal(host.faults.length, 1, "one fault for the attempt");
+  assert.equal(String(host.faults[0]), `Error: history read ${reads} failed`, "and it is the last one");
+});
+
+test("after sending, a failed checkpoint ends the attempt unconfirmed and reaches the attempt's owner", async (t) => {
+  const scope = cleanupScope(t);
+  const native = observer({ status: "completed", detail: "Native PostCompact" });
+  const host = fixture(scope, COMPLETED, undefined, false, undefined, { observer: native });
+  const full = new Error("disk full");
+  let checkpoints = 0;
+  const outcome = await host.gateway.compact("a", undefined, {
+    id: "checkpoint", sendBy: host.clock.now() + 10_000, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+    // The preparation's and the marker's checkpoints land; the one before completion fails.
+    checkpoint: async () => { if (++checkpoints > 2) throw full; },
+  });
+  assert.equal(outcome.status, "unknown", "the marker exists, so the outcome is at least unknown");
+  assert.deepEqual(host.faults, [full]);
+});
+
+test("an observer fault in the refresh that verifies completion reaches the attempt's owner", async (t) => {
+  const scope = cleanupScope(t);
+  const native = observer({ status: "completed", detail: "Native PostCompact" });
+  const read = native.read;
+  const unreadable = new Error("Claude observer file could not be read: ledger");
+  let reads = 0;
+  // The two reads before sending see the observer; the one after completion cannot.
+  native.read = async id => { if (++reads > 2) throw unreadable; return read(id); };
+  const host = fixture(scope, COMPLETED, undefined, false, undefined, { observer: native });
+  assert.equal((await host.gateway.compact("a")).status, "completed", "the session is still the same one");
+  assert.deepEqual(host.faults, [unreadable]);
+});
