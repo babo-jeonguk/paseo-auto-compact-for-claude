@@ -3124,6 +3124,43 @@ test("a launch pruning that fails is reported under its subject and waits for th
     "the next hourly pruning succeeded and cleared what the failed one reported");
 });
 
+test("a conversation's read failure is cleared only by a clean read of it, and a listing's only by a listing", async (t) => {
+  const f = fixture(t); f.addAgent("b");
+  const s = f.make(); await s.ready;
+  const list = f.gateway.list;
+  const read = new Error("EIO: ledger of b"), page = new Error("EIO: listing page");
+  f.gateway.list = async observe => { observe("b", Promise.reject(read)); throw page; };
+  const failure = await failureOf(s.observe({ kind: "full" }));
+  assert.deepEqual(everyCause(failure).map(cause => cause instanceof SubjectFailure ? [cause.subject, cause.owner] : null),
+    [["conversation b", "conversation b read"], ["observation", "observation listing"]],
+    "each failure names the work it belongs to");
+  f.gateway.list = list;
+  const before = f.reporter.lifecycle.length;
+  await s.observe({ kind: "agent", agentId: "a" });
+  assert.deepEqual(f.reporter.lifecycle.slice(before), ["cleared conversation a read"],
+    "a pass that neither read b nor listed clears neither");
+  await s.observe({ kind: "full" });
+  const after = f.reporter.lifecycle.slice(before);
+  assert(after.includes("cleared conversation b read") && after.includes("cleared observation listing"));
+});
+
+test("a status read whose settings read fails after the read's bound reports it under the settings read, until one succeeds", async (t) => {
+  const f = fixture(t), s = f.make(); await s.ready;
+  const held = gate();
+  const failure = new Error("EIO: settings");
+  f.holdSettings(0, async () => { await held.pass(); throw failure; });
+  const status = failureOf(s.session("a"));
+  await held.reached;
+  await readBound(f);
+  await f.timers.tick(INSPECT_TIMEOUT_MS);
+  assert.ok(causesOf(await status).some(cause => cause instanceof DeadlineExceeded), "the read timed out");
+  held.release();
+  await f.until(() => f.reporter.reports.length > 0);
+  f.reporter.assertReports([{ subject: "settings", error: failure }], "the late failure names the read it concerns");
+  await s.session("a");
+  assert(f.reporter.lifecycle.includes("cleared settings"), "a settings read that succeeds clears it");
+});
+
 test("a status read whose host read fails after the read's bound reports it under its conversation", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
   const held = gate();
@@ -3137,4 +3174,6 @@ test("a status read whose host read fails after the read's bound reports it unde
   held.release();
   await f.until(() => f.reporter.reports.length > 0);
   f.reporter.assertReports([{ subject: "conversation a", error: failure }], "the late failure names the conversation it concerns");
+  await s.session("a");
+  assert(f.reporter.lifecycle.includes("cleared conversation a read"), "a clean read of the conversation clears it");
 });

@@ -188,6 +188,40 @@ test("dispatch marker recovery observes without resending and uses matching evid
   assert.equal(f.sends, 0);
 });
 
+test("an inspection that succeeds clears only the inspection's own failures", async (t) => {
+  const f = fixture(t);
+  f.operation.state = "observing";
+  f.operation.evidence = { dispatchStartedAt: 1000 };
+  const worker = f.make();
+  await worker.reconcile();
+  assert(f.reporter.lifecycle.includes("cleared operation operation-a inspection"));
+  assert(!f.reporter.lifecycle.includes("cleared operation operation-a"), "a dispatch or cleanup failure of the operation stays remembered");
+});
+
+test("an older run's inspection that fails after a newer run finished the operation leaves no entry behind", async (t) => {
+  const f = fixture(t);
+  f.operation.state = "observing";
+  f.operation.evidence = { dispatchStartedAt: 1000 };
+  const held = gate();
+  const late = new Error("EIO: receipt");
+  f.gateway.inspect = async () => { await held.pass(); throw late; };
+  const worker = f.make();
+  const first = worker.reconcile();
+  await held.reached;
+  await f.until(() => f.timers.pendingWithin(INSPECT_TIMEOUT_MS) > 0);
+  await f.timers.tick(INSPECT_TIMEOUT_MS);
+  await first;
+  f.gateway.inspect = async () => ({ status: "completed", detail: "matching evidence" });
+  await worker.reconcile();
+  assert.equal(f.operation.state, "succeeded");
+  const settled = f.reporter.lifecycle.length;
+  held.release();
+  await f.until(() => f.reporter.reports.length > 0);
+  f.reporter.assertReports([{ subject: "operation operation-a", error: late }]);
+  assert.deepEqual(f.reporter.lifecycle.slice(settled), ["ended operation operation-a"],
+    "the operation is over, so the late report is followed by its end");
+});
+
 test("unconfirmed send remains observable until its fixed deadline, never retried", async (t) => {
   const f = fixture(t);
   f.gateway.compact = async (_id, _expected, execution) => {

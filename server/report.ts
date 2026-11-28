@@ -18,9 +18,11 @@ export const REPORT_GRACE_MS = 30_000;
 // such as one conversation's read in an observation pass.
 export class SubjectFailure extends Error {
   readonly subject: string;
-  constructor(subject: string, cause: unknown) {
+  readonly owner?: string;
+  constructor(subject: string, cause: unknown, owner?: string) {
     super(`${subject} failed`, { cause });
     this.subject = subject;
+    if (owner !== undefined) this.owner = owner;
   }
 }
 export const conversationSubject = (agentId: string): string => `conversation ${agentId}`;

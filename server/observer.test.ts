@@ -349,8 +349,12 @@ test('a launch whose activity file and its file time cannot be read is judged by
     fault.message.startsWith('Claude observer file could not be read') && causeCode(fault) === 'EACCES');
   assert.equal(readFaults.length, 2, 'each ledger that could not be read reaches the cleanup\'s owner as itself');
   assert((await readdir(f.parent)).includes('sealed-recent'), 'a young folder is kept');
-  assert(faults.length > 2 && faults.every(fault => causeCode(fault) === 'EACCES'),
-    'the old folder is due by its own age, and its removal failure is delivered too');
+  // Reading the ledger and its file time fail with `lstat`; removing the folder
+  // is the only step that fails otherwise.
+  const removals = faults.filter(fault => fault instanceof Error && 'syscall' in fault && fault.syscall !== 'lstat' &&
+    'path' in fault && String(fault.path).includes('sealed-'));
+  assert.equal(removals.length, 1, 'the old folder is due by its own age, and its removal failure is delivered too');
+  assert(String((removals[0] as Error & { path: string }).path).includes('sealed-old') && causeCode(removals[0]) === 'EACCES');
 });
 
 test('a sweep delivers every folder\'s failure and still sweeps the other folders', async (t) => {
