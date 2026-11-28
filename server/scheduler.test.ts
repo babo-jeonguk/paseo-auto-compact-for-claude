@@ -798,7 +798,7 @@ test("a refused compaction does not affect another conversation's Compact now", 
   f.holdCompact("a", async () => {
     started();
     await gate;
-    throw new Refusal("Claude is still working");
+    throw new Refusal("Claude is still working", "claude_working");
   });
   const s = f.make();
   await s.ready;

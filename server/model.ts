@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { z } from "zod";
-import { CompactOperationSchema, StatusSchema, type Blocked, type CompactTarget, type Row } from "../shared/rpc";
+import { CompactOperationSchema, StatusSchema, type Blocked, type BlockedReason, type CompactTarget, type Row } from "../shared/rpc";
 import type { CacheWindow } from './cache';
 import type { ObserverReading } from './observer';
 
@@ -78,8 +78,17 @@ export type CompactOutcome = { status: "completed" | "failed" | "unknown"; detai
 // A condition that makes sending wrong, not a fault: the attempt ends without
 // retry. Any other error before the dispatch marker is a fault, retried until
 // the send deadline. The worker alone makes this distinction.
-// Stub: replaced by the fix.
-export class Refusal extends Error { declare readonly code?: string; }
+// Each refusal says which condition it is by its `code`, so nothing tells
+// refusals apart by their wording; its message is the reason shown to the user.
+export type RefusalCode = BlockedReason | "compaction_running" | "session_changed" | "resume_required" |
+  "observer_unavailable" | "observer_not_set_up" | "reservation_changed" | "claude_working";
+export class Refusal extends Error {
+  readonly code: RefusalCode;
+  constructor(message: string, code: RefusalCode) {
+    super(message);
+    this.code = code;
+  }
+}
 // A file or folder that is not there is the same as one with nothing to do;
 // any other error is a failure worth reporting.
 export const missing = (error: unknown): boolean =>
@@ -114,7 +123,7 @@ export function unusableObserver(reading: ObserverReading | undefined): { error:
     return { error: new ObserverFileFault("Claude observer could not be read mid-write",
       join(reading.directory, "ledger.json"), { code: "mid_write" }) };
   if (reading?.kind === "fault") return { error: reading.error };
-  if (reading?.kind === "setup") return { error: new Refusal("Claude observer could not be set up in this session; reopen it") };
+  if (reading?.kind === "setup") return { error: new Refusal("Claude observer could not be set up in this session; reopen it", "observer_not_set_up") };
   return null;
 }
 // An observer whose read failed or that could not be set up: the status it shows.

@@ -577,13 +577,13 @@ export function createObserver(options: { home?: string; now?: () => number; wri
           const placeholder = placeholderReason(current.preparedAt, agent);
           // A starting observer is a fault: retried until the send deadline.
           if (placeholder.reason === 'observer_starting') throw new Error(placeholder.detail);
-          throw new Refusal(placeholder.detail);
+          throw new Refusal(placeholder.detail, placeholder.reason);
         }
         if (current.kind !== 'ledger' || current.ledger.sessionId !== agent.sessionId)
-          throw new Refusal('Claude observer unavailable');
+          throw new Refusal('Claude observer unavailable', 'observer_unavailable');
         const { ledger, directory } = current;
-        if (claudeWorking(ledger)) throw new Refusal('Claude is still working');
-        if (requireCache) { const blocked = reason(ledger, agent); if (blocked) throw new Refusal(blocked.detail); }
+        if (claudeWorking(ledger)) throw new Refusal('Claude is still working', 'claude_working');
+        if (requireCache) { const blocked = reason(ledger, agent); if (blocked) throw new Refusal(blocked.detail, blocked.reason); }
         const request = { id, preparation, launchId: ledger.launchId, generation: ledger.generation,
           sessionId: ledger.sessionId, revision: ledger.revision, preparedAt: now(), expiresAt,
           requireCache, cacheDeadline: ledger.cacheDeadline, clockEpoch: ledger.clockEpoch, status: 'prepared' };

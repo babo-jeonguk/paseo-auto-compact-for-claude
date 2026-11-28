@@ -81,7 +81,7 @@ test("waitAll resolves with every work's value in the order given", async () => 
 });
 
 test("waitAll delivers a single failure as itself, whatever its type", async () => {
-  for (const failure of [new Refusal("refused"), new Stopped(), new DeadlineExceeded(), new TypeError("defect")]) {
+  for (const failure of [new Refusal("refused", "session_changed"), new Stopped(), new DeadlineExceeded(), new TypeError("defect")]) {
     const passing = held<string>();
     const all = rejection(waitAll([passing.promise, Promise.reject(failure)]));
     passing.resolve("value");

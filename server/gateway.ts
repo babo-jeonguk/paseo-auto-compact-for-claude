@@ -175,7 +175,7 @@ export function createGateway(options: {
     guard: DispatchGuard | undefined, execution: ExecutionContext): ReturnType<Gateway["compact"]> {
     if (stopped) throw new Error("Plugin stopped");
     // A concurrent dispatch of this conversation is a condition, not a fault.
-    if (busy.has(agentId)) throw new Refusal("Compaction already running for this conversation");
+    if (busy.has(agentId)) throw new Refusal("Compaction already running for this conversation", "compaction_running");
     // `timeoutMs` is the live-observation budget only. Until the dispatch marker
     // the send deadline applies; after it a fresh observation budget, so a late
     // send is still observed in full.
@@ -241,8 +241,8 @@ export function createGateway(options: {
       const before = await read(gateway.refresh(agentId).then(readable));
       if (!before?.sessionId || !before.idle || !before.eligible ||
           (expected && !unchanged({ revision: expected.revision, target: targetOf(expected) }, before)))
-        throw new Refusal("Claude session unavailable, busy or changed");
-      if (before.resumeRequired) throw new Refusal(SESSION_RESUME_REQUIRED);
+        throw new Refusal("Claude session unavailable, busy or changed", "session_changed");
+      if (before.resumeRequired) throw new Refusal(SESSION_RESUME_REQUIRED, "resume_required");
       // Both bound only when sending may start. Claude admits the compaction
       // for as long as it can still be observed.
       const startBy = Math.min(guard?.expiresAt ?? Infinity, sendBy);
@@ -255,7 +255,7 @@ export function createGateway(options: {
         evidence.native = { id, launchId, generation, sessionId, revision,
           ...(operation.preparation ? { preparation: operation.preparation } : {}) };
         await checkpoint(true);
-      } else if (automatic) throw new Refusal("Claude observer unavailable");
+      } else if (automatic) throw new Refusal("Claude observer unavailable", "observer_unavailable");
       pending.set(agentId, entry);
       completions.set(agentId, event => { if (armed && event.turnId) endings.set(event.turnId, event); });
       subscription = ref.timeline.subscribe(({ event }) => {
@@ -278,8 +278,8 @@ export function createGateway(options: {
       if (stopped || !execution.current()) throw new Stopped();
       if (!current?.idle || !unchanged({ revision: before.revision, target: targetOf(before) }, current) ||
           (guard && !await read(guard.allowed())))
-        throw new Refusal("Reservation cancelled or session changed before send");
-      if (current.resumeRequired) throw new Refusal(SESSION_RESUME_REQUIRED);
+        throw new Refusal("Reservation cancelled or session changed before send", "reservation_changed");
+      if (current.resumeRequired) throw new Refusal(SESSION_RESUME_REQUIRED, "resume_required");
       // Durable marker must precede the external side effect. Recovery never
       // resends once this marker exists, even if a crash preceded ref.send.
       evidence.dispatchStartedAt = now();

@@ -10,21 +10,26 @@ const keysOf = (value: object) =>
 // nothing converted first: an error is the very object, an array matches
 // element by element, a plain object key by key (symbol keys included), and
 // any other value by Object.is. So no other value, however it reads, can stand
-// in for an expected error. An expected Map, Set or class instance is refused,
-// so a test never gets a comparison this does not make.
+// in for an expected error. An array's hole matches only a hole. An expected
+// Map, Set or class instance is refused, whatever the actual value is, so a
+// test never gets a comparison this does not make.
 function same(actual: unknown, expected: unknown): boolean {
+  if (typeof expected === "object" && expected !== null && !(expected instanceof Error) &&
+    !Array.isArray(expected) && !isPlain(expected))
+    throw new TypeError(`assertSame compares errors, arrays, plain objects and primitives, not ${inspect(expected)}`);
   if (expected instanceof Error || actual instanceof Error) return actual === expected;
-  if (Array.isArray(expected))
-    return Array.isArray(actual) && actual.length === expected.length &&
-      expected.every((entry, index) => same(actual[index], entry));
+  if (Array.isArray(expected)) {
+    if (!Array.isArray(actual) || actual.length !== expected.length) return false;
+    for (let index = 0; index < expected.length; index++)
+      if (index in actual !== index in expected || !same(actual[index], expected[index])) return false;
+    return true;
+  }
   if (isPlain(expected)) {
     if (!isPlain(actual)) return false;
     const keys = keysOf(expected), others = keysOf(actual);
     return keys.length === others.length &&
       keys.every(key => others.includes(key) && same(Reflect.get(actual, key), Reflect.get(expected, key)));
   }
-  if (typeof expected === "object" && expected !== null)
-    throw new TypeError(`assertSame compares errors, arrays, plain objects and primitives, not ${inspect(expected)}`);
   return Object.is(actual, expected);
 }
 

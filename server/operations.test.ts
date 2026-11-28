@@ -327,7 +327,7 @@ const automatic = (f: Fixture) => {
   f.operation.reservationEndedAt = f.time - dueAt(0, DEFAULT_SETTINGS);
   f.agent.tokens = DEFAULT_SETTINGS.threshold;
   f.gateway.automatic = async (agent, guard, execution) => {
-    if (guard && !await guard.allowed()) throw new Refusal("Reservation cancelled or session changed before send");
+    if (guard && !await guard.allowed()) throw new Refusal("Reservation cancelled or session changed before send", "reservation_changed");
     return f.gateway.compact(agent.agentId, agent, execution);
   };
 };
@@ -531,9 +531,10 @@ test("a stale read cannot skip a faulted operation's retry wait", async (t) => {
 });
 
 test("a refusal ends the attempt without retry and records that nothing was sent", async (t) => {
-  for (const reason of ["Claude is still working", "Compaction already running for this conversation"]) {
+  for (const [reason, code] of [["Claude is still working", "claude_working"],
+    ["Compaction already running for this conversation", "compaction_running"]] as const) {
     const f = fixture(t), worker = f.make();
-    f.gateway.compact = async () => { throw new Refusal(reason); };
+    f.gateway.compact = async () => { throw new Refusal(reason, code); };
     await worker.reconcile();
     assert.equal(f.operation.state, "failed", reason);
     assert.equal(f.operation.result?.code, "failed_before_dispatch", reason);
@@ -1010,7 +1011,7 @@ test("a fault an earlier run's work meets after that run ended is reported at on
   const late = new Error("EIO: retirement of the earlier preparation");
   assert.ok(earlier, "the first run handed the gateway its execution");
   earlier.fault(late);
-  earlier.fault(new Refusal("Claude is still working"));
+  earlier.fault(new Refusal("Claude is still working", "claude_working"));
   f.reporter.assertErrors([late], "the earlier run's fault is its own and is reported; a refusal never is");
   held.release();
   await retry;
@@ -1164,7 +1165,7 @@ test("a pre-send read that fails after its sibling already failed still reaches 
 test("a refusal grouped with a sibling's failure still ends the attempt at once, and the failure is reported", async (t) => {
   for (const order of ["refusal first", "failure first"] as const) {
     const f = fixture(t);
-    const refusal = new Refusal("Claude observer could not be set up in this session; reopen it");
+    const refusal = new Refusal("Claude observer could not be set up in this session; reopen it", "observer_not_set_up");
     const failure = new Error("EACCES: settings");
     const first = gate();
     f.gateway.refresh = async () => { if (order === "failure first") await first.pass(); throw refusal; };

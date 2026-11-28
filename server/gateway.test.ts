@@ -390,7 +390,7 @@ test('last-moment off policy and expired delivery prevent public send', async (t
 
 test('before sending, a refusal and any other error are both thrown for the worker to classify', async (t) => {
   const scope = cleanupScope(t);
-  for (const error of [new Refusal('Claude is still working'), new Error('EIO')]) {
+  for (const error of [new Refusal('Claude is still working', 'claude_working'), new Error('EIO')]) {
     const native = observer(null);
     native.prepare = () => native.preparation(async () => { throw error; });
     const host = fixture(scope, [], undefined, false, [], { observer: native });
@@ -514,7 +514,7 @@ test('an absent or unreadable observer is not misreported as a session awaiting 
     const native = observer(null);
     native.read = read;
     native.startedHere = () => false;
-    native.prepare = () => native.preparation(async () => { throw new Refusal('Claude observer unavailable'); });
+    native.prepare = () => native.preparation(async () => { throw new Refusal('Claude observer unavailable', 'observer_unavailable'); });
     const host = fixture(scope, [], undefined, false, [], { observer: native });
       const agent = (await host.gateway.refresh('a'))!;
     assert.equal(agent.resumeRequired, undefined);
