@@ -1,22 +1,36 @@
 import assert from "node:assert/strict";
+import { inspect } from "node:util";
 
-// Deep equality in which an error is the very object, not one that reads
-// alike: a test that expects one failure cannot pass on another with the same
-// name and message. Each distinct error is shown by its order of first
-// appearance (expected first) and its text, so a mismatch still reads plainly.
+const isPlain = (value: unknown): value is object =>
+  typeof value === "object" && value !== null && Object.getPrototypeOf(value) === Object.prototype;
+const keysOf = (value: object) =>
+  Reflect.ownKeys(value).filter(key => Object.prototype.propertyIsEnumerable.call(value, key));
+
+// Whether two values are the same for a test, compared as they are, with
+// nothing converted first: an error is the very object, an array matches
+// element by element, a plain object key by key (symbol keys included), and
+// any other value by Object.is. So no other value, however it reads, can stand
+// in for an expected error. An expected Map, Set or class instance is refused,
+// so a test never gets a comparison this does not make.
+function same(actual: unknown, expected: unknown): boolean {
+  if (expected instanceof Error || actual instanceof Error) return actual === expected;
+  if (Array.isArray(expected))
+    return Array.isArray(actual) && actual.length === expected.length &&
+      expected.every((entry, index) => same(actual[index], entry));
+  if (isPlain(expected)) {
+    if (!isPlain(actual)) return false;
+    const keys = keysOf(expected), others = keysOf(actual);
+    return keys.length === others.length &&
+      keys.every(key => others.includes(key) && same(Reflect.get(actual, key), Reflect.get(expected, key)));
+  }
+  if (typeof expected === "object" && expected !== null)
+    throw new TypeError(`assertSame compares errors, arrays, plain objects and primitives, not ${inspect(expected)}`);
+  return Object.is(actual, expected);
+}
+
+// Asserts that `actual` is the same as `expected`, each error as the very object.
 export function assertSame(actual: unknown, expected: unknown, message?: string) {
-  const ids = new Map<Error, number>();
-  const mark = (value: unknown): unknown => {
-    if (value instanceof Error) {
-      const id = ids.get(value) ?? ids.size + 1;
-      ids.set(value, id);
-      return `error #${id}: ${String(value)}`;
-    }
-    if (Array.isArray(value)) return value.map(mark);
-    if (typeof value === "object" && value !== null && Object.getPrototypeOf(value) === Object.prototype)
-      return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, mark(entry)]));
-    return value;
-  };
-  const wanted = mark(expected);
-  assert.deepStrictEqual(mark(actual), wanted, message);
+  if (same(actual, expected)) return;
+  throw new assert.AssertionError({ actual, expected, operator: "assertSame",
+    message: message ?? `Expected the same values, each error as the very object:\n${inspect(actual)}\nshould be\n${inspect(expected)}` });
 }

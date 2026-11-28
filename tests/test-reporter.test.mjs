@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { cleanupScope } from './support/scope.ts';
 import { testReporter } from './support/report.ts';
+import { assertSame } from './support/same.ts';
 
 // A test context as the scope sees it: `end()` runs its hooks the way the
 // runner does when the test ends.
@@ -46,7 +47,17 @@ test('an assertion takes an error as the very object, so one that reads alike fa
   assert.throws(() => reporter.assertErrors([new Error('EACCES')]), assert.AssertionError);
   assert.throws(() => reporter.assertReports([{ subject: 'cleanup', error: new Error('EACCES') }]), assert.AssertionError);
   reporter.assertErrors([denied]);
+  // Nothing is converted before it is compared, so not even an expected
+  // error's own description stands in for it.
+  reporter.report('cleanup', 'error #2: Error: EACCES');
+  assert.throws(() => reporter.assertErrors([denied, new Error('EACCES')]), assert.AssertionError);
+  reporter.assertErrors([denied, 'error #2: Error: EACCES']);
   await c.end();
+});
+
+test('an assertion refuses a container it does not compare, instead of comparing it some other way', () => {
+  assert.throws(() => assertSame(new Map(), new Map()), TypeError);
+  assert.throws(() => assertSame([new Set()], [new Set()]), TypeError);
 });
 
 test('an assertion through a view acknowledges every report, so the view states what it leaves out', async () => {
