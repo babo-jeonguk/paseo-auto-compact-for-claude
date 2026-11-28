@@ -319,6 +319,67 @@ test('launch folders that cannot be removed are delivered once pruning has gone 
   assert((await readdir(bParent)).includes(bLaunch));
 });
 
+// The failures a pruning or sweep delivered, each taken out of its folder's subject.
+const deliveredFaults = (failure: unknown) =>
+  causesOf(failure).map(cause => cause instanceof SubjectFailure ? cause.cause : cause);
+
+test('a launch whose activity file and its file time cannot be read is judged by its folder\'s age, and the read fault is delivered', { skip: unreadable }, async (t) => {
+  const scope = cleanupScope(t);
+  const f = await fixture(scope);
+  const day = 24 * 60 * 60_000;
+  const present = Date.now();
+  f.advance(present);
+  await f.observer.prepareSession(f.request, true);
+  const sealed = async (id: string, ageMs: number) => {
+    const directory = join(f.parent, id);
+    await mkdir(directory);
+    await writeFile(join(directory, 'ledger.json'), JSON.stringify({ ...f.ledger, launchId: id }));
+    const at = new Date(present - ageMs);
+    await utimes(directory, at, at);
+    // Readable as a folder, but nothing inside it can be reached.
+    await chmod(directory, 0o600);
+    scope.defer(() => chmod(directory, 0o700));
+    return directory;
+  };
+  await sealed('sealed-recent', 60_000);
+  await sealed('sealed-old', day + 60_000);
+  const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
+  const faults = deliveredFaults(failure);
+  const readFaults = faults.filter(fault => fault instanceof Error &&
+    fault.message.startsWith('Claude observer file could not be read') && causeCode(fault) === 'EACCES');
+  assert.equal(readFaults.length, 2, 'each ledger that could not be read reaches the cleanup\'s owner as itself');
+  assert((await readdir(f.parent)).includes('sealed-recent'), 'a young folder is kept');
+  assert(faults.length > 2 && faults.every(fault => causeCode(fault) === 'EACCES'),
+    'the old folder is due by its own age, and its removal failure is delivered too');
+});
+
+test('a sweep delivers every folder\'s failure and still sweeps the other folders', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const old = { id: 'orphan', launchId: f.manifest.launchId, generation: 'generation-1', sessionId: 'native-a',
+    revision: 1, status: 'completed', reason: null, observedAt: 100 };
+  const folders = [];
+  for (const agentId of ['b', 'c', 'd']) {
+    await f.observer.prepareSession({ ...f.request, agentId }, true);
+  }
+  const observers = join(f.home, 'plugin-data/auto-compact-for-claude/observers');
+  for (const name of await readdir(observers)) folders.push(join(observers, name));
+  // One conversation's receipts folder is a link, another holds a receipt that
+  // is a link, and every folder holds a readable orphan.
+  const [linked, faulty, ...rest] = folders;
+  const external = join(f.home, 'external'); await mkdir(external);
+  await rm(join(linked, 'receipts'), { recursive: true, force: true });
+  await symlink(external, join(linked, 'receipts'), process.platform === 'win32' ? 'junction' : 'dir');
+  await writeFile(join(f.home, 'elsewhere.json'), JSON.stringify({ ...old, id: 'linked' }));
+  await symlink(join(f.home, 'elsewhere.json'), join(faulty, 'receipts', 'linked.json'));
+  for (const folder of [faulty, ...rest]) await writeFile(join(folder, 'receipts', 'orphan.json'), JSON.stringify(old));
+  const failure = await f.observer.sweepReceipts([], 1000).then(() => null, (error: unknown) => error);
+  const messages = deliveredFaults(failure).map(fault => fault instanceof Error ? fault.message : String(fault));
+  assert.equal(messages.length, 2, 'the unsafe folder and the unreadable receipt are both delivered');
+  assert(messages.some(message => /Unsafe/.test(message)) && messages.some(message => /not a regular file/.test(message)));
+  for (const folder of [faulty, ...rest])
+    assert(!(await readdir(join(folder, 'receipts'))).includes('orphan.json'), 'every other folder is still swept');
+});
+
 test('durable receipts survive closed-launch pruning and require every native identity field', async (t) => {
   const f = await fixture(cleanupScope(t));
   const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'caller-request').ready;

@@ -3080,6 +3080,23 @@ test("launch folders are pruned at startup and then hourly, outside the state qu
   await f.until(() => f.launchPrunes === 2);
 });
 
+test("a held history sweep holds no launch pruning, at startup or in an hourly tick", async (t) => {
+  const f = fixture(t);
+  const startup = f.holdReceipts("sweep");
+  const s = f.make({ receipts: true, launches: true });
+  await startup.reached;
+  await f.until(() => f.launchPrunes === 1);
+  startup.release();
+  await s.ready;
+  f.advance(HISTORY_SWEEP_INTERVAL_MS);
+  const hourly = f.holdReceipts("sweep");
+  const tick = s.tick();
+  await hourly.reached;
+  await f.until(() => f.launchPrunes === 2);
+  hourly.release();
+  await tick;
+});
+
 test("a launch pruning that fails is reported under its subject and waits for the next hourly cleanup", async (t) => {
   const f = fixture(t);
   const denied = new Error("EACCES: launch folder");
