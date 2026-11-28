@@ -12,6 +12,7 @@ import { createScheduler } from "./scheduler";
 import { createKeyedQueue, createQueue } from "./queue";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { changes } from "../tests/support/changes";
+import { assertSame } from "../tests/support/same";
 import { fakeTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
@@ -449,7 +450,7 @@ test('an observer read that fails travels on the observation with its error, and
   native.read = async () => { throw fault; };
   const host = fixture(scope, [], undefined, false, [], { observer: native });
   const agent = await host.gateway.refresh('a');
-  assert.deepEqual(agent?.observer, { kind: 'fault', error: fault }, 'the observation keeps the error, cause and all');
+  assertSame(agent?.observer, { kind: 'fault', error: fault }, 'the observation keeps the error, cause and all');
   await assert.rejects(host.gateway.compact('a', agent ?? undefined), error => error === fault,
     'the dispatch guard rethrows the fault itself, so the worker\'s cause keeps the underlying error');
   assert.equal(host.sendCount(), 0);
@@ -1749,7 +1750,7 @@ test("a send the host rejects is handed to the attempt's owner once, and the out
   await host.clock.armed(40);
   await host.clock.tick(40);
   assert.equal((await attempt).status, "unknown", "a rejection may still mean delivery");
-  assert.deepEqual(host.faults, [rejected], "the host's rejection is visible, once");
+  assertSame(host.faults, [rejected], "the host's rejection is visible, once");
 });
 
 test("a send that only outlasts its own wait is no fault of the attempt", async (t) => {
@@ -1773,7 +1774,7 @@ test("an observer result or receipt that cannot be read is kept while observatio
   const host = fixture(scope, COMPLETED, undefined, false, undefined, { observer: native });
   const outcome = await host.gateway.compact("a");
   assert.equal(outcome.status, "completed", "the ledger's answer is still read beside the faulty receipt");
-  assert.deepEqual(host.faults, [unreadable], "the attempt's last fault is handed over once, not once per poll");
+  assertSame(host.faults, [unreadable], "the attempt's last fault is handed over once, not once per poll");
 });
 
 test("history reads that fail after a lost live view hand over only their last fault", async (t) => {
@@ -1804,7 +1805,7 @@ test("history reads that fail after a lost live view hand over only their last f
   await host.clock.until(() => failures.length >= 2);
   time += 120_000;
   assert.equal((await attempt).status, "unknown");
-  assert.deepEqual(host.faults, [failures.at(-1)], "one fault for the attempt, and it is the last one");
+  assertSame(host.faults, [failures.at(-1)], "one fault for the attempt, and it is the last one");
 });
 
 test("after sending, a failed checkpoint ends the attempt unconfirmed and reaches the attempt's owner", async (t) => {
@@ -1819,7 +1820,7 @@ test("after sending, a failed checkpoint ends the attempt unconfirmed and reache
     checkpoint: async () => { if (++checkpoints > 2) throw full; },
   });
   assert.equal(outcome.status, "unknown", "the marker exists, so the outcome is at least unknown");
-  assert.deepEqual(host.faults, [full]);
+  assertSame(host.faults, [full]);
 });
 
 test("an observer fault in the refresh that verifies completion reaches the attempt's owner", async (t) => {
@@ -1832,5 +1833,5 @@ test("an observer fault in the refresh that verifies completion reaches the atte
   native.read = async id => { if (++reads > 2) throw unreadable; return read(id); };
   const host = fixture(scope, COMPLETED, undefined, false, undefined, { observer: native });
   assert.equal((await host.gateway.compact("a")).status, "completed", "the session is still the same one");
-  assert.deepEqual(host.faults, [unreadable]);
+  assertSame(host.faults, [unreadable]);
 });

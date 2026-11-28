@@ -4,6 +4,7 @@ import { createGroup, failureOf, waitAll } from "./group";
 import { DeadlineExceeded, Stopped } from "./deadline";
 import { Refusal } from "./model";
 import { gate, held } from "../tests/support/gate";
+import { assertSame } from "../tests/support/same";
 import { drainer } from "../tests/support/drained";
 import { cleanupScope } from "../tests/support/scope";
 
@@ -97,7 +98,7 @@ test("waitAll delivers several failures as one group in the order given, includi
   late.reject(second);
   const error = await all;
   assert.ok(error instanceof AggregateError, "several failures are one group");
-  assert.deepEqual(error.errors, [second, first], "in the order the works were given, not the order they failed");
+  assertSame(error.errors, [second, first], "in the order the works were given, not the order they failed");
 });
 
 test("waitAll settles only once every work has ended", async () => {
@@ -119,5 +120,5 @@ test("failureOf gives the only failure as itself and several as one group", () =
   assert.equal(failureOf([one]), one);
   const group = failureOf([one, two]);
   assert.ok(group instanceof AggregateError);
-  assert.deepEqual(group.errors, [one, two]);
+  assertSame(group.errors, [one, two]);
 });

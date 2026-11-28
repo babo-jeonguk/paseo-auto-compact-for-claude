@@ -7,6 +7,7 @@ import { createStore } from "./store";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import type { Gateway, Observation, State, StoredOperation } from "./model";
 import { changes } from "../tests/support/changes";
+import { assertSame } from "../tests/support/same";
 import { testReporter } from "../tests/support/report";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 
@@ -42,7 +43,7 @@ test("receipt deletion failure preserves the operation while other expired recor
   const result = await pruneOperationHistory(state, now, receipts);
   assert.deepEqual(state.operations.map(op => op.id), ["blocked"]);
   assert.equal(result.backlog, true);
-  assert.deepEqual(result.failed, [denied], "the cleanup's owner reports it; the pass itself reports nothing");
+  assertSame(result.failed, [denied], "the cleanup's owner reports it; the pass itself reports nothing");
 });
 
 test("a failed history save still delivers the removal failures the pass already met, under the cleanup", async (t) => {

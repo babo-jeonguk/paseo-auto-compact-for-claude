@@ -11,6 +11,7 @@ import { DELIVERY_WINDOW_MS } from "./policy";
 import { causesOf as everyCause, SubjectFailure } from "./report";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, type OperationReceipts } from "./retention";
 import { changes } from "../tests/support/changes";
+import { assertSame } from "../tests/support/same";
 import { fakeTimers, undefinedHandleTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
 import { defects } from "../tests/support/defects";
@@ -102,13 +103,19 @@ function fixture(t: ScopeContext, automatic = true) {
     await compactHolds.get(agentId)?.();
     return { status: "completed", detail: "same session, completed boundary" };
   };
+  // What the gateway returns for a conversation: the host's answer is a copy,
+  // while the observer reading is the plugin's own read, whose fault is the
+  // very error the observer met.
+  const observed = (agent: Observation): Observation =>
+    ({ ...structuredClone(agent), ...(agent.observer ? { observer: agent.observer } : {}) });
   const refresh: Gateway["refresh"] = async (id) => {
     counts.refreshes.push(id);
     hostCalls.push(`read ${id}`);
     signal.changed();
     try {
       await refreshHolds.get(id)?.();
-      return structuredClone(agents.find((a) => a.agentId === id) ?? null);
+      const agent = agents.find((a) => a.agentId === id);
+      return agent ? observed(agent) : null;
     } finally {
       hostCalls.push(`read ${id} ended`);
     }
@@ -118,7 +125,7 @@ function fixture(t: ScopeContext, automatic = true) {
       counts.lists++;
       peakLists = Math.max(peakLists, ++activeLists);
       try {
-        const listed = structuredClone(agents);
+        const listed = agents.map(observed);
         if (listGate) {
           heldLists++;
           signal.changed();
@@ -2763,7 +2770,7 @@ test("an observation pass delivers every failure it met, not only the first", as
   const first = new Error("EIO: a"), second = new Error("EIO: b");
   f.gateway.list = async observe => { observe("a", Promise.reject(first)); observe("b", Promise.reject(second)); };
   const failure = await failureOf(s.observe({ kind: "full" }));
-  assert.deepEqual(causesOf(failure), [first, second]);
+  assertSame(causesOf(failure), [first, second]);
   assert.deepEqual(subjectsOf(failure), ["conversation a", "conversation b"], "each under the conversation it belongs to");
   f.reporter.assertErrors([], "on-time failures go to the caller, not also to the owner");
 });
@@ -2857,7 +2864,7 @@ test("the settings list fails with the failures of the conversations it could no
     await f.drained();
     page.release();
     const error = await outcome;
-    assert.deepEqual(causesOf(error), later === "fails" ? [observation, listing] : [observation],
+    assertSame(causesOf(error), later === "fails" ? [observation, listing] : [observation],
       `${later}: the list's failure carries the conversation's cause${later === "fails" ? " and the listing's" : ""}`);
     assert.equal(subjectsOf(error)[0], "conversation b", `${later}: under the conversation it belongs to`);
     f.reporter.assertErrors([], `${later}: the list reports nothing; its caller's boundary logs the failure`);
@@ -2903,7 +2910,7 @@ test("an incomplete settings list fails at its state read's bound when that read
   await f.timers.tick(INSPECT_TIMEOUT_MS);
   const error = await outcome;
   assert.ok(causesOf(error).some(cause => cause instanceof DeadlineExceeded), "the held state read ends at its bound");
-  assert.deepEqual(causesOf(error).filter(cause => !(cause instanceof DeadlineExceeded)), [observation],
+  assertSame(causesOf(error).filter(cause => !(cause instanceof DeadlineExceeded)), [observation],
     "and the conversation's failure is delivered beside it, so the screen offers Retry");
   f.reporter.assertErrors([]);
   read.release();
@@ -2952,7 +2959,8 @@ test("a status, list, skip, undo or Compact now request delivers every read that
     held.release();
     const error = await outcome;
     assert.ok(error instanceof AggregateError, `${name}: both failures arrive as one group`);
-    assert.deepEqual(new Set(error.errors), new Set([host, settings]), `${name}: the later failure is not lost`);
+    assert.ok(error.errors.length === 2 && error.errors.includes(host) && error.errors.includes(settings),
+      `${name}: the later failure is not lost`);
   }
 });
 

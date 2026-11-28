@@ -351,8 +351,10 @@ test('a launch whose activity file and its file time cannot be read is judged by
   // The ledger's file time is the one its read already failed to get, so it is
   // not asked again: removing the old folder is the only other failure.
   const removals = faults.filter(fault => !(fault instanceof ObserverFileFault));
-  assert.deepEqual(removals.map(fault => [dirname(pathOf(fault) ?? ''), causeCode(fault)]),
-    [[join(f.parent, 'sealed-old'), 'EACCES']], 'the old folder is due by its own age, and its removal failure is delivered too');
+  // The removal's own call, so a second probe of the ledger cannot stand in for it.
+  const syscallOf = (fault: unknown) => fault instanceof Error && 'syscall' in fault ? fault.syscall : undefined;
+  assert.deepEqual(removals.map(fault => [dirname(pathOf(fault) ?? ''), causeCode(fault), syscallOf(fault)]),
+    [[join(f.parent, 'sealed-old'), 'EACCES', 'unlink']], 'the old folder is due by its own age, and its removal failure is delivered too');
 });
 
 test('a sweep delivers every folder\'s failure and still sweeps the other folders', async (t) => {

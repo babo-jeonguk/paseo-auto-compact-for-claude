@@ -1,7 +1,7 @@
-import assert from "node:assert/strict";
 import { Stopped } from "../../server/deadline";
 import { causesOf, SubjectFailure, type Reporter } from "../../server/report";
 import type { CleanupScope } from "./scope";
+import { assertSame } from "./same";
 
 export type Report = { subject: string; error: unknown };
 
@@ -35,11 +35,11 @@ export function testReporter(scope: CleanupScope, changed: () => void = () => {}
     throw new AggregateError(unread.map(report => report.error),
       `${unread.length} report(s) the test did not expect:\n${shown.join("\n")}`);
   });
-  // Asserts that `view` of every report so far equals `expected`, and
-  // acknowledges them all.
+  // Asserts that `view` of every report so far equals `expected`, each error
+  // by identity, and acknowledges them all.
   const assertReported = <T>(view: (all: Report[]) => T, expected: T, message?: string) => {
     const count = reports.length;
-    assert.deepStrictEqual(view(reports.slice()), expected, message);
+    assertSame(view(reports.slice()), expected, message);
     asserted = count;
   };
   const reporter: Reporter = {

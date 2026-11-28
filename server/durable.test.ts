@@ -7,6 +7,7 @@ import { createDurableWrites, type DurableFiles } from "./durable";
 import { createReporter } from "./report";
 import { Stopped } from "./deadline";
 import { cleanupScope } from "../tests/support/scope";
+import { assertSame } from "../tests/support/same";
 import { drainer } from "../tests/support/drained";
 import { heldFiles } from "../tests/support/files";
 import { gate } from "../tests/support/gate";
@@ -145,7 +146,7 @@ test("a write that fails once writes have closed is logged once at teardown, thr
   held.release();
   assert.equal(await nested, failure, "the caller receives the original failure");
   await writes.drain();
-  assert.deepEqual(lines, [failure], "the failure is logged once, however many writes saw it");
+  assertSame(lines, [failure], "the failure is logged once, however many writes saw it");
 });
 
 test("a write that fails before writes close is its caller's alone", async (t) => {

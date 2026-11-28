@@ -4,6 +4,7 @@ import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import { DeadlineExceeded, Stopped } from "./deadline";
 import { ObserverFileFault } from "./model";
 import { pathOf } from "../tests/support/faults";
+import { assertSame } from "../tests/support/same";
 import { createReporter, REPORT_GRACE_MS, REPORT_REPEAT_MS, SubjectFailure, conversationSubject, operationSubject } from "./report";
 
 // A reporter on a clock the test moves, with every entry it logs.
@@ -49,7 +50,7 @@ test("a cause that recurs for one subject is logged once in each repeat window",
   assert.equal(lines.length, 4, "once the window since it was last logged has passed, the cause is logged again");
   r.report("conversation a", eacces());
   assert.equal(lines.length, 4, "and a new window starts from that entry");
-  assert.deepEqual(lines.map(line => line.subject),
+  assertSame(lines.map(line => line.subject),
     ["conversation a", "conversation b", "conversation a", "conversation a"]);
 });
 
@@ -69,7 +70,7 @@ test("the same fault on two files is two causes, so the second file's is logged 
   r.report("cleanup", unsafe("/data/observers/a/receipts"));
   r.report("cleanup", unsafe("/data/observers/b/receipts"));
   r.report("cleanup", unsafe("/data/observers/a/receipts"));
-  assert.deepEqual(lines.map(line => pathOf(line.error)), ["/data/observers/a/receipts", "/data/observers/b/receipts"]);
+  assertSame(lines.map(line => pathOf(line.error)), ["/data/observers/a/receipts", "/data/observers/b/receipts"]);
 });
 
 test("one failure handed to several callers is logged once in a window, under the first that reports it", () => {
@@ -79,10 +80,10 @@ test("one failure handed to several callers is logged once in a window, under th
   r.report("observation", failure);
   r.report("conversation a", failure);
   r.report("conversation a", new SubjectFailure("conversation b", failure));
-  assert.deepEqual(lines, [{ subject: "observation", error: failure }]);
+  assertSame(lines, [{ subject: "observation", error: failure }]);
   advance(REPORT_REPEAT_MS);
   r.report("conversation a", failure);
-  assert.deepEqual(lines.map(line => line.subject), ["observation", "conversation a"], "a window later it is a recurrence");
+  assertSame(lines.map(line => line.subject), ["observation", "conversation a"], "a window later it is a recurrence");
 });
 
 test("a group is logged cause by cause, each under the subject it belongs to", () => {
@@ -93,7 +94,7 @@ test("a group is logged cause by cause, each under the subject it belongs to", (
     new AggregateError([new SubjectFailure(conversationSubject("b"), b), new Stopped()]),
     page,
   ]));
-  assert.deepEqual(lines.map(line => [line.subject, line.error]),
+  assertSame(lines.map(line => [line.subject, line.error]),
     [["conversation a", a], ["conversation b", b], ["observation", page]]);
   assert.equal(operationSubject("x"), "operation x");
 });
@@ -103,15 +104,15 @@ test("the host being unavailable is logged once it has stayed unavailable for th
   r.report("tick", new DeadlineExceeded());
   advance(REPORT_GRACE_MS - 1);
   r.report("tick", new Error("Daemon client closed"));
-  assert.deepEqual(lines, [], "an outage shorter than the grace period is silent");
+  assertSame(lines, [], "an outage shorter than the grace period is silent");
   r.hostAnswered();
   advance(REPORT_GRACE_MS);
   r.report("tick", new DeadlineExceeded());
-  assert.deepEqual(lines, [], "a host answer starts the measure again");
+  assertSame(lines, [], "a host answer starts the measure again");
   advance(REPORT_GRACE_MS);
   const lasting = new DeadlineExceeded();
   r.report("observation", lasting);
-  assert.deepEqual(lines, [{ subject: "observation", error: lasting }], "a long outage is logged");
+  assertSame(lines, [{ subject: "observation", error: lasting }], "a long outage is logged");
   advance(1);
   r.report("tick", new DeadlineExceeded());
   assert.equal(lines.length, 1, "once");
@@ -128,11 +129,11 @@ test("the Paseo client's lost connection and request timeout are the host not an
   r.report("tick", new DaemonConnectionError("Transport not connected", "DAEMON_CONNECTION_LOST"));
   advance(REPORT_GRACE_MS - 1);
   r.report("tick", new DaemonConnectionError("Timed out waiting for connection to send message", "DAEMON_REQUEST_TIMEOUT"));
-  assert.deepEqual(lines, [], "a short outage is silent");
+  assertSame(lines, [], "a short outage is silent");
   advance(1);
   const lasting = new DaemonConnectionError("Transport not connected", "DAEMON_CONNECTION_LOST");
   r.report("tick", lasting);
-  assert.deepEqual(lines, [{ subject: "tick", error: lasting }], "a lasting one is logged");
+  assertSame(lines, [{ subject: "tick", error: lasting }], "a lasting one is logged");
 });
 
 test("the plugin's own stop is never logged, and neither is the host closing at shutdown", () => {
@@ -145,7 +146,7 @@ test("the plugin's own stop is never logged, and neither is the host closing at 
   r.report("tick", new Stopped());
   r.teardown(new Error("Daemon client closed"));
   r.teardown(new Stopped());
-  assert.deepEqual(lines, []);
+  assertSame(lines, []);
 });
 
 test("after shutdown began, a defect of work already issued is logged once however many owners hand it over", () => {
@@ -155,7 +156,7 @@ test("after shutdown began, a defect of work already issued is logged once howev
   r.teardown(failure);
   r.report("operation x", failure);
   r.teardown(new AggregateError([failure, removal]));
-  assert.deepEqual(lines.map(line => [line.subject, line.error]), [["shutdown", failure], ["shutdown", removal]]);
+  assertSame(lines.map(line => [line.subject, line.error]), [["shutdown", failure], ["shutdown", removal]]);
 });
 
 test("after shutdown began, separately issued failures that read alike are each logged", () => {
@@ -164,7 +165,7 @@ test("after shutdown began, separately issued failures that read alike are each 
   const first = new Error("EIO: host refresh"), second = new Error("EIO: host refresh");
   r.report("conversation a auto-compact.session", first);
   r.report("conversation a auto-compact.session", second);
-  assert.deepEqual(lines.map(line => line.error), [first, second]);
+  assertSame(lines.map(line => line.error), [first, second]);
 });
 
 test("after shutdown began, a group is still taken apart by subject, so a stop inside it stays quiet", () => {
@@ -173,5 +174,5 @@ test("after shutdown began, a group is still taken apart by subject, so a stop i
   const defect = new TypeError("bad read of b");
   r.report("observation", new AggregateError([new SubjectFailure(conversationSubject("a"), new Stopped()),
     new SubjectFailure(conversationSubject("b"), defect)]));
-  assert.deepEqual(lines, [{ subject: "conversation b", error: defect }]);
+  assertSame(lines, [{ subject: "conversation b", error: defect }]);
 });

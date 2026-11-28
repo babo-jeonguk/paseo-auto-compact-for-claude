@@ -38,6 +38,17 @@ test('an assertion over every report so far acknowledges them, and one that leav
   await c.end();
 });
 
+test('an assertion takes an error as the very object, so one that reads alike fails it', async () => {
+  const c = context();
+  const reporter = testReporter(cleanupScope(c));
+  const denied = new Error('EACCES');
+  reporter.report('cleanup', denied);
+  assert.throws(() => reporter.assertErrors([new Error('EACCES')]), assert.AssertionError);
+  assert.throws(() => reporter.assertReports([{ subject: 'cleanup', error: new Error('EACCES') }]), assert.AssertionError);
+  reporter.assertErrors([denied]);
+  await c.end();
+});
+
 test('an assertion through a view acknowledges every report, so the view states what it leaves out', async () => {
   const c = context();
   const reporter = testReporter(cleanupScope(c));
