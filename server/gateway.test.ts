@@ -16,6 +16,7 @@ import { fakeTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
+import { SubjectFailure } from "./report";
 import type {
   PluginHandlerContext,
   PluginHookEvents,
@@ -1135,8 +1136,10 @@ test("a scan whose later listing page fails stays single-flight until reads star
   assert.deepEqual(dir.calls.slice(from), [], "b is not read while a's read from the failed scan still runs");
   releaseA();
   const failed = await scan;
-  // The listing page's failure is the pass's only one, so it arrives as itself.
-  assert.ok(failed instanceof Error && failed.message === "page failed", "the scan fails with its listing page");
+  // The listing page's failure is the pass's only one, so it arrives as itself,
+  // attributed to the listing.
+  assert.ok(failed instanceof SubjectFailure && failed.owner === "observation listing" &&
+    failed.cause instanceof Error && failed.cause.message === "page failed", "the scan fails with its listing page");
   await next;
   // The gateway asks the host for b as the scheduler starts b's read, so a
   // start in the moment after the release is recorded before a's observation.

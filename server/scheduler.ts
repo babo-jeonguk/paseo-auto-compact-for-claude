@@ -18,8 +18,14 @@ import { conversationSubject, hostUnavailable, reportOutcome, SubjectFailure, ty
 const stopOnly = (failure: unknown): boolean =>
   failure instanceof SubjectFailure ? stopOnly(failure.cause) : failure instanceof Stopped;
 
+// What a collection that met failures ends with: the plugin's own stop when
+// that is all it met, else every failure, even beside a stop.
+const delivered = (failures: unknown[]): unknown => failures.every(stopOnly) ? new Stopped() : failureOf(failures);
 const jobTarget = (job: { sessionId?: string | null; activityKey?: string | null }): CompactTarget =>
   ({ sessionId: job.sessionId ?? null, activityKey: job.activityKey ?? null });
+// The owner of one conversation's read: its failure belongs to that read, and
+// only a clean read of the same conversation clears it.
+const readOwner = (agentId: string) => `${conversationSubject(agentId)} read`;
 const UNAVAILABLE = "This conversation is unavailable for compaction";
 const POLICY_CHANGED = "Automation policy or idle delay changed before dispatch";
 const LATE_DURING_INSPECTION = "Delivery window passed during inspection";
@@ -125,16 +131,16 @@ export function createScheduler(options: {
     options.reporter.report(subject, error, owner);
   const reportAs = (subject: string) => (error: unknown) => report(subject, error);
   // An observation's observer reading is the scheduler's to report as soon as
-  // the raw read lands, even after a bounded wait on it ended; the observer
+  // the raw read lands, even after a bounded wait on it ended; the read's own
   // owner is the one that clears, so a clean reading never clears a
-  // reservation's own failure.
+  // reservation's failure.
   const intake = (observation: Promise<Observation | null>) =>
     observation.then(agent => {
       if (agent) {
-        const subject = conversationSubject(agent.agentId), owner = `${subject} observer`;
+        const subject = conversationSubject(agent.agentId), owner = readOwner(agent.agentId);
         const reading = agent.observer;
         if (reading?.kind === "fault") report(subject, reading.error, owner);
-        else if (reading?.kind !== "torn" && reading?.kind !== "setup") options.reporter.cleared(owner);
+        else if (unusableObserver(reading) === null) options.reporter.cleared(owner);
       }
       return agent;
     });
@@ -152,13 +158,18 @@ export function createScheduler(options: {
       await options.store.write(syncJobs(state));
     },
   };
-  const settings = () => wait(begin(() => options.settings()), INSPECT_TIMEOUT_MS);
-  // A rejection that arrives after the read's bound belongs to the conversation
-  // it concerns, not to the lifetime's default owner.
+  const settings = async () => {
+    const read = await wait(begin(() => options.settings()), INSPECT_TIMEOUT_MS,
+      error => report("settings", error));
+    options.reporter.cleared("settings");
+    return read;
+  };
+  // A rejection that arrives after the read's bound belongs to the read of the
+  // conversation it concerns, not to the lifetime's default owner.
   const refresh = (id: string) => {
     const subject = conversationSubject(id);
     return wait(intake(begin(() => gateway.refresh(id))), INSPECT_TIMEOUT_MS,
-      error => report(subject, error, `${subject} late`));
+      error => report(subject, error, readOwner(id)));
   };
   const now = options.now ?? Date.now;
   const receiptFiles = options.receipts;
@@ -191,7 +202,12 @@ export function createScheduler(options: {
   // A request's own state read, waited on for at most one read's bound: the
   // reads a status or list request combines each end within it, so the request
   // fails within it too. The read itself still holds the queue until it ends.
-  const readState = () => wait(queue.run(() => store.read()), INSPECT_TIMEOUT_MS);
+  const readState = async () => {
+    const state = await wait(queue.run(() => store.read()), INSPECT_TIMEOUT_MS,
+      error => report("state", error));
+    options.reporter.cleared("state");
+    return state;
+  };
   let nextFullScanAt = -Infinity;
   // Reads run outside the state transaction, so order observations by when they
   // were read: the newest read wins per conversation. A restart clears this
@@ -241,30 +257,34 @@ export function createScheduler(options: {
   // The observations a listing hands over, collected for the observation pass
   // and the Settings list alike. Each read is waited on within the bound its
   // user gives (`boundOf`, asked at handover). A failure met before the
-  // collection completes is delivered with it, a conversation's under that
-  // conversation; one that arrives later, even of a read handed over after
-  // completion, is reported as it arrives, the listing's own under
-  // `listingSubject`.
+  // collection completes is delivered with it, under the work it belongs to; one
+  // that arrives later, even of a read handed over after completion, is reported
+  // as it arrives.
   function collector(boundOf: () => number, listingSubject: string) {
+    const listingOwner = `${listingSubject} listing`;
     const reads: Promise<Observation | null>[] = [];
     const failures: unknown[] = [];
     let completed = false;
-    const fail = (subject: string | null, error: unknown) => {
-      if (completed) {
-        const label = subject ?? listingSubject;
-        report(label, error, `${label} late`);
-      } else failures.push(subject === null ? error : new SubjectFailure(subject, error));
+    const fail = (subject: string, owner: string, error: unknown) => {
+      if (completed) report(subject, error, owner);
+      else failures.push(new SubjectFailure(subject, error, owner));
     };
     return {
       observe(agentId: string, observation: Promise<Observation | null>) {
-        const subject = conversationSubject(agentId);
-        reads.push(wait(intake(observation), boundOf(), error => fail(subject, error))
-          .catch((error: unknown) => { fail(subject, error); return null; }));
+        const subject = conversationSubject(agentId), owner = readOwner(agentId);
+        reads.push(wait(intake(observation), boundOf(), error => fail(subject, owner, error))
+          .catch((error: unknown) => { fail(subject, owner, error); return null; }));
       },
       // Whether the listing itself completed.
       async listing(work: Promise<void>) {
-        try { await wait(work, boundOf(), error => fail(null, error)); return true; }
-        catch (error) { fail(null, error); return false; }
+        try {
+          await wait(work, boundOf(), error => fail(listingSubject, listingOwner, error));
+          options.reporter.cleared(listingOwner);
+          return true;
+        } catch (error) {
+          fail(listingSubject, listingOwner, error);
+          return false;
+        }
       },
       // Once every read handed over so far has ended: what was read, and every
       // failure met meanwhile.
@@ -316,10 +336,7 @@ export function createScheduler(options: {
       catch (error) { failures.push(error); }
     }
     if (failures.length === 0) return;
-    // A pass ended only by the plugin's own stop ends with the stop; any other
-    // failure is delivered with the rest, even beside a stop.
-    if (failures.every(stopOnly)) throw new Stopped();
-    throw failureOf(failures);
+    throw delivered(failures);
   }
   // One pass holds the conversation reads it started, and any raw host work
   // they left behind, until it ends or a full scan interval passes.
@@ -775,7 +792,7 @@ export function createScheduler(options: {
         await collection.listing(begin(() => gateway.list(collection.observe)));
         const { agents, failures } = await collection.complete();
         // The list fails with its conversations' causes, which the caller logs.
-        if (failures.length) throw failureOf(failures);
+        if (failures.length) throw delivered(failures);
         return agents;
       })();
       const [state, config, agents] = await waitAll([readState(), settings(), collected]);

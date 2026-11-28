@@ -239,7 +239,9 @@ export function createOperationWorker(options: {
   async function run(candidate: StoredOperation, connected: boolean) {
     let claimed: StoredOperation | undefined;
     const subject = operationSubject(candidate.id);
-    const reportError = (error: unknown) => options.reporter.report(subject, error);
+    const inspectionOwner = `${subject} inspection`;
+    const reportError = (error: unknown, owner: string = subject) =>
+      options.reporter.report(subject, error, owner);
     // This run's terminal write landed, so its subject is over when it ends.
     let terminal = false;
     // A fault this attempt's work meets after a wait on it ended joins the run
@@ -253,10 +255,11 @@ export function createOperationWorker(options: {
     const joined: unknown[] = [];
     // A fault reported at once, whichever wait it outlived. A report would
     // recreate a finished operation's subject, so it is ended again once the
-    // run has ended and its terminal write has landed.
+    // run has ended and no run or retry of the operation is still going.
     const reportFault = (error: unknown) => {
       reportError(error);
-      if (ended && terminal) options.reporter.ended(subject);
+      if (ended && !active.has(candidate.id) && !retries.has(candidate.id))
+        options.reporter.ended(subject);
     };
     // A group of failures counts as its separate failures.
     const late = (error: unknown) => {
@@ -302,8 +305,8 @@ export function createOperationWorker(options: {
         if (gateway.inspect && (connected || operation.evidence?.boundary)) {
           try {
             result = await wait(begin(() => gateway.inspect!(operation)), INSPECT_TIMEOUT_MS, late);
-            options.reporter.cleared(subject);
-          } catch (error) { reportError(error); }
+            options.reporter.cleared(inspectionOwner);
+          } catch (error) { reportError(error, inspectionOwner); }
         }
         if (result) return await finishRun(operation.id, result);
         if (now() >= deadlineOf(operation)) return await finishRun(operation.id,

@@ -216,8 +216,11 @@ test("an older run's inspection that fails after a newer run finished the operat
   assert.equal(f.operation.state, "succeeded");
   const settled = f.reporter.lifecycle.length;
   held.release();
-  await f.until(() => f.reporter.reports.length > 0);
-  f.reporter.assertReports([{ subject: "operation operation-a", error: late }]);
+  await f.until(() => f.reporter.errors.includes(late));
+  f.reporter.assertReported(all => all.map(({ subject, error }) =>
+    [subject, error instanceof DeadlineExceeded ? "the inspection's deadline" : error]),
+  [["operation operation-a", "the inspection's deadline"], ["operation operation-a", late]],
+  "the timed-out inspection, which the reporter keeps quiet, then its late failure");
   assert.deepEqual(f.reporter.lifecycle.slice(settled), ["ended operation operation-a"],
     "the operation is over, so the late report is followed by its end");
 });

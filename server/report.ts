@@ -93,9 +93,8 @@ export function createReporter(log: (subject: string, error: unknown) => void,
   // Per owner, what it has reported: for each label (the subject a cause is
   // logged under), every signature it has reported since the owner last
   // cleared. A cause accumulates, so a repeat is not logged again even after a
-  // different cause in between; a stop or an outage is not a success. A report
-  // names its owner's current labels, and a label it does not name is forgotten
-  // because the work no longer has that failure.
+  // different cause in between; a stop or an outage is not a success. A cause
+  // leaves memory only when its owner clears, or when its subject ends.
   const remembered = new Map<string, Map<string, Set<string>>>();
   // An outage is measured, not timed by a timer: it opens at the first
   // host-unavailable cause and is logged once it has lasted the grace period.
@@ -108,17 +107,20 @@ export function createReporter(log: (subject: string, error: unknown) => void,
   let disposed = false;
   const isObject = (cause: unknown): cause is object =>
     (typeof cause === "object" && cause !== null) || typeof cause === "function";
+  const logOnce = (subject: string, cause: unknown) => {
+    if (isObject(cause)) {
+      if (logged.has(cause)) return;
+      logged.add(cause);
+    }
+    log(subject, cause);
+  };
 
   const record = (subject: string, error: unknown) => {
     for (const cause of causesOf(error)) {
       // Taken apart as before shutdown, so a stop inside a subject's failure stays quiet.
       if (cause instanceof SubjectFailure) { record(cause.subject, cause.cause); continue; }
       if (cause instanceof Stopped || hostUnavailable(cause)) continue;
-      if (isObject(cause)) {
-        if (logged.has(cause)) continue;
-        logged.add(cause);
-      }
-      log(subject, cause);
+      logOnce(subject, cause);
     }
   };
 
@@ -140,19 +142,12 @@ export function createReporter(log: (subject: string, error: unknown) => void,
       record(subject, error);
       return;
     }
-    const named = new Map<string, Set<string>>();
-    const handle = (label: string, failure: unknown) => {
-      // Every label the call mentions is named, even when it only carries a
-      // stop or an outage; that keeps what the owner already had for it.
-      let signatures = named.get(label);
-      if (!signatures) {
-        signatures = new Set<string>();
-        named.set(label, signatures);
-      }
+    // A failure inside a group may name the work it belongs to; its subject
+    // stays the label it is logged under.
+    const handle = (label: string, failure: unknown, at: string) => {
       for (const cause of causesOf(failure)) {
-        // A failure that names its own subject belongs there, not to the group.
         if (cause instanceof SubjectFailure) {
-          handle(cause.subject, cause.cause);
+          handle(cause.subject, cause.cause, cause.owner ?? at);
           continue;
         }
         if (cause instanceof Stopped) continue;
@@ -161,31 +156,24 @@ export function createReporter(log: (subject: string, error: unknown) => void,
           continue;
         }
         const seen = signature(cause);
-        const repeated = remembered.get(owner)?.get(label)?.has(seen) === true;
-        signatures.add(seen);
-        if (repeated) continue;
-        if (isObject(cause)) {
-          if (logged.has(cause)) continue;
-          logged.add(cause);
+        let labels = remembered.get(at);
+        if (!labels) {
+          labels = new Map<string, Set<string>>();
+          remembered.set(at, labels);
         }
-        log(label, cause);
+        let signatures = labels.get(label);
+        if (!signatures) {
+          signatures = new Set<string>();
+          labels.set(label, signatures);
+        }
+        // A cause this owner already reported under this label is not logged
+        // again, including one the same call met earlier.
+        if (signatures.has(seen)) continue;
+        signatures.add(seen);
+        logOnce(label, cause);
       }
     };
-    handle(subject, error);
-    // The owner's memory becomes the labels this call named, each keeping every
-    // cause it already had; a label it no longer names is forgotten.
-    let memory = remembered.get(owner);
-    if (!memory) {
-      memory = new Map<string, Set<string>>();
-      remembered.set(owner, memory);
-    }
-    for (const label of memory.keys()) if (!named.has(label)) memory.delete(label);
-    for (const [label, signatures] of named) {
-      const prior = memory.get(label);
-      if (prior) for (const seen of signatures) prior.add(seen);
-      else memory.set(label, signatures);
-    }
-    if (memory.size === 0) remembered.delete(owner);
+    handle(subject, error, owner);
   };
 
   return {

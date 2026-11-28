@@ -2947,7 +2947,8 @@ test("a status, list, skip, undo or Compact now request delivers every read that
     held.release();
     const error = await outcome;
     assert.ok(error instanceof AggregateError, `${name}: both failures arrive as one group`);
-    assert.deepEqual(new Set(error.errors), new Set([host, settings]), `${name}: the later failure is not lost`);
+    // The list's own listing failure comes back attributed to the listing.
+    assert.deepEqual(new Set(causesOf(error)), new Set([host, settings]), `${name}: the later failure is not lost`);
   }
 });
 
@@ -3131,8 +3132,8 @@ test("a conversation's read failure is cleared only by a clean read of it, and a
   const read = new Error("EIO: ledger of b"), page = new Error("EIO: listing page");
   f.gateway.list = async observe => { observe("b", Promise.reject(read)); throw page; };
   const failure = await failureOf(s.observe({ kind: "full" }));
-  assert.deepEqual(everyCause(failure).map(cause => cause instanceof SubjectFailure ? [cause.subject, cause.owner] : null),
-    [["conversation b", "conversation b read"], ["observation", "observation listing"]],
+  assert.deepEqual(everyCause(failure).map(cause => cause instanceof SubjectFailure ? [cause.subject, cause.owner] : null)
+    .sort(), [["conversation b", "conversation b read"], ["observation", "observation listing"]],
     "each failure names the work it belongs to");
   f.gateway.list = list;
   const before = f.reporter.lifecycle.length;
@@ -3174,6 +3175,7 @@ test("a status read whose host read fails after the read's bound reports it unde
   held.release();
   await f.until(() => f.reporter.reports.length > 0);
   f.reporter.assertReports([{ subject: "conversation a", error: failure }], "the late failure names the conversation it concerns");
+  f.holdRefresh("a", async () => {});
   await s.session("a");
   assert(f.reporter.lifecycle.includes("cleared conversation a read"), "a clean read of the conversation clears it");
 });
