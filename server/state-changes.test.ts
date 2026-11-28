@@ -157,7 +157,7 @@ test("a push that fails while the subscription is open ends it with one fixed me
     await f.toggle("a", false);
     const error = await subscriber.ended;
     assert.ok(error instanceof Error && error.message === REQUEST_FAILED, `${when}: the screen learns it is not live`);
-    assert.deepEqual(f.logged.reports, [{ subject: "auto-compact.state-changed", error: failure }], `${when}: the cause is logged`);
+    f.logged.assertReports([{ subject: "auto-compact.state-changed", error: failure }], `${when}: the cause is logged`);
     await f.toggle("a", true);
     assert.equal(pushes, 2, `${when}: an ended subscription hears nothing more`);
   }
@@ -175,7 +175,7 @@ test("a push that fails after its subscriber aborted is the subscription's expec
   subscriber.abort();
   fail(new Error("disconnected"));
   assert.equal(await subscriber.ended, null, "it ends quietly");
-  assert.deepEqual(f.logged.reports, []);
+  f.logged.assertReports([]);
 });
 
 test("a stopped plugin ends every subscription still open", async (t) => {

@@ -8,6 +8,13 @@ import { cleanupScope } from "../tests/support/scope";
 import { paseoHome, pluginHost } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
 import { changes } from "../tests/support/changes";
+
+// The file system code a failure carries, itself or through its causes.
+const causeCode = (error: unknown): unknown => {
+  for (let current = error; current instanceof Error; current = current.cause)
+    if ("code" in current) return current.code;
+  return undefined;
+};
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { sessionRpc } from "../shared/rpc";
 
@@ -46,7 +53,7 @@ test("plugin state or observer failures cannot prevent a Claude session from ope
   // startup and for the conversation, then the observer that could not be set up.
   await signal.until(() => logged.reports.length >= 3);
   const entries = logged.reports;
-  assert.deepEqual(entries.map(entry => entry.subject), ["startup", "conversation a", "conversation a"]);
+  logged.assertReported(all => all.map(entry => entry.subject), ["startup", "conversation a", "conversation a"]);
   assert.match(String((entries[0].error as Error).message), /state is unreadable/);
   assert.equal(entries[1].error instanceof Error && entries[1].error.message, (entries[0].error as Error).message);
   assert.notEqual((entries[2].error as Error).message, (entries[0].error as Error).message,
@@ -128,27 +135,32 @@ test("a request whose work fails is logged with its cause under the request, and
     agents: { ref: () => ({ refresh: async () => { throw failure; } }) } };
   await assert.rejects(handler<Session>(sessionRpc.name)({ agentId: "a" }, { paseo }),
     { message: "Couldn't complete the request. Try again." }, "no internal reason reaches the screen");
-  assert.deepEqual(logged.reports, [{ subject: "conversation a auto-compact.session", error: failure }]);
+  logged.assertReports([{ subject: "conversation a auto-compact.session", error: failure }]);
 });
 
 test("a session whose observer could not be set up when it opened shows Check compact", async (t) => {
   const scope = cleanupScope(t);
   const home = await paseoHome(scope, "compact-setup-failure-");
-  const logged = testReporter(scope);
+  const signal = changes();
+  const logged = testReporter(scope, signal.changed);
   const { server, hook, handler } = pluginHost(DEFAULT_SETTINGS);
-  scope.defer(contribute(server, { log: logged.log }));
   // An observer folder that cannot be created: the session opens without it.
+  // Broken before the plugin starts, so its startup work meets it too.
   const data = join(home, "plugin-data", "auto-compact-for-claude");
   await mkdir(data, { recursive: true });
   await writeFile(join(data, "observers"), "not a directory");
+  scope.defer(contribute(server, { log: logged.log }));
   const request = { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create", cwd: home,
     title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {} } as PluginSessionOpenRequest;
   const paseo = { config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => hostAgent(home) }) } };
   assert.deepEqual(await hook<Before>("agent.open.before")({ request }, { paseo }), request);
-  // The cleanup and launch pruning meet the same broken folder at startup and log it under their own subjects.
-  assert.equal(logged.reports.filter(entry => entry.subject === "conversation a").length, 1,
-    "the failed setup is logged once, when it happens");
+  // The history cleanup, recovery and launch pruning meet the same broken
+  // folder at startup and log it under their own subjects; the failed setup
+  // is logged once, when it happens.
+  await signal.until(() => logged.reports.length >= 4);
+  logged.assertReported(all => all.map(({ subject, error }) => [subject, causeCode(error)]).sort(),
+    [["cleanup", "ENOTDIR"], ["conversation a", "ENOTDIR"], ["launch pruning", "ENOTDIR"], ["recovery", "ENOTDIR"]]);
   const { row } = await handler<Session>(sessionRpc.name)({ agentId: "a" }, { paseo });
   assert.equal(row?.blockedReason, "observer_fault", "not the advice to start a new session");
 });

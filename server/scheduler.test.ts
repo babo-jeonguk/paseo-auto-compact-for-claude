@@ -1453,7 +1453,7 @@ test("a Compact now that cannot be prepared ends within seconds, unsent and retr
   const operation = await s.operation("request-a");
   assert.equal(operation?.state, "expired");
   assert.equal(operation?.result?.code, "expired_before_dispatch");
-  assert.deepEqual(f.reporter.reports.map(({ subject, error }) => [subject, String(error)]),
+  f.reporter.assertReported(all => all.map(({ subject, error }) => [subject, String(error)]),
     [["operation request-a", "Error: observer preparation timed out"]],
     "the fault that ended the request is reported once, under its operation");
   f.gateway.compact = compact;
@@ -2262,7 +2262,7 @@ test("one conversation's failed host read does not stop another conversation's r
   await s.tick();
   await waitForAgentStatus(f, "b", "completed");
   assert.deepEqual(f.sent, ["b"]);
-  assert.deepEqual(f.reporter.reports.map(({ subject, error }) => [subject, String(error)]),
+  f.reporter.assertReported(all => all.map(({ subject, error }) => [subject, String(error)]),
     [["conversation a", "Error: host read failed"]], "a's failure is reported under its conversation");
   assert.equal(f.state.jobs.find((job) => job.agentId === "a")?.status, "scheduled");
   assert.equal(f.state.operations.filter((operation) => operation.agentId === "a").length, 0);
@@ -2731,7 +2731,8 @@ test("a stopped scheduler starts no read, write, host call or timer for a call m
   assert.deepEqual({ reads, writes, lists, settings, readiness, refreshes },
     { reads: 0, writes: 0, lists: 0, settings: 0, readiness: 0, refreshes: [] },
     "nothing is read, written or asked of the host");
-  assert.deepEqual([f.calls, f.receiptCalls.length, defects(f.errors).length, f.timers.pending], [0, 0, 0, 0]);
+  assert.deepEqual([f.calls, f.receiptCalls.length, f.timers.pending], [0, 0, 0]);
+  f.reporter.assertReported(all => defects(all.map(({ error }) => error)), []);
 });
 
 // What a pass delivers: every failure it met by the time it completes, each
@@ -2754,7 +2755,7 @@ test("an observation pass delivers every failure it met, not only the first", as
   const failure = await failureOf(s.observe({ kind: "full" }));
   assert.deepEqual(causesOf(failure), [first, second]);
   assert.deepEqual(subjectsOf(failure), ["conversation a", "conversation b"], "each under the conversation it belongs to");
-  assert.deepEqual(f.errors, [], "on-time failures go to the caller, not also to the owner");
+  f.reporter.assertErrors([], "on-time failures go to the caller, not also to the owner");
 });
 
 test("a pass with an observation that times out and one that fails delivers both", async (t) => {
@@ -2786,12 +2787,12 @@ test("a listing or observation that fails after the pass stopped waiting on it r
   await readBound(f);
   await f.timers.tick(INSPECT_TIMEOUT_MS);
   assert.ok(causesOf(await outcome).every(cause => cause instanceof DeadlineExceeded), "both waits timed out");
-  assert.deepEqual(f.errors, []);
+  f.reporter.assertErrors([]);
   const listing = new Error("EIO: listing page"), read = new Error("EIO: ledger read");
   failListing(listing);
   failRead(read);
   await f.drained();
-  assert.deepEqual(f.reporter.reports, [{ subject: "observation", error: listing }, { subject: "conversation a", error: read }],
+  f.reporter.assertReports([{ subject: "observation", error: listing }, { subject: "conversation a", error: read }],
     "each late failure is handed to the owner as it arrives, the read's under its conversation");
 });
 
@@ -2809,7 +2810,7 @@ test("an observation that starts and fails after its pass completed reaches the 
   assert.ok(causesOf(await outcome)[0] instanceof DeadlineExceeded, "the listing timed out");
   page.release();
   await f.drained();
-  assert.deepEqual(f.errors, [late]);
+  f.reporter.assertErrors([late]);
 });
 
 test("a full scan whose listing page fails records nothing, and still delivers the failures of reads already started", async (t) => {
@@ -2849,7 +2850,7 @@ test("the settings list fails with the failures of the conversations it could no
     assert.deepEqual(causesOf(error), later === "fails" ? [observation, listing] : [observation],
       `${later}: the list's failure carries the conversation's cause${later === "fails" ? " and the listing's" : ""}`);
     assert.equal(subjectsOf(error)[0], "conversation b", `${later}: under the conversation it belongs to`);
-    assert.deepEqual(f.errors, [], `${later}: the list reports nothing; its caller's boundary logs the failure`);
+    f.reporter.assertErrors([], `${later}: the list reports nothing; its caller's boundary logs the failure`);
   }
 });
 
@@ -2873,7 +2874,7 @@ test("a settings list that outlasts its bound reports an observation's failure a
   fail(observation);
   page.release();
   await f.drained();
-  assert.deepEqual(f.reporter.reports, [{ subject: "conversation b", error: observation }],
+  f.reporter.assertReports([{ subject: "conversation b", error: observation }],
     "only the observation's own failure is reported, under its conversation, not the list's");
 });
 
@@ -2894,7 +2895,7 @@ test("an incomplete settings list fails at its state read's bound when that read
   assert.ok(causesOf(error).some(cause => cause instanceof DeadlineExceeded), "the held state read ends at its bound");
   assert.deepEqual(causesOf(error).filter(cause => !(cause instanceof DeadlineExceeded)), [observation],
     "and the conversation's failure is delivered beside it, so the screen offers Retry");
-  assert.deepEqual(f.errors, []);
+  f.reporter.assertErrors([]);
   read.release();
 });
 
@@ -2914,7 +2915,7 @@ test("a host read already issued when the scheduler stops still has its failure 
   const defect = new TypeError("host read broke");
   fail(defect);
   await f.drained();
-  assert.deepEqual(defects(f.errors), [String(defect)], "the read's own failure is still handed on");
+  f.reporter.assertReported(all => defects(all.map(({ error }) => error)), [String(defect)], "the read's own failure is still handed on");
 });
 
 test("a status, list, skip, undo or Compact now request delivers every read that failed, not only the first", async (t) => {
@@ -2960,7 +2961,7 @@ test("a tick delivers its reconcile's failure while its reservation pass still s
   assert.equal(await outcome, failure, "the tick rejects with the reconcile's failure, which is no longer lost");
   await waitForStatus(f, "completed");
   assert.deepEqual(f.sent, ["a"], "the reservation pass ran beside it");
-  assert.deepEqual(f.errors, [], "the reconcile reports nothing itself; the tick's caller does");
+  f.reporter.assertErrors([], "the reconcile reports nothing itself; the tick's caller does");
 });
 
 test("a startup settings read that fails for a reason other than the host is reported, and recovery goes on", async (t) => {
@@ -2974,7 +2975,7 @@ test("a startup settings read that fails for a reason other than the host is rep
     const s = f.make();
     await s.ready;
     assert.equal(f.state.jobs[0].status, "scheduled", `${kind}: recovery went on as if the settings were not ready`);
-    assert.deepEqual(f.reporter.reports, kind === "defect" ? [{ subject: "recovery", error: failure }] : [],
+    f.reporter.assertReports(kind === "defect" ? [{ subject: "recovery", error: failure }] : [],
       `${kind}: ${kind === "defect" ? "the defect is reported" : "the host not answering is no defect"}`);
   }
 });
@@ -3003,8 +3004,9 @@ test("the settings list ends at one deadline, however late a listing page hands 
 
 // An observation whose observer could not be read for a real reason.
 const faulty = (f: ReturnType<typeof fixture>, error: Error) => { f.agents[0].observer = { kind: "fault", error }; };
-const reportsOf = (f: ReturnType<typeof fixture>) =>
-  f.reporter.reports.map(({ subject, error }) => [subject, String(error)]);
+// Asserts every report so far as its subject and error text.
+const assertReportsOf = (f: ReturnType<typeof fixture>, expected: string[][], message?: string) =>
+  f.reporter.assertReported(all => all.map(({ subject, error }) => [subject, String(error)]), expected, message);
 
 test("a status read of a session whose observer has a real fault returns its Check compact row and reports the fault once", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
@@ -3012,7 +3014,7 @@ test("a status read of a session whose observer has a real fault returns its Che
   const row = await s.session("a");
   assert.deepEqual([row?.status, row?.blockedReason], ["blocked", "observer_fault"], "the row, not a refresh failure");
   assert.equal(row && "observer" in row, false, "the row carries no server-side reason");
-  assert.deepEqual(reportsOf(f), [["conversation a", "Error: EACCES: ledger"]]);
+  assertReportsOf(f, [["conversation a", "Error: EACCES: ledger"]]);
 });
 
 test("the settings list shows a session whose observer has a real fault, even with unknown usage, and reports it", async (t) => {
@@ -3021,7 +3023,7 @@ test("the settings list shows a session whose observer has a real fault, even wi
   f.agents[0].tokens = null;
   const rows = await s.list();
   assert.deepEqual(rows.map(row => [row.agentId, row.status, row.blockedReason]), [["a", "blocked", "observer_fault"]]);
-  assert.deepEqual(reportsOf(f), [["conversation a", "Error: EACCES: ledger"]]);
+  assertReportsOf(f, [["conversation a", "Error: EACCES: ledger"]]);
 });
 
 test("a reservation that meets an observer fault stays scheduled, and the fault is reported", async (t) => {
@@ -3032,7 +3034,7 @@ test("a reservation that meets an observer fault stays scheduled, and the fault 
   await s.tick();
   assert.equal(f.state.jobs[0].status, "scheduled", "reading nothing is never taken as a change");
   assert.equal(f.calls, 0);
-  assert.deepEqual(reportsOf(f), [["conversation a", "Error: EACCES: ledger"]]);
+  assertReportsOf(f, [["conversation a", "Error: EACCES: ledger"]]);
 });
 
 test("an observer fault takes precedence over an ended reservation, but not over a running or uncertain compaction", async (t) => {
@@ -3041,13 +3043,14 @@ test("an observer fault takes precedence over an ended reservation, but not over
   await s.skip("a", f.agents[0].revision!);
   faulty(f, new Error("EACCES: ledger"));
   assert.equal((await s.session("a"))?.blockedReason, "observer_fault", "a skipped reservation shows the fault");
-  assert.deepEqual(reportsOf(f), [["conversation a", "Error: EACCES: ledger"]]);
+  assertReportsOf(f, [["conversation a", "Error: EACCES: ledger"]]);
   f.state.operations.push({ id: "op", agentId: "a", revision: f.agents[0].revision!, target: { sessionId: "native-a", activityKey: null },
     kind: "manual", state: "unknown", createdAt: f.time, updatedAt: f.time, inputFingerprint: null,
     result: { code: "unknown", message: "unconfirmed" } });
   f.state.jobs[0] = { ...f.state.jobs[0], status: "unknown", detail: "unconfirmed", operationId: "op" };
   assert.equal((await s.session("a"))?.status, "unknown", "an uncertain compaction keeps its own explanation");
-  assert.equal(reportsOf(f).length, 2, "each read that meets the fault hands it to the reporter, which logs it once");
+  assertReportsOf(f, [["conversation a", "Error: EACCES: ledger"], ["conversation a", "Error: EACCES: ledger"]],
+    "each read that meets the fault hands it to the reporter, which logs it once");
 });
 
 test("a session read whose observer fault arrives after the read's bound still reports it", async (t) => {
@@ -3062,7 +3065,7 @@ test("a session read whose observer fault arrives after the read's bound still r
   faulty(f, new Error("EACCES: ledger"));
   held.release();
   await f.until(() => f.reporter.reports.length > 0);
-  assert.deepEqual(reportsOf(f), [["conversation a", "Error: EACCES: ledger"]], "the late observation's fault still reaches the log");
+  assertReportsOf(f, [["conversation a", "Error: EACCES: ledger"]], "the late observation's fault still reaches the log");
 });
 
 test("launch folders are pruned at startup and then hourly, outside the state queue", async (t) => {
@@ -3104,7 +3107,7 @@ test("a launch pruning that fails is reported under its subject and waits for th
   const s = f.make({ launches: true });
   await s.ready;
   await f.until(() => f.reporter.reports.length > 0);
-  assert.deepEqual(f.reporter.reports, [{ subject: "launch pruning", error: denied }]);
+  f.reporter.assertReports([{ subject: "launch pruning", error: denied }]);
   await s.tick();
   assert.equal(f.launchPrunes, 1, "a failure does not bring the next pruning forward");
   f.advance(HISTORY_SWEEP_INTERVAL_MS);

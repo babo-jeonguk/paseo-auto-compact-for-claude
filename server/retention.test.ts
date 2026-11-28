@@ -61,7 +61,7 @@ test("a failed history save still delivers the removal failures the pass already
   });
   scope.defer(() => scheduler.stop());
   await scheduler.ready;
-  assert.deepEqual(reporter.reports, [{ subject: "cleanup", error: denied }, { subject: "cleanup", error: full }]);
+  reporter.assertReports([{ subject: "cleanup", error: denied }, { subject: "cleanup", error: full }]);
   assert.deepEqual(state.operations.map(op => op.id), ["blocked", "clean"], "nothing was removed from the state");
 });
 
@@ -112,7 +112,7 @@ async function fixture(scope: CleanupScope) {
       sweeps++;
     },
   };
-  return { agent, disk, removed, get errors() { return reporter.errors; }, committed,
+  return { agent, disk, removed, reporter, get errors() { return reporter.errors; }, committed,
     // Each scheduler runs on real timers, so it stops when the test ends,
     // before the folder its store writes to is removed.
     make() {
@@ -142,7 +142,7 @@ test("cleanup survives a state commit failure and restart after receipt deletion
   assert.equal(await second.operation("old"), null);
   assert.deepEqual(f.removed, ["old", "old"]);
   assert.equal(f.sweeps, 1);
-  assert.equal(f.errors.length, 1);
+  f.reporter.assertReported(all => all.map(({ subject, error }) => [subject, String(error)]), [["cleanup", "Error: disk full"]]);
   second.stop();
 });
 
@@ -151,7 +151,7 @@ test("offline ticks retry removal failures; successful sweeps run hourly and tol
   f.failRemoval(true);
   const s = f.make(); await s.ready;
   assert(await s.operation("old"));
-  assert.deepEqual(f.errors.map(String), ["Error: receipt busy"], "the failed removal is reported");
+  f.reporter.assertReported(all => all.map(({ error }) => String(error)), ["Error: receipt busy"], "the failed removal is reported");
   f.failRemoval(false); await s.tick(false);
   assert.equal(await s.operation("old"), null);
   const sweeps = f.sweeps;

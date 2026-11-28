@@ -192,7 +192,7 @@ test("a startup recovery held at the file system holds no state change, and its 
   assert.deepEqual((await stored(path)).disabled, ["other"], "a state change does not wait for the held recovery");
   release();
   await signal.until(() => reporter.reports.length > 0);
-  assert.deepEqual(reporter.reports, [{ subject: "recovery", error: failure }]);
+  reporter.assertReports([{ subject: "recovery", error: failure }]);
 });
 
 // The plugin itself, as Paseo runs it: the cleanup contribute() returns is the
