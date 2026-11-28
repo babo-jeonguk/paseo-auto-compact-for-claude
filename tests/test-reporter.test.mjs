@@ -41,8 +41,9 @@ test('an assertion over every report so far acknowledges them, and one that leav
 test('an assertion through a view acknowledges every report, so the view states what it leaves out', async () => {
   const c = context();
   const reporter = testReporter(cleanupScope(c));
-  reporter.report('operation a', new Error('EACCES'));
-  reporter.assertReported(reports => reports.map(({ subject, error }) => [subject, String(error)]),
-    [['operation a', 'Error: EACCES']]);
+  const denied = new Error('EACCES');
+  reporter.report('operation a', denied);
+  reporter.assertReported(reports => reports.map(({ subject, error }) => [subject, error]),
+    [['operation a', denied]]);
   await c.end();
 });

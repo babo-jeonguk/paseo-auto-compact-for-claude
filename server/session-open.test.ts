@@ -50,7 +50,10 @@ test("plugin state or observer failures cannot prevent a Claude session from ope
   logged.assertReported(all => all.map(entry => entry.subject), ["startup", "conversation a", "conversation a"]);
   assert.ok(entries[0].error instanceof Error && entries[0].error.cause instanceof SyntaxError,
     "startup logs the unreadable state with what was wrong with it");
-  assert.equal(String(entries[1].error), String(entries[0].error), "the conversation meets the same unreadable state");
+  // Two reads of one unreadable state make two error objects, so compare what
+  // each is and what it wraps rather than its wording.
+  assert.ok(entries[1].error instanceof Error && entries[1].error.cause instanceof SyntaxError,
+    "the conversation meets the same unreadable state, wrapped as it was at startup");
   assert.equal(causeCode(entries[2].error), "ENOTDIR",
     "the same unreadable state is not logged twice for the conversation; the observer's failure is");
 });

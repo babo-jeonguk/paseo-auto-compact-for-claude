@@ -84,6 +84,7 @@ async function fixture(scope: CleanupScope) {
     attemptedAt: 500, operationId: old.id, sessionId: "native-a", activityKey: "generation:1" });
   await disk.write(state);
   let time = now, failCommit = false, failRemoval = false, sends = 0, sweeps = 0;
+  const commitFailure = new Error("disk full"), removalFailure = new Error("receipt busy");
   const removed: string[] = [];
   // What the scheduler reports; a test fails on a report it never read.
   const reporter = testReporter(scope);
@@ -95,7 +96,7 @@ async function fixture(scope: CleanupScope) {
   const signal = changes();
   let stored = state;
   const store = { read: disk.read, write: async (next: State) => {
-    if (failCommit && !next.operations.some(op => op.id === "old")) throw new Error("disk full");
+    if (failCommit && !next.operations.some(op => op.id === "old")) throw commitFailure;
     await disk.write(next);
     stored = structuredClone(next);
     signal.changed();
@@ -104,7 +105,7 @@ async function fixture(scope: CleanupScope) {
   const receipts: OperationReceipts = {
     remove: async (_agent, id) => {
       assert((await disk.read()).operations.some(op => op.id === id), "receipt must be removed before its record");
-      if (failRemoval) throw new Error("receipt busy");
+      if (failRemoval) throw removalFailure;
       removed.push(id);
     },
     sweep: async retained => {
@@ -113,6 +114,7 @@ async function fixture(scope: CleanupScope) {
     },
   };
   return { agent, disk, removed, reporter, get errors() { return reporter.errors; }, committed,
+    commitFailure, removalFailure,
     // Each scheduler runs on real timers, so it stops when the test ends,
     // before the folder its store writes to is removed.
     make() {
@@ -142,7 +144,7 @@ test("cleanup survives a state commit failure and restart after receipt deletion
   assert.equal(await second.operation("old"), null);
   assert.deepEqual(f.removed, ["old", "old"]);
   assert.equal(f.sweeps, 1);
-  f.reporter.assertReported(all => all.map(({ subject, error }) => [subject, String(error)]), [["cleanup", "Error: disk full"]]);
+  f.reporter.assertReports([{ subject: "cleanup", error: f.commitFailure }]);
   second.stop();
 });
 
@@ -151,7 +153,7 @@ test("offline ticks retry removal failures; successful sweeps run hourly and tol
   f.failRemoval(true);
   const s = f.make(); await s.ready;
   assert(await s.operation("old"));
-  f.reporter.assertReported(all => all.map(({ error }) => String(error)), ["Error: receipt busy"], "the failed removal is reported");
+  f.reporter.assertErrors([f.removalFailure], "the failed removal is reported");
   f.failRemoval(false); await s.tick(false);
   assert.equal(await s.operation("old"), null);
   const sweeps = f.sweeps;

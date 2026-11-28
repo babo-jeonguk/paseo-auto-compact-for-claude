@@ -1450,7 +1450,8 @@ test("a scheduler stopped mid-request cannot put back state a newer instance rep
 test("a Compact now that cannot be prepared ends within seconds, unsent and retryable", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
   const compact = f.gateway.compact;
-  f.gateway.compact = async () => { throw new Error("observer preparation timed out"); };
+  const preparation = new Error("observer preparation timed out");
+  f.gateway.compact = async () => { throw preparation; };
   const revision = f.agents[0].revision!;
   assert.equal((await s.compactNow("a", revision, "request-a")).code, "accepted");
   // The failed attempt sets its own retry, due before the 10-second send deadline.
@@ -1462,8 +1463,7 @@ test("a Compact now that cannot be prepared ends within seconds, unsent and retr
   const operation = await s.operation("request-a");
   assert.equal(operation?.state, "expired");
   assert.equal(operation?.result?.code, "expired_before_dispatch");
-  f.reporter.assertReported(all => all.map(({ subject, error }) => [subject, String(error)]),
-    [["operation request-a", "Error: observer preparation timed out"]],
+  f.reporter.assertReports([{ subject: "operation request-a", error: preparation }],
     "the fault that ended the request is reported once, under its operation");
   f.gateway.compact = compact;
   assert.equal((await s.compactNow("a", revision, "request-b")).code, "accepted", "nothing was sent, so it can be tried again");
@@ -2259,8 +2259,9 @@ test("one conversation's failed host read does not stop another conversation's r
   const f = fixture(t);
   f.addAgent("b");
   const refresh = f.gateway.refresh;
+  const hostFailure = new Error("host read failed");
   f.gateway.refresh = async (id) => {
-    if (id === "a") throw new Error("host read failed");
+    if (id === "a") throw hostFailure;
     return refresh(id);
   };
   const s = f.make();
@@ -2271,8 +2272,8 @@ test("one conversation's failed host read does not stop another conversation's r
   await s.tick();
   await waitForAgentStatus(f, "b", "completed");
   assert.deepEqual(f.sent, ["b"]);
-  f.reporter.assertReported(all => all.map(({ subject, error }) => [subject, String(error)]),
-    [["conversation a", "Error: host read failed"]], "a's failure is reported under its conversation");
+  f.reporter.assertReports([{ subject: "conversation a", error: hostFailure }],
+    "a's failure is reported under its conversation");
   assert.equal(f.state.jobs.find((job) => job.agentId === "a")?.status, "scheduled");
   assert.equal(f.state.operations.filter((operation) => operation.agentId === "a").length, 0);
 });
@@ -2679,7 +2680,7 @@ for (const [at, stopAt] of Object.entries(schedulerStopPoints)) {
     const before = (state: State = f.state) => JSON.stringify({ state, reads: f.counts.reads,
       writes: f.counts.writes, settings: f.counts.settings, readiness: f.counts.readiness,
       refreshes: f.counts.refreshes.length, lists: f.counts.lists, sent: f.calls,
-      receipts: f.receiptCalls.length, errors: defects(f.errors) });
+      receipts: f.receiptCalls.length, errors: defects(f.errors).length });
     const snapshot = before(lands?.());
     s.stop();
     assert.equal(f.timers.pending, 0, `${at}: stopping ends every wait and clears its timer`);
@@ -2878,8 +2879,8 @@ test("a settings list that outlasts its bound reports an observation's failure a
   await page.reached;
   await readBound(f);
   await elapse(f, INSPECT_TIMEOUT_MS);
-  assert.ok(causesOf(await outcome).every(cause => cause instanceof DeadlineExceeded),
-    "the list fails at its bound, so the screen offers Retry");
+  assert.deepEqual(causesOf(await outcome), [new DeadlineExceeded(), new DeadlineExceeded()],
+    "the listing and the conversation's read both reach the list's deadline, so the screen offers Retry");
   fail(observation);
   page.release();
   await f.drained();
@@ -2924,7 +2925,7 @@ test("a host read already issued when the scheduler stops still has its failure 
   const defect = new TypeError("host read broke");
   fail(defect);
   await f.drained();
-  f.reporter.assertReported(all => defects(all.map(({ error }) => error)), [String(defect)], "the read's own failure is still handed on");
+  f.reporter.assertReported(all => defects(all.map(({ error }) => error)), [defect], "the read's own failure is still handed on");
 });
 
 test("a status, list, skip, undo or Compact now request delivers every read that failed, not only the first", async (t) => {
@@ -3007,58 +3008,62 @@ test("the settings list ends at one deadline, however late a listing page hands 
   await f.drained();
   await elapse(f, 1);
   const error = await outcome;
-  assert.ok(causesOf(error).every(cause => cause instanceof DeadlineExceeded),
-    "a conversation handed over just before the deadline does not extend it");
+  assert.deepEqual(causesOf(error), [new DeadlineExceeded(), new DeadlineExceeded()],
+    "both conversations handed over before the deadline end at that one deadline, not a later one");
 });
 
 // An observation whose observer could not be read for a real reason.
 const faulty = (f: ReturnType<typeof fixture>, error: Error) => { f.agents[0].observer = { kind: "fault", error }; };
-// Asserts every report so far as its subject and error text.
-const assertReportsOf = (f: ReturnType<typeof fixture>, expected: string[][], message?: string) =>
-  f.reporter.assertReported(all => all.map(({ subject, error }) => [subject, String(error)]), expected, message);
+// Asserts every report so far as its subject and error, by identity.
+const assertReportsOf = (f: ReturnType<typeof fixture>, expected: [string, unknown][], message?: string) =>
+  f.reporter.assertReported(all => all.map(({ subject, error }) => [subject, error]), expected, message);
 
 test("a status read of a session whose observer has a real fault returns its Check compact row and reports the fault once", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
-  faulty(f, new Error("EACCES: ledger"));
+  const fault = new Error("EACCES: ledger");
+  faulty(f, fault);
   const row = await s.session("a");
   assert.deepEqual([row?.status, row?.blockedReason], ["blocked", "observer_fault"], "the row, not a refresh failure");
   assert.equal(row && "observer" in row, false, "the row carries no server-side reason");
-  assertReportsOf(f, [["conversation a", "Error: EACCES: ledger"]]);
+  assertReportsOf(f, [["conversation a", fault]]);
 });
 
 test("the settings list shows a session whose observer has a real fault, even with unknown usage, and reports it", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
-  faulty(f, new Error("EACCES: ledger"));
+  const fault = new Error("EACCES: ledger");
+  faulty(f, fault);
   f.agents[0].tokens = null;
   const rows = await s.list();
   assert.deepEqual(rows.map(row => [row.agentId, row.status, row.blockedReason]), [["a", "blocked", "observer_fault"]]);
-  assertReportsOf(f, [["conversation a", "Error: EACCES: ledger"]]);
+  assertReportsOf(f, [["conversation a", fault]]);
 });
 
 test("a reservation that meets an observer fault stays scheduled, and the fault is reported", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
   await s.observedTurn(f.agents[0]);
   f.advance(55 * 60_000);
-  faulty(f, new Error("EACCES: ledger"));
+  const fault = new Error("EACCES: ledger");
+  faulty(f, fault);
   await s.tick();
   assert.equal(f.state.jobs[0].status, "scheduled", "reading nothing is never taken as a change");
   assert.equal(f.calls, 0);
-  assertReportsOf(f, [["conversation a", "Error: EACCES: ledger"]]);
+  assertReportsOf(f, [["conversation a", fault]]);
 });
 
 test("an observer fault takes precedence over an ended reservation, but not over a running or uncertain compaction", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
   await s.observedTurn(f.agents[0]);
   await s.skip("a", revisionOf(f.agents[0]));
-  faulty(f, new Error("EACCES: ledger"));
+  const fault = new Error("EACCES: ledger");
+  faulty(f, fault);
   assert.equal((await s.session("a"))?.blockedReason, "observer_fault", "a skipped reservation shows the fault");
-  assertReportsOf(f, [["conversation a", "Error: EACCES: ledger"]]);
+  assertReportsOf(f, [["conversation a", fault]]);
   f.state.operations.push({ id: "op", agentId: "a", revision: revisionOf(f.agents[0]), target: { sessionId: "native-a", activityKey: null },
     kind: "manual", state: "unknown", createdAt: f.time, updatedAt: f.time, inputFingerprint: null,
     result: { code: "unknown", message: "unconfirmed" } });
   f.state.jobs[0] = { ...f.state.jobs[0], status: "unknown", detail: "unconfirmed", operationId: "op" };
   assert.equal((await s.session("a"))?.status, "unknown", "an uncertain compaction keeps its own explanation");
-  assertReportsOf(f, [["conversation a", "Error: EACCES: ledger"], ["conversation a", "Error: EACCES: ledger"]],
+  assertReportsOf(f, [["conversation a", fault], ["conversation a", fault]],
     "each read that meets the fault hands it to the reporter, which logs it once");
 });
 
@@ -3071,10 +3076,11 @@ test("a session read whose observer fault arrives after the read's bound still r
   await readBound(f);
   await f.timers.tick(INSPECT_TIMEOUT_MS);
   assert.ok(causesOf(await status).some(cause => cause instanceof DeadlineExceeded), "the read timed out");
-  faulty(f, new Error("EACCES: ledger"));
+  const fault = new Error("EACCES: ledger");
+  faulty(f, fault);
   held.release();
   await f.until(() => f.reporter.reports.length > 0);
-  assertReportsOf(f, [["conversation a", "Error: EACCES: ledger"]], "the late observation's fault still reaches the log");
+  assertReportsOf(f, [["conversation a", fault]], "the late observation's fault still reaches the log");
 });
 
 test("launch folders are pruned at startup and then hourly, outside the state queue", async (t) => {

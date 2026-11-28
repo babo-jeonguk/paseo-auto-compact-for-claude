@@ -998,9 +998,12 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
   let listCalls = 0;
   const native = observer(null);
   const read = native.read;
-  // A defect, not an unreadable file: the observation itself fails.
+  // A defect, not an unreadable file: the observation itself fails. One error
+  // object per broken agent's observer, so a test can compare it by identity.
+  const brokenFailures = new Map(broken.map((id): [string, Error] => [id, new Error(`observer failed for ${id}`)]));
   native.startedHere = (id: string) => {
-    if (broken.includes(id)) throw new Error(`observer failed for ${id}`);
+    const failure = brokenFailures.get(id);
+    if (failure) throw failure;
     return true;
   };
   native.read = async (id: string) => {
@@ -1035,7 +1038,12 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
       },
     },
   } as unknown as PluginHandlerContext["paseo"]);
-  return { host, reads, calls, get listCalls() { return listCalls; } };
+  return { host, reads, calls, get listCalls() { return listCalls; },
+    brokenFailure(id: string): Error {
+      const failure = brokenFailures.get(id);
+      assert.ok(failure, `no observer failure for ${id}`);
+      return failure;
+    } };
 }
 const INELIGIBLE = ["archived", "internal", "child", "unavailable", "closed", "codex"];
 
@@ -1072,9 +1080,10 @@ test("each listed agent's observation settles on its own, so a slow or failing o
   const dir = directory(scope, 2, { slow: ["b"], broken: ["c"] }), { host } = dir;
   // Each outcome is captured as its observation is handed over, so c's
   // failure, which can arrive while later pages are listed, is never unhandled.
-  const listed: Promise<{ agent: string } | { error: string }>[] = [];
+  const listed: Promise<{ agent: string } | { error: [string, unknown] }>[] = [];
   await host.gateway.list((agentId, observation) => {
-    listed.push(observation.then(agent => ({ agent: agent.agentId }), (error: unknown) => ({ error: `${agentId}: ${String(error)}` })));
+    listed.push(observation.then(agent => ({ agent: agent.agentId }),
+      (error: unknown): { error: [string, unknown] } => ({ error: [agentId, error] })));
   });
   assert.equal(dir.listCalls, Math.ceil((3 + INELIGIBLE.length) / 2), "every page is listed without waiting for b");
   assert.equal(listed.length, 3 + INELIGIBLE.length, "b is still listed");
@@ -1083,7 +1092,7 @@ test("each listed agent's observation settles on its own, so a slow or failing o
   assert.deepEqual(results.flatMap(result => "agent" in result ? [result.agent] : []), ["a", ...INELIGIBLE],
     "every other observation is returned");
   assert.deepEqual(results.flatMap(result => "error" in result ? [result.error] : []),
-    ["c: Error: observer failed for c"], "c's failure is returned with them, handed over under c");
+    [["c", dir.brokenFailure("c")]], "c's failure is returned with them, handed over under c");
   host.stop();
 });
 

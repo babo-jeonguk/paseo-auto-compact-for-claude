@@ -38,6 +38,7 @@ function fixture(t: ScopeContext, options: { agents?: string[] } = {}) {
     operations: (options.agents ?? ["a"]).map(id => operation(`operation-${id}`, id)) };
   let sends = 0, writesFail = false, readsFail = 0;
   const readFailure = new Error("EBUSY");
+  const terminalFailure = new Error("disk full");
   let stale: State | null = null;
   const calls: string[] = [], events: string[] = [];
   const hooks = new Map<string, Hook>();
@@ -94,7 +95,7 @@ function fixture(t: ScopeContext, options: { agents?: string[] } = {}) {
         if (commit.error) throw commit.error;
         if (!commit.after) await commit.held?.pass();
       }
-      if (writesFail && next.operations[0].state === "succeeded") throw new Error("disk full");
+      if (writesFail && next.operations[0].state === "succeeded") throw terminalFailure;
       state = next;
       signal.changed();
       if (commit?.after) await commit.held?.pass();
@@ -138,6 +139,7 @@ function fixture(t: ScopeContext, options: { agents?: string[] } = {}) {
     set failTerminal(value: boolean) { writesFail = value; },
     set failReads(count: number) { readsFail = count; },
     readFailure,
+    terminalFailure,
     get time() { return time; },
     // Holds the next transaction, or the one `skip` transactions later, after
     // it is applied, or before when `queued`; `reached` resolves then.
@@ -246,7 +248,7 @@ test("terminal persistence is retried in process and from evidence after restart
     await worker.reconcile();
     assert.equal(f.operation.state, "observing");
     assert.equal(f.sends, 1);
-    f.reporter.assertReported(all => all.map(({ error }) => String(error)), ["Error: disk full"]);
+    f.reporter.assertErrors([f.terminalFailure]);
     f.failTerminal = false;
     if (restart) {
       worker.stop(); f.recover(); worker = f.make();
@@ -260,7 +262,8 @@ test("terminal persistence is retried in process and from evidence after restart
 
 test("faults before the dispatch marker are retried with persisted backoff until the send deadline, then expire unsent", async (t) => {
   const f = fixture(t), worker = f.make();
-  f.gateway.refresh = async () => { throw new Error("disconnected"); };
+  const disconnected = new Error("disconnected");
+  f.gateway.refresh = async () => { throw disconnected; };
   await worker.reconcile();
   assert.equal(f.operation.state, "requested");
   assert.equal(f.operation.attempt, 1);
@@ -271,7 +274,7 @@ test("faults before the dispatch marker are retried with persisted backoff until
   assert.equal(f.operation.result?.code, "expired_before_dispatch");
   assert.ok(f.operation.attempt > 3, "the send deadline, not a count, bounds the retries");
   assert.equal(f.sends, 0);
-  f.reporter.assertReported(all => all.map(({ error }) => String(error)), ["Error: disconnected"], "only the fault that ended the request is reported");
+  f.reporter.assertErrors([disconnected], "only the fault that ended the request is reported");
   worker.stop();
 });
 
@@ -462,8 +465,8 @@ for (const [at, stopAt] of Object.entries(stopPoints)) {
     await drained();
     assert.equal(JSON.stringify(f.snapshot), state, `${at}: nothing is written`);
     assert.deepEqual(f.events.slice(events), [], `${at}: nothing is sent or released`);
-    f.reporter.assertReported(all => defects(all.map(({ error }) => error)), met ? [String(met)] : [],
-      `${at}: besides the stop, only a fault the run met before it is reported, once`);
+    f.reporter.assertReported(all => defects(all.map(({ error }) => error)),
+      met ? [met] : [], `${at}: besides the stop, only a fault the run met before it is reported, once`);
     assert.equal(f.timers.pending, 0, `${at}: no wait or wake-up is armed`);
   });
 }
@@ -670,7 +673,7 @@ test("a fault after the dispatch marker never expires the work as unsent, even p
   await f.make().reconcile();
   assert.equal(f.operation.state, "observing", "marked work is observed, not expired");
   assert.equal(f.operation.result, null);
-  f.reporter.assertReported(all => all.map(({ error }) => String(error)), ["Error: EBUSY"]);
+  f.reporter.assertErrors([f.readFailure]);
 });
 
 test("conversations run independently: a held send does not delay another conversation", async (t) => {
@@ -971,7 +974,8 @@ test("a stop that interrupts a run's expiry still reports the fault its work met
   worker.stop();
   expiring.release();
   await run;
-  f.reporter.assertReported(all => defects(all.map(({ error }) => error)), [String(late)], "no later expiry will report it, so the run does");
+  f.reporter.assertReported(all => defects(all.map(({ error }) => error)),
+    [late], "no later expiry will report it, so the run does");
 });
 
 test("the fault that ends a request is still reported when the expiry's first save fails", async (t) => {
@@ -1135,7 +1139,8 @@ test("a read already issued when the worker stops still has its failure reported
   const defect = new Error("EIO: host read");
   fail(defect);
   await f.until(() => f.errors.includes(defect));
-  f.reporter.assertReported(all => defects(all.map(({ error }) => error)), [String(defect)], "besides the stop itself, only the read's own failure is handed on");
+  f.reporter.assertReported(all => defects(all.map(({ error }) => error)),
+    [defect], "besides the stop itself, only the read's own failure is handed on");
   assert.equal(f.sends, 0);
 });
 
