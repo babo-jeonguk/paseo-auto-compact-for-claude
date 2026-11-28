@@ -84,17 +84,24 @@ export class Refusal extends Error {}
 export const missing = (error: unknown): boolean =>
   typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
 // A file or folder of the observer's that cannot be used as one, which `path`
-// names. A fault with no underlying error says what kind it is by its `code`,
-// so two kinds at one path are two causes.
-export type ObserverFileFaultCode = "not_a_file" | "over_size_limit";
+// names. Each fault says which condition it is: by the underlying error it
+// keeps as its cause, or, when there is none, by its own `code`. So two kinds
+// at one path are two causes. `modifiedAt` is the file's time when it was read
+// before the fault, so nothing asks the file system for it again.
+export type ObserverFileFaultCode = "not_a_file" | "not_a_directory" | "over_size_limit" | "mid_write";
+type ObserverFileFaultOptions = ({ cause: unknown; code?: never } | { code: ObserverFileFaultCode; cause?: never }) &
+  { modifiedAt?: number };
 export class ObserverFileFault extends Error {
   readonly path: string;
-  // Set only for a fault with a kind, so a cause chain's own code is found below it.
+  // Declared, not defined, so a fault with a cause has no `code` of its own and
+  // its cause's code is the one found.
   declare readonly code?: ObserverFileFaultCode;
-  constructor(message: string, path: string, options?: ErrorOptions & { code?: ObserverFileFaultCode }) {
-    super(message, options);
+  declare readonly modifiedAt?: number;
+  constructor(message: string, path: string, options: ObserverFileFaultOptions) {
+    super(message, "cause" in options ? { cause: options.cause } : undefined);
     this.path = path;
-    if (options?.code !== undefined) this.code = options.code;
+    if (options.code !== undefined) this.code = options.code;
+    if (options.modifiedAt !== undefined) this.modifiedAt = options.modifiedAt;
   }
 }
 
@@ -104,7 +111,7 @@ export class ObserverFileFault extends Error {
 export function unusableObserver(reading: ObserverReading | undefined): { error: unknown } | null {
   if (reading?.kind === "torn")
     return { error: new ObserverFileFault("Claude observer could not be read mid-write",
-      join(reading.directory, "ledger.json")) };
+      join(reading.directory, "ledger.json"), { code: "mid_write" }) };
   if (reading?.kind === "fault") return { error: reading.error };
   if (reading?.kind === "setup") return { error: new Refusal("Claude observer could not be set up in this session; reopen it") };
   return null;

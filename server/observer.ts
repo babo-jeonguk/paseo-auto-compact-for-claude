@@ -162,37 +162,41 @@ type ObserverFile<T> =
 // and names the file it concerns.
 async function readObserverFile<S extends z.ZodType>(path: string, schema: S,
   { inPlace, placeholder }: { inPlace: boolean; placeholder: boolean }): Promise<ObserverFile<z.output<S>>> {
-  const unreadable = (cause: unknown) => new ObserverFileFault("Claude observer file could not be read", path, { cause });
+  const unreadable = (cause: unknown, modifiedAt?: number) =>
+    new ObserverFileFault("Claude observer file could not be read", path, { cause, modifiedAt });
   let info: Awaited<ReturnType<typeof lstat>>;
   try { info = await lstat(path); }
   catch (error) {
     if (missing(error)) return { kind: 'absent' };
     throw unreadable(error);
   }
+  // From here the file's time is known, and every fault carries it.
+  const modifiedAt = info.mtimeMs;
   // Nothing in normal operation makes a link or an oversized file of ours.
   if (!info.isFile() || info.isSymbolicLink())
-    throw new ObserverFileFault("Claude observer file is not a regular file", path, { code: "not_a_file" });
+    throw new ObserverFileFault("Claude observer file is not a regular file", path, { code: "not_a_file", modifiedAt });
   if (info.size > MAX_FILE_BYTES)
-    throw new ObserverFileFault(`Claude observer file is over ${MAX_FILE_BYTES} bytes`, path, { code: "over_size_limit" });
+    throw new ObserverFileFault(`Claude observer file is over ${MAX_FILE_BYTES} bytes`, path,
+      { code: "over_size_limit", modifiedAt });
   let text: string;
   try { text = await readFile(path, 'utf8'); }
   catch (error) {
     if (missing(error)) return { kind: 'absent' };
-    throw unreadable(error);
+    throw unreadable(error, modifiedAt);
   }
   let raw: unknown;
   try { raw = JSON.parse(text); }
   catch (error) {
     // A file the Mod rewrites in place can be caught mid-write; the others are
     // replaced whole, so a parse error there is a real fault.
-    if (inPlace && error instanceof SyntaxError) return { kind: 'torn', modifiedAt: info.mtimeMs };
-    throw unreadable(error);
+    if (inPlace && error instanceof SyntaxError) return { kind: 'torn', modifiedAt };
+    throw unreadable(error, modifiedAt);
   }
   if (placeholder && raw && typeof raw === 'object' && !Array.isArray(raw) && Object.keys(raw).length === 0)
-    return { kind: 'placeholder', modifiedAt: info.mtimeMs };
+    return { kind: 'placeholder', modifiedAt };
   const parsed = schema.safeParse(raw);
-  if (!parsed.success) throw unreadable(parsed.error);
-  return { kind: 'value', value: parsed.data, modifiedAt: info.mtimeMs };
+  if (!parsed.success) throw unreadable(parsed.error, modifiedAt);
+  return { kind: 'value', value: parsed.data, modifiedAt };
 }
 
 export function createObserver(options: { home?: string; now?: () => number; writes?: DurableWrites } = {}) {
@@ -236,7 +240,7 @@ export function createObserver(options: { home?: string; now?: () => number; wri
       try {
         const info = await lstat(path);
         if (!info.isDirectory() || info.isSymbolicLink())
-          throw new ObserverFileFault('Unsafe observer receipt directory', path);
+          throw new ObserverFileFault('Unsafe observer receipt directory', path, { code: 'not_a_directory' });
       } catch (error) {
         if (missing(error)) return null;
         throw error;
@@ -311,21 +315,26 @@ export function createObserver(options: { home?: string; now?: () => number; wri
   async function dueForRemoval(directory: string): Promise<{ due: boolean; failures: unknown[] }> {
     const path = join(directory, 'ledger.json');
     const failures: unknown[] = [];
-    const idle = async () => {
-      for (const aged of [path, directory]) {
-        try { return now() - (await lstat(aged)).mtimeMs >= LAUNCH_IDLE_MS; }
-        catch (error) { if (!missing(error)) failures.push(error); }
+    const idle = (modifiedAt: number) => now() - modifiedAt >= LAUNCH_IDLE_MS;
+    // Without the ledger's own time, the folder's age decides.
+    const folderIdle = async () => {
+      try { return idle((await lstat(directory)).mtimeMs); }
+      catch (error) {
+        if (!missing(error)) failures.push(error);
+        return false;
       }
-      return false;
     };
     let ledger;
     try { ledger = await readObserverFile(path, LedgerSchema, { inPlace: true, placeholder: true }); }
     catch (fault) {
+      // A fault met after the ledger's time was read carries it, so the time
+      // is not asked for again and one failure is not delivered twice.
       failures.push(fault);
-      return { due: await idle(), failures };
+      const modifiedAt = fault instanceof ObserverFileFault ? fault.modifiedAt : undefined;
+      return { due: modifiedAt === undefined ? await folderIdle() : idle(modifiedAt), failures };
     }
     if (ledger.kind === 'value' && ledger.value.closed) return { due: true, failures };
-    return { due: ledger.kind === 'absent' ? await idle() : now() - ledger.modifiedAt >= LAUNCH_IDLE_MS, failures };
+    return { due: ledger.kind === 'absent' ? await folderIdle() : idle(ledger.modifiedAt), failures };
   }
   function reason(ledger: Ledger | undefined, agent: Observation, dueAt = now()): Blocked | null {
     if (!ledger || ledger.sessionId !== agent.sessionId)

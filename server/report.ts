@@ -125,6 +125,19 @@ export function createReporter(log: (subject: string, error: unknown) => void,
     }
   };
   const recent = (loggedAt: number | undefined, at: number) => loggedAt !== undefined && at - loggedAt < REPORT_REPEAT_MS;
+  // Whether the label logged this cause's signature within the window; if not,
+  // it is remembered as logged now.
+  const repeated = (label: string, cause: unknown, at: number) => {
+    const seen = signature(cause);
+    let signatures = remembered.get(label);
+    if (!signatures) {
+      signatures = new Map<string, number>();
+      remembered.set(label, signatures);
+    }
+    if (recent(signatures.get(seen), at)) return true;
+    signatures.set(seen, at);
+    return false;
+  };
 
   // The one way a failure is logged, before and after shutdown. A group is
   // taken apart cause by cause, and a failure inside it may name the subject it
@@ -148,19 +161,7 @@ export function createReporter(log: (subject: string, error: unknown) => void,
       if (isObject(cause) && recent(objects.get(cause), at)) continue;
       // Work issued before the stop fails on its own, so after shutdown began
       // only the same object is the same failure.
-      if (shuttingDown) {
-        if (isObject(cause)) objects.set(cause, at);
-        log(label, cause);
-        continue;
-      }
-      const seen = signature(cause);
-      let signatures = remembered.get(label);
-      if (!signatures) {
-        signatures = new Map<string, number>();
-        remembered.set(label, signatures);
-      }
-      if (recent(signatures.get(seen), at)) continue;
-      signatures.set(seen, at);
+      if (!shuttingDown && repeated(label, cause, at)) continue;
       if (isObject(cause)) objects.set(cause, at);
       log(label, cause);
     }

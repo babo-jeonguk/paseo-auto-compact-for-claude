@@ -65,7 +65,7 @@ test("the same cause met twice in one report is logged once", () => {
 
 test("the same fault on two files is two causes, so the second file's is logged when it first appears", () => {
   const { reporter: r, lines } = reporter();
-  const unsafe = (path: string) => new ObserverFileFault("Unsafe observer receipt directory", path);
+  const unsafe = (path: string) => new ObserverFileFault("Unsafe observer receipt directory", path, { code: "not_a_directory" });
   r.report("cleanup", unsafe("/data/observers/a/receipts"));
   r.report("cleanup", unsafe("/data/observers/b/receipts"));
   r.report("cleanup", unsafe("/data/observers/a/receipts"));
