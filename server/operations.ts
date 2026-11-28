@@ -201,7 +201,6 @@ export function createOperationWorker(options: {
     causes.delete(id);
     if (finished && ending === "expired" && carried) reportOperation(id, cause);
     if (finished) await release(finished, fault);
-    return finished !== null;
   }
   // One owner of this worker's retry wake-ups. A retry saved by a worker that
   // has stopped since schedules nothing, and a newer wake-up replaces the old
@@ -259,9 +258,7 @@ export function createOperationWorker(options: {
       }
     };
     // Every finish of this run reports through `late`.
-    const finishRun = async (id: string, ending: Ending) => {
-      await finish(id, ending, late, reportError);
-    };
+    const finishRun = (id: string, ending: Ending) => finish(id, ending, late, reportError);
     try {
       if (!outcomes.has(candidate.id) && now() < (candidate.nextAttemptAt ?? 0) && now() < deadlineOf(candidate)) return;
       // Expiry and retained local outcomes can progress even before host attach.

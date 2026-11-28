@@ -6,6 +6,7 @@ import { createStateChanges } from "./server/state-changes";
 import { createObserver } from "./server/observer";
 import { createDurableWrites, type DurableFiles } from "./server/durable";
 import { createReporter, conversationSubject } from "./server/report";
+import { elapsedNow } from "./server/deadline";
 import { claudeProvider } from "./shared/providers";
 import {
   compactRpc,
@@ -38,7 +39,7 @@ export default function contribute(server: PluginServerContext,
   const observer = createObserver({ writes });
   // Work cut off by shutdown recovers from durable state on next start; see
   // server/report.ts for how its errors are told apart from real ones.
-  const reporter = createReporter(options.log ?? consoleLog);
+  const reporter = createReporter(options.log ?? consoleLog, { now: elapsedNow });
   const reportAs = (subject: string) => (error: unknown) => reporter.report(subject, error);
   const host = createGateway({ observer, answered: () => reporter.hostAnswered() });
   // The one path every state save takes also feeds this, so screens hear about
@@ -51,7 +52,6 @@ export default function contribute(server: PluginServerContext,
     pruneLaunches: observer.pruneLaunches,
     settings: async () => {
       const state = await settings.read();
-      reporter.hostAnswered();
       return state.status === "ready" ? state.values : null;
     },
     reporter,

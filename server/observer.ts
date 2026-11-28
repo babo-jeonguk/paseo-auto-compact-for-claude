@@ -162,11 +162,12 @@ type ObserverFile<T> =
 // and names the file it concerns.
 async function readObserverFile<S extends z.ZodType>(path: string, schema: S,
   { inPlace, placeholder }: { inPlace: boolean; placeholder: boolean }): Promise<ObserverFile<z.output<S>>> {
+  const unreadable = (cause: unknown) => new ObserverFileFault("Claude observer file could not be read", path, { cause });
   let info: Awaited<ReturnType<typeof lstat>>;
   try { info = await lstat(path); }
   catch (error) {
     if (missing(error)) return { kind: 'absent' };
-    throw new ObserverFileFault("Claude observer file could not be read", path, { cause: error });
+    throw unreadable(error);
   }
   // Nothing in normal operation makes a link or an oversized file of ours.
   if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_FILE_BYTES)
@@ -175,7 +176,7 @@ async function readObserverFile<S extends z.ZodType>(path: string, schema: S,
   try { text = await readFile(path, 'utf8'); }
   catch (error) {
     if (missing(error)) return { kind: 'absent' };
-    throw new ObserverFileFault("Claude observer file could not be read", path, { cause: error });
+    throw unreadable(error);
   }
   let raw: unknown;
   try { raw = JSON.parse(text); }
@@ -183,13 +184,12 @@ async function readObserverFile<S extends z.ZodType>(path: string, schema: S,
     // A file the Mod rewrites in place can be caught mid-write; the others are
     // replaced whole, so a parse error there is a real fault.
     if (inPlace && error instanceof SyntaxError) return { kind: 'torn', modifiedAt: info.mtimeMs };
-    throw new ObserverFileFault("Claude observer file could not be read", path, { cause: error });
+    throw unreadable(error);
   }
   if (placeholder && raw && typeof raw === 'object' && !Array.isArray(raw) && Object.keys(raw).length === 0)
     return { kind: 'placeholder', modifiedAt: info.mtimeMs };
   const parsed = schema.safeParse(raw);
-  if (!parsed.success)
-    throw new ObserverFileFault("Claude observer file could not be read", path, { cause: parsed.error });
+  if (!parsed.success) throw unreadable(parsed.error);
   return { kind: 'value', value: parsed.data, modifiedAt: info.mtimeMs };
 }
 

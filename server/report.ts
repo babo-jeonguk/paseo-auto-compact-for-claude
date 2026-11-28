@@ -33,8 +33,9 @@ export const operationSubject = (operationId: string): string => `operation ${op
 // The one reporter every component reports to. A failure says what it was
 // about (`subject`, the label it is logged under). A cause is logged at most
 // once for a label within REPORT_REPEAT_MS, whether it recurs in a later call
-// or twice in one; a stop or an outage in between is not a success.
-// `hostAnswered` says a host call answered.
+// or twice in one, and one error object once whichever subject hands it over;
+// a stop or an outage in between is not a success. `hostAnswered` says a call
+// to the host answered; nothing the plugin reads locally says so.
 export interface Reporter {
   report(subject: string, error: unknown): void;
   hostAnswered(): void;
@@ -55,11 +56,14 @@ function text(value: unknown): string {
   }
 }
 
-// An error's `code`, when a failure carries one (a file system error does).
-const codeOf = (error: Error): unknown => "code" in error ? error.code : undefined;
+// A field a failure carries beside its message, such as a file system error's
+// `code` or the `path` of the file it concerns.
+const fieldOf = (error: Error, field: "code" | "path"): string => field in error ? text(Reflect.get(error, field)) : "";
 
-// One cause is judged by what it says, including its cause chain, so a new
-// object for the same trouble is not logged again for the same subject.
+// One cause is judged by what it says, including its cause chain: its name,
+// message, code and the path it concerns. A new object for the same trouble
+// with the same file is not logged again for the same subject, and the same
+// trouble with another file is another cause.
 function signature(cause: unknown): string {
   const parts: string[] = [];
   const seen = new Set<unknown>();
@@ -70,48 +74,30 @@ function signature(cause: unknown): string {
       parts.push(text(current));
       break;
     }
-    const code = codeOf(current);
-    parts.push([current.name, current.message, code === undefined ? "" : text(code)].join("\u0000"));
+    parts.push([current.name, current.message, fieldOf(current, "code"), fieldOf(current, "path")].join("\u0000"));
     current = current.cause;
   }
   return parts.join("\u0001");
 }
 
 export function createReporter(log: (subject: string, error: unknown) => void,
-  options: { now?: () => number; graceMs?: number } = {}): Reporter & { teardown(error: unknown): void; dispose(): void } {
-  const now = options.now ?? Date.now;
+  options: { now: () => number; graceMs?: number }): Reporter & { teardown(error: unknown): void; dispose(): void } {
+  const { now } = options;
   const graceMs = options.graceMs ?? REPORT_GRACE_MS;
   // For each label (the subject a cause is logged under), the signature of
-  // every cause logged within the repeat window and when it was logged. A
-  // cause leaves memory when its window has passed.
+  // every cause logged within the repeat window and when it was logged; and for
+  // each error object logged within it, when. A cause leaves memory when its
+  // window has passed.
   const remembered = new Map<string, Map<string, number>>();
+  const objects = new WeakMap<object, number>();
   // An outage is measured, not timed by a timer: it opens at the first
   // host-unavailable cause and is logged once it has lasted the grace period.
   // A host answer closes it; the next outage is measured and logged afresh.
   let outageOpenedAt: number | null = null;
   let outageLogged = false;
-  // After shutdown, an error object is logged at most once, whichever subject
-  // hands it over; a primitive has no identity and is judged by its signature
-  // alone. Work issued before the stop still fails afterwards.
-  const logged = new WeakSet<object>();
   let disposed = false;
   const isObject = (cause: unknown): cause is object =>
     (typeof cause === "object" && cause !== null) || typeof cause === "function";
-  const logOnce = (subject: string, cause: unknown) => {
-    if (isObject(cause)) {
-      if (logged.has(cause)) return;
-      logged.add(cause);
-    }
-    log(subject, cause);
-  };
-
-  const record = (subject: string, error: unknown) => {
-    for (const cause of causesOf(error)) {
-      if (cause instanceof SubjectFailure) { record(cause.subject, cause.cause); continue; }
-      if (cause instanceof Stopped || hostUnavailable(cause)) continue;
-      logOnce(subject, cause);
-    }
-  };
 
   const outage = (subject: string, cause: unknown) => {
     if (outageOpenedAt === null) {
@@ -133,51 +119,55 @@ export function createReporter(log: (subject: string, error: unknown) => void,
       if (signatures.size === 0) remembered.delete(label);
     }
   };
+  const recent = (loggedAt: number | undefined, at: number) => loggedAt !== undefined && at - loggedAt < REPORT_REPEAT_MS;
 
-  const report = (subject: string, error: unknown) => {
-    if (disposed) {
-      record(subject, error);
-      return;
+  // The one way a failure is logged, before and after shutdown. A group is
+  // taken apart cause by cause, and a failure inside it may name the subject it
+  // belongs to, which is the label it is logged under. A stop is never logged.
+  // Once shutdown has begun, the host closing is expected; before, the host not
+  // answering goes to the outage. Any other cause is logged unless, within the
+  // repeat window, the same label logged the same signature or any label logged
+  // the same error object, so one failure handed to several callers is logged
+  // once, including twice in one call.
+  const handle = (label: string, failure: unknown, shuttingDown: boolean, at: number) => {
+    for (const cause of causesOf(failure)) {
+      if (cause instanceof SubjectFailure) {
+        handle(cause.subject, cause.cause, shuttingDown, at);
+        continue;
+      }
+      if (cause instanceof Stopped) continue;
+      if (hostUnavailable(cause)) {
+        if (!shuttingDown) outage(label, cause);
+        continue;
+      }
+      if (isObject(cause) && recent(objects.get(cause), at)) continue;
+      const seen = signature(cause);
+      let signatures = remembered.get(label);
+      if (!signatures) {
+        signatures = new Map<string, number>();
+        remembered.set(label, signatures);
+      }
+      if (recent(signatures.get(seen), at)) continue;
+      signatures.set(seen, at);
+      if (isObject(cause)) objects.set(cause, at);
+      log(label, cause);
     }
+  };
+  const record = (subject: string, error: unknown, shuttingDown: boolean) => {
     const at = now();
     forgetOld(at);
-    // A failure inside a group may name the subject it belongs to, which is
-    // the label it is logged under.
-    const handle = (label: string, failure: unknown) => {
-      for (const cause of causesOf(failure)) {
-        if (cause instanceof SubjectFailure) {
-          handle(cause.subject, cause.cause);
-          continue;
-        }
-        if (cause instanceof Stopped) continue;
-        if (hostUnavailable(cause)) {
-          outage(label, cause);
-          continue;
-        }
-        const seen = signature(cause);
-        let signatures = remembered.get(label);
-        if (!signatures) {
-          signatures = new Map<string, number>();
-          remembered.set(label, signatures);
-        }
-        // A cause this label logged within the window is not logged again,
-        // including one the same call met earlier.
-        if (signatures.has(seen)) continue;
-        signatures.set(seen, at);
-        log(label, cause);
-      }
-    };
-    handle(subject, error);
+    handle(subject, error, shuttingDown, at);
   };
 
   return {
-    report,
+    // Work issued before the stop can still fail after it.
+    report: (subject, error) => record(subject, error, disposed),
     hostAnswered() {
       outageOpenedAt = null;
       outageLogged = false;
     },
     teardown(error: unknown) {
-      record("shutdown", error);
+      record("shutdown", error, true);
     },
     dispose() {
       disposed = true;

@@ -162,8 +162,9 @@ export function createScheduler(options: {
   const now = options.now ?? Date.now;
   const receiptFiles = options.receipts;
   const receipts: OperationReceipts | undefined = receiptFiles && {
-    remove: (agentId, operationId) => wait(begin(() => receiptFiles.remove(agentId, operationId))),
-    sweep: (retained, cutoff) => wait(begin(() => receiptFiles.sweep(retained, cutoff))),
+    remove: (agentId, operationId) => wait(begin(() => receiptFiles.remove(agentId, operationId)), Infinity,
+      reportAs("cleanup")),
+    sweep: (retained, cutoff) => wait(begin(() => receiptFiles.sweep(retained, cutoff)), Infinity, reportAs("cleanup")),
   };
   const queue = createQueue();
   let nextCleanupAt = -Infinity;
@@ -176,7 +177,7 @@ export function createScheduler(options: {
     const at = now();
     if (at < nextLaunchPruneAt) return;
     nextLaunchPruneAt = at + HISTORY_SWEEP_INTERVAL_MS;
-    await wait(begin(() => prune()));
+    await wait(begin(() => prune()), Infinity, reportAs("launch pruning"));
   };
   // The state queue. A transaction's caller waits on the lifetime, so one
   // queued behind a held transaction ends at once on stop; the queue itself
@@ -441,10 +442,12 @@ export function createScheduler(options: {
   // leaves this instance's own preparations alone and serializes every write of
   // a request file. Each failure is reported on its own.
   const ready = serialize(recover).then(state => {
-    if (!gateway.recover) return;
-    void wait(begin(() => gateway.recover!(
-      request => leftoverRetirement(request, state.operations.find(operation => operation.id === request.id)))))
-      .catch(reportAs("recovery"));
+    const recoverPrepared = gateway.recover;
+    if (!recoverPrepared) return;
+    const recovery = reportAs("recovery");
+    wait(begin(() => recoverPrepared(
+      request => leftoverRetirement(request, state.operations.find(operation => operation.id === request.id)))),
+    Infinity, recovery).catch(recovery);
   });
 
   async function view(
