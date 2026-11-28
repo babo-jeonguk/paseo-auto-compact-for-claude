@@ -78,6 +78,10 @@ export type CompactOutcome = { status: "completed" | "failed" | "unknown"; detai
 // retry. Any other error before the dispatch marker is a fault, retried until
 // the send deadline. The worker alone makes this distinction.
 export class Refusal extends Error {}
+// Stub: replaced by the fix.
+export class ObserverFileFault extends Error {
+  readonly path: string = "";
+}
 
 // The one rule for an observer reading nothing may act on, with why: a torn
 // read or a fault is a fault to retry (the fault itself, so its cause is

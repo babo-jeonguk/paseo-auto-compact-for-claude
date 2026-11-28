@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { chmod, mkdir, readFile, readdir, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
-import { join, delimiter, dirname } from 'node:path';
+import { basename, join, delimiter, dirname } from 'node:path';
 import { createObserver, QUERY_RESTARTED_REFUSAL } from './observer';
 import { CLOCK_STEP_TOLERANCE_MS } from './deadline';
 import { observerAsset } from './observer-assets.generated';
@@ -10,7 +10,7 @@ import type { ExecutionContext, Observation, StoredOperation } from './model';
 import { cleanupScope, type CleanupScope } from '../tests/support/scope';
 import { createDurableWrites, type DurableFiles } from './durable';
 import { createGateway } from './gateway';
-import { Refusal } from './model';
+import { ObserverFileFault, Refusal } from './model';
 import { Stopped } from './deadline';
 import { causesOf, SubjectFailure } from './report';
 import { SESSION_RESUME_REQUIRED } from '../shared/rpc';
@@ -18,6 +18,7 @@ import { heldFiles } from '../tests/support/files';
 import { fakeTimers } from '../tests/support/timers';
 import { drainer } from '../tests/support/drained';
 import { defects } from '../tests/support/defects';
+import { causeCode, pathOf } from '../tests/support/faults';
 import type { PluginHandlerContext } from '@getpaseo/plugin/server';
 
 // What a status read sees: the observation carries what reading the observer
@@ -37,11 +38,6 @@ async function ledgerOf(observer: ReturnType<typeof createObserver>, agentId = '
 // do that, so the case runs where they exist and the process is not root.
 const unreadable = process.platform === 'win32' || process.getuid?.() === 0
   ? 'no permission bit chmod can clear here' : false;
-const causeCode = (error: unknown): unknown => {
-  for (let current = error; current instanceof Error; current = current.cause)
-    if ('code' in current) return current.code;
-  return undefined;
-};
 
 async function fixture(scope: CleanupScope, files?: DurableFiles) {
   const home = await scope.folder('compact-observer-');
@@ -94,9 +90,9 @@ test('observer session preparation preserves provider environment and ignores hi
   const history = { ...f.request, purpose: 'history' as const };
   assert.equal(await f.observer.prepareSession(history, true), history);
   assert.equal(await ready(f.observer, f.agent, 1_060_000), null);
-  assert.match((await ready(f.observer, f.agent, 4_600_000))!.detail, /exceeds/);
+  assert.equal((await ready(f.observer, f.agent, 4_600_000))?.reason, 'idle_delay_exceeds_cache');
   f.advance(61_000);
-  assert.match((await ready(f.observer, f.agent))!.detail, /unavailable/);
+  assert.equal((await ready(f.observer, f.agent))?.reason, 'observer_missing');
 });
 
 // Observer builds that open sessions may still run: releases, and main for
@@ -142,7 +138,7 @@ test('the compatible pre-fix observer stays readable during rollout; unknown bui
 
 test('observer rejects mismatched sessions, busy native work, default TTL fallback and changed generations', async (t) => {
   const f = await fixture(cleanupScope(t));
-  assert.match((await ready(f.observer, { ...f.agent, sessionId: 'other' }))!.detail, /unavailable/);
+  assert.equal((await ready(f.observer, { ...f.agent, sessionId: 'other' }))?.reason, 'observer_missing');
   f.ledger.activeTurns = ['background']; await f.save();
   await assert.rejects(f.observer.prepare(f.agent, true, 1_030_000).ready, /still working/);
   f.ledger.activeTurns = []; f.ledger.transcriptPath = '/missing-transcript'; await f.save();
@@ -276,7 +272,7 @@ test('a conversation whose active launch cannot be read is left alone, and its f
   await f.observer.prepareSession(f.request, true);
   await writeFile(join(f.parent, 'current.json'), '{"launchId":');
   const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
-  assert.ok(failure instanceof SubjectFailure && /^observer folder [a-f0-9]{64}$/.test(failure.subject),
+  assert.ok(failure instanceof SubjectFailure && failure.subject === `observer folder ${basename(f.parent)}`,
     'the fault comes back under its conversation\'s folder');
   assert((await readdir(f.parent)).includes(f.manifest.launchId), 'not knowing the active launch, nothing is removed');
 });
@@ -327,7 +323,8 @@ test('a launch whose activity file and its file time cannot be read is judged by
   const scope = cleanupScope(t);
   const f = await fixture(scope);
   const day = 24 * 60 * 60_000;
-  const present = Date.now();
+  // File times before 1970 are not applied on Windows; use a fixed present-day clock.
+  const present = Date.UTC(2026, 0, 1);
   f.advance(present);
   await f.observer.prepareSession(f.request, true);
   const sealed = async (id: string, ageMs: number) => {
@@ -345,16 +342,14 @@ test('a launch whose activity file and its file time cannot be read is judged by
   await sealed('sealed-old', day + 60_000);
   const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
   const faults = deliveredFaults(failure);
-  const readFaults = faults.filter(fault => fault instanceof Error &&
-    fault.message.startsWith('Claude observer file could not be read') && causeCode(fault) === 'EACCES');
+  const readFaults = faults.filter(fault => fault instanceof ObserverFileFault && causeCode(fault) === 'EACCES');
   assert.equal(readFaults.length, 2, 'each ledger that could not be read reaches the cleanup\'s owner as itself');
   assert((await readdir(f.parent)).includes('sealed-recent'), 'a young folder is kept');
   // Reading the ledger and its file time fail with `lstat`; removing the folder
   // is the only step that fails otherwise.
-  const removals = faults.filter(fault => fault instanceof Error && 'syscall' in fault && fault.syscall !== 'lstat' &&
-    'path' in fault && String(fault.path).includes('sealed-'));
-  assert.equal(removals.length, 1, 'the old folder is due by its own age, and its removal failure is delivered too');
-  assert(String((removals[0] as Error & { path: string }).path).includes('sealed-old') && causeCode(removals[0]) === 'EACCES');
+  const removals = faults.filter(fault => fault instanceof Error && 'syscall' in fault && fault.syscall !== 'lstat');
+  assert.deepEqual(removals.map(fault => [dirname(pathOf(fault) ?? ''), causeCode(fault)]),
+    [[join(f.parent, 'sealed-old'), 'EACCES']], 'the old folder is due by its own age, and its removal failure is delivered too');
 });
 
 test('a sweep delivers every folder\'s failure and still sweeps the other folders', async (t) => {
@@ -377,9 +372,10 @@ test('a sweep delivers every folder\'s failure and still sweeps the other folder
   await symlink(join(f.home, 'elsewhere.json'), join(faulty, 'receipts', 'linked.json'));
   for (const folder of [faulty, ...rest]) await writeFile(join(folder, 'receipts', 'orphan.json'), JSON.stringify(old));
   const failure = await f.observer.sweepReceipts([], 1000).then(() => null, (error: unknown) => error);
-  const messages = deliveredFaults(failure).map(fault => fault instanceof Error ? fault.message : String(fault));
-  assert.equal(messages.length, 2, 'the unsafe folder and the unreadable receipt are both delivered');
-  assert(messages.some(message => /Unsafe/.test(message)) && messages.some(message => /not a regular file/.test(message)));
+  const faults = deliveredFaults(failure);
+  assert.deepEqual(faults.map(fault => fault instanceof ObserverFileFault ? fault.path : fault).sort(),
+    [join(faulty, 'receipts', 'linked.json'), join(linked, 'receipts')].sort(),
+    'the unsafe folder and the unreadable receipt are both delivered');
   for (const folder of [faulty, ...rest])
     assert(!(await readdir(join(folder, 'receipts'))).includes('orphan.json'), 'every other folder is still swept');
 });
@@ -446,7 +442,8 @@ test('a receipt that cannot be read is delivered once the sweep has gone on with
   // A receipt that is a link is no file of ours.
   await writeFile(join(f.home, 'elsewhere.json'), JSON.stringify({ ...old, id: 'linked' }));
   await symlink(join(f.home, 'elsewhere.json'), join(receipts, 'linked.json'));
-  await assert.rejects(f.observer.sweepReceipts([], 1000), /not a regular file/);
+  await assert.rejects(f.observer.sweepReceipts([], 1000),
+    (error: unknown) => error instanceof ObserverFileFault && error.path === join(receipts, 'linked.json'));
   assert.deepEqual((await readdir(receipts)).sort(), ['linked.json'], 'the readable orphan was still collected');
   assert.equal(await readFile(join(f.home, 'elsewhere.json'), 'utf8'), JSON.stringify({ ...old, id: 'linked' }));
 });
@@ -457,8 +454,8 @@ test('a ledger caught mid-write is waited for, a malformed one is a fault, and a
   // Half-written ledger: the Mod rewrites it in place, so a parse error is a torn read.
   await writeFile(join(f.directory, 'ledger.json'), '{"version":1,');
   assert.equal(await kindOf(f.observer), 'torn');
-  await assert.rejects(f.observer.prepare(f.agent, false, Date.now() + 30_000, 'op-1').ready,
-    (error: unknown) => !(error instanceof Refusal) && error instanceof Error && /could not be read/.test(error.message),
+  await assert.rejects(f.observer.prepare(f.agent, false, f.now() + 30_000, 'op-1').ready,
+    (error: unknown) => error instanceof ObserverFileFault && error.path === join(f.directory, 'ledger.json'),
     'dispatch retries instead of treating it as gone');
   assert.deepEqual(await ready(f.observer, f.agent),
     { reason: 'observer_unreadable', detail: 'Claude observer status unavailable; retrying' });
@@ -466,14 +463,14 @@ test('a ledger caught mid-write is waited for, a malformed one is a fault, and a
   await writeFile(join(f.directory, 'ledger.json'), 'null');
   const fault = await f.observer.read('a').then(() => null, (error: unknown) => error);
   assert.ok(fault instanceof Error && fault.cause instanceof Error, 'the fault keeps what was wrong as its cause');
-  await assert.rejects(f.observer.prepare(f.agent, false, Date.now() + 30_000, 'op-1').ready,
+  await assert.rejects(f.observer.prepare(f.agent, false, f.now() + 30_000, 'op-1').ready,
     (error: unknown) => !(error instanceof Refusal));
   assert.equal((await ready(f.observer, f.agent))?.reason, 'observer_fault');
   // A genuinely missing or stale observer is absence, and a refusal at dispatch.
   await f.save();
   f.advance(60_001);
   assert.equal(await kindOf(f.observer), 'none');
-  await assert.rejects(f.observer.prepare(f.agent, false, Date.now() + 30_000, 'op-1').ready, Refusal);
+  await assert.rejects(f.observer.prepare(f.agent, false, f.now() + 30_000, 'op-1').ready, Refusal);
   await rm(join(f.parent, 'current.json'));
   assert.equal(await kindOf(f.observer), 'none');
 });
@@ -924,7 +921,7 @@ test('a request that does not validate is never rewritten by a retirement or rec
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
   const failure = await next.recoverPrepared(() => ({ sent: false })).then(() => null, (error: unknown) => error);
   assert.ok(failure instanceof SubjectFailure, 'the conversation\'s failure is delivered, naming its observer folder');
-  assert.match(failure.subject, /^observer folder [a-f0-9]{64}$/);
+  assert.equal(failure.subject, `observer folder ${basename(dirname(f.directory))}`);
   assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), malformed);
 });
 

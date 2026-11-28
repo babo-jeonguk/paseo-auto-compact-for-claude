@@ -11,6 +11,8 @@ export const hostUnavailable = (error: unknown) => error instanceof DeadlineExce
 export const causesOf = (error: unknown): unknown[] =>
   error instanceof AggregateError ? error.errors.flatMap(causesOf) : [error];
 
+// How long a logged cause stays quiet for the same subject before it is logged again.
+export const REPORT_REPEAT_MS = 0;
 // How long the host may stay unavailable before it is reported.
 export const REPORT_GRACE_MS = 30_000;
 

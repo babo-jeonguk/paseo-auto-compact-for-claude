@@ -8,13 +8,7 @@ import { cleanupScope } from "../tests/support/scope";
 import { paseoHome, pluginHost } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
 import { changes } from "../tests/support/changes";
-
-// The file system code a failure carries, itself or through its causes.
-const causeCode = (error: unknown): unknown => {
-  for (let current = error; current instanceof Error; current = current.cause)
-    if ("code" in current) return current.code;
-  return undefined;
-};
+import { causeCode } from "../tests/support/faults";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { sessionRpc } from "../shared/rpc";
 
@@ -54,35 +48,11 @@ test("plugin state or observer failures cannot prevent a Claude session from ope
   await signal.until(() => logged.reports.length >= 3);
   const entries = logged.reports;
   logged.assertReported(all => all.map(entry => entry.subject), ["startup", "conversation a", "conversation a"]);
-  assert.match(String((entries[0].error as Error).message), /state is unreadable/);
-  assert.equal(entries[1].error instanceof Error && entries[1].error.message, (entries[0].error as Error).message);
-  assert.notEqual((entries[2].error as Error).message, (entries[0].error as Error).message,
+  assert.ok(entries[0].error instanceof Error && entries[0].error.cause instanceof SyntaxError,
+    "startup logs the unreadable state with what was wrong with it");
+  assert.equal(String(entries[1].error), String(entries[0].error), "the conversation meets the same unreadable state");
+  assert.equal(causeCode(entries[2].error), "ENOTDIR",
     "the same unreadable state is not logged twice for the conversation; the observer's failure is");
-});
-
-test("a session open that succeeds clears what a failed one logged, so the same failure is logged again", async (t) => {
-  const scope = cleanupScope(t);
-  const home = await paseoHome(scope, "compact-open-recovers-");
-  const logged = testReporter(scope);
-  const { server, hook } = pluginHost();
-  scope.defer(contribute(server, { log: logged.log }));
-  const open = hook<Before>("agent.open.before");
-  const request = { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create", cwd: home,
-    title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {} } as PluginSessionOpenRequest;
-  let failing = true;
-  const paseo = { config: { get: async () => {
-    if (failing) throw new Error("EIO: config");
-    return { config: { providers: {} } };
-  } } };
-  await open({ request }, { paseo });
-  await open({ request }, { paseo });
-  failing = false;
-  await open({ request }, { paseo });
-  failing = true;
-  await open({ request }, { paseo });
-  logged.assertReported(all => all.map(({ subject, error }) => [subject, String(error)]),
-    [["conversation a", "Error: EIO: config"], ["conversation a", "Error: EIO: config"]],
-    "the same failure is logged once, and again only after an open succeeded in between");
 });
 
 test("turn-ended hooks use native activity without reading the deprecated timeline snapshot", async (t) => {
@@ -175,8 +145,9 @@ test("a session whose observer could not be set up when it opened shows Check co
   await mkdir(data, { recursive: true });
   await writeFile(join(data, "observers"), "not a directory");
   scope.defer(contribute(server, { log: logged.log }));
-  const request = { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create", cwd: home,
-    title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {} } as PluginSessionOpenRequest;
+  const request: PluginSessionOpenRequest = { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive",
+    reason: "create", cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {},
+    env: {} };
   const paseo = { config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => hostAgent(home) }) } };
   assert.deepEqual(await hook<Before>("agent.open.before")({ request }, { paseo }), request);

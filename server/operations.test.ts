@@ -188,17 +188,7 @@ test("dispatch marker recovery observes without resending and uses matching evid
   assert.equal(f.sends, 0);
 });
 
-test("an inspection that succeeds clears only the inspection's own failures", async (t) => {
-  const f = fixture(t);
-  f.operation.state = "observing";
-  f.operation.evidence = { dispatchStartedAt: 1000 };
-  const worker = f.make();
-  await worker.reconcile();
-  assert(f.reporter.lifecycle.includes("cleared operation operation-a inspection"));
-  assert(!f.reporter.lifecycle.includes("cleared operation operation-a"), "a dispatch or cleanup failure of the operation stays remembered");
-});
-
-test("an older run's inspection that fails after a newer run finished the operation leaves no entry behind", async (t) => {
+test("an older run's inspection that fails after a newer run finished the operation is still reported", async (t) => {
   const f = fixture(t);
   f.operation.state = "observing";
   f.operation.evidence = { dispatchStartedAt: 1000 };
@@ -214,15 +204,12 @@ test("an older run's inspection that fails after a newer run finished the operat
   f.gateway.inspect = async () => ({ status: "completed", detail: "matching evidence" });
   await worker.reconcile();
   assert.equal(f.operation.state, "succeeded");
-  const settled = f.reporter.lifecycle.length;
   held.release();
   await f.until(() => f.reporter.errors.includes(late));
   f.reporter.assertReported(all => all.map(({ subject, error }) =>
     [subject, error instanceof DeadlineExceeded ? "the inspection's deadline" : error]),
   [["operation operation-a", "the inspection's deadline"], ["operation operation-a", late]],
   "the timed-out inspection, which the reporter keeps quiet, then its late failure");
-  assert.deepEqual(f.reporter.lifecycle.slice(settled), ["ended operation operation-a"],
-    "the operation is over, so the late report is followed by its end");
 });
 
 test("unconfirmed send remains observable until its fixed deadline, never retried", async (t) => {
@@ -1251,14 +1238,12 @@ test("a dispatch read that fulfills with an observer fault after its bound still
   await f.timers.tick(INSPECT_TIMEOUT_MS);
   await run;
   assert.equal(f.operation.state, "requested", "the read timed out and is retried");
-  const settled = f.reporter.lifecycle.length;
   held.release();
   await f.until(() => f.errors.includes(eacces));
   f.reporter.assertErrors([eacces], "the late fault is the work's own failure, handed over as it arrives");
-  assert.deepEqual(f.reporter.lifecycle.slice(settled), [], "the request is still pending, so its subject is not ended");
 });
 
-test("a finished operation's release that fails after its run ended is reported, and the operation's subject ends again", async (t) => {
+test("a finished operation's release that fails after its run ended is still reported under its operation", async (t) => {
   const f = fixture(t);
   const denied = new Error("EACCES: request.json");
   const held = gate();
@@ -1271,10 +1256,7 @@ test("a finished operation's release that fails after its run ended is reported,
   await f.until(() => f.events.includes("released") && f.timers.pendingWithin(INSPECT_TIMEOUT_MS) > 0);
   await f.timers.tick(INSPECT_TIMEOUT_MS);
   await run;
-  const settled = f.reporter.lifecycle.length;
   held.release();
   await f.until(() => f.reporter.reports.length > 0);
   f.reporter.assertReports([{ subject: "operation operation-a", error: denied }]);
-  assert.deepEqual(f.reporter.lifecycle.slice(settled), ["ended operation operation-a"],
-    "the late report leaves no entry behind for an operation that is over");
 });

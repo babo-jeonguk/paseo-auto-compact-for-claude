@@ -1372,7 +1372,11 @@ test("an unreadable observer keeps an automatic reservation instead of cancellin
   await s.observedTurn(f.agents[0]);
   f.advance(55 * 60_000);
   const refresh = f.gateway.refresh;
-  f.gateway.refresh = async id => ({ ...(await refresh(id))!, activityKey: null, observer: { kind: "torn", directory: "/unused" } });
+  f.gateway.refresh = async id => {
+    const agent = await refresh(id);
+    assert.ok(agent, `${id} is a conversation the fixture has`);
+    return { ...agent, activityKey: null, observer: { kind: "torn", directory: "/unused" } };
+  };
   await s.tick();
   assert.equal(f.state.jobs[0].status, "scheduled");
   assert.equal(f.calls, 0);
@@ -2266,11 +2270,6 @@ test("one conversation's failed host read does not stop another conversation's r
     [["conversation a", "Error: host read failed"]], "a's failure is reported under its conversation");
   assert.equal(f.state.jobs.find((job) => job.agentId === "a")?.status, "scheduled");
   assert.equal(f.state.operations.filter((operation) => operation.agentId === "a").length, 0);
-  assert(!f.reporter.lifecycle.includes("cleared conversation a reservation"), "a failed reservation pass clears nothing of its own");
-  f.gateway.refresh = refresh;
-  await s.tick();
-  assert(f.reporter.lifecycle.includes("cleared conversation a reservation"),
-    "once a's reservation pass succeeds, what it reported is cleared");
 });
 
 test("a slow host read in a tick does not hold up other conversations' state changes", async (t) => {
@@ -2425,7 +2424,7 @@ test("every blocked row the scheduler builds carries its reason code; other rows
 
   const stock = fixture(t, false), other = stock.make(); await other.ready;
   await other.observedTurn(stock.agents[0]);
-  assert.equal((await other.session("a"))!.blockedReason, "observer_not_supported");
+  assert.equal((await other.session("a"))?.blockedReason, "observer_not_supported");
 });
 
 test("a starting, briefly unreadable or faulty observer keeps an automatic reservation untouched", async (t) => {
@@ -2947,8 +2946,7 @@ test("a status, list, skip, undo or Compact now request delivers every read that
     held.release();
     const error = await outcome;
     assert.ok(error instanceof AggregateError, `${name}: both failures arrive as one group`);
-    // The list's own listing failure comes back attributed to the listing.
-    assert.deepEqual(new Set(causesOf(error)), new Set([host, settings]), `${name}: the later failure is not lost`);
+    assert.deepEqual(new Set(error.errors), new Set([host, settings]), `${name}: the later failure is not lost`);
   }
 });
 
@@ -3116,36 +3114,13 @@ test("a launch pruning that fails is reported under its subject and waits for th
   f.reporter.assertReports([{ subject: "launch pruning", error: denied }]);
   await s.tick();
   assert.equal(f.launchPrunes, 1, "a failure does not bring the next pruning forward");
-  assert(!f.reporter.lifecycle.includes("cleared launch pruning"));
   f.advance(HISTORY_SWEEP_INTERVAL_MS);
   // The tick waits for the pruning it starts.
   await s.tick();
   assert.equal(f.launchPrunes, 2);
-  assert(f.reporter.lifecycle.includes("cleared launch pruning"),
-    "the next hourly pruning succeeded and cleared what the failed one reported");
 });
 
-test("a conversation's read failure is cleared only by a clean read of it, and a listing's only by a listing", async (t) => {
-  const f = fixture(t); f.addAgent("b");
-  const s = f.make(); await s.ready;
-  const list = f.gateway.list;
-  const read = new Error("EIO: ledger of b"), page = new Error("EIO: listing page");
-  f.gateway.list = async observe => { observe("b", Promise.reject(read)); throw page; };
-  const failure = await failureOf(s.observe({ kind: "full" }));
-  assert.deepEqual(everyCause(failure).map(cause => cause instanceof SubjectFailure ? [cause.subject, cause.owner] : null)
-    .sort(), [["conversation b", "conversation b read"], ["observation", "observation listing"]],
-    "each failure names the work it belongs to");
-  f.gateway.list = list;
-  const before = f.reporter.lifecycle.length;
-  await s.observe({ kind: "agent", agentId: "a" });
-  assert.deepEqual(f.reporter.lifecycle.slice(before), ["cleared conversation a read"],
-    "a pass that neither read b nor listed clears neither");
-  await s.observe({ kind: "full" });
-  const after = f.reporter.lifecycle.slice(before);
-  assert(after.includes("cleared conversation b read") && after.includes("cleared observation listing"));
-});
-
-test("a status read whose settings read fails after the read's bound reports it under the settings read, until one succeeds", async (t) => {
+test("a status read whose settings read fails after the read's bound reports it under the settings read", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
   const held = gate();
   const failure = new Error("EIO: settings");
@@ -3158,8 +3133,6 @@ test("a status read whose settings read fails after the read's bound reports it 
   held.release();
   await f.until(() => f.reporter.reports.length > 0);
   f.reporter.assertReports([{ subject: "settings", error: failure }], "the late failure names the read it concerns");
-  await s.session("a");
-  assert(f.reporter.lifecycle.includes("cleared settings"), "a settings read that succeeds clears it");
 });
 
 test("a status read whose host read fails after the read's bound reports it under its conversation", async (t) => {
@@ -3175,7 +3148,4 @@ test("a status read whose host read fails after the read's bound reports it unde
   held.release();
   await f.until(() => f.reporter.reports.length > 0);
   f.reporter.assertReports([{ subject: "conversation a", error: failure }], "the late failure names the conversation it concerns");
-  f.holdRefresh("a", async () => {});
-  await s.session("a");
-  assert(f.reporter.lifecycle.includes("cleared conversation a read"), "a clean read of the conversation clears it");
 });

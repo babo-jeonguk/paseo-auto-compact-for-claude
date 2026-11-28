@@ -13,15 +13,16 @@ function context() {
     async end() { for (const hook of hooks) await hook(); },
   };
 }
-const unexpected = error => error instanceof AggregateError && /the test did not expect/.test(error.message);
 
 test('reading what was reported, as a wait does, acknowledges nothing', async () => {
   const c = context();
   const reporter = testReporter(cleanupScope(c));
-  reporter.report('cleanup', new Error('EACCES'));
+  const denied = new Error('EACCES');
+  reporter.report('cleanup', denied);
   assert.equal(reporter.reports.length, 1);
   assert.equal(reporter.errors.length, 1);
-  await assert.rejects(c.end(), unexpected, 'a report the test only read still fails it');
+  await assert.rejects(c.end(), error => error instanceof AggregateError && error.errors.length === 1 && error.errors[0] === denied,
+    'a report the test only read still fails it, with that report');
 });
 
 test('an assertion over every report so far acknowledges them, and one that leaves a report out fails', async () => {
