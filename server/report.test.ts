@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DeadlineExceeded, Stopped } from "./deadline";
+import { ObserverFileFault } from "./model";
+import { pathOf } from "../tests/support/faults";
 import { createReporter, REPORT_GRACE_MS, REPORT_REPEAT_MS, SubjectFailure, conversationSubject, operationSubject } from "./report";
 
 // A reporter on a clock the test moves, with every entry it logs.
@@ -58,6 +60,28 @@ test("the same cause met twice in one report is logged once", () => {
   const { reporter: r, lines } = reporter();
   r.report("tick", new AggregateError([new Error("EACCES: state.json"), new Error("EACCES: state.json")]));
   assert.equal(lines.length, 1);
+});
+
+test("the same fault on two files is two causes, so the second file's is logged when it first appears", () => {
+  const { reporter: r, lines } = reporter();
+  const unsafe = (path: string) => new ObserverFileFault("Unsafe observer receipt directory", path);
+  r.report("cleanup", unsafe("/data/observers/a/receipts"));
+  r.report("cleanup", unsafe("/data/observers/b/receipts"));
+  r.report("cleanup", unsafe("/data/observers/a/receipts"));
+  assert.deepEqual(lines.map(line => pathOf(line.error)), ["/data/observers/a/receipts", "/data/observers/b/receipts"]);
+});
+
+test("one failure handed to several callers is logged once in a window, under the first that reports it", () => {
+  const { reporter: r, lines, advance } = reporter();
+  // A pass that several callers joined rejects each of them with what it met.
+  const failure = new Error("EACCES: listing");
+  r.report("observation", failure);
+  r.report("conversation a", failure);
+  r.report("conversation a", new SubjectFailure("conversation b", failure));
+  assert.deepEqual(lines, [{ subject: "observation", error: failure }]);
+  advance(REPORT_REPEAT_MS);
+  r.report("conversation a", failure);
+  assert.deepEqual(lines.map(line => line.subject), ["observation", "conversation a"], "a window later it is a recurrence");
 });
 
 test("a group is logged cause by cause, each under the subject it belongs to", () => {

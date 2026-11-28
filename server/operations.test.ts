@@ -37,6 +37,7 @@ function fixture(t: ScopeContext, options: { agents?: string[] } = {}) {
   let state: State = { version: 1, disabled: [], jobs: [],
     operations: (options.agents ?? ["a"]).map(id => operation(`operation-${id}`, id)) };
   let sends = 0, writesFail = false, readsFail = 0;
+  const readFailure = new Error("EBUSY");
   let stale: State | null = null;
   const calls: string[] = [], events: string[] = [];
   const hooks = new Map<string, Hook>();
@@ -112,7 +113,7 @@ function fixture(t: ScopeContext, options: { agents?: string[] } = {}) {
         const hold = readHold;
         readHold = null;
         if (hold) await hold.pass();
-        if (readsFail > 0) { readsFail--; throw new Error("EBUSY"); }
+        if (readsFail > 0) { readsFail--; throw readFailure; }
         if (stale) { const value = stale; stale = null; return structuredClone(value); }
         return structuredClone(state);
       }, write: async next => { state = next; signal.changed(); } },
@@ -136,6 +137,7 @@ function fixture(t: ScopeContext, options: { agents?: string[] } = {}) {
     hook(id: string, work: Hook | null) { if (work) hooks.set(id, work); else hooks.delete(id); },
     set failTerminal(value: boolean) { writesFail = value; },
     set failReads(count: number) { readsFail = count; },
+    readFailure,
     get time() { return time; },
     // Holds the next transaction, or the one `skip` transactions later, after
     // it is applied, or before when `queued`; `reached` resolves then.
@@ -1177,7 +1179,7 @@ test("a refusal grouped with a sibling's failure still ends the attempt at once,
 test("a reconcile whose state read fails rejects with it and reports nothing itself", async (t) => {
   const f = fixture(t);
   f.failReads = 1;
-  await assert.rejects(f.make().reconcile(), { message: "EBUSY" });
+  await assert.rejects(f.make().reconcile(), error => error === f.readFailure);
   f.reporter.assertErrors([], "its caller owns the failure, so it is logged once");
 });
 

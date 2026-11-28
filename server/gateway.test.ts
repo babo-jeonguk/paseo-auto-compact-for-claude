@@ -1768,30 +1768,33 @@ test("an observer result or receipt that cannot be read is kept while observatio
 
 test("history reads that fail after a lost live view hand over only their last fault", async (t) => {
   const scope = cleanupScope(t);
-  let time = Date.now();
+  let time = Date.UTC(2026, 0, 1);
   const native = observer({ status: "completed", detail: "Native PostCompact" });
   const host = fixture(scope, [], undefined, false, [], { observer: native, timeoutMs: 120_000, now: () => time });
   const send = host.ref.send;
-  let emit!: (message: unknown) => void;
+  const listeners: ((message: unknown) => void)[] = [];
   const subscribe = host.ref.timeline.subscribe;
-  host.ref.timeline.subscribe = listener => { emit = listener; return subscribe(listener); };
+  host.ref.timeline.subscribe = listener => { listeners.push(listener); return subscribe(listener); };
   host.ref.send = async (text, options) => {
     await send(text, options);
-    emit({ agentId: "a", event: { type: "subscription_restored" }, subscriptionId: "s" });
+    for (const listener of listeners) listener({ agentId: "a", event: { type: "subscription_restored" }, subscriptionId: "s" });
   };
-  let reads = 0;
-  host.ref.timeline.refetch = async () => { reads++; throw new Error(`history read ${reads} failed`); };
+  const failures: Error[] = [];
+  host.ref.timeline.refetch = async () => {
+    const failure = new Error("history read failed");
+    failures.push(failure);
+    throw failure;
+  };
   const attempt = host.gateway.compact("a", undefined, {
     id: "history", sendBy: time + 30_000, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
   });
   scope.defer(() => { time += 120_000; });
-  await host.clock.until(() => reads >= 1);
+  await host.clock.until(() => failures.length >= 1);
   time += 1_000;
-  await host.clock.until(() => reads >= 2);
+  await host.clock.until(() => failures.length >= 2);
   time += 120_000;
   assert.equal((await attempt).status, "unknown");
-  assert.equal(host.faults.length, 1, "one fault for the attempt");
-  assert.equal(String(host.faults[0]), `Error: history read ${reads} failed`, "and it is the last one");
+  assert.deepEqual(host.faults, [failures.at(-1)], "one fault for the attempt, and it is the last one");
 });
 
 test("after sending, a failed checkpoint ends the attempt unconfirmed and reaches the attempt's owner", async (t) => {

@@ -4,6 +4,7 @@ import { chmod, mkdir, readFile, readdir, rename, rm, symlink, utimes, writeFile
 import { basename, join, delimiter, dirname } from 'node:path';
 import { createObserver, QUERY_RESTARTED_REFUSAL } from './observer';
 import { CLOCK_STEP_TOLERANCE_MS } from './deadline';
+import { z } from 'zod';
 import { observerAsset } from './observer-assets.generated';
 import type { PluginSessionOpenRequest } from '@getpaseo/plugin/server';
 import type { ExecutionContext, Observation, StoredOperation } from './model';
@@ -462,9 +463,10 @@ test('a ledger caught mid-write is waited for, a malformed one is a fault, and a
   // Content that parses but is not a ledger, even JSON null, is a real fault with the schema error as its cause.
   await writeFile(join(f.directory, 'ledger.json'), 'null');
   const fault = await f.observer.read('a').then(() => null, (error: unknown) => error);
-  assert.ok(fault instanceof Error && fault.cause instanceof Error, 'the fault keeps what was wrong as its cause');
+  assert.ok(fault instanceof ObserverFileFault && fault.path === join(f.directory, 'ledger.json') && fault.cause instanceof z.ZodError,
+    'the fault names the ledger and keeps what was wrong as its cause');
   await assert.rejects(f.observer.prepare(f.agent, false, f.now() + 30_000, 'op-1').ready,
-    (error: unknown) => !(error instanceof Refusal));
+    (error: unknown) => error instanceof ObserverFileFault && error.path === join(f.directory, 'ledger.json'));
   assert.equal((await ready(f.observer, f.agent))?.reason, 'observer_fault');
   // A genuinely missing or stale observer is absence, and a refusal at dispatch.
   await f.save();
@@ -496,25 +498,28 @@ test('the active-launch manifest and the native request are replaced whole, so a
   const f = await fixture(cleanupScope(t));
   const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready;
   await writeFile(join(f.directory, 'request.json'), '{"id":"op-1",');
-  await assert.rejects(f.observer.cancel(operation, true), (error: unknown) =>
-    error instanceof Error && (error instanceof SyntaxError || error.cause instanceof SyntaxError));
+  await assert.rejects(f.observer.cancel(operation, true), (error: unknown) => error instanceof ObserverFileFault &&
+    error.path === join(f.directory, 'request.json') && error.cause instanceof SyntaxError);
   await writeFile(join(f.parent, 'current.json'), '{"launchId":');
-  await assert.rejects(f.observer.read('a'), (error: unknown) => error instanceof Error && error.cause instanceof SyntaxError);
+  await assert.rejects(f.observer.read('a'), (error: unknown) => error instanceof ObserverFileFault &&
+    error.path === join(f.parent, 'current.json') && error.cause instanceof SyntaxError);
 });
 
 test('an observer file that is a link or over the size limit is a fault, not absence', async (t) => {
   const f = await fixture(cleanupScope(t));
   const ledger = join(f.directory, 'ledger.json');
   await writeFile(ledger, JSON.stringify({ ...f.ledger, padding: 'x'.repeat(40_000) }));
-  await assert.rejects(f.observer.read('a'), Error, 'an oversized ledger');
+  const ledgerFault = (error: unknown) => error instanceof ObserverFileFault && error.path === ledger;
+  await assert.rejects(f.observer.read('a'), ledgerFault, 'an oversized ledger');
   await rm(ledger);
   await f.save();
   await rename(ledger, `${ledger}.target`);
   await symlink(`${ledger}.target`, ledger);
-  await assert.rejects(f.observer.read('a'), Error, 'a linked ledger');
+  await assert.rejects(f.observer.read('a'), ledgerFault, 'a linked ledger');
   const operation = { id: 'op-1', launchId: f.manifest.launchId, generation: 'generation-1', sessionId: 'native-a', revision: 1 };
   await writeFile(join(f.parent, 'receipts', 'op-1.json'), 'x'.repeat(40_000));
-  await assert.rejects(f.observer.receipt('a', operation), Error, 'an oversized receipt');
+  await assert.rejects(f.observer.receipt('a', operation), (error: unknown) => error instanceof ObserverFileFault &&
+    error.path === join(f.parent, 'receipts', 'op-1.json'), 'an oversized receipt');
 });
 
 test('a receipt caught mid-write is no answer yet, and a torn ledger is no result yet', async (t) => {
@@ -544,7 +549,8 @@ test('a retirement proven by its receipt still delivers the fault of the ledger 
   await writeFile(join(f.directory, 'ledger.json'), 'null');
   const failure = await f.observer.cancel(operation, true).then(() => null, (error: unknown) => error);
   assert.equal((await requestFile(f.directory)).status, 'settled', 'the receipt proves Claude consumed it');
-  assert.ok(failure instanceof Error, 'and the ledger fault still reaches the retirement\'s owner');
+  assert.ok(failure instanceof ObserverFileFault && failure.path === join(f.directory, 'ledger.json'),
+    'and the ledger fault still reaches the retirement\'s owner');
 });
 
 test('a session whose observer could not be set up reads so until it opens again, over an earlier launch on disk', async (t) => {
@@ -553,7 +559,9 @@ test('a session whose observer could not be set up reads so until it opens again
   // The receipts folder replaced by a file: setting up the next launch fails.
   await rm(receipts, { recursive: true });
   await writeFile(receipts, 'not a folder');
-  await assert.rejects(f.observer.prepareSession(f.request, true));
+  // Creating a folder where a file is fails with the file system's own code.
+  await assert.rejects(f.observer.prepareSession(f.request, true),
+    (error: unknown) => ['EEXIST', 'ENOTDIR'].includes(String(causeCode(error))));
   assert.equal(await kindOf(f.observer), 'setup', 'the failure wins over the earlier launch still on disk');
   assert.equal((await ready(f.observer, f.agent))?.reason, 'observer_fault');
   await assert.rejects(f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready, Refusal,

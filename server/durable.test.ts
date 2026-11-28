@@ -135,7 +135,7 @@ test("a write that fails once writes have closed is logged once at teardown, thr
   const { files, held } = failingRename(failure);
   const writes = createDurableWrites(files);
   const lines: string[] = [];
-  const reporter = createReporter((_subject, error) => { lines.push(String(error)); });
+  const reporter = createReporter((_subject, error) => { lines.push(String(error)); }, { now: () => 0 });
   // A writer that replaces a file inside work it runs through the writes, as
   // the observer's preparation does.
   const nested = writes.run(() => writes.replace(path, "after")).then(() => null, (error: unknown) => error);

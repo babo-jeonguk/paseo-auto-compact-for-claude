@@ -21,6 +21,11 @@ import type { Blocked } from "../shared/rpc";
 import { Refusal, type DispatchGuard, type ExecutionContext, type Gateway, type Observation, type State,
   type StateStore } from "./model";
 
+// A conversation's revision, which a test needs to act on what it observed.
+function revisionOf(agent: Observation): string {
+  assert.ok(agent.revision !== null, `conversation ${agent.agentId} has a revision`);
+  return agent.revision;
+}
 function fixture(t: ScopeContext, automatic = true) {
   let time = 1_000_000;
   let config: Settings | null = { ...DEFAULT_SETTINGS };
@@ -1360,7 +1365,7 @@ test("every write derives the jobs' attempt fields from their operations", async
   // An attempt that sent nothing leaves no attemptedAt, which is what lets v1.0.2 retry it.
   const g = fixture(t), other = g.make(); await other.ready;
   g.gateway.compact = async () => ({ status: "failed", detail: "Claude is still working" });
-  await other.compactNow("a", g.agents[0].revision!, "request-a");
+  await other.compactNow("a", revisionOf(g.agents[0]), "request-a");
   await waitForStatus(g, "failed");
   assert.equal(g.state.jobs[0].attemptedAt, undefined);
   assert.equal(g.state.operations[0].result?.code, "failed_before_dispatch");
@@ -1935,12 +1940,13 @@ test("a refresh that fails does not end single-flight while a sibling refresh is
   await s.ready;
   let heldB = false;
   const refreshed: string[] = [];
+  const hostFailure = new Error("host failed for a");
   const b = held();
   f.gateway.refresh = async (id) => {
     refreshed.push(id);
     f.hostCalls.push(`read ${id}`);
     try {
-      if (id === "a") throw new Error("host failed for a");
+      if (id === "a") throw hostFailure;
       if (!heldB) { heldB = true; await b.hold(); }
       return structuredClone(f.agents.find(agent => agent.agentId === id) ?? null);
     } finally {
@@ -1957,8 +1963,7 @@ test("a refresh that fails does not end single-flight while a sibling refresh is
   // a fails at once; the merged pass reports it when b's read times out.
   await readBound(f, () => heldB);
   await f.timers.tick(INSPECT_TIMEOUT_MS);
-  await assert.rejects(merged[0], (error: unknown) =>
-    causesOf(error).some(cause => cause instanceof Error && cause.message === "host failed for a"));
+  await assert.rejects(merged[0], (error: unknown) => causesOf(error).includes(hostFailure));
   const from = f.hostCalls.length;
   const again = s.observe({ kind: "agent", agentId: "b" });
   await f.drained();
@@ -2302,7 +2307,8 @@ test("one conversation's failed refresh does not drop another conversation's fin
   f.agents.splice(0, 1);
   const s = f.make();
   await s.ready;
-  f.holdRefresh("a", async () => { throw new Error("host failed for a"); });
+  const hostFailure = new Error("host failed for a");
+  f.holdRefresh("a", async () => { throw hostFailure; });
   const release = f.holdList();
   // A full scan that read no conversation is still running...
   const full = s.observe({ kind: "full" });
@@ -2312,8 +2318,7 @@ test("one conversation's failed refresh does not drop another conversation's fin
   const merged = [s.observe({ kind: "agent", agentId: "a" }), s.observe({ kind: "agent", agentId: "b" })];
   release();
   await full;
-  await assert.rejects(merged[1], (error: unknown) =>
-    causesOf(error).some(cause => cause instanceof Error && cause.message === "host failed for a"), "the failure is still delivered");
+  await assert.rejects(merged[1], (error: unknown) => causesOf(error).includes(hostFailure), "the failure is still delivered");
   assert.deepEqual(reserved(f), ["b"], "b's finished reply is reserved without waiting for a full scan");
 });
 
@@ -2941,7 +2946,7 @@ test("a status, list, skip, undo or Compact now request delivers every read that
     else f.holdRefresh("a", async () => { throw host; });
     const held = gate();
     f.holdSettings(0, async () => { await held.pass(); throw settings; });
-    const outcome = failureOf(request(s, f.agents[0].revision!));
+    const outcome = failureOf(request(s, revisionOf(f.agents[0])));
     await held.reached;
     held.release();
     const error = await outcome;
@@ -2973,7 +2978,7 @@ test("a startup settings read that fails for a reason other than the host is rep
     ["host not answering", new DeadlineExceeded()]] as const) {
     const f = fixture(t);
     // A reservation already past its due time, which unreadable settings leave alone.
-    await f.store.write({ version: 1, disabled: [], operations: [], jobs: [{ agentId: "a", revision: f.agents[0].revision!,
+    await f.store.write({ version: 1, disabled: [], operations: [], jobs: [{ agentId: "a", revision: revisionOf(f.agents[0]),
       endedAt: f.time - 60 * 60_000, status: "scheduled", detail: "due", activityKey: "k", sessionId: "native-a" }] });
     f.holdSettings(0, async () => { throw failure; });
     const s = f.make();
@@ -3044,11 +3049,11 @@ test("a reservation that meets an observer fault stays scheduled, and the fault 
 test("an observer fault takes precedence over an ended reservation, but not over a running or uncertain compaction", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
   await s.observedTurn(f.agents[0]);
-  await s.skip("a", f.agents[0].revision!);
+  await s.skip("a", revisionOf(f.agents[0]));
   faulty(f, new Error("EACCES: ledger"));
   assert.equal((await s.session("a"))?.blockedReason, "observer_fault", "a skipped reservation shows the fault");
   assertReportsOf(f, [["conversation a", "Error: EACCES: ledger"]]);
-  f.state.operations.push({ id: "op", agentId: "a", revision: f.agents[0].revision!, target: { sessionId: "native-a", activityKey: null },
+  f.state.operations.push({ id: "op", agentId: "a", revision: revisionOf(f.agents[0]), target: { sessionId: "native-a", activityKey: null },
     kind: "manual", state: "unknown", createdAt: f.time, updatedAt: f.time, inputFingerprint: null,
     result: { code: "unknown", message: "unconfirmed" } });
   f.state.jobs[0] = { ...f.state.jobs[0], status: "unknown", detail: "unconfirmed", operationId: "op" };

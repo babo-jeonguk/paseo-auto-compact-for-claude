@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { createGroup, failureOf, waitAll } from "./group";
 import { DeadlineExceeded, Stopped } from "./deadline";
 import { Refusal } from "./model";
-import { gate } from "../tests/support/gate";
+import { gate, held } from "../tests/support/gate";
 import { drainer } from "../tests/support/drained";
 import { cleanupScope } from "../tests/support/scope";
 
@@ -67,12 +67,6 @@ test("a tracked rejection the caller drops is an unhandled rejection", async (t)
   assert.match(outcome.stderr ?? "", /Error: dropped-sentinel/, "the child fails on the dropped rejection itself");
 });
 
-// A work the test settles when it chooses.
-function held<T>() {
-  let resolve!: (value: T) => void, reject!: (error: unknown) => void;
-  const promise = new Promise<T>((onValue, onError) => { resolve = onValue; reject = onError; });
-  return { promise, resolve, reject };
-}
 const rejection = (work: Promise<unknown>) => work.then(
   value => assert.fail(`expected a rejection, got ${String(value)}`), (error: unknown) => error);
 

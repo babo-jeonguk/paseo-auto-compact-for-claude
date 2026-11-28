@@ -8,6 +8,7 @@ import { cleanupScope } from "../tests/support/scope";
 import { drainer } from "../tests/support/drained";
 import { paseoHome, pluginHost } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
+import { held } from "../tests/support/gate";
 
 type Event = { agentId: string | null; revision: number };
 type Subscribe = (input: { agentId?: string },
@@ -54,7 +55,7 @@ test("a new subscription first asks its screen to read everything, and stays ope
   // pending while the subscription is open.
   assert.ok(subscriber.result instanceof Promise);
   let closed = false;
-  void subscriber.ended.then(() => { closed = true; });
+  const closing = subscriber.ended.then(() => { closed = true; });
   assert.equal(subscriber.events.length, 1);
   assert.equal(subscriber.events[0].agentId, null);
   // A save after it was opened still reaches it: it is open while its signal is.
@@ -63,6 +64,7 @@ test("a new subscription first asks its screen to read everything, and stays ope
   assert.equal(closed, false, "open while its signal is");
   subscriber.abort();
   assert.equal(await subscriber.ended, null, "its abort ends it quietly");
+  await closing;
   // The host replays nothing missed while disconnected; a subscription made
   // again after a reconnect asks again.
   const again = f.subscribe();
@@ -165,15 +167,15 @@ test("a push that fails while the subscription is open ends it with one fixed me
 
 test("a push that fails after its subscriber aborted is the subscription's expected end", async (t) => {
   const f = await plugin(t, "compact-subscribe-aborted-");
-  let fail!: (error: Error) => void;
+  const second = held<void>();
   let pushes = 0;
   const subscriber = f.subscribe({}, () => {
     pushes++;
-    return pushes === 1 ? Promise.resolve() : new Promise<void>((_resolve, reject) => { fail = reject; });
+    return pushes === 1 ? Promise.resolve() : second.promise;
   });
   await f.toggle("a", false);
   subscriber.abort();
-  fail(new Error("disconnected"));
+  second.reject(new Error("disconnected"));
   assert.equal(await subscriber.ended, null, "it ends quietly");
   f.logged.assertReports([]);
 });
