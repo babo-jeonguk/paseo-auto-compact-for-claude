@@ -79,14 +79,24 @@ export type CompactOutcome = { status: "completed" | "failed" | "unknown"; detai
 // the send deadline. The worker alone makes this distinction.
 export class Refusal extends Error {}
 
-// Dispatch never acts on an observation whose observer could not be read: a
-// torn read or a fault is thrown as a fault to retry (the fault itself, so its
-// cause is kept), and an observer that could not be set up is a refusal.
+// The one rule for an observer reading nothing may act on, with why: a torn
+// read or a fault is a fault to retry (the fault itself, so its cause is
+// kept), and an observer that could not be set up is a refusal.
+export function unusableObserver(reading: ObserverReading | undefined): { error: unknown } | null {
+  if (reading?.kind === "torn") return { error: new Error("Claude observer could not be read mid-write") };
+  if (reading?.kind === "fault") return { error: reading.error };
+  if (reading?.kind === "setup") return { error: new Refusal("Claude observer could not be set up in this session; reopen it") };
+  return null;
+}
+// An observer whose read failed or that could not be set up: the status it shows.
+export const observerFaulted = (reading: ObserverReading | undefined) =>
+  reading?.kind === "fault" || reading?.kind === "setup";
+export const OBSERVER_FAULT: Blocked = { reason: "observer_fault", detail: "Claude observer cannot read this session’s activity" };
+
+// Dispatch never acts on an observation whose observer could not be read.
 export function readable<T extends Observation | null>(agent: T): T {
-  const reading = agent?.observer;
-  if (reading?.kind === "torn") throw new Error("Claude observer could not be read mid-write");
-  if (reading?.kind === "fault") throw reading.error;
-  if (reading?.kind === "setup") throw new Refusal("Claude observer could not be set up in this session; reopen it");
+  const unusable = unusableObserver(agent?.observer);
+  if (unusable) throw unusable.error;
   return agent;
 }
 

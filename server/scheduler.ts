@@ -4,7 +4,7 @@ import { createLifetime, DeadlineExceeded, INSPECT_TIMEOUT_MS, SEND_DEADLINE_MS,
 import type { Settings } from "../shared/settings";
 import { knownBlockedReason, operationPending, operationRowStatus, SESSION_RESUME_REQUIRED, type Blocked, type BlockedReason,
   type CompactTarget, type Row } from "../shared/rpc";
-import { targetOf, unchanged, type Gateway, type Job, type Observation, type State, type StateStore,
+import { OBSERVER_FAULT, observerFaulted, targetOf, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
   type StoredOperation } from "./model";
 import { createOperationWorker, leftoverRetirement, recoverOperations, inputFingerprint, mayHaveSent,
   publicOperation, sameActivity, syncJobs } from "./operations";
@@ -252,8 +252,6 @@ export function createScheduler(options: {
         try { await wait(work, boundOf(), error => fail(null, error)); return true; }
         catch (error) { fail(null, error); return false; }
       },
-      // A failure of the collector's user, such as saving what was read.
-      fail: (error: unknown) => fail(null, error),
       // Once every read handed over so far has ended: what was read, and every
       // failure met meanwhile.
       async complete() {
@@ -416,16 +414,17 @@ export function createScheduler(options: {
       return result;
     }),
   });
+  // Launch pruning keeps its own schedule, so it starts beside recovery
+  // rather than after the history cleanup recovery runs.
+  void pruneLaunches();
   // Retire requests an earlier instance left prepared, decided against the
   // operations the startup transaction just saved. It runs outside the state
   // queue and does not hold `ready`: a request file held at the file system
   // must not hold every later state change, and a stop ends the wait. It may
   // run alongside the worker's first pass, which is safe because the observer
   // leaves this instance's own preparations alone and serializes every write of
-  // a request file. Each failure is reported on its own. Launch pruning is the
-  // same kind of startup work and starts beside it.
+  // a request file. Each failure is reported on its own.
   const ready = serialize(recover).then(state => {
-    void pruneLaunches();
     if (!gateway.recover) return;
     void wait(begin(() => gateway.recover!(
       request => leftoverRetirement(request, state.operations.find(operation => operation.id === request.id)))))
@@ -443,7 +442,7 @@ export function createScheduler(options: {
     const activeOperation = operations.find(operationPending) ?? null;
     // The observer's own read failed; a status row says so unless a compaction
     // is running, which keeps its own explanation.
-    const observerFault = agent.observer?.kind === "fault" || agent.observer?.kind === "setup";
+    const observerFault = observerFaulted(agent.observer);
     const enabled = !state.disabled.includes(agent.agentId);
     let status: Row["status"] = "blocked";
     let detail = "Waiting for an observed ordinary turn to finish";
@@ -470,7 +469,7 @@ export function createScheduler(options: {
       if (!config) {
         block({ reason: "settings_unreadable", detail: "Settings unreadable" });
       } else if (observerFault) {
-        block({ reason: "observer_fault", detail: "Claude observer cannot read this session’s activity" });
+        block(OBSERVER_FAULT);
       } else if (agent.tokens === null) {
         block({ reason: "context_usage_unknown", detail: "Context usage unknown; no compaction will be sent" });
       } else if (
@@ -595,7 +594,7 @@ export function createScheduler(options: {
       try {
         const agent = await refresh(candidate.agentId);
         // An unreadable observer is not a changed session: keep the reservation.
-        if (agent?.observer && ["torn", "fault", "setup"].includes(agent.observer.kind)) return null;
+        if (unusableObserver(agent?.observer)) return null;
         if (
           !agent ||
           !unchanged({ revision: candidate.revision, target: jobTarget(candidate) }, agent) ||
@@ -927,11 +926,13 @@ export function createScheduler(options: {
     // conversation's pending operation is irrelevant, and every due reservation
     // of every conversation is handled in the same tick.
     tick: async (connected = true) => {
+      // Launch pruning keeps its own schedule beside the history cleanup; it
+      // reports its own failure and resolves, so it is never unhandled.
+      const pruning = pruneLaunches();
       await serialize(cleanup);
-      // Reconcile, the reservation pass and launch pruning run side by side;
-      // each of the first two rejects with its own failure, pruning reports its
-      // own and resolves, so neither is unhandled while the others run.
-      await waitAll([worker.reconcile(connected), reserveDue(connected), pruneLaunches()]);
+      // Reconcile and the reservation pass run side by side, each rejecting
+      // with its own failure.
+      await waitAll([worker.reconcile(connected), reserveDue(connected), pruning]);
     },
   };
 }

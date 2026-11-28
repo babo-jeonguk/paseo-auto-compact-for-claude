@@ -5,7 +5,8 @@ import { join, delimiter, sep, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { z } from 'zod';
 import { observerAsset } from './observer-assets.generated';
-import { Refusal, samePreparation, type NativeOperation, type Observation, type StoredOperation } from './model';
+import { OBSERVER_FAULT, observerFaulted, Refusal, samePreparation, unusableObserver, type NativeOperation, type Observation,
+  type StoredOperation } from './model';
 import type { Blocked } from '../shared/rpc';
 import { createCacheReader } from './cache';
 import { CLOCK_STEP_TOLERANCE_MS, Stopped } from './deadline';
@@ -304,29 +305,29 @@ export function createObserver(options: { home?: string; now?: () => number; wri
       ledger.sessionId ?? '', ledger.ordinaryEndedAt, now());
     return { kind: 'ledger', directory, ledger: { ...ledger, cache, cacheDeadline: cache?.deadline ?? null } };
   }
-  // A launch belongs to an ended process once its ledger is closed or it has
-  // been idle a day. A ledger that cannot be read is judged by its file's age;
-  // one that is gone by its folder's.
   // Whether a launch other than the active one is due for removal: closed, or
-  // idle for a day by its ledger's file time (its folder's when it has no
-  // ledger). A ledger that cannot be read is judged by its file's age too, and
-  // its fault is returned for the cleanup's owner rather than dropped.
-  async function dueForRemoval(directory: string): Promise<{ due: boolean; fault?: unknown }> {
+  // idle for a day by its ledger's file time. A ledger that cannot be read is
+  // judged by its file's age, and one that is gone, or whose file time cannot
+  // be read either, by its folder's. Every failure met is returned for the
+  // cleanup's owner rather than dropped; a launch with no age left is kept.
+  async function dueForRemoval(directory: string): Promise<{ due: boolean; failures: unknown[] }> {
     const path = join(directory, 'ledger.json');
+    const failures: unknown[] = [];
     const idle = async () => {
-      let modifiedAt: number;
-      try { modifiedAt = (await lstat(path)).mtimeMs; }
-      catch (error) {
-        if (!missing(error)) throw error;
-        modifiedAt = (await lstat(directory)).mtimeMs;
+      for (const aged of [path, directory]) {
+        try { return now() - (await lstat(aged)).mtimeMs >= LAUNCH_IDLE_MS; }
+        catch (error) { if (!missing(error)) failures.push(error); }
       }
-      return now() - modifiedAt >= LAUNCH_IDLE_MS;
+      return false;
     };
     let ledger;
     try { ledger = await readObserverFile(path, LedgerSchema, { inPlace: true, placeholder: true }); }
-    catch (fault) { return { due: await idle(), fault }; }
-    if (ledger.kind === 'value' && ledger.value.closed) return { due: true };
-    return { due: ledger.kind === 'absent' ? await idle() : now() - ledger.modifiedAt >= LAUNCH_IDLE_MS };
+    catch (fault) {
+      failures.push(fault);
+      return { due: await idle(), failures };
+    }
+    if (ledger.kind === 'value' && ledger.value.closed) return { due: true, failures };
+    return { due: ledger.kind === 'absent' ? await idle() : now() - ledger.modifiedAt >= LAUNCH_IDLE_MS, failures };
   }
   function reason(ledger: Ledger | undefined, agent: Observation, dueAt = now()): Blocked | null {
     if (!ledger || ledger.sessionId !== agent.sessionId)
@@ -409,9 +410,15 @@ export function createObserver(options: { home?: string; now?: () => number; wri
       let removed = 0;
       sweep: for (const parent of parents) {
         if (!parent.isDirectory() || !/^[a-f0-9]{64}$/.test(parent.name)) continue;
-        const directory = await receiptDirectory(join(base, parent.name));
-        if (!directory) continue;
-        for (const name of await readdir(directory)) {
+        // A folder that cannot be checked or listed is delivered like a
+        // receipt that cannot be read, and the other folders are still swept.
+        let directory: string | null, names: string[];
+        try {
+          directory = await receiptDirectory(join(base, parent.name));
+          if (!directory) continue;
+          names = await readdir(directory);
+        } catch (error) { failures.push(error); continue; }
+        for (const name of names) {
           if (!name.endsWith('.json')) continue;
           const path = join(directory, name);
           if (protectedFiles.has(path)) continue;
@@ -510,13 +517,9 @@ export function createObserver(options: { home?: string; now?: () => number; wri
             if (!launch.isDirectory() || launch.name === 'receipts' || launch.name === active ||
                 openingLaunches.has(launch.name)) continue;
             const directory = join(parent, launch.name);
-            let due: boolean;
-            try {
-              const decision = await dueForRemoval(directory);
-              if ('fault' in decision) failures.push(decision.fault);
-              due = decision.due;
-            } catch (error) { failures.push(error); continue; }
-            if (!due) continue;
+            const decision = await dueForRemoval(directory);
+            failures.push(...decision.failures);
+            if (!decision.due) continue;
             // A launch published or prepared since the enumeration is active now.
             try {
               const current = await readObserverFile(join(parent, 'current.json'), ManifestSchema,
@@ -540,8 +543,7 @@ export function createObserver(options: { home?: string; now?: () => number; wri
     // reads nothing: a fault is reported, never thrown.
     readiness(agent: Observation, dueAt?: number): Blocked | null {
       const current = agent.observer;
-      if (current?.kind === 'setup' || current?.kind === 'fault')
-        return { reason: 'observer_fault', detail: 'Claude observer cannot read this session’s activity' };
+      if (observerFaulted(current)) return OBSERVER_FAULT;
       if (current?.kind === 'torn')
         return { reason: 'observer_unreadable', detail: 'Claude observer status unavailable; retrying' };
       if (current?.kind === 'placeholder') return placeholderReason(current.preparedAt, agent);
@@ -562,9 +564,8 @@ export function createObserver(options: { home?: string; now?: () => number; wri
       let target: { directory: string } | null = null;
       const ready = requests.run(key, async () => {
         const current = await read(agent.agentId);
-        if (current.kind === 'setup')
-          throw new Refusal('Claude observer could not be set up in this session; reopen it');
-        if (current.kind === 'torn') throw new Error('Claude observer could not be read mid-write');
+        const unusable = unusableObserver(current);
+        if (unusable) throw unusable.error;
         if (current.kind === 'placeholder') {
           const placeholder = placeholderReason(current.preparedAt, agent);
           // A starting observer is a fault: retried until the send deadline.
