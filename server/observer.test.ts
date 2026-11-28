@@ -343,12 +343,14 @@ test('a launch whose activity file and its file time cannot be read is judged by
   await sealed('sealed-old', day + 60_000);
   const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
   const faults = deliveredFaults(failure);
-  const readFaults = faults.filter(fault => fault instanceof ObserverFileFault && causeCode(fault) === 'EACCES');
-  assert.equal(readFaults.length, 2, 'each ledger that could not be read reaches the cleanup\'s owner as itself');
+  const readFaults = faults.filter(fault => fault instanceof ObserverFileFault);
+  assert.deepEqual(readFaults.map(fault => [pathOf(fault), causeCode(fault)]).sort(),
+    [[join(f.parent, 'sealed-old', 'ledger.json'), 'EACCES'], [join(f.parent, 'sealed-recent', 'ledger.json'), 'EACCES']],
+    'each ledger that could not be read reaches the cleanup\'s owner as itself');
   assert((await readdir(f.parent)).includes('sealed-recent'), 'a young folder is kept');
-  // Reading the ledger and its file time fail with `lstat`; removing the folder
-  // is the only step that fails otherwise.
-  const removals = faults.filter(fault => fault instanceof Error && 'syscall' in fault && fault.syscall !== 'lstat');
+  // The ledger's file time is the one its read already failed to get, so it is
+  // not asked again: removing the old folder is the only other failure.
+  const removals = faults.filter(fault => !(fault instanceof ObserverFileFault));
   assert.deepEqual(removals.map(fault => [dirname(pathOf(fault) ?? ''), causeCode(fault)]),
     [[join(f.parent, 'sealed-old'), 'EACCES']], 'the old folder is due by its own age, and its removal failure is delivered too');
 });
@@ -374,8 +376,8 @@ test('a sweep delivers every folder\'s failure and still sweeps the other folder
   for (const folder of [faulty, ...rest]) await writeFile(join(folder, 'receipts', 'orphan.json'), JSON.stringify(old));
   const failure = await f.observer.sweepReceipts([], 1000).then(() => null, (error: unknown) => error);
   const faults = deliveredFaults(failure);
-  assert.deepEqual(faults.map(fault => fault instanceof ObserverFileFault ? fault.path : fault).sort(),
-    [join(faulty, 'receipts', 'linked.json'), join(linked, 'receipts')].sort(),
+  assert.deepEqual(faults.map(fault => fault instanceof ObserverFileFault ? [fault.path, causeCode(fault)] : fault).sort(),
+    [[join(faulty, 'receipts', 'linked.json'), 'not_a_file'], [join(linked, 'receipts'), 'not_a_directory']].sort(),
     'the unsafe folder and the unreadable receipt are both delivered');
   for (const folder of [faulty, ...rest])
     assert(!(await readdir(join(folder, 'receipts'))).includes('orphan.json'), 'every other folder is still swept');
@@ -456,7 +458,8 @@ test('a ledger caught mid-write is waited for, a malformed one is a fault, and a
   await writeFile(join(f.directory, 'ledger.json'), '{"version":1,');
   assert.equal(await kindOf(f.observer), 'torn');
   await assert.rejects(f.observer.prepare(f.agent, false, f.now() + 30_000, 'op-1').ready,
-    (error: unknown) => error instanceof ObserverFileFault && error.path === join(f.directory, 'ledger.json'),
+    (error: unknown) => error instanceof ObserverFileFault && error.path === join(f.directory, 'ledger.json') &&
+      causeCode(error) === 'mid_write',
     'dispatch retries instead of treating it as gone');
   assert.deepEqual(await ready(f.observer, f.agent),
     { reason: 'observer_unreadable', detail: 'Claude observer status unavailable; retrying' });
