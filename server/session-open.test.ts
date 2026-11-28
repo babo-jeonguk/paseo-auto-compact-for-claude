@@ -60,6 +60,31 @@ test("plugin state or observer failures cannot prevent a Claude session from ope
     "the same unreadable state is not logged twice for the conversation; the observer's failure is");
 });
 
+test("a session open that succeeds clears what a failed one logged, so the same failure is logged again", async (t) => {
+  const scope = cleanupScope(t);
+  const home = await paseoHome(scope, "compact-open-recovers-");
+  const logged = testReporter(scope);
+  const { server, hook } = pluginHost();
+  scope.defer(contribute(server, { log: logged.log }));
+  const open = hook<Before>("agent.open.before");
+  const request = { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create", cwd: home,
+    title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {} } as PluginSessionOpenRequest;
+  let failing = true;
+  const paseo = { config: { get: async () => {
+    if (failing) throw new Error("EIO: config");
+    return { config: { providers: {} } };
+  } } };
+  await open({ request }, { paseo });
+  await open({ request }, { paseo });
+  failing = false;
+  await open({ request }, { paseo });
+  failing = true;
+  await open({ request }, { paseo });
+  logged.assertReported(all => all.map(({ subject, error }) => [subject, String(error)]),
+    [["conversation a", "Error: EIO: config"], ["conversation a", "Error: EIO: config"]],
+    "the same failure is logged once, and again only after an open succeeded in between");
+});
+
 test("turn-ended hooks use native activity without reading the deprecated timeline snapshot", async (t) => {
   const scope = cleanupScope(t);
   const home = await paseoHome(scope, "compact-empty-timeline-");

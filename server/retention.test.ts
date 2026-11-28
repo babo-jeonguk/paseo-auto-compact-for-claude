@@ -152,8 +152,10 @@ test("offline ticks retry removal failures; successful sweeps run hourly and tol
   const s = f.make(); await s.ready;
   assert(await s.operation("old"));
   f.reporter.assertReported(all => all.map(({ error }) => String(error)), ["Error: receipt busy"], "the failed removal is reported");
+  assert(!f.reporter.lifecycle.includes("cleared cleanup"));
   f.failRemoval(false); await s.tick(false);
   assert.equal(await s.operation("old"), null);
+  assert(f.reporter.lifecycle.includes("cleared cleanup"), "a cleanup that succeeds clears what a failed one reported");
   const sweeps = f.sweeps;
   await s.tick(false); assert.equal(f.sweeps, sweeps);
   f.advance(HISTORY_SWEEP_INTERVAL_MS); await s.tick(false); assert.equal(f.sweeps, sweeps + 1);

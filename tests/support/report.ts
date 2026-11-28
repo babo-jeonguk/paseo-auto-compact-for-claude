@@ -22,6 +22,9 @@ export function testReporter(scope: CleanupScope, changed: () => void = () => {}
   // How many reports an assertion has covered; the rest are unexpected.
   let asserted = 0;
   let answers = 0;
+  // Every `cleared` and `ended` call, in order, as "cleared <subject>" or
+  // "ended <subject>": how a test sees an owner settle its subject.
+  const lifecycle: string[] = [];
   const record = (subject: string, error: unknown) => {
     for (const cause of causesOf(error)) {
       if (cause instanceof SubjectFailure) record(cause.subject, cause.cause);
@@ -44,8 +47,8 @@ export function testReporter(scope: CleanupScope, changed: () => void = () => {}
   };
   const reporter: Reporter = {
     report(subject, error) { record(subject, error); changed(); },
-    cleared: () => {},
-    ended: () => {},
+    cleared(subject) { lifecycle.push(`cleared ${subject}`); },
+    ended(subject) { lifecycle.push(`ended ${subject}`); },
     hostAnswered() { answers++; changed(); },
   };
   return {
@@ -61,6 +64,8 @@ export function testReporter(scope: CleanupScope, changed: () => void = () => {}
     // Asserts every error reported so far.
     assertErrors: (expected: unknown[], message?: string) =>
       assertReported(all => all.map(report => report.error), expected, message),
+    // Every subject the code under test cleared or ended so far, in order.
+    get lifecycle(): string[] { return lifecycle.slice(); },
     // How often the code under test said the host answered.
     get answers() { return answers; },
   };

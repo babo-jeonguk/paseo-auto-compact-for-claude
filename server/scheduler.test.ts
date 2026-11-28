@@ -2266,6 +2266,11 @@ test("one conversation's failed host read does not stop another conversation's r
     [["conversation a", "Error: host read failed"]], "a's failure is reported under its conversation");
   assert.equal(f.state.jobs.find((job) => job.agentId === "a")?.status, "scheduled");
   assert.equal(f.state.operations.filter((operation) => operation.agentId === "a").length, 0);
+  assert(!f.reporter.lifecycle.includes("cleared conversation a reservation"), "a failed reservation pass clears nothing of its own");
+  f.gateway.refresh = refresh;
+  await s.tick();
+  assert(f.reporter.lifecycle.includes("cleared conversation a reservation"),
+    "once a's reservation pass succeeds, what it reported is cleared");
 });
 
 test("a slow host read in a tick does not hold up other conversations' state changes", async (t) => {
@@ -3110,7 +3115,26 @@ test("a launch pruning that fails is reported under its subject and waits for th
   f.reporter.assertReports([{ subject: "launch pruning", error: denied }]);
   await s.tick();
   assert.equal(f.launchPrunes, 1, "a failure does not bring the next pruning forward");
+  assert(!f.reporter.lifecycle.includes("cleared launch pruning"));
   f.advance(HISTORY_SWEEP_INTERVAL_MS);
+  // The tick waits for the pruning it starts.
   await s.tick();
-  await f.until(() => f.launchPrunes === 2);
+  assert.equal(f.launchPrunes, 2);
+  assert(f.reporter.lifecycle.includes("cleared launch pruning"),
+    "the next hourly pruning succeeded and cleared what the failed one reported");
+});
+
+test("a status read whose host read fails after the read's bound reports it under its conversation", async (t) => {
+  const f = fixture(t), s = f.make(); await s.ready;
+  const held = gate();
+  const failure = new Error("EIO: host read");
+  f.holdRefresh("a", async () => { await held.pass(); throw failure; });
+  const status = failureOf(s.session("a"));
+  await held.reached;
+  await readBound(f);
+  await f.timers.tick(INSPECT_TIMEOUT_MS);
+  assert.ok(causesOf(await status).some(cause => cause instanceof DeadlineExceeded), "the read timed out");
+  held.release();
+  await f.until(() => f.reporter.reports.length > 0);
+  f.reporter.assertReports([{ subject: "conversation a", error: failure }], "the late failure names the conversation it concerns");
 });

@@ -1214,7 +1214,30 @@ test("a dispatch read that fulfills with an observer fault after its bound still
   await f.timers.tick(INSPECT_TIMEOUT_MS);
   await run;
   assert.equal(f.operation.state, "requested", "the read timed out and is retried");
+  const settled = f.reporter.lifecycle.length;
   held.release();
   await f.until(() => f.errors.includes(eacces));
   f.reporter.assertErrors([eacces], "the late fault is the work's own failure, handed over as it arrives");
+  assert.deepEqual(f.reporter.lifecycle.slice(settled), [], "the request is still pending, so its subject is not ended");
+});
+
+test("a finished operation's release that fails after its run ended is reported, and the operation's subject ends again", async (t) => {
+  const f = fixture(t);
+  const denied = new Error("EACCES: request.json");
+  const held = gate();
+  f.gateway.release = async () => { f.record("released"); await held.pass(); throw denied; };
+  f.operation.evidence = { native: { id: "operation-a", launchId: "launch", generation: "generation",
+    sessionId: "native", revision: 1 }, dispatchStartedAt: 1000 };
+  f.operation.state = "observing";
+  f.advance(180_000);
+  const run = f.make().reconcile();
+  await f.until(() => f.events.includes("released") && f.timers.pendingWithin(INSPECT_TIMEOUT_MS) > 0);
+  await f.timers.tick(INSPECT_TIMEOUT_MS);
+  await run;
+  const settled = f.reporter.lifecycle.length;
+  held.release();
+  await f.until(() => f.reporter.reports.length > 0);
+  f.reporter.assertReports([{ subject: "operation operation-a", error: denied }]);
+  assert.deepEqual(f.reporter.lifecycle.slice(settled), ["ended operation operation-a"],
+    "the late report leaves no entry behind for an operation that is over");
 });

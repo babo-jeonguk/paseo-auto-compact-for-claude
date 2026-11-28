@@ -35,12 +35,49 @@ test("a cause that recurs for one subject is logged once, until it changes or th
   r.report("conversation a", changed);
   assert.equal(lines.length, 3, "a changed cause is logged");
   r.report("conversation a", eacces());
-  assert.equal(lines.length, 4, "a cause that comes back after another is a change too");
+  assert.equal(lines.length, 3, "a cause the subject already had since it last succeeded is not logged again");
+  r.report("conversation a", new Stopped());
+  r.report("conversation a", new DeadlineExceeded());
+  r.report("conversation a", eacces());
+  assert.equal(lines.length, 3, "a stop or an outage in between is no success");
   r.cleared("conversation a");
   r.report("conversation a", eacces());
-  assert.equal(lines.length, 5, "after the subject succeeded, the cause is logged again");
+  assert.equal(lines.length, 4, "after the subject succeeded, the cause is logged again");
   assert.deepEqual(lines.map(line => line.subject),
-    ["conversation a", "conversation b", "conversation a", "conversation a", "conversation a"]);
+    ["conversation a", "conversation b", "conversation a", "conversation a"]);
+});
+
+test("each owner remembers its own causes, so one owner's success never clears another's", () => {
+  const { reporter: r, lines } = reporter();
+  const denied = () => new Error("EACCES: state.json");
+  r.report("conversation a", denied(), "conversation a reservation");
+  r.report("conversation a", new Error("EIO: ledger"), "conversation a observer");
+  r.cleared("conversation a observer");
+  r.report("conversation a", denied(), "conversation a reservation");
+  assert.deepEqual(lines.map(line => [line.subject, String(line.error)]),
+    [["conversation a", "Error: EACCES: state.json"], ["conversation a", "Error: EIO: ledger"]],
+    "each entry names the conversation; a clean observer read is not the reservation succeeding");
+  r.ended("conversation a");
+  r.report("conversation a", denied(), "conversation a reservation");
+  assert.equal(lines.length, 3, "an ended conversation forgets every owner under it");
+});
+
+test("a failure an owner hands over for another subject is remembered under that owner, and forgotten once it no longer has it", () => {
+  const { reporter: r, lines } = reporter();
+  const of = (agentId: string) => new SubjectFailure(conversationSubject(agentId), new Error(`EIO: ledger of ${agentId}`));
+  r.report("observation", new AggregateError([of("a"), of("b")]));
+  r.report("observation", of("b"));
+  r.report("observation", new AggregateError([of("a"), of("b")]));
+  assert.deepEqual(lines.map(line => line.subject), ["conversation a", "conversation b", "conversation a"],
+    "a conversation read cleanly in between succeeded, so its cause is logged again; one still failing is not");
+  r.report("list", of("b"));
+  assert.equal(lines.length, 4, "another owner's work meeting the same cause logs it under its own request");
+  r.cleared("observation");
+  r.report("observation", of("b"));
+  assert.equal(lines.length, 5, "a pass that succeeded clears what it handed over");
+  r.ended("conversation b");
+  r.report("list", of("b"));
+  assert.equal(lines.length, 6, "an ended conversation is forgotten under every owner");
 });
 
 test("ending a subject forgets it and every subject under it", () => {

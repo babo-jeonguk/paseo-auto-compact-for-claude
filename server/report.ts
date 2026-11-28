@@ -30,7 +30,7 @@ export const operationSubject = (operationId: string): string => `operation ${op
 // `cleared` says the subject succeeded, `ended` that it and every subject
 // under it are over, and `hostAnswered` that a host call answered.
 export interface Reporter {
-  report(subject: string, error: unknown): void;
+  report(subject: string, error: unknown, owner?: string): void;
   cleared(subject: string): void;
   ended(subject: string): void;
   hostAnswered(): void;
