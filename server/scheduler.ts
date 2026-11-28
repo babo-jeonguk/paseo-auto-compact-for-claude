@@ -12,7 +12,7 @@ import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "./policy";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
 import { createGroup, failureOf, waitAll } from "./group";
 import { createQueue } from "./queue";
-import { conversationSubject, hostUnavailable, SubjectFailure, type Reporter } from "./report";
+import { conversationSubject, hostUnavailable, reportOutcome, SubjectFailure, type Reporter } from "./report";
 
 // A failure is the plugin's own stop, or a conversation's stop inside its subject.
 const stopOnly = (failure: unknown): boolean =>
@@ -118,19 +118,24 @@ export function createScheduler(options: {
   // through one owner that does nothing once it has ended: state writes
   // (`store`), receipt removals and sweeps (`receipts`), and submissions to the
   // worker, whose own lifetime ends with this one. Every report names what it
-  // concerns, so a recurring cause is logged once per subject. Reports are not
-  // fenced: a failure of work issued before the stop still reaches the reporter.
-  const report = (subject: string, error: unknown) => options.reporter.report(subject, error);
+  // concerns and which work owns it, so a recurring cause is logged once per
+  // owner. Reports are not fenced: a failure of work issued before the stop
+  // still reaches the reporter.
+  const report = (subject: string, error: unknown, owner?: string) =>
+    options.reporter.report(subject, error, owner);
   const reportAs = (subject: string) => (error: unknown) => report(subject, error);
   // An observation's observer reading is the scheduler's to report as soon as
-  // the raw read lands, even after a bounded wait on it ended; a reading with
-  // no observer problem clears the cause the last fault left.
+  // the raw read lands, even after a bounded wait on it ended; the observer
+  // owner is the one that clears, so a clean reading never clears a
+  // reservation's own failure.
   const intake = (observation: Promise<Observation | null>) =>
     observation.then(agent => {
-      const reading = agent?.observer;
-      if (agent && reading?.kind === "fault") report(conversationSubject(agent.agentId), reading.error);
-      else if (agent && reading?.kind !== "torn" && reading?.kind !== "setup")
-        options.reporter.cleared(conversationSubject(agent.agentId));
+      if (agent) {
+        const subject = conversationSubject(agent.agentId), owner = `${subject} observer`;
+        const reading = agent.observer;
+        if (reading?.kind === "fault") report(subject, reading.error, owner);
+        else if (reading?.kind !== "torn" && reading?.kind !== "setup") options.reporter.cleared(owner);
+      }
       return agent;
     });
   const lifetime = createLifetime(timers, reportAs("scheduler"));
@@ -148,7 +153,13 @@ export function createScheduler(options: {
     },
   };
   const settings = () => wait(begin(() => options.settings()), INSPECT_TIMEOUT_MS);
-  const refresh = (id: string) => wait(intake(begin(() => gateway.refresh(id))), INSPECT_TIMEOUT_MS);
+  // A rejection that arrives after the read's bound belongs to the conversation
+  // it concerns, not to the lifetime's default owner.
+  const refresh = (id: string) => {
+    const subject = conversationSubject(id);
+    return wait(intake(begin(() => gateway.refresh(id))), INSPECT_TIMEOUT_MS,
+      error => report(subject, error, `${subject} late`));
+  };
   const now = options.now ?? Date.now;
   const receiptFiles = options.receipts;
   const receipts: OperationReceipts | undefined = receiptFiles && {
@@ -168,6 +179,7 @@ export function createScheduler(options: {
     nextLaunchPruneAt = at + HISTORY_SWEEP_INTERVAL_MS;
     try {
       await wait(begin(() => prune()));
+      options.reporter.cleared("launch pruning");
     } catch (error) {
       report("launch pruning", error);
     }
@@ -238,8 +250,10 @@ export function createScheduler(options: {
     const failures: unknown[] = [];
     let completed = false;
     const fail = (subject: string | null, error: unknown) => {
-      if (completed) report(subject ?? listingSubject, error);
-      else failures.push(subject === null ? error : new SubjectFailure(subject, error));
+      if (completed) {
+        const label = subject ?? listingSubject;
+        report(label, error, `${label} late`);
+      } else failures.push(subject === null ? error : new SubjectFailure(subject, error));
     };
     return {
       observe(agentId: string, observation: Promise<Observation | null>) {
@@ -400,8 +414,10 @@ export function createScheduler(options: {
       nextCleanupAt = result.backlog ? -Infinity : at + HISTORY_SWEEP_INTERVAL_MS;
     } catch (error) { failures.push(error); }
     // One pass's failures are one report; a thrown failure above leaves the
-    // next pass due, so the removals it could not save are retried.
+    // next pass due, so the removals it could not save are retried. A pass with
+    // none clears what an earlier one reported.
     if (failures.length) report("cleanup", failureOf(failures));
+    else options.reporter.cleared("cleanup");
   }
   // The worker bounds its own reads on its own lifetime, so it reads the
   // settings directly rather than through the scheduler's bound.
@@ -591,47 +607,42 @@ export function createScheduler(options: {
     // Phase B: inspect the candidates concurrently and in isolation. A thrown
     // error leaves only that conversation's reservation untouched.
     async function inspect(candidate: Candidate): Promise<Decision | null> {
-      try {
-        const agent = await refresh(candidate.agentId);
-        // An unreadable observer is not a changed session: keep the reservation.
-        if (unusableObserver(agent?.observer)) return null;
-        if (
-          !agent ||
-          !unchanged({ revision: candidate.revision, target: jobTarget(candidate) }, agent) ||
-          policy({ agentId: candidate.agentId, endedAt: candidate.endedAt,
-            settings: phaseConfig, disabled, agent }) === "ineligible"
-        ) {
-          return { candidate, outcome: { kind: "skipped",
-            detail: "Session changed or no longer eligible" } };
-        }
-        if (!gateway.automatic) {
-          return { candidate, outcome: { kind: "blocked", reason: "observer_not_supported",
-            detail: "Claude observer unavailable; nothing sent" } };
-        }
-        if (agent.resumeRequired) {
-          return { candidate, outcome: { kind: "blocked", reason: "resume_required", detail: SESSION_RESUME_REQUIRED } };
-        }
-        const blocked = gateway.readiness ? gateway.readiness(agent, dueAt(candidate.endedAt, phaseConfig)) : null;
-        // Like an unreadable observation above: not a change, so keep the reservation.
-        if (blocked && TRANSIENT.includes(blocked.reason)) return null;
-        if (blocked) return { candidate, outcome: { kind: "blocked", ...blocked } };
-        // Settings can change while native observation/host refresh awaits I/O.
-        // Unreadable settings are not a change either: keep the reservation.
-        const latest = await settings();
-        if (!latest) return null;
-        const block = policy({ agentId: candidate.agentId, endedAt: candidate.endedAt,
-          settings: latest, disabled, agent });
-        if (block === "late") {
-          return { candidate, outcome: { kind: "expired", detail: LATE_DURING_INSPECTION } };
-        }
-        if (block) {
-          return { candidate, outcome: { kind: "blocked", reason: "policy_changed", detail: POLICY_CHANGED } };
-        }
-        return { candidate, outcome: { kind: "reserve", agent, config: latest } };
-      } catch (error) {
-        report(conversationSubject(candidate.agentId), error);
-        return null;
+      const agent = await refresh(candidate.agentId);
+      // An unreadable observer is not a changed session: keep the reservation.
+      if (unusableObserver(agent?.observer)) return null;
+      if (
+        !agent ||
+        !unchanged({ revision: candidate.revision, target: jobTarget(candidate) }, agent) ||
+        policy({ agentId: candidate.agentId, endedAt: candidate.endedAt,
+          settings: phaseConfig, disabled, agent }) === "ineligible"
+      ) {
+        return { candidate, outcome: { kind: "skipped",
+          detail: "Session changed or no longer eligible" } };
       }
+      if (!gateway.automatic) {
+        return { candidate, outcome: { kind: "blocked", reason: "observer_not_supported",
+          detail: "Claude observer unavailable; nothing sent" } };
+      }
+      if (agent.resumeRequired) {
+        return { candidate, outcome: { kind: "blocked", reason: "resume_required", detail: SESSION_RESUME_REQUIRED } };
+      }
+      const blocked = gateway.readiness ? gateway.readiness(agent, dueAt(candidate.endedAt, phaseConfig)) : null;
+      // Like an unreadable observation above: not a change, so keep the reservation.
+      if (blocked && TRANSIENT.includes(blocked.reason)) return null;
+      if (blocked) return { candidate, outcome: { kind: "blocked", ...blocked } };
+      // Settings can change while native observation/host refresh awaits I/O.
+      // Unreadable settings are not a change either: keep the reservation.
+      const latest = await settings();
+      if (!latest) return null;
+      const block = policy({ agentId: candidate.agentId, endedAt: candidate.endedAt,
+        settings: latest, disabled, agent });
+      if (block === "late") {
+        return { candidate, outcome: { kind: "expired", detail: LATE_DURING_INSPECTION } };
+      }
+      if (block) {
+        return { candidate, outcome: { kind: "blocked", reason: "policy_changed", detail: POLICY_CHANGED } };
+      }
+      return { candidate, outcome: { kind: "reserve", agent, config: latest } };
     }
     // Phase C: re-check and apply this one decision to fresh state. Each
     // conversation writes in its own transaction, so it never waits for another
@@ -686,12 +697,17 @@ export function createScheduler(options: {
       });
     }
     await waitAll(candidates.map(async (candidate) => {
+      const subject = conversationSubject(candidate.agentId);
+      const owner = `${subject} reservation`;
       let reserved = false;
       try {
         const decision = await inspect(candidate);
         if (decision) reserved = await apply(decision);
+        // The candidate's whole outcome succeeded: inspection and apply both
+        // completed without throwing.
+        options.reporter.cleared(owner);
       } catch (error) {
-        report(conversationSubject(candidate.agentId), error);
+        report(subject, error, owner);
       } finally {
         inspecting.delete(candidate.agentId);
       }
@@ -912,7 +928,7 @@ export function createScheduler(options: {
       // Paseo plugin RPCs have a shorter deadline than a real Claude
       // compaction can take. Persist running before acknowledging the request,
       // then let the existing session polling observe the final outcome.
-      void worker.reconcile().catch(reportAs("operations"));
+      void reportOutcome(options.reporter, "reconcile", worker.reconcile());
       return {
         status: "running" as const,
         detail: "Compaction requested; waiting for completed compaction boundary",

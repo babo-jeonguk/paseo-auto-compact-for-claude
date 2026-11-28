@@ -8,7 +8,7 @@ import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, OBSER
   type Timers } from "./deadline";
 import { waitAll } from "./group";
 import { automaticBlock } from "./policy";
-import { causesOf, operationSubject, type Reporter } from "./report";
+import { causesOf, operationSubject, reportOutcome, type Reporter } from "./report";
 
 export function inputFingerprint(agentId: string, revision: string, target?: CompactTarget) {
   // Preserve omitted legacy target as part of caller intent. Never re-fingerprint
@@ -133,13 +133,12 @@ export function createOperationWorker(options: {
   // them first); a request left prepared is retired by the next instance's
   // startup recovery, and until then the observer checks at most one /compact
   // against it. The wait's own deadline or stop is expected; any other failure
-  // is reported under the operation, whether it arrives while the wait is open
+  // goes to the run's own reporter, whether it arrives while the wait is open
   // or after it ended.
-  const release = async (operation: StoredOperation) => {
+  const release = async (operation: StoredOperation, report: (error: unknown) => void) => {
     if (!live() || !operation.evidence?.native || !gateway.release) return;
     const fault = (error: unknown) => {
-      if (!(error instanceof DeadlineExceeded || error instanceof Stopped))
-        reportOperation(operation.id, error);
+      if (!(error instanceof DeadlineExceeded || error instanceof Stopped)) report(error);
     };
     try {
       await wait(gateway.release(operation), INSPECT_TIMEOUT_MS, fault);
@@ -186,7 +185,9 @@ export function createOperationWorker(options: {
   // Sending must start by sendBy, and automatic work within its delivery window.
   const expiredUnsent = (operation: StoredOperation) =>
     now() >= operation.sendBy! || now() > (operation.deliveryExpiresAt ?? Infinity);
-  async function finish(id: string, ending: Ending, owner: (error: unknown) => void = error => reportOperation(id, error)) {
+  // `owner` takes a failure of the terminal write that outlived its wait, and
+  // `fault` a failure of the release, both the run's.
+  async function finish(id: string, ending: Ending, owner: (error: unknown) => void, fault: (error: unknown) => void) {
     outcomes.set(id, ending);
     const finished = await update(state => {
       const operation = state.operations.find(entry => entry.id === id);
@@ -199,7 +200,7 @@ export function createOperationWorker(options: {
     const carried = causes.has(id), cause = causes.get(id);
     causes.delete(id);
     if (finished && ending === "expired" && carried) reportOperation(id, cause);
-    if (finished) await release(finished);
+    if (finished) await release(finished, fault);
     return finished !== null;
   }
   // One owner of this worker's retry wake-ups. A retry saved by a worker that
@@ -211,7 +212,7 @@ export function createOperationWorker(options: {
     if (previous !== undefined) timers.clearTimeout(previous);
     const timer = timers.setTimeout(() => {
       retries.delete(id);
-      void reconcile(lastConnected).catch(reportShared);
+      void reportOutcome(options.reporter, "reconcile", reconcile(lastConnected));
     }, delay);
     retries.set(id, timer);
   }
@@ -250,23 +251,27 @@ export function createOperationWorker(options: {
     let ended = false;
     let handed: string | null = null;
     const joined: unknown[] = [];
+    // A fault reported at once, whichever wait it outlived. A report would
+    // recreate a finished operation's subject, so it is ended again once the
+    // run has ended and its terminal write has landed.
+    const reportFault = (error: unknown) => {
+      reportError(error);
+      if (ended && terminal) options.reporter.ended(subject);
+    };
     // A group of failures counts as its separate failures.
     const late = (error: unknown) => {
       for (const failure of causesOf(error)) {
         if (failure instanceof Refusal) continue;
-        if (ended) {
-          // A failure of work already issued still matters, but the operation's
-          // subject has ended; a report would recreate it, so end it again.
-          reportError(failure);
-          options.reporter.ended(subject);
-        } else if (handed !== null) carry(handed, failure);
+        if (ended) reportFault(failure);
+        else if (handed !== null) carry(handed, failure);
         else joined.push(failure);
       }
     };
     // Every finish of this run reports through `late`; a landed terminal write
-    // makes the subject end when the run does.
+    // makes the subject end when the run does. Its release reports its own
+    // failures through `reportFault`.
     const finishRun = async (id: string, ending: Ending) => {
-      if (await finish(id, ending, late)) terminal = true;
+      if (await finish(id, ending, late, reportFault)) terminal = true;
     };
     try {
       if (!outcomes.has(candidate.id) && now() < (candidate.nextAttemptAt ?? 0) && now() < deadlineOf(candidate)) return;
@@ -333,7 +338,7 @@ export function createOperationWorker(options: {
         // marker, so a stopped worker sends nothing.
         current: () => live() && now() < (observeUntil ?? sendBy),
         fault: late,
-        cleanupFault: (error: unknown) => reportError(error),
+        cleanupFault: reportFault,
         checkpoint: async (evidence: NonNullable<StoredOperation["evidence"]>) => {
           await update(state => {
             const current = state.operations.find(entry => entry.id === operation.id);

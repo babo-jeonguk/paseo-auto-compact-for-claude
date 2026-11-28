@@ -5,7 +5,7 @@ import { createCachedStore, createStore } from "./server/store";
 import { createStateChanges } from "./server/state-changes";
 import { createObserver } from "./server/observer";
 import { createDurableWrites, type DurableFiles } from "./server/durable";
-import { createReporter, conversationSubject } from "./server/report";
+import { createReporter, conversationSubject, reportOutcome } from "./server/report";
 import { claudeProvider } from "./shared/providers";
 import {
   compactRpc,
@@ -39,9 +39,6 @@ export default function contribute(server: PluginServerContext,
   // Work cut off by shutdown recovers from durable state on next start; see
   // server/report.ts for how its errors are told apart from real ones.
   const reporter = createReporter(options.log ?? consoleLog);
-  // Every report names what it concerns, so a recurring cause is logged once
-  // for that subject.
-  const reportAs = (subject: string) => (error: unknown) => reporter.report(subject, error);
   const host = createGateway({ observer, answered: () => reporter.hostAnswered() });
   // The one path every state save takes also feeds this, so screens hear about
   // changes no matter which part of the plugin saved them.
@@ -58,7 +55,8 @@ export default function contribute(server: PluginServerContext,
     },
     reporter,
   });
-  void scheduler.ready.then(() => scheduler.reconcile(host.connected())).catch(reportAs("startup"));
+  void reportOutcome(reporter, "startup",
+    scheduler.ready.then(() => scheduler.reconcile(host.connected())));
   // Reservations come from native ordinary completion, including when Paseo
   // reports a premature turn end during overlapping compaction/input. Turn ends
   // observe one agent, the tick watches reservations and pending operations,
@@ -67,8 +65,10 @@ export default function contribute(server: PluginServerContext,
     server.addHook("agent.turn.before", async (event, { paseo }) => {
       host.attach(paseo);
       host.started(event);
-      if (!host.ownTurn(event.agent.id, event.turnId))
-        void scheduler.invalidate(event.agent.id).catch(reportAs(conversationSubject(event.agent.id)));
+      if (!host.ownTurn(event.agent.id, event.turnId)) {
+        const subject = conversationSubject(event.agent.id);
+        void reportOutcome(reporter, subject, scheduler.invalidate(event.agent.id), `${subject} invalidate`);
+      }
     }),
     server.addHook("agent.turn.after", async (event, { paseo }) => {
       host.attach(paseo);
@@ -79,8 +79,9 @@ export default function contribute(server: PluginServerContext,
       // The event carries no history; observe native activity instead. The
       // scheduler deduplicates the unchanged activity identity a manual compact
       // produces.
-      void scheduler.observe({ kind: "agent", agentId: event.agent.id })
-        .catch(reportAs(conversationSubject(event.agent.id)));
+      const subject = conversationSubject(event.agent.id);
+      void reportOutcome(reporter, subject, scheduler.observe({ kind: "agent", agentId: event.agent.id }),
+        `${subject} observation`);
     }),
     ...(
       [
@@ -93,7 +94,7 @@ export default function contribute(server: PluginServerContext,
       server.addHook(name, async (event: { agent: { id: string } }, { paseo }: PluginHookContext) => {
         host.attach(paseo);
         const subject = conversationSubject(event.agent.id);
-        void scheduler.invalidate(event.agent.id).catch(reportAs(subject));
+        void reportOutcome(reporter, subject, scheduler.invalidate(event.agent.id), `${subject} invalidate`);
         // A permission event keeps the conversation; archive and close end it.
         if (name === "agent.archive.after" || name === "agent.close.after") reporter.ended(subject);
       })
@@ -105,31 +106,34 @@ export default function contribute(server: PluginServerContext,
       // Plugin failures must not keep a conversation from opening; without an
       // observer the controls ask the user to reopen the session.
       if (request.purpose === "interactive")
-        await scheduler.invalidate(request.agentId).catch(reportAs(subject));
+        await reportOutcome(reporter, subject, scheduler.invalidate(request.agentId), `${subject} invalidate`);
       // Add a Claude Mod to this session's environment; never rewrite provider
       // commands or configure, discover, adopt or share another plugin's runtime.
-      // The config read and the preparation are reported separately: a host
-      // failure is not an observer setup failure, and is not remembered.
+      // The open owns both steps: a failure of either is reported under it, and
+      // a preparation that succeeds clears it.
+      const open = `${subject} open`;
       let providers: Record<string, unknown>;
       try {
         const { config } = await paseo.config.get();
         providers = config.providers;
       } catch (error) {
-        reporter.report(subject, error);
+        reporter.report(subject, error, open);
         return request;
       }
       reporter.hostAnswered();
       try {
-        return await observer.prepareSession(request, claudeProvider(providers, request.provider));
+        const prepared = await observer.prepareSession(request, claudeProvider(providers, request.provider));
+        reporter.cleared(open);
+        return prepared;
       } catch (error) {
-        reporter.report(subject, error);
+        reporter.report(subject, error, open);
         return request;
       }
     }),
     settings.subscribe(() => {
       // Settings move no saved state, so the store cannot report the change.
       changes.settingsChanged();
-      void scheduler.tick(host.connected()).catch(reportAs("tick"));
+      void reportOutcome(reporter, "tick", scheduler.tick(host.connected()));
     }),
   ];
   // The one boundary every RPC and the state subscription run through. For
@@ -176,8 +180,8 @@ export default function contribute(server: PluginServerContext,
     // Overlapping ticks are safe: state changes are serialized, the worker never
     // runs one operation twice, and a reservation phase re-checks fresh state.
     // Operation recovery must progress even when native discovery fails/hangs.
-    void scheduler.tick(host.connected()).catch(reportAs("tick"));
-    if (host.connected()) void scheduler.observe({ kind: "periodic" }).catch(reportAs("observation"));
+    void reportOutcome(reporter, "tick", scheduler.tick(host.connected()));
+    if (host.connected()) void reportOutcome(reporter, "observation", scheduler.observe({ kind: "periodic" }));
   }, TICK_INTERVAL_MS);
   return async () => {
     // Paseo asks the plugin to stop, then awaits this cleanup before it closes

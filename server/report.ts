@@ -26,14 +26,25 @@ export class SubjectFailure extends Error {
 export const conversationSubject = (agentId: string): string => `conversation ${agentId}`;
 export const operationSubject = (operationId: string): string => `operation ${operationId}`;
 
-// The owner every component reports to: what failed (`subject`) and why.
-// `cleared` says the subject succeeded, `ended` that it and every subject
-// under it are over, and `hostAnswered` that a host call answered.
+// The one reporter every component reports to. A failure says what it was
+// about (`subject`, the label it is logged under) and which work owns it
+// (`owner`, the subject by default). An owner remembers the causes it has
+// reported for each label: a cause is logged once until its owner clears, and
+// a stop or an outage in between is not a success. `cleared` says an owner
+// succeeded, `ended` that a subject and every subject under it are over, and
+// `hostAnswered` that a host call answered.
 export interface Reporter {
   report(subject: string, error: unknown, owner?: string): void;
-  cleared(subject: string): void;
+  cleared(owner: string): void;
   ended(subject: string): void;
   hostAnswered(): void;
+}
+
+// A fire-and-forget work's outcome: a failure is reported under `subject`,
+// attributed to `owner`; a fulfilment clears what that owner reported.
+export function reportOutcome(reporter: Reporter, subject: string, work: Promise<unknown>,
+  owner: string = subject): Promise<void> {
+  return work.then(() => reporter.cleared(owner), error => reporter.report(subject, error, owner));
 }
 
 // A cause's text for its signature. A value that is not an error is
@@ -77,25 +88,34 @@ export function createReporter(log: (subject: string, error: unknown) => void,
   options: { now?: () => number; graceMs?: number } = {}): Reporter & { teardown(error: unknown): void; dispose(): void } {
   const now = options.now ?? Date.now;
   const graceMs = options.graceMs ?? REPORT_GRACE_MS;
-  // Per subject, the signatures of its last report: the same trouble recurring
-  // (a read failing every tick) is logged once until it changes or the subject
-  // succeeds. The map only holds subjects this instance has reported on.
-  const remembered = new Map<string, Set<string>>();
+  // Per owner, what it has reported: for each label (the subject a cause is
+  // logged under), every signature it has reported since the owner last
+  // cleared. A cause accumulates, so a repeat is not logged again even after a
+  // different cause in between; a stop or an outage is not a success. A report
+  // names its owner's current labels, and a label it does not name is forgotten
+  // because the work no longer has that failure.
+  const remembered = new Map<string, Map<string, Set<string>>>();
   // An outage is measured, not timed by a timer: it opens at the first
   // host-unavailable cause and is logged once it has lasted the grace period.
   // A host answer closes it; the next outage is measured and logged afresh.
   let outageOpenedAt: number | null = null;
   let outageLogged = false;
-  // Teardown hands the same failure over from several owners; log each object once.
-  const logged = new Set<unknown>();
+  // An error object is logged at most once, whichever owner hands it over; a
+  // primitive has no identity and is judged by its signature alone.
+  const logged = new WeakSet<object>();
   let disposed = false;
+  const isObject = (cause: unknown): cause is object =>
+    (typeof cause === "object" && cause !== null) || typeof cause === "function";
 
   const record = (subject: string, error: unknown) => {
     for (const cause of causesOf(error)) {
       // Taken apart as before shutdown, so a stop inside a subject's failure stays quiet.
       if (cause instanceof SubjectFailure) { record(cause.subject, cause.cause); continue; }
-      if (cause instanceof Stopped || hostUnavailable(cause) || logged.has(cause)) continue;
-      logged.add(cause);
+      if (cause instanceof Stopped || hostUnavailable(cause)) continue;
+      if (isObject(cause)) {
+        if (logged.has(cause)) continue;
+        logged.add(cause);
+      }
       log(subject, cause);
     }
   };
@@ -111,21 +131,21 @@ export function createReporter(log: (subject: string, error: unknown) => void,
     }
   };
 
-  const report = (subject: string, error: unknown) => {
+  const report = (subject: string, error: unknown, owner: string = subject) => {
     if (disposed) {
       // Work already issued still fails after shutdown; it is logged once as
       // itself, under the subject that handed it over.
       record(subject, error);
       return;
     }
-    const touched = new Map<string, Set<string>>();
-    const handle = (owner: string, failure: unknown) => {
-      // Every subject the call mentions remembers exactly what this call had
-      // for it, so a quiet call (only a stop or an outage) clears old entries.
-      let signatures = touched.get(owner);
+    const named = new Map<string, Set<string>>();
+    const handle = (label: string, failure: unknown) => {
+      // Every label the call mentions is named, even when it only carries a
+      // stop or an outage; that keeps what the owner already had for it.
+      let signatures = named.get(label);
       if (!signatures) {
         signatures = new Set<string>();
-        touched.set(owner, signatures);
+        named.set(label, signatures);
       }
       for (const cause of causesOf(failure)) {
         // A failure that names its own subject belongs there, not to the group.
@@ -135,31 +155,53 @@ export function createReporter(log: (subject: string, error: unknown) => void,
         }
         if (cause instanceof Stopped) continue;
         if (hostUnavailable(cause)) {
-          outage(owner, cause);
+          outage(label, cause);
           continue;
         }
         const seen = signature(cause);
-        const repeated = signatures.has(seen) || remembered.get(owner)?.has(seen) === true;
+        const repeated = remembered.get(owner)?.get(label)?.has(seen) === true;
         signatures.add(seen);
-        if (!repeated) log(owner, cause);
+        if (repeated) continue;
+        if (isObject(cause)) {
+          if (logged.has(cause)) continue;
+          logged.add(cause);
+        }
+        log(label, cause);
       }
     };
     handle(subject, error);
-    // The last report decides what recurs: a cause logged by this call, or one
-    // held back because the previous call had it, is remembered for next time.
-    for (const [owner, signatures] of touched) remembered.set(owner, signatures);
+    // The owner's memory becomes the labels this call named, each keeping every
+    // cause it already had; a label it no longer names is forgotten.
+    let memory = remembered.get(owner);
+    if (!memory) {
+      memory = new Map<string, Set<string>>();
+      remembered.set(owner, memory);
+    }
+    for (const label of memory.keys()) if (!named.has(label)) memory.delete(label);
+    for (const [label, signatures] of named) {
+      const prior = memory.get(label);
+      if (prior) for (const seen of signatures) prior.add(seen);
+      else memory.set(label, signatures);
+    }
+    if (memory.size === 0) remembered.delete(owner);
   };
 
   return {
     report,
-    cleared(subject: string) {
-      remembered.delete(subject);
+    cleared(owner: string) {
+      remembered.delete(owner);
     },
     ended(subject: string) {
-      remembered.delete(subject);
       const under = `${subject} `;
-      for (const owner of remembered.keys()) {
-        if (owner.startsWith(under)) remembered.delete(owner);
+      for (const [owner, labels] of remembered) {
+        if (owner === subject || owner.startsWith(under)) {
+          remembered.delete(owner);
+          continue;
+        }
+        for (const label of labels.keys()) {
+          if (label === subject || label.startsWith(under)) labels.delete(label);
+        }
+        if (labels.size === 0) remembered.delete(owner);
       }
     },
     hostAnswered() {
