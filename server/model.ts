@@ -78,7 +78,8 @@ export type CompactOutcome = { status: "completed" | "failed" | "unknown"; detai
 // A condition that makes sending wrong, not a fault: the attempt ends without
 // retry. Any other error before the dispatch marker is a fault, retried until
 // the send deadline. The worker alone makes this distinction.
-export class Refusal extends Error {}
+// Stub: replaced by the fix.
+export class Refusal extends Error { declare readonly code?: string; }
 // A file or folder that is not there is the same as one with nothing to do;
 // any other error is a failure worth reporting.
 export const missing = (error: unknown): boolean =>

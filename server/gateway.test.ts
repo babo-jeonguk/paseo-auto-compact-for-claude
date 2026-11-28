@@ -4,7 +4,8 @@ import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped } from "./deadline";
-import { Refusal, type ExecutionContext, type OperationEvidence, type StoredOperation } from "./model";
+import { ObserverFileFault, Refusal, type ExecutionContext, type OperationEvidence, type StoredOperation } from "./model";
+import { causeCode } from "../tests/support/faults";
 import { createGateway, EVIDENCE_POLL_MS } from "./gateway";
 import { createObserver, QUERY_RESTARTED_REFUSAL } from "./observer";
 import { createOperationWorker } from "./operations";
@@ -464,8 +465,10 @@ test('an observer read caught mid-write is a fault to retry before sending, and 
     const host = fixture(scope, [], undefined, false, [], { observer: native });
     const agent = await host.gateway.refresh('a');
     assert.equal(agent?.observer?.kind, kind);
-    await assert.rejects(host.gateway.compact('a', agent ?? undefined), (error: unknown) =>
-      (error instanceof Refusal) === (expected === 'refusal'), `${kind}: a ${expected}`);
+    await assert.rejects(host.gateway.compact('a', agent ?? undefined), (error: unknown) => expected === 'refusal'
+      ? error instanceof Refusal && error.code === 'observer_not_set_up'
+      : error instanceof ObserverFileFault && error.path === join('/unused', 'ledger.json') && causeCode(error) === 'mid_write',
+    `${kind}: a ${expected}`);
     assert.equal(host.sendCount(), 0);
   }
 });

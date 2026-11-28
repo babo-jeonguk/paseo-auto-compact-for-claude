@@ -477,7 +477,8 @@ test('a ledger caught mid-write is waited for, a malformed one is a fault, and a
   await f.save();
   f.advance(60_001);
   assert.equal(await kindOf(f.observer), 'none');
-  await assert.rejects(f.observer.prepare(f.agent, false, f.now() + 30_000, 'op-1').ready, Refusal);
+  await assert.rejects(f.observer.prepare(f.agent, false, f.now() + 30_000, 'op-1').ready,
+    (error: unknown) => error instanceof Refusal && error.code === 'observer_unavailable');
   await rm(join(f.parent, 'current.json'));
   assert.equal(await kindOf(f.observer), 'none');
 });
@@ -571,7 +572,8 @@ test('a session whose observer could not be set up reads so until it opens again
     (error: unknown) => ['EEXIST', 'ENOTDIR'].includes(String(causeCode(error))));
   assert.equal(await kindOf(f.observer), 'setup', 'the failure wins over the earlier launch still on disk');
   assert.equal((await ready(f.observer, f.agent))?.reason, 'observer_fault');
-  await assert.rejects(f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready, Refusal,
+  await assert.rejects(f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready,
+    (error: unknown) => error instanceof Refusal && error.code === 'observer_not_set_up',
     'a request there is refused at once: a running Claude cannot load the observer afterwards');
   assert.equal(await kindOf(createObserver({ home: f.home, now: f.now })), 'ledger', 'another instance did not see it fail');
   await rm(receipts);

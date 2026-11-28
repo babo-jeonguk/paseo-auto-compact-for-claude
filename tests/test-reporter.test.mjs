@@ -58,6 +58,17 @@ test('an assertion takes an error as the very object, so one that reads alike fa
 test('an assertion refuses a container it does not compare, instead of comparing it some other way', () => {
   assert.throws(() => assertSame(new Map(), new Map()), TypeError);
   assert.throws(() => assertSame([new Set()], [new Set()]), TypeError);
+  assert.throws(() => assertSame(new Error('EACCES'), new Map()), TypeError, 'whatever the actual value is');
+});
+
+test('an array with a hole matches only an array with a hole there', () => {
+  const denied = new Error('EACCES');
+  // A hole at index 0, which an explicit undefined is not.
+  const holed = new Array(2);
+  holed[1] = denied;
+  assert.throws(() => assertSame([new Error('other'), denied], holed), assert.AssertionError);
+  assert.throws(() => assertSame(holed, [undefined, denied]), assert.AssertionError);
+  assertSame(holed, holed.slice());
 });
 
 test('an assertion through a view acknowledges every report, so the view states what it leaves out', async () => {
