@@ -3,7 +3,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { z } from "zod";
-import { JobSchema, StoredOperationSchema, type State, type StateStore } from "./model";
+import { JobSchema, missing, StoredOperationSchema, type State, type StateStore } from "./model";
 import { finishedState } from "../shared/rpc";
 import { createDurableWrites, type DurableWrites } from "./durable";
 
@@ -110,7 +110,7 @@ export function createStore(
         }
         return state;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT")
+        if (missing(error))
           return { version: 1, disabled: [], jobs: [], operations: [] };
         // Do not discard disabled policies or processed revisions on corruption.
         throw new Error(

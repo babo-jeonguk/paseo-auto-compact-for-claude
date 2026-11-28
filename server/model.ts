@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { z } from "zod";
 import { CompactOperationSchema, StatusSchema, type Blocked, type CompactTarget, type Row } from "../shared/rpc";
 import type { CacheWindow } from './cache';
@@ -78,16 +79,27 @@ export type CompactOutcome = { status: "completed" | "failed" | "unknown"; detai
 // retry. Any other error before the dispatch marker is a fault, retried until
 // the send deadline. The worker alone makes this distinction.
 export class Refusal extends Error {}
-// Stub: replaced by the fix.
+// A file or folder that is not there is the same as one with nothing to do;
+// any other error is a failure worth reporting.
+export const missing = (error: unknown): boolean =>
+  typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+// A file or folder of the observer's that cannot be used as one, which `path`
+// names.
 export class ObserverFileFault extends Error {
-  readonly path: string = "";
+  readonly path: string;
+  constructor(message: string, path: string, options?: ErrorOptions) {
+    super(message, options);
+    this.path = path;
+  }
 }
 
 // The one rule for an observer reading nothing may act on, with why: a torn
 // read or a fault is a fault to retry (the fault itself, so its cause is
 // kept), and an observer that could not be set up is a refusal.
 export function unusableObserver(reading: ObserverReading | undefined): { error: unknown } | null {
-  if (reading?.kind === "torn") return { error: new Error("Claude observer could not be read mid-write") };
+  if (reading?.kind === "torn")
+    return { error: new ObserverFileFault("Claude observer could not be read mid-write",
+      join(reading.directory, "ledger.json")) };
   if (reading?.kind === "fault") return { error: reading.error };
   if (reading?.kind === "setup") return { error: new Refusal("Claude observer could not be set up in this session; reopen it") };
   return null;

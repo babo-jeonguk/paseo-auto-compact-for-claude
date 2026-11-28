@@ -12,7 +12,7 @@ import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "./policy";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
 import { createGroup, failureOf, waitAll } from "./group";
 import { createQueue } from "./queue";
-import { conversationSubject, hostUnavailable, reportOutcome, SubjectFailure, type Reporter } from "./report";
+import { conversationSubject, hostUnavailable, SubjectFailure, type Reporter } from "./report";
 
 // A failure is the plugin's own stop, or a conversation's stop inside its subject.
 const stopOnly = (failure: unknown): boolean =>
@@ -23,9 +23,6 @@ const stopOnly = (failure: unknown): boolean =>
 const delivered = (failures: unknown[]): unknown => failures.every(stopOnly) ? new Stopped() : failureOf(failures);
 const jobTarget = (job: { sessionId?: string | null; activityKey?: string | null }): CompactTarget =>
   ({ sessionId: job.sessionId ?? null, activityKey: job.activityKey ?? null });
-// The owner of one conversation's read: its failure belongs to that read, and
-// only a clean read of the same conversation clears it.
-const readOwner = (agentId: string) => `${conversationSubject(agentId)} read`;
 const UNAVAILABLE = "This conversation is unavailable for compaction";
 const POLICY_CHANGED = "Automation policy or idle delay changed before dispatch";
 const LATE_DURING_INSPECTION = "Delivery window passed during inspection";
@@ -124,24 +121,17 @@ export function createScheduler(options: {
   // through one owner that does nothing once it has ended: state writes
   // (`store`), receipt removals and sweeps (`receipts`), and submissions to the
   // worker, whose own lifetime ends with this one. Every report names what it
-  // concerns and which work owns it, so a recurring cause is logged once per
-  // owner. Reports are not fenced: a failure of work issued before the stop
+  // concerns. Reports are not fenced: a failure of work issued before the stop
   // still reaches the reporter.
-  const report = (subject: string, error: unknown, owner?: string) =>
-    options.reporter.report(subject, error, owner);
+  const report = (subject: string, error: unknown) =>
+    options.reporter.report(subject, error);
   const reportAs = (subject: string) => (error: unknown) => report(subject, error);
   // An observation's observer reading is the scheduler's to report as soon as
-  // the raw read lands, even after a bounded wait on it ended; the read's own
-  // owner is the one that clears, so a clean reading never clears a
-  // reservation's failure.
+  // the raw read lands, even after a bounded wait on it ended.
   const intake = (observation: Promise<Observation | null>) =>
     observation.then(agent => {
-      if (agent) {
-        const subject = conversationSubject(agent.agentId), owner = readOwner(agent.agentId);
-        const reading = agent.observer;
-        if (reading?.kind === "fault") report(subject, reading.error, owner);
-        else if (unusableObserver(reading) === null) options.reporter.cleared(owner);
-      }
+      if (agent?.observer?.kind === "fault")
+        report(conversationSubject(agent.agentId), agent.observer.error);
       return agent;
     });
   const lifetime = createLifetime(timers, reportAs("scheduler"));
@@ -152,24 +142,22 @@ export function createScheduler(options: {
   // cut short: its transaction holds the queue until the write itself ends, so
   // the next writer waits for it, while the transaction's caller stops waiting.
   const store: StateStore = {
-    read: () => wait(begin(() => options.store.read())),
+    read: () => wait(begin(() => options.store.read()), Infinity, error => report("state", error)),
     write: async state => {
       if (!live()) throw new Stopped();
       await options.store.write(syncJobs(state));
     },
   };
   const settings = async () => {
-    const read = await wait(begin(() => options.settings()), INSPECT_TIMEOUT_MS,
+    return wait(begin(() => options.settings()), INSPECT_TIMEOUT_MS,
       error => report("settings", error));
-    options.reporter.cleared("settings");
-    return read;
   };
-  // A rejection that arrives after the read's bound belongs to the read of the
-  // conversation it concerns, not to the lifetime's default owner.
+  // A rejection that arrives after the read's bound is reported under the
+  // conversation it concerns.
   const refresh = (id: string) => {
     const subject = conversationSubject(id);
     return wait(intake(begin(() => gateway.refresh(id))), INSPECT_TIMEOUT_MS,
-      error => report(subject, error, readOwner(id)));
+      error => report(subject, error));
   };
   const now = options.now ?? Date.now;
   const receiptFiles = options.receipts;
@@ -188,12 +176,7 @@ export function createScheduler(options: {
     const at = now();
     if (at < nextLaunchPruneAt) return;
     nextLaunchPruneAt = at + HISTORY_SWEEP_INTERVAL_MS;
-    try {
-      await wait(begin(() => prune()));
-      options.reporter.cleared("launch pruning");
-    } catch (error) {
-      report("launch pruning", error);
-    }
+    await wait(begin(() => prune()));
   };
   // The state queue. A transaction's caller waits on the lifetime, so one
   // queued behind a held transaction ends at once on stop; the queue itself
@@ -203,10 +186,8 @@ export function createScheduler(options: {
   // reads a status or list request combines each end within it, so the request
   // fails within it too. The read itself still holds the queue until it ends.
   const readState = async () => {
-    const state = await wait(queue.run(() => store.read()), INSPECT_TIMEOUT_MS,
+    return wait(queue.run(() => store.read()), INSPECT_TIMEOUT_MS,
       error => report("state", error));
-    options.reporter.cleared("state");
-    return state;
   };
   let nextFullScanAt = -Infinity;
   // Reads run outside the state transaction, so order observations by when they
@@ -261,28 +242,32 @@ export function createScheduler(options: {
   // that arrives later, even of a read handed over after completion, is reported
   // as it arrives.
   function collector(boundOf: () => number, listingSubject: string) {
-    const listingOwner = `${listingSubject} listing`;
     const reads: Promise<Observation | null>[] = [];
     const failures: unknown[] = [];
     let completed = false;
-    const fail = (subject: string, owner: string, error: unknown) => {
-      if (completed) report(subject, error, owner);
-      else failures.push(new SubjectFailure(subject, error, owner));
+    const fail = (subject: string, error: unknown) => {
+      if (completed) report(subject, error);
+      else failures.push(new SubjectFailure(subject, error));
+    };
+    // The listing's own failure is no conversation's: while collected it stays
+    // itself, and once late it is logged under the listing.
+    const failListing = (error: unknown) => {
+      if (completed) report(listingSubject, error);
+      else failures.push(error);
     };
     return {
       observe(agentId: string, observation: Promise<Observation | null>) {
-        const subject = conversationSubject(agentId), owner = readOwner(agentId);
-        reads.push(wait(intake(observation), boundOf(), error => fail(subject, owner, error))
-          .catch((error: unknown) => { fail(subject, owner, error); return null; }));
+        const subject = conversationSubject(agentId);
+        reads.push(wait(intake(observation), boundOf(), error => fail(subject, error))
+          .catch((error: unknown) => { fail(subject, error); return null; }));
       },
       // Whether the listing itself completed.
       async listing(work: Promise<void>) {
         try {
-          await wait(work, boundOf(), error => fail(listingSubject, listingOwner, error));
-          options.reporter.cleared(listingOwner);
+          await wait(work, boundOf(), failListing);
           return true;
         } catch (error) {
-          fail(listingSubject, listingOwner, error);
+          failListing(error);
           return false;
         }
       },
@@ -431,10 +416,8 @@ export function createScheduler(options: {
       nextCleanupAt = result.backlog ? -Infinity : at + HISTORY_SWEEP_INTERVAL_MS;
     } catch (error) { failures.push(error); }
     // One pass's failures are one report; a thrown failure above leaves the
-    // next pass due, so the removals it could not save are retried. A pass with
-    // none clears what an earlier one reported.
+    // next pass due, so the removals it could not save are retried.
     if (failures.length) report("cleanup", failureOf(failures));
-    else options.reporter.cleared("cleanup");
   }
   // The worker bounds its own reads on its own lifetime, so it reads the
   // settings directly rather than through the scheduler's bound.
@@ -449,7 +432,7 @@ export function createScheduler(options: {
   });
   // Launch pruning keeps its own schedule, so it starts beside recovery
   // rather than after the history cleanup recovery runs.
-  void pruneLaunches();
+  pruneLaunches().catch(reportAs("launch pruning"));
   // Retire requests an earlier instance left prepared, decided against the
   // operations the startup transaction just saved. It runs outside the state
   // queue and does not hold `ready`: a request file held at the file system
@@ -715,16 +698,12 @@ export function createScheduler(options: {
     }
     await waitAll(candidates.map(async (candidate) => {
       const subject = conversationSubject(candidate.agentId);
-      const owner = `${subject} reservation`;
       let reserved = false;
       try {
         const decision = await inspect(candidate);
         if (decision) reserved = await apply(decision);
-        // The candidate's whole outcome succeeded: inspection and apply both
-        // completed without throwing.
-        options.reporter.cleared(owner);
       } catch (error) {
-        report(subject, error, owner);
+        report(subject, error);
       } finally {
         inspecting.delete(candidate.agentId);
       }
@@ -945,7 +924,7 @@ export function createScheduler(options: {
       // Paseo plugin RPCs have a shorter deadline than a real Claude
       // compaction can take. Persist running before acknowledging the request,
       // then let the existing session polling observe the final outcome.
-      void reportOutcome(options.reporter, "reconcile", worker.reconcile());
+      worker.reconcile().catch(reportAs("operations"));
       return {
         status: "running" as const,
         detail: "Compaction requested; waiting for completed compaction boundary",
@@ -959,9 +938,9 @@ export function createScheduler(options: {
     // conversation's pending operation is irrelevant, and every due reservation
     // of every conversation is handled in the same tick.
     tick: async (connected = true) => {
-      // Launch pruning keeps its own schedule beside the history cleanup; it
-      // reports its own failure and resolves, so it is never unhandled.
-      const pruning = pruneLaunches();
+      // Launch pruning keeps its own schedule beside the history cleanup; its
+      // failure is reported under its own subject, so it is never unhandled.
+      const pruning = pruneLaunches().catch(reportAs("launch pruning"));
       await serialize(cleanup);
       // Reconcile and the reservation pass run side by side, each rejecting
       // with its own failure.

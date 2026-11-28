@@ -44,8 +44,6 @@ export function testReporter(scope: CleanupScope, changed: () => void = () => {}
   };
   const reporter: Reporter = {
     report(subject, error) { record(subject, error); changed(); },
-    cleared: () => {},
-    ended: () => {},
     hostAnswered() { answers++; changed(); },
   };
   return {

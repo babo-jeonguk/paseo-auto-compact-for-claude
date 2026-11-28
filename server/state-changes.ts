@@ -105,7 +105,7 @@ export function createStateChanges(): StateChanges {
       close(subscriber, { error });
       return;
     }
-    void pushed.catch((error: unknown) => {
+    pushed.catch((error: unknown) => {
       if (subscriber.signal.aborted || !subscriber.open) return;
       close(subscriber, { error });
     });

@@ -5,8 +5,8 @@ import { join, delimiter, sep, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { z } from 'zod';
 import { observerAsset } from './observer-assets.generated';
-import { OBSERVER_FAULT, observerFaulted, Refusal, samePreparation, unusableObserver, type NativeOperation, type Observation,
-  type StoredOperation } from './model';
+import { missing, OBSERVER_FAULT, observerFaulted, ObserverFileFault, Refusal, samePreparation, unusableObserver, type NativeOperation,
+  type Observation, type StoredOperation } from './model';
 import type { Blocked } from '../shared/rpc';
 import { createCacheReader } from './cache';
 import { CLOCK_STEP_TOLERANCE_MS, Stopped } from './deadline';
@@ -149,11 +149,6 @@ export function placeholderReason(preparedAt: number, agent: Pick<Observation, '
     : { reason: 'observer_starting', detail: 'Claude observer starting; waiting for a completed reply' };
 }
 
-// A file or folder that is not there is the same as one with nothing to do;
-// any other error is a failure worth reporting.
-const missing = (error: unknown): boolean =>
-  typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
-
 // What reading one of the observer's files found. `placeholder` and `torn` are
 // states normal operation produces; everything else that goes wrong is thrown
 // with the cause that explains it.
@@ -162,26 +157,25 @@ type ObserverFile<T> =
   | { kind: 'placeholder'; modifiedAt: number }
   | { kind: 'torn'; modifiedAt: number }
   | { kind: 'value'; value: T; modifiedAt: number };
-const unreadable = (path: string, cause: unknown) =>
-  new Error(`Claude observer file could not be read: ${path}`, { cause });
 // The one reader of the observer's files. A fault keeps its cause so nothing
-// treats a permission error, a schema drift or a defect as "not written yet".
+// treats a permission error, a schema drift or a defect as "not written yet",
+// and names the file it concerns.
 async function readObserverFile<S extends z.ZodType>(path: string, schema: S,
   { inPlace, placeholder }: { inPlace: boolean; placeholder: boolean }): Promise<ObserverFile<z.output<S>>> {
   let info: Awaited<ReturnType<typeof lstat>>;
   try { info = await lstat(path); }
   catch (error) {
     if (missing(error)) return { kind: 'absent' };
-    throw unreadable(path, error);
+    throw new ObserverFileFault("Claude observer file could not be read", path, { cause: error });
   }
   // Nothing in normal operation makes a link or an oversized file of ours.
   if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_FILE_BYTES)
-    throw new Error(`Claude observer file is not a regular file within ${MAX_FILE_BYTES} bytes: ${path}`);
+    throw new ObserverFileFault(`Claude observer file is not a regular file within ${MAX_FILE_BYTES} bytes`, path);
   let text: string;
   try { text = await readFile(path, 'utf8'); }
   catch (error) {
     if (missing(error)) return { kind: 'absent' };
-    throw unreadable(path, error);
+    throw new ObserverFileFault("Claude observer file could not be read", path, { cause: error });
   }
   let raw: unknown;
   try { raw = JSON.parse(text); }
@@ -189,12 +183,13 @@ async function readObserverFile<S extends z.ZodType>(path: string, schema: S,
     // A file the Mod rewrites in place can be caught mid-write; the others are
     // replaced whole, so a parse error there is a real fault.
     if (inPlace && error instanceof SyntaxError) return { kind: 'torn', modifiedAt: info.mtimeMs };
-    throw unreadable(path, error);
+    throw new ObserverFileFault("Claude observer file could not be read", path, { cause: error });
   }
   if (placeholder && raw && typeof raw === 'object' && !Array.isArray(raw) && Object.keys(raw).length === 0)
     return { kind: 'placeholder', modifiedAt: info.mtimeMs };
   const parsed = schema.safeParse(raw);
-  if (!parsed.success) throw unreadable(path, parsed.error);
+  if (!parsed.success)
+    throw new ObserverFileFault("Claude observer file could not be read", path, { cause: parsed.error });
   return { kind: 'value', value: parsed.data, modifiedAt: info.mtimeMs };
 }
 
@@ -238,9 +233,10 @@ export function createObserver(options: { home?: string; now?: () => number; wri
     for (const path of [base, parent, join(parent, 'receipts')]) {
       try {
         const info = await lstat(path);
-        if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('Unsafe observer receipt directory');
+        if (!info.isDirectory() || info.isSymbolicLink())
+          throw new ObserverFileFault('Unsafe observer receipt directory', path);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        if (missing(error)) return null;
         throw error;
       }
     }
