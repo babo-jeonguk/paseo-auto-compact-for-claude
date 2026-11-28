@@ -39,11 +39,11 @@ export type Timers = {
   clearTimeout(handle: unknown): void;
 };
 
-// The system default unrefs its timers so a pending wake-up never keeps the process alive.
 // Elapsed time on a clock a wall-clock step does not move, for measuring how
 // long something has lasted.
 export const elapsedNow = (): number => performance.now();
 
+// The system default unrefs its timers so a pending wake-up never keeps the process alive.
 export const systemTimers: Timers = {
   setTimeout(callback, milliseconds) {
     const timer = setTimeout(callback, milliseconds);

@@ -170,8 +170,10 @@ async function readObserverFile<S extends z.ZodType>(path: string, schema: S,
     throw unreadable(error);
   }
   // Nothing in normal operation makes a link or an oversized file of ours.
-  if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_FILE_BYTES)
-    throw new ObserverFileFault(`Claude observer file is not a regular file within ${MAX_FILE_BYTES} bytes`, path);
+  if (!info.isFile() || info.isSymbolicLink())
+    throw new ObserverFileFault("Claude observer file is not a regular file", path, { code: "not_a_file" });
+  if (info.size > MAX_FILE_BYTES)
+    throw new ObserverFileFault(`Claude observer file is over ${MAX_FILE_BYTES} bytes`, path, { code: "over_size_limit" });
   let text: string;
   try { text = await readFile(path, 'utf8'); }
   catch (error) {

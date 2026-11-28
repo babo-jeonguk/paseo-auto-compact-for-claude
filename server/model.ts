@@ -84,12 +84,17 @@ export class Refusal extends Error {}
 export const missing = (error: unknown): boolean =>
   typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
 // A file or folder of the observer's that cannot be used as one, which `path`
-// names.
+// names. A fault with no underlying error says what kind it is by its `code`,
+// so two kinds at one path are two causes.
+export type ObserverFileFaultCode = "not_a_file" | "over_size_limit";
 export class ObserverFileFault extends Error {
   readonly path: string;
-  constructor(message: string, path: string, options?: ErrorOptions) {
+  // Set only for a fault with a kind, so a cause chain's own code is found below it.
+  declare readonly code?: ObserverFileFaultCode;
+  constructor(message: string, path: string, options?: ErrorOptions & { code?: ObserverFileFaultCode }) {
     super(message, options);
     this.path = path;
+    if (options?.code !== undefined) this.code = options.code;
   }
 }
 

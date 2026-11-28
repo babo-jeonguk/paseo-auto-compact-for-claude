@@ -71,8 +71,8 @@ export function createGateway(options: {
     if (!api) throw new Error("Waiting for a conversation lifecycle event or plugin request");
     return api;
   };
-  // A host call that answers tells the reporter, so an outage is measured from
-  // the host's last answer. A rejection is not an answer and passes through.
+  // A host call that answers tells the reporter, which ends an outage it is
+  // measuring. A rejection is not an answer and passes through.
   const answered = <T>(work: Promise<T>) => work.then(value => { options.answered(); return value; });
   // Paseo reopens a stale plugin session immediately before its next prompt. A
   // /compact prepared against the previous Mod launch would run in the new

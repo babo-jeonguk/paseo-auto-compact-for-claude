@@ -1,8 +1,13 @@
 import { DeadlineExceeded, Stopped } from "./deadline";
 
-// The host not answering: a read that timed out, or Paseo's client closing.
-// Work that meets it is retried from durable state, so it is a condition.
+// The Paseo client's own codes for a lost connection and a request that timed
+// out waiting for one (`DaemonConnectionError` in @getpaseo/client).
+const HOST_CONNECTION_CODES: readonly unknown[] = ["DAEMON_CONNECTION_LOST", "DAEMON_REQUEST_TIMEOUT"];
+// The host not answering: a read that timed out, the Paseo client losing its
+// connection, or the client closing. Work that meets it is retried from
+// durable state, so it is a condition.
 export const hostUnavailable = (error: unknown) => error instanceof DeadlineExceeded ||
+  (error instanceof Error && "code" in error && HOST_CONNECTION_CODES.includes(error.code)) ||
   // The Paseo client rejects with a plain Error carrying only this message.
   (error instanceof Error && error.message === "Daemon client closed");
 
@@ -126,9 +131,9 @@ export function createReporter(log: (subject: string, error: unknown) => void,
   // belongs to, which is the label it is logged under. A stop is never logged.
   // Once shutdown has begun, the host closing is expected; before, the host not
   // answering goes to the outage. Any other cause is logged unless, within the
-  // repeat window, the same label logged the same signature or any label logged
-  // the same error object, so one failure handed to several callers is logged
-  // once, including twice in one call.
+  // repeat window, any label logged the same error object, so one failure
+  // handed to several callers is logged once, or, before shutdown, the same
+  // label logged the same signature, including twice in one call.
   const handle = (label: string, failure: unknown, shuttingDown: boolean, at: number) => {
     for (const cause of causesOf(failure)) {
       if (cause instanceof SubjectFailure) {
@@ -141,6 +146,13 @@ export function createReporter(log: (subject: string, error: unknown) => void,
         continue;
       }
       if (isObject(cause) && recent(objects.get(cause), at)) continue;
+      // Work issued before the stop fails on its own, so after shutdown began
+      // only the same object is the same failure.
+      if (shuttingDown) {
+        if (isObject(cause)) objects.set(cause, at);
+        log(label, cause);
+        continue;
+      }
       const seen = signature(cause);
       let signatures = remembered.get(label);
       if (!signatures) {
