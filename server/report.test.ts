@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import { DeadlineExceeded, Stopped } from "./deadline";
 import { ObserverFileFault } from "./model";
 import { pathOf } from "../tests/support/faults";
@@ -122,6 +123,18 @@ test("the host being unavailable is logged once it has stayed unavailable for th
   assert.equal(REPORT_GRACE_MS, 30_000);
 });
 
+test("the Paseo client's lost connection and request timeout are the host not answering", () => {
+  const { reporter: r, lines, advance } = reporter();
+  r.report("tick", new DaemonConnectionError("Transport not connected", "DAEMON_CONNECTION_LOST"));
+  advance(REPORT_GRACE_MS - 1);
+  r.report("tick", new DaemonConnectionError("Timed out waiting for connection to send message", "DAEMON_REQUEST_TIMEOUT"));
+  assert.deepEqual(lines, [], "a short outage is silent");
+  advance(1);
+  const lasting = new DaemonConnectionError("Transport not connected", "DAEMON_CONNECTION_LOST");
+  r.report("tick", lasting);
+  assert.deepEqual(lines, [{ subject: "tick", error: lasting }], "a lasting one is logged");
+});
+
 test("the plugin's own stop is never logged, and neither is the host closing at shutdown", () => {
   const { reporter: r, lines, advance } = reporter();
   r.report("tick", new Stopped());
@@ -143,6 +156,15 @@ test("after shutdown began, a defect of work already issued is logged once howev
   r.report("operation x", failure);
   r.teardown(new AggregateError([failure, removal]));
   assert.deepEqual(lines.map(line => [line.subject, line.error]), [["shutdown", failure], ["shutdown", removal]]);
+});
+
+test("after shutdown began, separately issued failures that read alike are each logged", () => {
+  const { reporter: r, lines } = reporter();
+  r.dispose();
+  const first = new Error("EIO: host refresh"), second = new Error("EIO: host refresh");
+  r.report("conversation a auto-compact.session", first);
+  r.report("conversation a auto-compact.session", second);
+  assert.deepEqual(lines.map(line => line.error), [first, second]);
 });
 
 test("after shutdown began, a group is still taken apart by subject, so a stop inside it stays quiet", () => {

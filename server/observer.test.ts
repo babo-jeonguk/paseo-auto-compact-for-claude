@@ -509,17 +509,19 @@ test('an observer file that is a link or over the size limit is a fault, not abs
   const f = await fixture(cleanupScope(t));
   const ledger = join(f.directory, 'ledger.json');
   await writeFile(ledger, JSON.stringify({ ...f.ledger, padding: 'x'.repeat(40_000) }));
-  const ledgerFault = (error: unknown) => error instanceof ObserverFileFault && error.path === ledger;
-  await assert.rejects(f.observer.read('a'), ledgerFault, 'an oversized ledger');
+  // Each kind of fault has its own code, so two kinds at one path are two causes.
+  const ledgerFault = (code: string) => (error: unknown) =>
+    error instanceof ObserverFileFault && error.path === ledger && causeCode(error) === code;
+  await assert.rejects(f.observer.read('a'), ledgerFault('over_size_limit'), 'an oversized ledger');
   await rm(ledger);
   await f.save();
   await rename(ledger, `${ledger}.target`);
   await symlink(`${ledger}.target`, ledger);
-  await assert.rejects(f.observer.read('a'), ledgerFault, 'a linked ledger');
+  await assert.rejects(f.observer.read('a'), ledgerFault('not_a_file'), 'a linked ledger');
   const operation = { id: 'op-1', launchId: f.manifest.launchId, generation: 'generation-1', sessionId: 'native-a', revision: 1 };
   await writeFile(join(f.parent, 'receipts', 'op-1.json'), 'x'.repeat(40_000));
   await assert.rejects(f.observer.receipt('a', operation), (error: unknown) => error instanceof ObserverFileFault &&
-    error.path === join(f.parent, 'receipts', 'op-1.json'), 'an oversized receipt');
+    error.path === join(f.parent, 'receipts', 'op-1.json') && causeCode(error) === 'over_size_limit', 'an oversized receipt');
 });
 
 test('a receipt caught mid-write is no answer yet, and a torn ledger is no result yet', async (t) => {

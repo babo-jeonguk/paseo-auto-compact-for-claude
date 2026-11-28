@@ -1719,10 +1719,11 @@ test("every host call that answers tells the reporter, and one that fails does n
   const before = host.answers();
   await host.gateway.refresh("a");
   const answered = host.answers();
-  assert.ok(answered > before, "the conversation's read and the config read answered");
+  assert.equal(answered, before + 2, "the conversation's read and the config read each answered");
   const refresh = host.ref.refresh;
-  host.ref.refresh = async () => { throw new Error("Daemon client closed"); };
-  await assert.rejects(host.gateway.refresh("a"), { message: "Daemon client closed" });
+  const closed = new Error("Daemon client closed");
+  host.ref.refresh = async () => { throw closed; };
+  await assert.rejects(host.gateway.refresh("a"), error => error === closed);
   assert.equal(host.answers(), answered, "a host call that failed is no answer");
   host.ref.refresh = refresh;
 });
