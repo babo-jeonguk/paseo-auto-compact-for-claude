@@ -103,7 +103,8 @@ function fixture(
         });
       },
     },
-    refresh: async () => ({
+    // The host's answer: the conversation, or null once it is gone.
+    refresh: async (): Promise<{ agent: Record<string, unknown> } | null> => ({
       agent: { ...agent, persistence: { sessionId: native } },
     }),
     send: async (_text: string, options: { messageId: string }) => {
@@ -306,6 +307,61 @@ test('automatic public dispatch requires both its own boundary and matching nati
   });
   assert.equal((await host.gateway.automatic!((await host.gateway.refresh('a'))!)).status, 'completed');
   assert.equal(host.sendCount(), 1);
+});
+
+// A refusal says which condition stopped the attempt by its code.
+const refusedWith = (code: string) => (error: unknown) => error instanceof Refusal && error.code === code;
+
+test('before preparing, each reason the session cannot take a compaction is its own refusal', async (t) => {
+  const scope = cleanupScope(t);
+  const cases: [string, Record<string, unknown>][] = [
+    ['session_unavailable', { persistence: null }],
+    ['session_busy', { status: 'running' }],
+    ['session_ineligible', { labels: { 'paseo.parent-agent-id': 'parent' } }],
+  ];
+  for (const [code, patch] of cases) {
+    const host = fixture(scope, []);
+    const refresh = host.ref.refresh;
+    host.ref.refresh = async () => {
+      const answer = await refresh();
+      assert.ok(answer, 'the fixture answers with the conversation');
+      return { agent: { ...answer.agent, ...patch } };
+    };
+    await assert.rejects(host.gateway.compact('a'), refusedWith(code), code);
+    assert.equal(host.sendCount(), 0);
+  }
+  const host = fixture(scope, []);
+  const seen = await host.gateway.refresh('a');
+  assert.ok(seen, 'the conversation is read');
+  await assert.rejects(host.gateway.compact('a', { ...seen, revision: 'an earlier turn' }), refusedWith('session_changed'));
+  assert.equal(host.sendCount(), 0);
+});
+
+test('just before sending, each reason the attempt must not send is its own refusal', async (t) => {
+  const scope = cleanupScope(t);
+  const later: [string, (agent: Record<string, unknown>) => { agent: Record<string, unknown> } | null][] = [
+    ['session_unavailable', () => null],
+    ['session_busy', agent => ({ agent: { ...agent, status: 'running' } })],
+    ['session_changed', agent => ({ agent: { ...agent, persistence: { sessionId: 'native-b' } } })],
+  ];
+  for (const [code, answerLater] of later) {
+    const host = fixture(scope, []);
+    const refresh = host.ref.refresh;
+    let reads = 0;
+    host.ref.refresh = async () => {
+      const answer = await refresh();
+      assert.ok(answer, 'the fixture answers with the conversation');
+      return reads++ === 0 ? answer : answerLater(answer.agent);
+    };
+    await assert.rejects(host.gateway.compact('a'), refusedWith(code), code);
+    assert.equal(host.sendCount(), 0);
+  }
+  const host = fixture(scope, [], undefined, false, [], { observer: observer(null) });
+  const seen = await host.gateway.refresh('a');
+  assert.ok(seen && host.gateway.automatic, 'an automatic attempt can start');
+  await assert.rejects(host.gateway.automatic(seen, { expiresAt: host.clock.now() + 60_000, allowed: async () => false }),
+    refusedWith('reservation_cancelled'));
+  assert.equal(host.sendCount(), 0);
 });
 
 // Another user message seen live after the send, in its own turn or in the

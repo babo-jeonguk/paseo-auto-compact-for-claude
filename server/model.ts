@@ -81,7 +81,9 @@ export type CompactOutcome = { status: "completed" | "failed" | "unknown"; detai
 // Each refusal says which condition it is by its `code`, so nothing tells
 // refusals apart by their wording; its message is the reason shown to the user.
 export type RefusalCode = BlockedReason | "compaction_running" | "session_changed" | "resume_required" |
-  "observer_unavailable" | "observer_not_set_up" | "reservation_changed" | "claude_working";
+  "observer_unavailable" | "observer_not_set_up" | "reservation_changed" | "claude_working" |
+  // Stub: the fix assigns these where each condition is detected.
+  "session_unavailable" | "session_busy" | "session_ineligible" | "reservation_cancelled" | "observer_other_session";
 export class Refusal extends Error {
   readonly code: RefusalCode;
   constructor(message: string, code: RefusalCode) {
