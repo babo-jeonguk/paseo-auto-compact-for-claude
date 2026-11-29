@@ -54,6 +54,10 @@ const turnWait = 'A unit test does not wait for a bare event-loop turn: work can
 const serverRealTime = 'Server code waits on time only through the injected timers (Timers), whose one real ' +
   'implementation is systemTimers in server/deadline.ts, so a unit test drives every wait and can tell when ' +
   'processing has ended (CODING_STANDARDS.md "Decisions apart from effects").';
+const combinedWait = 'Server code waits on several works through waitAll in server/group.ts, which waits for ' +
+  'every work and delivers every failure. A fail-fast combinator consumes the rejection of a work that fails after ' +
+  'another already has, and race or any leaves the other works running unowned (CODING_STANDARDS.md ' +
+  '"One rule, one place").';
 const namedTiming = 'A timer or deadline argument is a named constant with an _MS suffix and a comment ' +
   'that says why it has that value (CODING_STANDARDS.md "Named timings").';
 const timer = "/^(setTimeout|setInterval)$/";
@@ -230,6 +234,13 @@ const serverRealTimeRules = [globalTimeout, {
   message: serverRealTime,
 }];
 
+// A built-in promise combinator, by name or with a written key, called or
+// taken as a value. One reached through another name is left to review.
+const combinatorRules = [{
+  selector: `MemberExpression[object.name='Promise']${writtenKeyMatching("/^(all|allSettled|race|any)$/")}`,
+  message: combinedWait,
+}];
+
 // A TypeScript directive, read with TypeScript's own grammar (singleLinePragmaRegEx
 // and commentDirectiveRegEx* in typescript/lib/typescript.js): the check and
 // nocheck pragmas belong to a line comment, and TypeScript lowercases their
@@ -277,7 +288,7 @@ const directives = {
 // The selectors of each group of files, listed once so a boundary below takes
 // the same list less the one rule it is the boundary for.
 const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules];
-const serverSyntax = [...namedTimingRules, ...serverRealTimeRules];
+const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules];
 const without = (rules, boundary) => rules.filter(rule => rule !== boundary);
 
 // A later entry's no-restricted-syntax replaces an earlier one's for the same
@@ -318,6 +329,12 @@ export const projectRules = [
     files: product,
     ignores: [...tests, ...server],
     rules: { "no-restricted-syntax": ["error", ...namedTimingRules] },
+  },
+  {
+    // The plugin's server entry point runs on real time, but it combines
+    // server work as server code does.
+    files: ["index.server.ts"],
+    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...combinatorRules] },
   },
   {
     files: server,

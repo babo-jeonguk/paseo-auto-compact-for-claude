@@ -310,6 +310,31 @@ test('server code waits on time only through injected timers', () => {
   }
 });
 
+// A fail-fast built-in combinator consumes the rejection of a sibling that
+// fails after it already failed, so server code waits on several works only
+// through waitAll in server/group.ts.
+test('server code combines waits only through waitAll', () => {
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'index.server.ts', 'server/deadline.ts']) {
+    for (const code of [
+      'await Promise.all([read(), write()]);',
+      'await Promise.allSettled(works);',
+      'await Promise.race([work, timeout]);',
+      'await Promise.any(sources);',
+      "await Promise['all'](works);",
+      'await Promise[`race`](works);',
+      'const all = Promise.all;',
+    ]) flags(file, code, /waitAll in server\/group\.ts/);
+    for (const code of [
+      'await waitAll([read(), write()]);',
+      'await Promise.resolve(value);',
+      'await Promise.reject(error);',
+      'group.all(works);',
+    ]) passes(file, code);
+  }
+  for (const file of ['client/a.tsx', 'scripts/a.ts', 'server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts', 'tests/simulation/a.mjs'])
+    passes(file, 'await Promise.all([read(), write()]);');
+});
+
 test('product timer and deadline arguments are named constants', () => {
   // Server code calls no global timer at all, so its timers are injected ones.
   for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs']) {

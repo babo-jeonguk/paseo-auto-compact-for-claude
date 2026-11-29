@@ -7,6 +7,8 @@ import { changedConversations } from "./state-changes";
 import { cleanupScope } from "../tests/support/scope";
 import { drainer } from "../tests/support/drained";
 import { paseoHome, pluginHost } from "../tests/support/plugin-host";
+import { testReporter } from "../tests/support/report";
+import { held } from "../tests/support/gate";
 
 type Event = { agentId: string | null; revision: number };
 type Subscribe = (input: { agentId?: string },
@@ -21,7 +23,9 @@ async function plugin(t: TestContext, prefix: string) {
   await paseoHome(scope, prefix);
   const drained = drainer();
   const host = pluginHost();
-  const stopPlugin = contribute(host.server);
+  // What the plugin logs; a test fails on an entry it did not expect.
+  const logged = testReporter(scope);
+  const stopPlugin = contribute(host.server, { log: logged.log });
   let stopped = false;
   const stop = async () => { if (!stopped) { stopped = true; await stopPlugin(); } };
   scope.defer(stop);
@@ -29,25 +33,38 @@ async function plugin(t: TestContext, prefix: string) {
     host.handler<Toggle>(toggleRpc.name)({ agentId, enabled }, { paseo });
   // A subscriber as the host connects one: the events it pushed, in order,
   // each checked against the contract the client parses them with.
-  const subscribe = (input: { agentId?: string } = {}) => {
+  // `push`, when given, is the host's delivery of each event instead.
+  const subscribe = (input: { agentId?: string } = {}, push?: (event: Event) => Promise<void>) => {
     const events: Event[] = [];
     const controller = new AbortController();
     const result = host.handler<Subscribe>(stateChangedSubscription.name)(input, {
       paseo, signal: controller.signal,
-      push: async event => { events.push(stateChangedSubscription.event.parse(event)); },
+      push: push ?? (async event => { events.push(stateChangedSubscription.event.parse(event)); }),
     });
-    return { events, result, abort: () => controller.abort() };
+    // How the subscription ended, once it has; the host closes it then.
+    const ended = Promise.resolve(result).then(() => null, (error: unknown) => error);
+    return { events, result, ended, abort: () => controller.abort() };
   };
-  return { host, toggle, subscribe, stop, drained };
+  return { host, toggle, subscribe, stop, drained, logged };
 }
 
 test("a new subscription first asks its screen to read everything, and stays open until its signal aborts", async (t) => {
   const f = await plugin(t, "compact-subscribe-");
   const subscriber = f.subscribe();
-  // A returned promise would close the subscription when it settles.
-  assert.equal(subscriber.result, undefined);
+  // The handler's promise closes the subscription when it settles, so it stays
+  // pending while the subscription is open.
+  assert.ok(subscriber.result instanceof Promise);
+  let closed = false;
+  const closing = subscriber.ended.then(() => { closed = true; });
   assert.equal(subscriber.events.length, 1);
   assert.equal(subscriber.events[0].agentId, null);
+  // A save after it was opened still reaches it: it is open while its signal is.
+  await f.toggle("b", false);
+  assert.deepEqual(subscriber.events.map(event => event.agentId), [null, "b"]);
+  assert.equal(closed, false, "open while its signal is");
+  subscriber.abort();
+  assert.equal(await subscriber.ended, null, "its abort ends it quietly");
+  await closing;
   // The host replays nothing missed while disconnected; a subscription made
   // again after a reconnect asks again.
   const again = f.subscribe();
@@ -122,4 +139,50 @@ test("a change is narrowed to the conversations whose shown state it changes", (
     evidence: { dispatchStartedAt: 1_100, turnId: "t", boundary: true } })] })), []);
   assert.deepEqual(changedConversations(state(), state({ disabled: ["b", "a"], jobs: [job("a", { detail: "Other" }), job("b")] })),
     ["a", "b"]);
+});
+
+// The one message a screen receives for any failure the plugin's boundary logs.
+const REQUEST_FAILED = "Couldn't complete the request. Try again.";
+
+test("a push that fails while the subscription is open ends it with one fixed message, and the cause is logged", async (t) => {
+  for (const when of ["throws at once", "rejects later"] as const) {
+    const f = await plugin(t, "compact-subscribe-push-");
+    const failure = new Error("EPIPE: subscriber gone");
+    let pushes = 0;
+    // Not an async function: "throws at once" throws before any promise exists.
+    const subscriber = f.subscribe({}, () => {
+      pushes++;
+      if (pushes === 1) return Promise.resolve();
+      if (when === "throws at once") throw failure;
+      return Promise.resolve().then(() => { throw failure; });
+    });
+    await f.toggle("a", false);
+    const error = await subscriber.ended;
+    assert.ok(error instanceof Error && error.message === REQUEST_FAILED, `${when}: the screen learns it is not live`);
+    f.logged.assertReports([{ subject: "auto-compact.state-changed", error: failure }], `${when}: the cause is logged`);
+    await f.toggle("a", true);
+    assert.equal(pushes, 2, `${when}: an ended subscription hears nothing more`);
+  }
+});
+
+test("a push that fails after its subscriber aborted is the subscription's expected end", async (t) => {
+  const f = await plugin(t, "compact-subscribe-aborted-");
+  const second = held<void>();
+  let pushes = 0;
+  const subscriber = f.subscribe({}, () => {
+    pushes++;
+    return pushes === 1 ? Promise.resolve() : second.promise;
+  });
+  await f.toggle("a", false);
+  subscriber.abort();
+  second.reject(new Error("disconnected"));
+  assert.equal(await subscriber.ended, null, "it ends quietly");
+  f.logged.assertReports([]);
+});
+
+test("a stopped plugin ends every subscription still open", async (t) => {
+  const f = await plugin(t, "compact-subscribe-stopped-");
+  const subscriber = f.subscribe();
+  await f.stop();
+  assert.equal(await subscriber.ended, null);
 });

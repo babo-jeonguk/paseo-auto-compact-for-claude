@@ -74,6 +74,9 @@ export const BLOCKED_REASONS = [
   "observer_unreadable",
   // No usable observer for this session; reopening it may load one.
   "observer_missing",
+  // The session's observer cannot be read for a real reason (not caught
+  // mid-write), or could not be set up when the session opened.
+  "observer_fault",
   "resume_required",
   "claude_working",
   "waiting_for_reply",

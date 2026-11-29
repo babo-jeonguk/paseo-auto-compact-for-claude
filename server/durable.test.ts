@@ -7,6 +7,7 @@ import { createDurableWrites, type DurableFiles } from "./durable";
 import { createReporter } from "./report";
 import { Stopped } from "./deadline";
 import { cleanupScope } from "../tests/support/scope";
+import { assertSame } from "../tests/support/same";
 import { drainer } from "../tests/support/drained";
 import { heldFiles } from "../tests/support/files";
 import { gate } from "../tests/support/gate";
@@ -134,8 +135,8 @@ test("a write that fails once writes have closed is logged once at teardown, thr
   const failure = new Error("EIO: rename");
   const { files, held } = failingRename(failure);
   const writes = createDurableWrites(files);
-  const lines: string[] = [];
-  const reporter = createReporter(line => lines.push(line));
+  const lines: { subject: string; error: unknown }[] = [];
+  const reporter = createReporter((subject, error) => { lines.push({ subject, error }); }, { now: () => 0 });
   // A writer that replaces a file inside work it runs through the writes, as
   // the observer's preparation does.
   const nested = writes.run(() => writes.replace(path, "after")).then(() => null, (error: unknown) => error);
@@ -145,7 +146,7 @@ test("a write that fails once writes have closed is logged once at teardown, thr
   held.release();
   assert.equal(await nested, failure, "the caller receives the original failure");
   await writes.drain();
-  assert.deepEqual(lines, ["Error: EIO: rename"], "the failure is logged once, however many writes saw it");
+  assertSame(lines, [{ subject: "shutdown", error: failure }], "the failure is logged once, however many writes saw it");
 });
 
 test("a write that fails before writes close is its caller's alone", async (t) => {

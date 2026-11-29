@@ -7,6 +7,8 @@ import { createStore } from "./store";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import type { Gateway, Observation, State, StoredOperation } from "./model";
 import { changes } from "../tests/support/changes";
+import { assertSame } from "../tests/support/same";
+import { testReporter } from "../tests/support/report";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 
 const now = HISTORY_RETENTION_MS + 1000;
@@ -24,24 +26,44 @@ test("retention uses terminal age inclusively, never pending age or last-N evict
     operation("recent", "succeeded", 1001), operation("future", "succeeded", now + 1));
   const removed: string[] = [];
   const receipts: OperationReceipts = { remove: async (_agent, id) => { removed.push(id); }, sweep: async () => {} };
-  await pruneOperationHistory(state, now, receipts, error => { throw error; });
+  assert.deepEqual((await pruneOperationHistory(state, now, receipts)).failed, []);
   assert.deepEqual(removed, ["succeeded", "failed", "unknown", "expired"]);
   assert.deepEqual(state.operations.map(op => op.id), ["requested", "dispatching", "observing", "recent", "future"]);
   const bulk = stateWith(...Array.from({ length: 105 }, (_, i) => operation(`old-${i}`)), operation("young", "succeeded", now));
-  assert.equal((await pruneOperationHistory(bulk, now, receipts, error => { throw error; })).backlog, true);
+  assert.equal((await pruneOperationHistory(bulk, now, receipts)).backlog, true);
   assert.equal(bulk.operations.length, 6);
-  await pruneOperationHistory(bulk, now, receipts, error => { throw error; });
+  await pruneOperationHistory(bulk, now, receipts);
   assert.deepEqual(bulk.operations.map(op => op.id), ["young"]);
 });
 
-test("receipt deletion failure preserves the operation while other expired records progress", async () => {
+test("receipt deletion failure preserves the operation while other expired records progress, and comes back in the result", async () => {
   const state = stateWith(operation("blocked"), operation("clean"));
-  const errors: unknown[] = [];
-  const receipts: OperationReceipts = { remove: async (_agent, id) => { if (id === "blocked") throw new Error("permission denied"); }, sweep: async () => {} };
-  const result = await pruneOperationHistory(state, now, receipts, error => errors.push(error));
+  const denied = new Error("permission denied");
+  const receipts: OperationReceipts = { remove: async (_agent, id) => { if (id === "blocked") throw denied; }, sweep: async () => {} };
+  const result = await pruneOperationHistory(state, now, receipts);
   assert.deepEqual(state.operations.map(op => op.id), ["blocked"]);
   assert.equal(result.backlog, true);
-  assert.equal(errors.length, 1);
+  assertSame(result.failed, [denied], "the cleanup's owner reports it; the pass itself reports nothing");
+});
+
+test("a failed history save still delivers the removal failures the pass already met, under the cleanup", async (t) => {
+  const scope = cleanupScope(t);
+  let state = stateWith(operation("blocked"), operation("clean"));
+  const denied = new Error("permission denied"), full = new Error("disk full");
+  const reporter = testReporter(scope);
+  const scheduler = createScheduler({
+    store: { read: async () => structuredClone(state), write: async next => {
+      if (next.operations.length < state.operations.length) throw full;
+      state = structuredClone(next);
+    } },
+    gateway: { list: async () => {}, refresh: async () => null, compact: async () => ({ status: "completed", detail: "" }) },
+    receipts: { remove: async (_agent, id) => { if (id === "blocked") throw denied; }, sweep: async () => {} },
+    settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }), now: () => now, reporter,
+  });
+  scope.defer(() => scheduler.stop());
+  await scheduler.ready;
+  reporter.assertReports([{ subject: "cleanup", error: denied }, { subject: "cleanup", error: full }]);
+  assert.deepEqual(state.operations.map(op => op.id), ["blocked", "clean"], "nothing was removed from the state");
 });
 
 async function fixture(scope: CleanupScope) {
@@ -63,16 +85,19 @@ async function fixture(scope: CleanupScope) {
     attemptedAt: 500, operationId: old.id, sessionId: "native-a", activityKey: "generation:1" });
   await disk.write(state);
   let time = now, failCommit = false, failRemoval = false, sends = 0, sweeps = 0;
-  const errors: unknown[] = [], removed: string[] = [];
+  const commitFailure = new Error("disk full"), removalFailure = new Error("receipt busy");
+  const removed: string[] = [];
+  // What the scheduler reports; a test fails on a report it never read.
+  const reporter = testReporter(scope);
   const agent: Observation = { agentId: "a", title: null, workspace: "/work", provider: "claude", revision: old.revision,
     tokens: 500_000, idle: true, eligible: true, sessionId: "native-a", activityKey: "generation:1" };
-  const gateway: Gateway = { list: async (observe) => { observe(Promise.resolve(agent)); }, refresh: async () => agent,
+  const gateway: Gateway = { list: async (observe) => { observe(agent.agentId, Promise.resolve(agent)); }, refresh: async () => agent,
     compact: async () => { sends++; return { status: "completed", detail: "completed" }; } };
   // Background work is awaited by the state it commits, not by elapsed time.
   const signal = changes();
   let stored = state;
   const store = { read: disk.read, write: async (next: State) => {
-    if (failCommit && !next.operations.some(op => op.id === "old")) throw new Error("disk full");
+    if (failCommit && !next.operations.some(op => op.id === "old")) throw commitFailure;
     await disk.write(next);
     stored = structuredClone(next);
     signal.changed();
@@ -81,7 +106,7 @@ async function fixture(scope: CleanupScope) {
   const receipts: OperationReceipts = {
     remove: async (_agent, id) => {
       assert((await disk.read()).operations.some(op => op.id === id), "receipt must be removed before its record");
-      if (failRemoval) throw new Error("receipt busy");
+      if (failRemoval) throw removalFailure;
       removed.push(id);
     },
     sweep: async retained => {
@@ -89,7 +114,8 @@ async function fixture(scope: CleanupScope) {
       sweeps++;
     },
   };
-  return { agent, disk, removed, errors, committed,
+  return { agent, disk, removed, reporter, get errors() { return reporter.errors; }, committed,
+    commitFailure, removalFailure,
     // Each scheduler runs on real timers, so it stops when the test ends,
     // before the folder its store writes to is removed.
     make() {
@@ -98,7 +124,7 @@ async function fixture(scope: CleanupScope) {
       let scheduler: ReturnType<typeof createScheduler> | undefined;
       scope.defer(() => scheduler?.stop());
       scheduler = createScheduler({ store, gateway, receipts, now: () => time,
-        settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }), onError: error => errors.push(error) });
+        settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }), reporter });
       return scheduler;
     },
     get sends() { return sends; }, get sweeps() { return sweeps; },
@@ -119,7 +145,7 @@ test("cleanup survives a state commit failure and restart after receipt deletion
   assert.equal(await second.operation("old"), null);
   assert.deepEqual(f.removed, ["old", "old"]);
   assert.equal(f.sweeps, 1);
-  assert.equal(f.errors.length, 1);
+  f.reporter.assertReports([{ subject: "cleanup", error: f.commitFailure }]);
   second.stop();
 });
 
@@ -128,6 +154,7 @@ test("offline ticks retry removal failures; successful sweeps run hourly and tol
   f.failRemoval(true);
   const s = f.make(); await s.ready;
   assert(await s.operation("old"));
+  f.reporter.assertReports([{ subject: "cleanup", error: f.removalFailure }], "the failed removal is reported");
   f.failRemoval(false); await s.tick(false);
   assert.equal(await s.operation("old"), null);
   const sweeps = f.sweeps;

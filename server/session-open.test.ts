@@ -6,6 +6,11 @@ import type { PluginHookEvents, PluginSessionOpenRequest } from "@getpaseo/plugi
 import contribute from "../index.server";
 import { cleanupScope } from "../tests/support/scope";
 import { paseoHome, pluginHost } from "../tests/support/plugin-host";
+import { testReporter } from "../tests/support/report";
+import { changes } from "../tests/support/changes";
+import { anInstanceOf } from "../tests/support/same";
+import { DEFAULT_SETTINGS } from "../shared/settings";
+import { sessionRpc } from "../shared/rpc";
 
 type Before = (input: { request: PluginSessionOpenRequest }, context: unknown) => Promise<PluginSessionOpenRequest>;
 
@@ -17,12 +22,13 @@ const HOOKS = ["agent.turn.before", "agent.turn.after", "agent.permission.before
 test("plugin state or observer failures cannot prevent a Claude session from opening", async (t) => {
   const scope = cleanupScope(t);
   const home = await paseoHome(scope, "compact-session-open-");
-  t.mock.method(console, "error", () => {});
+  const signal = changes();
+  const logged = testReporter(scope, signal.changed);
   const { server, hook } = pluginHost();
   const data = join(home, "plugin-data", "auto-compact-for-claude");
   await mkdir(data, { recursive: true });
   await writeFile(join(data, "state.json"), "{ corrupt");
-  scope.defer(contribute(server));
+  scope.defer(contribute(server, { log: logged.log }));
   const open = hook<Before>("agent.open.before");
   const request = { agentId: "a", workspaceId: "w", provider: "claude",
     purpose: "interactive", reason: "create", cwd: home, title: "Conversation",
@@ -37,13 +43,22 @@ test("plugin state or observer failures cannot prevent a Claude session from ope
   await rm(join(data, "observers"), { recursive: true });
   await writeFile(join(data, "observers"), "not a directory");
   assert.deepEqual(await open({ request }, { paseo }), request);
+  // Each failure is logged once with what it concerns: the unreadable state at
+  // startup and for the conversation, then the observer that could not be set up.
+  await signal.until(() => logged.reports.length >= 3);
+  // Two reads of one unreadable state make two errors, each wrapping what was
+  // wrong with it; the conversation logs it once, then the observer's failure.
+  const unreadableState = anInstanceOf(Error, { cause: anInstanceOf(SyntaxError) });
+  logged.assertReports([{ subject: "startup", error: unreadableState }, { subject: "conversation a", error: unreadableState },
+    { subject: "conversation a", error: anInstanceOf(Error, { code: "ENOTDIR" }) }],
+  "each failure is logged once with what it concerns");
 });
 
 test("turn-ended hooks use native activity without reading the deprecated timeline snapshot", async (t) => {
   const scope = cleanupScope(t);
   const home = await paseoHome(scope, "compact-empty-timeline-");
   const { server, hook } = pluginHost();
-  scope.defer(contribute(server));
+  scope.defer(contribute(server, { log: testReporter(scope).log }));
   type Ended = PluginHookEvents["agent.turn.after"];
   const ended = hook<(event: Ended, context: unknown) => Promise<void>>("agent.turn.after");
   // The payload the host sends, including the fields the SDK requires.
@@ -79,7 +94,7 @@ test("the plugin registers every hook through addHook under its current name and
   const { server, hooks } = pluginHost();
   // Stop is deferred first, so a failed check below still stops the plugin.
   let stopped = false;
-  const stop = contribute(server);
+  const stop = contribute(server, { log: testReporter(scope).log });
   scope.defer(() => stopped ? undefined : stop());
   assert.deepEqual([...hooks.keys()].sort(), [...HOOKS].sort());
   stopped = true;
@@ -90,9 +105,58 @@ test("the plugin registers every hook through addHook under its current name and
 test("a hook the host refuses to register fails the plugin's start", async (t) => {
   const scope = cleanupScope(t);
   await paseoHome(scope, "compact-hook-refused-");
-  t.mock.method(console, "error", () => {});
+  const logged = testReporter(scope);
   const { server } = pluginHost();
   const refused = new Error("host rejected registration");
   server.addHook = () => { throw refused; };
-  assert.throws(() => contribute(server), error => error === refused);
+  assert.throws(() => contribute(server, { log: logged.log }), error => error === refused);
+});
+
+type Session = (input: { agentId: string }, context: { paseo: unknown }) => Promise<{ row: { blockedReason?: string } | null }>;
+// A conversation as the host's agent refresh returns it.
+const hostAgent = (home: string) => ({ agent: { id: "a", provider: "claude", cwd: home, title: null, labels: {}, status: "idle",
+  activeTurn: null, pendingPermissions: [], lastUserMessageAt: new Date(1000).toISOString(),
+  persistence: { sessionId: "native-a" }, lastUsage: { contextWindowUsedTokens: 210_000 } } });
+
+test("a request whose work fails is logged with its cause under the request, and its caller gets one fixed message", async (t) => {
+  const scope = cleanupScope(t);
+  await paseoHome(scope, "compact-rpc-failure-");
+  const logged = testReporter(scope);
+  const { server, handler } = pluginHost(DEFAULT_SETTINGS);
+  scope.defer(contribute(server, { log: logged.log }));
+  const failure = new Error("EIO: host refresh");
+  const paseo = { config: { get: async () => ({ config: { providers: {} } }) },
+    agents: { ref: () => ({ refresh: async () => { throw failure; } }) } };
+  await assert.rejects(handler<Session>(sessionRpc.name)({ agentId: "a" }, { paseo }),
+    { message: "Couldn't complete the request. Try again." }, "no internal reason reaches the screen");
+  logged.assertReports([{ subject: "conversation a auto-compact.session", error: failure }]);
+});
+
+test("a session whose observer could not be set up when it opened shows Check compact", async (t) => {
+  const scope = cleanupScope(t);
+  const home = await paseoHome(scope, "compact-setup-failure-");
+  const signal = changes();
+  const logged = testReporter(scope, signal.changed);
+  const { server, hook, handler } = pluginHost(DEFAULT_SETTINGS);
+  // An observer folder that cannot be created: the session opens without it.
+  // Broken before the plugin starts, so its startup work meets it too.
+  const data = join(home, "plugin-data", "auto-compact-for-claude");
+  await mkdir(data, { recursive: true });
+  await writeFile(join(data, "observers"), "not a directory");
+  scope.defer(contribute(server, { log: logged.log }));
+  const request: PluginSessionOpenRequest = { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive",
+    reason: "create", cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {},
+    env: {} };
+  const paseo = { config: { get: async () => ({ config: { providers: {} } }) },
+    agents: { ref: () => ({ refresh: async () => hostAgent(home) }) } };
+  assert.deepEqual(await hook<Before>("agent.open.before")({ request }, { paseo }), request);
+  // The history cleanup, recovery and launch pruning meet the same broken
+  // folder at startup and log it under their own subjects; the failed setup
+  // is logged once, when it happens.
+  await signal.until(() => logged.reports.length >= 4);
+  const notADirectory = anInstanceOf(Error, { code: "ENOTDIR" });
+  logged.assertReported(all => all.slice().sort((left, right) => left.subject.localeCompare(right.subject)),
+    ["cleanup", "conversation a", "launch pruning", "recovery"].map(subject => ({ subject, error: notADirectory })));
+  const { row } = await handler<Session>(sessionRpc.name)({ agentId: "a" }, { paseo });
+  assert.equal(row?.blockedReason, "observer_fault", "not the advice to start a new session");
 });

@@ -1,12 +1,13 @@
 import type { PluginHandlerContext, PluginHookEvents } from "@getpaseo/plugin/server";
 import { Refusal, readable, targetOf, unchanged, type Gateway, type Observation, type DispatchGuard, type ExecutionContext,
   type LeftoverDecision, type OperationEvidence, type StoredOperation } from "./model";
-import type { createObserver } from "./observer";
+import { claudeWorking, type createObserver, type ObserverReading } from "./observer";
 import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVATION_MS, observationEndBy, pause, readWithin,
   SEND_TIMEOUT_MS, Stopped, systemTimers, type Timers } from "./deadline";
 import { claudeProvider } from "../shared/providers";
 import { SESSION_RESUME_REQUIRED } from "../shared/rpc";
 import { createKeyedQueue } from "./queue";
+import { waitAll } from "./group";
 export { claudeProvider } from "../shared/providers";
 
 type Api = PluginHandlerContext["paseo"];
@@ -48,7 +49,10 @@ export const EVIDENCE_POLL_MS = 50;
 export function createGateway(options: {
   observer?: Observer; now?: () => number; timers?: Timers; timeoutMs?: number; pollMs?: number; dispatchTimeoutMs?: number;
   cleanupTimeoutMs?: number;
-} = {}) {
+  // Called whenever a host call answers, so the reporter can measure how long
+  // the host has been unavailable.
+  answered: () => void;
+}) {
   const { observer } = options;
   const now = options.now ?? Date.now;
   const timers = options.timers ?? systemTimers;
@@ -67,6 +71,9 @@ export function createGateway(options: {
     if (!api) throw new Error("Waiting for a conversation lifecycle event or plugin request");
     return api;
   };
+  // A host call that answers tells the reporter, which ends an outage it is
+  // measuring. A rejection is not an answer and passes through.
+  const answered = <T>(work: Promise<T>) => work.then(value => { options.answered(); return value; });
   // Paseo reopens a stale plugin session immediately before its next prompt. A
   // /compact prepared against the previous Mod launch would run in the new
   // launch without its request ID, splitting native completion from the durable
@@ -74,14 +81,19 @@ export function createGateway(options: {
   const staleLaunch = (agentId: string, launchId: string) =>
     !!observer && !observer.startedHere(agentId, launchId);
   async function observation(agent: Agent, providers?: Record<string, unknown>): Promise<Observation> {
-    providers ??= (await requireApi().config.get()).config.providers;
+    providers ??= (await answered(requireApi().config.get())).config.providers;
     const tokens = agent.lastUsage?.contextWindowUsedTokens;
     const eligible = claudeProvider(providers, agent.provider) && !agent.archivedAt && !agent.internal &&
       agent.background !== true &&
       !agent.providerUnavailable && !agent.labels["paseo.parent-agent-id"] && agent.status !== "closed";
-    let observerUnreadable = false;
-    const native = (eligible
-      ? await observer?.read(agent.id).catch(() => { observerUnreadable = true; return null; }) : null)?.ledger;
+    // What reading the observer found; a read that fails travels on the
+    // observation as that fault, with its error, for its consumer to own.
+    let reading: ObserverReading | undefined;
+    if (eligible && observer) {
+      try { reading = await observer.read(agent.id); }
+      catch (error) { reading = { kind: "fault", error }; }
+    }
+    const native = reading?.kind === "ledger" ? reading.ledger : undefined;
     const matched = native?.sessionId === agent.persistence?.sessionId ? native : undefined;
     const permission = agent.pendingPermissions.length > 0 || agent.attentionReason === 'permission';
     const inputIdleSince = agent.status === 'idle' && !agent.activeTurn && !permission &&
@@ -93,8 +105,7 @@ export function createGateway(options: {
       tokens: typeof tokens === "number" && Number.isFinite(tokens) && tokens >= 0 ? tokens : null,
       eligible,
       idle: agent.status === "idle" && !agent.activeTurn && agent.pendingPermissions.length === 0 &&
-        agent.attentionReason !== "permission" && (!matched ||
-          (!matched.activeTurns.length && !matched.pendingInputs && matched.compact?.status !== "running")),
+        agent.attentionReason !== "permission" && (!matched || !claudeWorking(matched)),
       busyReason: permission ? 'permission' : matched?.pendingInputs ? 'input' : 'reply',
       inputIdleSince,
       sessionId: agent.persistence?.sessionId ?? null,
@@ -106,27 +117,27 @@ export function createGateway(options: {
         ? `${matched.launchId}:${matched.generation}:${matched.revision}` : null,
       observedEndedAt: matched?.ordinaryEndedAt ?? null,
       cache: matched?.cache ?? null,
-      ...(observerUnreadable ? { observerUnreadable } : {}),
       ...(native && staleLaunch(agent.id, native.launchId) ? { resumeRequired: true } : {}),
+      ...(reading ? { observer: reading } : {}),
     };
   }
   const gateway: Gateway = {
     async list(observe) {
-      const { config } = await requireApi().config.get();
+      const { config } = await answered(requireApi().config.get());
       let cursor: string | undefined;
       do {
-        const page = await requireApi().agents.list({ filter: { includeBackground: true },
-          page: { limit: 200, ...(cursor ? { cursor } : {}) } });
+        const page = await answered(requireApi().agents.list({ filter: { includeBackground: true },
+          page: { limit: 200, ...(cursor ? { cursor } : {}) } }));
         // Observations run while later pages are listed. The caller handles
         // each one from the moment it is handed over (the Gateway.list contract).
         for (const { agent } of page.entries) {
-          observe(observation(agent, config.providers));
+          observe(agent.id, observation(agent, config.providers));
         }
         cursor = page.pageInfo.hasMore ? page.pageInfo.nextCursor ?? undefined : undefined;
       } while (cursor);
     },
     async refresh(id) {
-      const current = await requireApi().agents.ref(id).refresh();
+      const current = await answered(requireApi().agents.ref(id).refresh());
       return current ? observation(current.agent) : null;
     },
     ...(observer ? {
@@ -142,8 +153,7 @@ export function createGateway(options: {
       // Startup retires what an earlier instance left prepared, as the
       // scheduler's leftover decision says; each conversation's failure is the
       // scheduler's to report.
-      recover: async (decide: LeftoverDecision, report: (error: unknown) => void) =>
-        observer.recoverPrepared(decide, report),
+      recover: async (decide: LeftoverDecision) => observer.recoverPrepared(decide),
     } : {}),
     compact: (id, expected, execution) => compact(id, expected, false, undefined, execution),
     async inspect(operation) {
@@ -160,12 +170,12 @@ export function createGateway(options: {
     },
   };
   const history = async (agentId: string, id: string) =>
-    pinnedCommand((await requireApi().agents.ref(agentId).timeline.refetch({ limit: 200 })).entries, id);
+    pinnedCommand((await answered(requireApi().agents.ref(agentId).timeline.refetch({ limit: 200 }))).entries, id);
   async function compact(agentId: string, expected: Observation | undefined, automatic: boolean,
     guard: DispatchGuard | undefined, execution: ExecutionContext): ReturnType<Gateway["compact"]> {
     if (stopped) throw new Error("Plugin stopped");
     // A concurrent dispatch of this conversation is a condition, not a fault.
-    if (busy.has(agentId)) throw new Refusal("Compaction already running for this conversation");
+    if (busy.has(agentId)) throw new Refusal("Compaction already running for this conversation", "compaction_running");
     // `timeoutMs` is the live-observation budget only. Until the dispatch marker
     // the send deadline applies; after it a fresh observation budget, so a late
     // send is still observed in full.
@@ -175,6 +185,24 @@ export function createGateway(options: {
     const wait = <T>(work: Promise<T>) => bounded(work, deadline - now(), timers, execution.fault, stopping.signal);
     const read = <T>(work: Promise<T>) => readWithin(work, deadline, now(), timers, execution.fault, stopping.signal);
     const currentWorker = () => !stopped && execution.current() && now() < deadline;
+    // The attempt's last fault from a report it could not read. It proves nothing
+    // about the outcome, but the attempt's owner hears it once at the end. A
+    // wait's own deadline or stop is that wait's end, not a fault.
+    let lastFault: { error: unknown } | undefined;
+    const keep = (error: unknown) => {
+      if (error instanceof DeadlineExceeded || error instanceof Stopped) return;
+      lastFault = { error };
+    };
+    // A native read other than a stop is no evidence; its fault is kept and the
+    // next check reads again.
+    const observe = async <T>(work: Promise<T>) => {
+      try { return await read(work); }
+      catch (error) {
+        if (error instanceof Stopped) throw error;
+        keep(error);
+        return null;
+      }
+    };
     const ref = requireApi().agents.ref(agentId);
     busy.add(agentId);
     const id = execution.id;
@@ -210,11 +238,16 @@ export function createGateway(options: {
         turn = turns.hold(agentId);
         await read(turn.ready);
       }
-      const before = readable(await read(gateway.refresh(agentId)));
-      if (!before?.sessionId || !before.idle || !before.eligible ||
-          (expected && !unchanged({ revision: expected.revision, target: targetOf(expected) }, before)))
-        throw new Refusal("Claude session unavailable, busy or changed");
-      if (before.resumeRequired) throw new Refusal(SESSION_RESUME_REQUIRED);
+      const before = await read(gateway.refresh(agentId).then(readable));
+      // Each condition is its own refusal; the user reads one reason for all.
+      const unusable = "Claude session unavailable, busy or changed";
+      if (!before) throw new Refusal(unusable, "session_unavailable");
+      if (!before.sessionId) throw new Refusal(unusable, "session_unidentified");
+      if (!before.idle) throw new Refusal(unusable, "session_busy");
+      if (!before.eligible) throw new Refusal(unusable, "session_ineligible");
+      if (expected && !unchanged({ revision: expected.revision, target: targetOf(expected) }, before))
+        throw new Refusal(unusable, "session_changed");
+      if (before.resumeRequired) throw new Refusal(SESSION_RESUME_REQUIRED, "resume_required");
       // Both bound only when sending may start. Claude admits the compaction
       // for as long as it can still be observed.
       const startBy = Math.min(guard?.expiresAt ?? Infinity, sendBy);
@@ -227,7 +260,7 @@ export function createGateway(options: {
         evidence.native = { id, launchId, generation, sessionId, revision,
           ...(operation.preparation ? { preparation: operation.preparation } : {}) };
         await checkpoint(true);
-      } else if (automatic) throw new Refusal("Claude observer unavailable");
+      } else if (automatic) throw new Refusal("Claude observer unavailable", "observer_unavailable");
       pending.set(agentId, entry);
       completions.set(agentId, event => { if (armed && event.turnId) endings.set(event.turnId, event); });
       subscription = ref.timeline.subscribe(({ event }) => {
@@ -241,17 +274,20 @@ export function createGateway(options: {
       // The Paseo client rejects readiness it never reached once the
       // subscription is released, which only this attempt's cleanup does: a
       // rejection then is that release's result, not a fault of the read.
-      await readWithin(subscription.ready, deadline, now(), timers,
+      await readWithin(answered(subscription.ready), deadline, now(), timers,
         error => { if (!releasing) execution.fault(error); }, stopping.signal);
-      const current = readable(await read(gateway.refresh(agentId)));
+      const current = await read(gateway.refresh(agentId).then(readable));
       // Running out of time is a fault the worker retries until the send
       // deadline; before then, a worker that is no longer current has stopped.
       if (now() > startBy || now() >= deadline) throw new Error("Send deadline passed before send");
       if (stopped || !execution.current()) throw new Stopped();
-      if (!current?.idle || !unchanged({ revision: before.revision, target: targetOf(before) }, current) ||
-          (guard && !await read(guard.allowed())))
-        throw new Refusal("Reservation cancelled or session changed before send");
-      if (current.resumeRequired) throw new Refusal(SESSION_RESUME_REQUIRED);
+      const beforeSend = "Reservation cancelled or session changed before send";
+      if (!current) throw new Refusal(beforeSend, "session_unavailable");
+      if (!current.idle) throw new Refusal(beforeSend, "session_busy");
+      if (!unchanged({ revision: before.revision, target: targetOf(before) }, current))
+        throw new Refusal(beforeSend, "session_changed");
+      if (guard && !await read(guard.allowed())) throw new Refusal(beforeSend, "reservation_cancelled");
+      if (current.resumeRequired) throw new Refusal(SESSION_RESUME_REQUIRED, "resume_required");
       // Durable marker must precede the external side effect. Recovery never
       // resends once this marker exists, even if a crash preceded ref.send.
       evidence.dispatchStartedAt = now();
@@ -267,22 +303,22 @@ export function createGateway(options: {
       // Invalidating the evidence ends it at once instead of after observation.
       if (operation && staleLaunch(agentId, operation.launchId)) {
         ownershipLost = true;
-        await checkpoint(true).catch(() => {});
+        await checkpoint(true);
         return { status: "unknown", detail: "Observer changed at dispatch boundary; no automatic retry" };
       }
       armed = true;
       sent = true;
-      const send = ref.send("/compact", { messageId: id });
+      const send = answered(ref.send("/compact", { messageId: id }));
       // A rejection/timeout may still mean delivery. Inspect evidence until the
       // original deadline; a rejection after the send's own wait ended goes to
       // the attempt's owner through bounded().
       await bounded(send, Math.min(options.dispatchTimeoutMs ?? SEND_TIMEOUT_MS, deadline - now()), timers, execution.fault,
         stopping.signal)
-        .catch(() => {});
+        .catch(keep);
       while (currentWorker()) {
         await checkpoint();
-        const native = operation ? await read(observer!.receipt(agentId, evidence.native!)) ??
-          await read(observer!.result(agentId, operation)) : null;
+        const native = operation ? await observe(observer!.receipt(agentId, evidence.native!)) ??
+          await observe(observer!.result(agentId, operation)) : null;
         if (native && native.status !== "completed") return native;
         // With an observer, history is only worth reading once Claude reports
         // completion; without one, the command turn's end is the other half.
@@ -291,7 +327,7 @@ export function createGateway(options: {
           lastRefetch = now();
           const at = losses;
           // A failed or late read is evidence of nothing; the next poll reads again.
-          const found = await wait(history(agentId, id)).catch(() => null);
+          const found = await wait(history(agentId, id)).catch(error => { keep(error); return null; });
           // A page read across another loss may belong to the replaced epoch, so
           // it pins neither a turn nor a boundary. The next poll reads history again.
           if (found && losses === at) pinned = found;
@@ -302,7 +338,14 @@ export function createGateway(options: {
           return { status: "failed", detail: "Compact turn failed or was cancelled; no automatic retry" };
         if (proven && (operation ? native?.status === "completed" : ended?.outcome.kind === "completed")) {
           const at = losses;
-          const after = await wait(gateway.refresh(agentId));
+          // An observer fault in this check says nothing about the session, but
+          // it is still the attempt's fault, and the wait must not hide it.
+          const refreshed = gateway.refresh(agentId).then(observation => {
+            const reading = observation?.observer;
+            if (reading?.kind === "fault") execution.fault(reading.error);
+            return observation;
+          });
+          const after = await wait(refreshed);
           if (after?.sessionId !== before.sessionId)
             return { status: "failed", detail: "Claude session changed during compaction" };
           await checkpoint(true);
@@ -317,11 +360,18 @@ export function createGateway(options: {
       }
       return { status: "unknown", detail: "Compaction completion unconfirmed; no automatic retry" };
     } catch (error) {
-      if (sent) return { status: "unknown", detail: "Compaction completion unconfirmed; no automatic retry" };
+      // The marker exists, so the outcome is at least unknown; the failure is
+      // still the attempt's fault unless it is a wait's own end.
+      if (sent) {
+        if (!(error instanceof DeadlineExceeded || error instanceof Stopped)) execution.fault(error);
+        return { status: "unknown", detail: "Compaction completion unconfirmed; no automatic retry" };
+      }
       // Before sending, refusals and faults alike are the worker's to classify.
       throw error;
     } finally {
       armed = false;
+      // Faults the attempt heard but did not act on are its owner's, once.
+      if (lastFault) execution.fault(lastFault.error);
       if (pending.get(agentId) === entry) {
         completions.delete(agentId);
         pending.delete(agentId);
@@ -345,7 +395,7 @@ export function createGateway(options: {
         }
       };
       releasing = true;
-      await Promise.all([
+      await waitAll([
         retirement && cleanup(retirement),
         subscription && cleanup(Promise.resolve(subscription.release())),
       ]);
@@ -368,9 +418,9 @@ export function createGateway(options: {
     },
     async providers() {
       const current = requireApi();
-      const [{ entries }, { config }] = await Promise.all([
-        current.providers.snapshot(),
-        current.config.get(),
+      const [{ entries }, { config }] = await waitAll([
+        answered(current.providers.snapshot()),
+        answered(current.config.get()),
       ]);
       return entries
         .filter((entry) => claudeProvider(config.providers, entry.provider))

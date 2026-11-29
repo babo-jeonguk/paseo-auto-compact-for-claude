@@ -4,15 +4,23 @@ import { createLifetime, DeadlineExceeded, INSPECT_TIMEOUT_MS, SEND_DEADLINE_MS,
 import type { Settings } from "../shared/settings";
 import { knownBlockedReason, operationPending, operationRowStatus, SESSION_RESUME_REQUIRED, type Blocked, type BlockedReason,
   type CompactTarget, type Row } from "../shared/rpc";
-import { targetOf, unchanged, type Gateway, type Job, type Observation, type State, type StateStore,
+import { OBSERVER_FAULT, observerFaulted, targetOf, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
   type StoredOperation } from "./model";
 import { createOperationWorker, leftoverRetirement, recoverOperations, inputFingerprint, mayHaveSent,
   publicOperation, sameActivity, syncJobs } from "./operations";
 import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "./policy";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
-import { createGroup } from "./group";
+import { createGroup, failureOf, waitAll } from "./group";
 import { createQueue } from "./queue";
+import { conversationSubject, hostUnavailable, SubjectFailure, type Reporter } from "./report";
 
+// A failure is the plugin's own stop, or a conversation's stop inside its subject.
+const stopOnly = (failure: unknown): boolean =>
+  failure instanceof SubjectFailure ? stopOnly(failure.cause) : failure instanceof Stopped;
+
+// What a collection that met failures ends with: the plugin's own stop when
+// that is all it met, else every failure, even beside a stop.
+const delivered = (failures: unknown[]): unknown => failures.every(stopOnly) ? new Stopped() : failureOf(failures);
 const jobTarget = (job: { sessionId?: string | null; activityKey?: string | null }): CompactTarget =>
   ({ sessionId: job.sessionId ?? null, activityKey: job.activityKey ?? null });
 const UNAVAILABLE = "This conversation is unavailable for compaction";
@@ -31,7 +39,7 @@ type ReservationOutcome = { kind: "expired" | "skipped"; detail: string } |
   { kind: "blocked"; detail: string; reason: BlockedReason } |
   { kind: "reserve"; agent: Observation; config: Settings };
 // Readings that say nothing yet about the session: a reservation stays as it is.
-const TRANSIENT: readonly BlockedReason[] = ["observer_starting", "observer_unreadable"];
+const TRANSIENT: readonly BlockedReason[] = ["observer_starting", "observer_unreadable", "observer_fault"];
 type Decision = { candidate: Candidate; outcome: ReservationOutcome };
 
 // The periodic pass that fires due reservations and moves pending operations
@@ -98,21 +106,37 @@ export function createScheduler(options: {
   gateway: Gateway;
   settings: () => Promise<Settings | null>;
   now?: () => number;
-  onError?: (error: unknown) => void;
+  reporter: Reporter;
   receipts?: OperationReceipts;
+  // Removes launch folders that are no longer needed (the observer's pruneLaunches).
+  pruneLaunches?: () => Promise<void>;
   timers?: Timers;
 }) {
   const { gateway } = options;
   const timers = options.timers ?? systemTimers;
+  // Bounds and intervals the scheduler computes ahead run on elapsed time.
+  const elapsed = () => timers.now();
   // The scheduler's one lifetime, which stop() ends; the worker has its own,
   // which stop() ends with it. Every await of a pass waits on it: state reads
   // and transactions, settings and host reads, readiness checks and receipt
   // work, and that I/O starts only while it lasts. Every side effect goes
   // through one owner that does nothing once it has ended: state writes
   // (`store`), receipt removals and sweeps (`receipts`), and submissions to the
-  // worker, whose own lifetime ends with this one. Reports (`onError`) are not
-  // fenced: a failure of work issued before the stop still reaches the reporter.
-  const lifetime = createLifetime(timers, error => onError(error));
+  // worker, whose own lifetime ends with this one. Every report names what it
+  // concerns. Reports are not fenced: a failure of work issued before the stop
+  // still reaches the reporter.
+  const report = (subject: string, error: unknown) =>
+    options.reporter.report(subject, error);
+  const reportAs = (subject: string) => (error: unknown) => report(subject, error);
+  // An observation's observer reading is the scheduler's to report as soon as
+  // the raw read lands, even after a bounded wait on it ended.
+  const intake = (observation: Promise<Observation | null>) =>
+    observation.then(agent => {
+      if (agent?.observer?.kind === "fault")
+        report(conversationSubject(agent.agentId), agent.observer.error);
+      return agent;
+    });
+  const lifetime = createLifetime(timers, reportAs("scheduler"));
   const { live, wait, begin } = lifetime;
   // Every write passes through syncJobs, the only writer of jobs' attempt fields.
   // A stopped scheduler cannot write: it would put back state that a newer
@@ -120,29 +144,55 @@ export function createScheduler(options: {
   // cut short: its transaction holds the queue until the write itself ends, so
   // the next writer waits for it, while the transaction's caller stops waiting.
   const store: StateStore = {
-    read: () => wait(begin(() => options.store.read())),
+    read: () => wait(begin(() => options.store.read()), Infinity, error => report("state", error)),
     write: async state => {
       if (!live()) throw new Stopped();
       await options.store.write(syncJobs(state));
     },
   };
-  const settings = () => wait(begin(() => options.settings()), INSPECT_TIMEOUT_MS);
-  const refresh = (id: string) => wait(begin(() => gateway.refresh(id)), INSPECT_TIMEOUT_MS);
+  const settings = async () => {
+    return wait(begin(() => options.settings()), INSPECT_TIMEOUT_MS,
+      error => report("settings", error));
+  };
+  // A rejection that arrives after the read's bound is reported under the
+  // conversation it concerns.
+  const refresh = (id: string) => {
+    const subject = conversationSubject(id);
+    return wait(intake(begin(() => gateway.refresh(id))), INSPECT_TIMEOUT_MS,
+      error => report(subject, error));
+  };
   const now = options.now ?? Date.now;
-  // The reporter keeps the stop itself quiet, but work issued before it can
-  // still fail after stop, and that failure is a defect.
-  const onError = (error: unknown) => { options.onError?.(error); };
   const receiptFiles = options.receipts;
   const receipts: OperationReceipts | undefined = receiptFiles && {
-    remove: (agentId, operationId) => wait(begin(() => receiptFiles.remove(agentId, operationId))),
-    sweep: (retained, cutoff) => wait(begin(() => receiptFiles.sweep(retained, cutoff))),
+    remove: (agentId, operationId) => wait(begin(() => receiptFiles.remove(agentId, operationId)), Infinity,
+      reportAs("cleanup")),
+    sweep: (retained, cutoff) => wait(begin(() => receiptFiles.sweep(retained, cutoff)), Infinity, reportAs("cleanup")),
   };
   const queue = createQueue();
   let nextCleanupAt = -Infinity;
+  // Launch pruning has its own hourly clock in elapsed time: it runs outside
+  // the state queue, and a failure is reported without bringing the next
+  // pruning forward.
+  let nextLaunchPruneAt = -Infinity;
+  const pruneLaunches = async () => {
+    const prune = options.pruneLaunches;
+    if (!prune) return;
+    const at = elapsed();
+    if (at < nextLaunchPruneAt) return;
+    nextLaunchPruneAt = at + HISTORY_SWEEP_INTERVAL_MS;
+    await wait(begin(() => prune()), Infinity, reportAs("launch pruning"));
+  };
   // The state queue. A transaction's caller waits on the lifetime, so one
   // queued behind a held transaction ends at once on stop; the queue itself
   // follows the transaction, whose reads and writes then refuse.
   const serialize = <T>(fn: () => Promise<T>): Promise<T> => wait(queue.run(fn));
+  // A request's own state read, waited on for at most one read's bound: the
+  // reads a status or list request combines each end within it, so the request
+  // fails within it too. The read itself still holds the queue until it ends.
+  const readState = async () => {
+    return wait(queue.run(() => store.read()), INSPECT_TIMEOUT_MS,
+      error => report("state", error));
+  };
   let nextFullScanAt = -Infinity;
   // Reads run outside the state transaction, so order observations by when they
   // were read: the newest read wins per conversation. A restart clears this
@@ -189,31 +239,65 @@ export function createScheduler(options: {
     target.attention ||= source.attention;
     for (const id of source.agentIds) target.agentIds.add(id);
   };
-  async function runPlan(plan: Plan, group: ReturnType<typeof createGroup>) {
-    const seq = ++reads;
-    const waits: Promise<Observation | null>[] = [];
+  // The observations a listing hands over, collected for the observation pass
+  // and the Settings list alike. Each read is waited on within the bound its
+  // user gives (`boundOf`, asked at handover). A failure met before the
+  // collection completes is delivered with it, under the work it belongs to; one
+  // that arrives later, even of a read handed over after completion, is reported
+  // as it arrives.
+  function collector(boundOf: () => number, listingSubject: string) {
+    const reads: Promise<Observation | null>[] = [];
     const failures: unknown[] = [];
-    // Failures available when the pass completes are delivered with it; one that
-    // arrives later goes to the error owner as it arrives.
     let completed = false;
-    const fail = (error: unknown) => {
-      if (completed) onError(error);
+    const fail = (subject: string, error: unknown) => {
+      if (completed) report(subject, error);
+      else failures.push(new SubjectFailure(subject, error));
+    };
+    // The listing's own failure is no conversation's: while collected it stays
+    // itself, and once late it is logged under the listing.
+    const failListing = (error: unknown) => {
+      if (completed) report(listingSubject, error);
       else failures.push(error);
     };
+    return {
+      observe(agentId: string, observation: Promise<Observation | null>) {
+        const subject = conversationSubject(agentId);
+        reads.push(wait(intake(observation), boundOf(), error => fail(subject, error))
+          .catch((error: unknown) => { fail(subject, error); return null; }));
+      },
+      // Whether the listing itself completed.
+      async listing(work: Promise<void>) {
+        try {
+          await wait(work, boundOf(), failListing);
+          return true;
+        } catch (error) {
+          failListing(error);
+          return false;
+        }
+      },
+      // Once every read handed over so far has ended: what was read, and every
+      // failure met meanwhile.
+      async complete() {
+        const agents = (await waitAll(reads)).filter((agent): agent is Observation => agent !== null);
+        completed = true;
+        return { agents, failures: failures.splice(0) };
+      },
+    };
+  }
+  async function runPlan(plan: Plan, group: ReturnType<typeof createGroup>) {
+    const seq = ++reads;
+    // Each conversation's read is bounded on its own, so one conversation's
+    // timeout does not hide another's result.
+    const collection = collector(() => INSPECT_TIMEOUT_MS, "observation");
     // Each observation is handled at handover: its bounded wait keeps the raw
     // read in the group until it ends, and its failure joins this pass.
-    const observe = (observation: Promise<Observation | null>) => {
-      waits.push(wait(group.track(observation), INSPECT_TIMEOUT_MS).catch((error: unknown) => {
-        fail(error);
-        return null;
-      }));
-    };
+    const observe = (agentId: string, observation: Promise<Observation | null>) =>
+      collection.observe(agentId, group.track(observation));
     let listed = true;
     if (plan.full) {
       // A listing page that fails or times out records nothing of this scan, but
       // observations it already handed over still deliver their failures.
-      try { await wait(group.track(begin(() => gateway.list(observe))), INSPECT_TIMEOUT_MS); }
-      catch (error) { listed = false; fail(error); }
+      listed = await collection.listing(group.track(begin(() => gateway.list(observe))));
     } else {
       const ids = new Set(plan.agentIds);
       if (plan.attention) {
@@ -227,27 +311,21 @@ export function createScheduler(options: {
       if (ids.size === 0) return;
       // Paseo cannot list agents by ID, so conversations that need attention
       // are read one by one instead of paging the whole directory.
-      for (const id of ids) observe(begin(() => gateway.refresh(id)));
+      for (const id of ids) observe(id, begin(() => gateway.refresh(id)));
     }
-    // Each observation is bounded on its own, so one conversation's timeout does
-    // not hide another's result. Only a successful listing records anything.
-    const agents = (await Promise.all(waits))
-      .filter((agent): agent is Observation => agent !== null);
+    const { agents, failures } = await collection.complete();
+    // Only a successful listing records anything.
     if (listed) {
       for (const agent of agents) fence(agent.agentId, seq);
       const entries = agents.flatMap(agent =>
         agent.activityKey && agent.observedEndedAt != null
           ? [{ agent, endedAt: agent.observedEndedAt, seq }] : []);
+      // A failed save does not hide the pass's read failures either.
       try { if (entries.length) await observedTurns(entries); }
-      catch (error) { fail(error); }
+      catch (error) { failures.push(error); }
     }
-    completed = true;
-    if (failures.length) {
-      // A pass ended only by the plugin's own stop reports that stop; any other
-      // failure is delivered with the group, even beside a stop.
-      if (failures.every(failure => failure instanceof Stopped)) throw failures[0];
-      throw new AggregateError(failures, "Observation pass failed");
-    }
+    if (failures.length === 0) return;
+    throw delivered(failures);
   }
   // One pass holds the conversation reads it started, and any raw host work
   // they left behind, until it ends or a full scan interval passes.
@@ -299,7 +377,19 @@ export function createScheduler(options: {
   }
   async function recover() {
     const state = await store.read();
-    const config = await settings().catch(() => null);
+    // A stop ends recovery; the host not answering means the settings are not
+    // ready; any other failure is reported once and recovery goes on without them.
+    let config: Settings | null;
+    try {
+      config = await settings();
+    } catch (error) {
+      if (error instanceof Stopped) throw error;
+      if (hostUnavailable(error)) config = null;
+      else {
+        report("recovery", error);
+        config = null;
+      }
+    }
     recoverOperations(state, now());
     for (const job of state.jobs) {
       if (config && !terminal(job) && job.status !== "running" && now() >= due(job, config)) {
@@ -318,18 +408,24 @@ export function createScheduler(options: {
     if (!receipts) return;
     const at = now();
     if (at < nextCleanupAt && nextCleanupAt <= at + HISTORY_SWEEP_INTERVAL_MS) return;
+    const failures: unknown[] = [];
     try {
       const state = await store.read();
-      const result = await pruneOperationHistory(state, at, receipts, onError);
+      const result = await pruneOperationHistory(state, at, receipts);
+      // A history save that fails still delivers the removals already collected.
+      failures.push(...result.failed);
       if (result.changed) await store.write(state);
       // Only sweep orphans after the authoritative state commit succeeds.
       await receipts.sweep(state.operations, at - HISTORY_RETENTION_MS);
       nextCleanupAt = result.backlog ? -Infinity : at + HISTORY_SWEEP_INTERVAL_MS;
-    } catch (error) { onError(error); }
+    } catch (error) { failures.push(error); }
+    // One pass's failures are one report; a thrown failure above leaves the
+    // next pass due, so the removals it could not save are retried.
+    if (failures.length) report("cleanup", failureOf(failures));
   }
   // The worker bounds its own reads on its own lifetime, so it reads the
   // settings directly rather than through the scheduler's bound.
-  const worker = createOperationWorker({ store, gateway, settings: options.settings, now, onError, timers,
+  const worker = createOperationWorker({ store, gateway, settings: options.settings, now, reporter: options.reporter, timers,
     // A transaction that changes nothing writes nothing.
     update: change => serialize(async () => {
       const state = await store.read(), before = JSON.stringify(state);
@@ -338,6 +434,9 @@ export function createScheduler(options: {
       return result;
     }),
   });
+  // Launch pruning keeps its own schedule, so it starts beside recovery
+  // rather than after the history cleanup recovery runs.
+  pruneLaunches().catch(reportAs("launch pruning"));
   // Retire requests an earlier instance left prepared, decided against the
   // operations the startup transaction just saved. It runs outside the state
   // queue and does not hold `ready`: a request file held at the file system
@@ -346,10 +445,12 @@ export function createScheduler(options: {
   // leaves this instance's own preparations alone and serializes every write of
   // a request file. Each failure is reported on its own.
   const ready = serialize(recover).then(state => {
-    if (!gateway.recover) return;
-    void wait(begin(() => gateway.recover!(
-      request => leftoverRetirement(request, state.operations.find(operation => operation.id === request.id)),
-      onError))).catch(onError);
+    const recoverPrepared = gateway.recover;
+    if (!recoverPrepared) return;
+    const recovery = reportAs("recovery");
+    wait(begin(() => recoverPrepared(
+      request => leftoverRetirement(request, state.operations.find(operation => operation.id === request.id)))),
+    Infinity, recovery).catch(recovery);
   });
 
   async function view(
@@ -361,6 +462,9 @@ export function createScheduler(options: {
     const operations = state.operations.filter(operation => operation.agentId === agent.agentId);
     const latestOperation = operations.at(-1) ?? null;
     const activeOperation = operations.find(operationPending) ?? null;
+    // The observer's own read failed; a status row says so unless a compaction
+    // is running, which keeps its own explanation.
+    const observerFault = observerFaulted(agent.observer);
     const enabled = !state.disabled.includes(agent.agentId);
     let status: Row["status"] = "blocked";
     let detail = "Waiting for an observed ordinary turn to finish";
@@ -380,10 +484,14 @@ export function createScheduler(options: {
       status === "scheduled" ||
       status === "blocked" ||
       status === "disabled" ||
-      status === "busy"
+      status === "busy" ||
+      (observerFault && !activeOperation &&
+        (status === "expired" || status === "skipped" || status === "completed"))
     ) {
       if (!config) {
         block({ reason: "settings_unreadable", detail: "Settings unreadable" });
+      } else if (observerFault) {
+        block(OBSERVER_FAULT);
       } else if (agent.tokens === null) {
         block({ reason: "context_usage_unknown", detail: "Context usage unknown; no compaction will be sent" });
       } else if (
@@ -401,11 +509,8 @@ export function createScheduler(options: {
       } else if (agent.resumeRequired) {
         block({ reason: "resume_required", detail: SESSION_RESUME_REQUIRED });
       } else if (gateway.readiness) {
-        const readiness = gateway.readiness;
-        const blocked = await wait(begin(() => readiness(
-          agent,
-          job && config ? due(job, config) : undefined
-        )), INSPECT_TIMEOUT_MS);
+        // The observation already holds what was read, so this reads nothing.
+        const blocked = gateway.readiness(agent, job && config ? due(job, config) : undefined);
         if (blocked) block(blocked);
       }
     }
@@ -422,8 +527,12 @@ export function createScheduler(options: {
       const { ttlMinutes, source } = agent.cache;
       detail += `; ${ttlMinutes}-minute cache ${source === 'default' ? 'assumed (TTL unavailable)' : `from ${source}`}`;
     }
+    // The row carries what the screen shows. The observer's reading stays on
+    // the server: a fault in it can hold a file system error and its path.
+    const shown: Observation = { ...agent };
+    delete shown.observer;
     return {
-      ...agent,
+      ...shown,
       enabled,
       target: targetOf(agent),
       activeOperation: activeOperation ? publicOperation(activeOperation) : null,
@@ -504,50 +613,42 @@ export function createScheduler(options: {
     // Phase B: inspect the candidates concurrently and in isolation. A thrown
     // error leaves only that conversation's reservation untouched.
     async function inspect(candidate: Candidate): Promise<Decision | null> {
-      try {
-        const agent = await refresh(candidate.agentId);
-        // An unreadable observer is not a changed session: keep the reservation.
-        if (agent?.observerUnreadable) return null;
-        if (
-          !agent ||
-          !unchanged({ revision: candidate.revision, target: jobTarget(candidate) }, agent) ||
-          policy({ agentId: candidate.agentId, endedAt: candidate.endedAt,
-            settings: phaseConfig, disabled, agent }) === "ineligible"
-        ) {
-          return { candidate, outcome: { kind: "skipped",
-            detail: "Session changed or no longer eligible" } };
-        }
-        if (!gateway.automatic) {
-          return { candidate, outcome: { kind: "blocked", reason: "observer_not_supported",
-            detail: "Claude observer unavailable; nothing sent" } };
-        }
-        if (agent.resumeRequired) {
-          return { candidate, outcome: { kind: "blocked", reason: "resume_required", detail: SESSION_RESUME_REQUIRED } };
-        }
-        const readiness = gateway.readiness;
-        const blocked = readiness
-          ? await wait(begin(() => readiness(agent, dueAt(candidate.endedAt, phaseConfig))), INSPECT_TIMEOUT_MS)
-          : null;
-        // Like an unreadable observation above: not a change, so keep the reservation.
-        if (blocked && TRANSIENT.includes(blocked.reason)) return null;
-        if (blocked) return { candidate, outcome: { kind: "blocked", ...blocked } };
-        // Settings can change while native observation/host refresh awaits I/O.
-        // Unreadable settings are not a change either: keep the reservation.
-        const latest = await settings();
-        if (!latest) return null;
-        const block = policy({ agentId: candidate.agentId, endedAt: candidate.endedAt,
-          settings: latest, disabled, agent });
-        if (block === "late") {
-          return { candidate, outcome: { kind: "expired", detail: LATE_DURING_INSPECTION } };
-        }
-        if (block) {
-          return { candidate, outcome: { kind: "blocked", reason: "policy_changed", detail: POLICY_CHANGED } };
-        }
-        return { candidate, outcome: { kind: "reserve", agent, config: latest } };
-      } catch (error) {
-        onError(error);
-        return null;
+      const agent = await refresh(candidate.agentId);
+      // An unreadable observer is not a changed session: keep the reservation.
+      if (unusableObserver(agent?.observer)) return null;
+      if (
+        !agent ||
+        !unchanged({ revision: candidate.revision, target: jobTarget(candidate) }, agent) ||
+        policy({ agentId: candidate.agentId, endedAt: candidate.endedAt,
+          settings: phaseConfig, disabled, agent }) === "ineligible"
+      ) {
+        return { candidate, outcome: { kind: "skipped",
+          detail: "Session changed or no longer eligible" } };
       }
+      if (!gateway.automatic) {
+        return { candidate, outcome: { kind: "blocked", reason: "observer_not_supported",
+          detail: "Claude observer unavailable; nothing sent" } };
+      }
+      if (agent.resumeRequired) {
+        return { candidate, outcome: { kind: "blocked", reason: "resume_required", detail: SESSION_RESUME_REQUIRED } };
+      }
+      const blocked = gateway.readiness ? gateway.readiness(agent, dueAt(candidate.endedAt, phaseConfig)) : null;
+      // Like an unreadable observation above: not a change, so keep the reservation.
+      if (blocked && TRANSIENT.includes(blocked.reason)) return null;
+      if (blocked) return { candidate, outcome: { kind: "blocked", ...blocked } };
+      // Settings can change while native observation/host refresh awaits I/O.
+      // Unreadable settings are not a change either: keep the reservation.
+      const latest = await settings();
+      if (!latest) return null;
+      const block = policy({ agentId: candidate.agentId, endedAt: candidate.endedAt,
+        settings: latest, disabled, agent });
+      if (block === "late") {
+        return { candidate, outcome: { kind: "expired", detail: LATE_DURING_INSPECTION } };
+      }
+      if (block) {
+        return { candidate, outcome: { kind: "blocked", reason: "policy_changed", detail: POLICY_CHANGED } };
+      }
+      return { candidate, outcome: { kind: "reserve", agent, config: latest } };
     }
     // Phase C: re-check and apply this one decision to fresh state. Each
     // conversation writes in its own transaction, so it never waits for another
@@ -601,13 +702,14 @@ export function createScheduler(options: {
         return reserved;
       });
     }
-    await Promise.all(candidates.map(async (candidate) => {
+    await waitAll(candidates.map(async (candidate) => {
+      const subject = conversationSubject(candidate.agentId);
       let reserved = false;
       try {
         const decision = await inspect(candidate);
         if (decision) reserved = await apply(decision);
       } catch (error) {
-        onError(error);
+        report(subject, error);
       } finally {
         inspecting.delete(candidate.agentId);
       }
@@ -652,8 +754,8 @@ export function createScheduler(options: {
     // A status read also records the reply it sees, in its own transaction.
     session: async (agentId: string) => {
       const seq = ++reads;
-      const [state, config, agent] = await Promise.all([
-        serialize(() => store.read()),
+      const [state, config, agent] = await waitAll([
+        readState(),
         settings(),
         refresh(agentId),
       ]);
@@ -667,32 +769,19 @@ export function createScheduler(options: {
       return agent?.eligible ? view(agent, current, config) : null;
     },
     list: async () => {
-      const [state, config, agents] = await Promise.all([
-        serialize(() => store.read()),
-        settings(),
-        wait(begin(async () => {
-          const observed: Promise<Observation | null>[] = [];
-          let incomplete = false;
-          await gateway.list((observation) => {
-            // Every observation defect reaches the reporter as itself, even
-            // when a later page fails or hangs or the list outlasts its wait.
-            observed.push(observation.catch((error: unknown) => {
-              incomplete = true;
-              onError(error);
-              return null;
-            }));
-          });
-          const agents = (await Promise.all(observed)).filter((agent): agent is Observation => agent !== null);
-          return { agents, incomplete };
-        }), INSPECT_TIMEOUT_MS).then(listing => {
-          // The list's own result, not a failure of its work, so it is raised
-          // after the wait: an incomplete list fails at once, after its
-          // failures were reported, and the screen keeps its Retry.
-          if (listing.incomplete) throw new Error("Conversation list incomplete: an observation failed");
-          return listing.agents;
-        }),
-      ]);
-      return Promise.all(
+      // The listing and every observation it hands over share one deadline,
+      // so a page that answers late cannot extend the list.
+      const deadline = elapsed() + INSPECT_TIMEOUT_MS;
+      const collection = collector(() => deadline - elapsed(), "list");
+      const collected = (async () => {
+        await collection.listing(begin(() => gateway.list(collection.observe)));
+        const { agents, failures } = await collection.complete();
+        // The list fails with its conversations' causes, which the caller logs.
+        if (failures.length) throw delivered(failures);
+        return agents;
+      })();
+      const [state, config, agents] = await waitAll([readState(), settings(), collected]);
+      return waitAll(
         agents
           .filter(
             (agent) =>
@@ -713,7 +802,7 @@ export function createScheduler(options: {
         return true;
       }),
     skip: async (agentId: string, revision: string) => {
-      const [config, agent] = await Promise.all([settings(), refresh(agentId)]);
+      const [config, agent] = await waitAll([settings(), refresh(agentId)]);
       return serialize(async () => {
         const state = await store.read();
         const job = state.jobs.find(
@@ -732,7 +821,7 @@ export function createScheduler(options: {
       });
     },
     undoSkip: async (agentId: string, revision: string, skipId: string) => {
-      const [config, agent] = await Promise.all([settings(), refresh(agentId)]);
+      const [config, agent] = await waitAll([settings(), refresh(agentId)]);
       return serialize(async () => {
         const state = await store.read();
         const job = state.jobs.find(entry => entry.agentId === agentId);
@@ -766,7 +855,7 @@ export function createScheduler(options: {
       if (early) return early;
       // Host and observer reads stay outside the state queue: one conversation's
       // slow inspection must not delay another conversation's state changes.
-      const [config, agent] = await Promise.all([settings(), refresh(agentId)]);
+      const [config, agent] = await waitAll([settings(), refresh(agentId)]);
       type CompactAnswer = NonNullable<ReturnType<typeof storedAnswer>> |
         { status: "blocked"; detail: string; operationId: null; operation: null; code: "blocked" } |
         { status: Job["status"]; detail: string; operationId: string | null;
@@ -780,7 +869,7 @@ export function createScheduler(options: {
         // First, which activity the request is about: without it nothing can be answered.
         const unidentified = !agent
           ? UNAVAILABLE
-          : agent.observerUnreadable
+          : agent.observer?.kind === "torn" || agent.observer?.kind === "fault"
           ? "Claude observer status unavailable. Try again"
           : agent.revision !== revision
           ? "The conversation changed. Refresh and try again"
@@ -841,7 +930,7 @@ export function createScheduler(options: {
       // Paseo plugin RPCs have a shorter deadline than a real Claude
       // compaction can take. Persist running before acknowledging the request,
       // then let the existing session polling observe the final outcome.
-      void worker.reconcile().catch(onError);
+      worker.reconcile().catch(reportAs("operations"));
       return {
         status: "running" as const,
         detail: "Compaction requested; waiting for completed compaction boundary",
@@ -855,10 +944,13 @@ export function createScheduler(options: {
     // conversation's pending operation is irrelevant, and every due reservation
     // of every conversation is handled in the same tick.
     tick: async (connected = true) => {
+      // Launch pruning keeps its own schedule beside the history cleanup; its
+      // failure is reported under its own subject, so it is never unhandled.
+      const pruning = pruneLaunches().catch(reportAs("launch pruning"));
       await serialize(cleanup);
-      const started = [worker.reconcile(connected)];
-      await reserveDue(connected);
-      await Promise.all(started);
+      // Reconcile and the reservation pass run side by side, each rejecting
+      // with its own failure.
+      await waitAll([worker.reconcile(connected), reserveDue(connected), pruning]);
     },
   };
 }

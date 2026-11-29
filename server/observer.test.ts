@@ -1,23 +1,56 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdir, readFile, readdir, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
-import { join, delimiter, dirname } from 'node:path';
+import { chmod, mkdir, readFile, readdir, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { basename, join, delimiter, dirname } from 'node:path';
 import { createObserver, QUERY_RESTARTED_REFUSAL } from './observer';
 import { CLOCK_STEP_TOLERANCE_MS } from './deadline';
+import { z } from 'zod';
 import { observerAsset } from './observer-assets.generated';
 import type { PluginSessionOpenRequest } from '@getpaseo/plugin/server';
 import type { ExecutionContext, Observation, StoredOperation } from './model';
 import { cleanupScope, type CleanupScope } from '../tests/support/scope';
 import { createDurableWrites, type DurableFiles } from './durable';
 import { createGateway } from './gateway';
-import { Refusal } from './model';
+import { ObserverFileFault, Refusal } from './model';
 import { Stopped } from './deadline';
 import { SESSION_RESUME_REQUIRED } from '../shared/rpc';
 import { heldFiles } from '../tests/support/files';
 import { fakeTimers } from '../tests/support/timers';
 import { drainer } from '../tests/support/drained';
 import { defects } from '../tests/support/defects';
+import { failuresOf } from '../tests/support/failures';
+import { anInstanceOf, assertSame } from '../tests/support/same';
 import type { PluginHandlerContext } from '@getpaseo/plugin/server';
+
+// Orders delivered failures by the file each concerns, for checks whose folders
+// the file system lists in no fixed order. Where a file system error and the
+// fault for the same file are both delivered, the file system error comes first.
+const pathConcerned = (failure: unknown) =>
+  failure instanceof Error && 'path' in failure && typeof failure.path === 'string' ? failure.path : '';
+const byPath = ([, left]: readonly [unknown, unknown], [, right]: readonly [unknown, unknown]) =>
+  pathConcerned(left).localeCompare(pathConcerned(right)) ||
+  Number(left instanceof ObserverFileFault) - Number(right instanceof ObserverFileFault);
+// Expected entries in the same order, each listed beside the path it concerns.
+const inPathOrder = <T>(entries: [string, T][]) =>
+  entries.sort(([left], [right]) => left.localeCompare(right)).map(([, entry]) => entry);
+
+// What a status read sees: the observation carries what reading the observer
+// found, a fault included, as the gateway hands it over.
+const ready = async (observer: ReturnType<typeof createObserver>, agent: Observation, dueAt?: number) =>
+  observer.readiness({ ...agent, observer: await observer.read(agent.agentId)
+    .catch((error: unknown) => ({ kind: 'fault' as const, error })) }, dueAt);
+const kindOf = async (observer: ReturnType<typeof createObserver>, agentId = 'a') => (await observer.read(agentId)).kind;
+// The ledger a read found, which the test requires.
+async function ledgerOf(observer: ReturnType<typeof createObserver>, agentId = 'a') {
+  const current = await observer.read(agentId);
+  assert.ok(current.kind === 'ledger', `a ledger is read, not ${current.kind}`);
+  return current.ledger;
+}
+
+// A path the test makes unreadable for this process. POSIX permissions alone
+// do that, so the case runs where they exist and the process is not root.
+const unreadable = process.platform === 'win32' || process.getuid?.() === 0
+  ? 'no permission bit chmod can clear here' : false;
 
 async function fixture(scope: CleanupScope, files?: DurableFiles) {
   const home = await scope.folder('compact-observer-');
@@ -60,7 +93,7 @@ test('observer session preparation preserves provider environment and ignores hi
   assert.equal(f.prepared.env.OTHER, 'preserved');
   assert.equal((f.prepared as typeof f.request).title, 'Conversation');
   assert.deepEqual((f.prepared as typeof f.request).labels, { retained: 'yes' });
-  const launch = (await f.observer.read('a'))!.ledger!.launchId;
+  const launch = (await ledgerOf(f.observer)).launchId;
   assert.equal(f.observer.startedHere('a', launch), true);
   assert.equal(createObserver({ home: f.home, now: () => 1_000_000 }).startedHere('a', launch), false,
     'a later plugin instance did not start this launch');
@@ -69,10 +102,10 @@ test('observer session preparation preserves provider environment and ignores hi
   assert.equal(await f.observer.prepareSession(f.request, false), f.request);
   const history = { ...f.request, purpose: 'history' as const };
   assert.equal(await f.observer.prepareSession(history, true), history);
-  assert.equal(await f.observer.readiness(f.agent, 1_060_000), null);
-  assert.match((await f.observer.readiness(f.agent, 4_600_000))!.detail, /exceeds/);
+  assert.equal(await ready(f.observer, f.agent, 1_060_000), null);
+  assert.equal((await ready(f.observer, f.agent, 4_600_000))?.reason, 'idle_delay_exceeds_cache');
   f.advance(61_000);
-  assert.match((await f.observer.readiness(f.agent))!.detail, /unavailable/);
+  assert.equal((await ready(f.observer, f.agent))?.reason, 'observer_missing');
 });
 
 // Observer builds that open sessions may still run: releases, and main for
@@ -108,22 +141,22 @@ test('the compatible pre-fix observer stays readable during rollout; unknown bui
   const manifestPath = join(f.parent, 'current.json');
   for (const build of READABLE_BUILDS) {
     await writeFile(manifestPath, JSON.stringify({ ...f.manifest, build }));
-    assert(await f.observer.read('a'));
+    assert.equal(await kindOf(f.observer), 'ledger');
     f.ledger.pendingInputs = 1; await f.save();
     await assert.rejects(f.observer.prepare(f.agent, false, 1_030_000).ready, /still working/);
   }
   await writeFile(manifestPath, JSON.stringify({ ...f.manifest, build: 'unknown-build' }));
-  assert.equal(await f.observer.read('a'), null);
+  assert.equal(await kindOf(f.observer), 'none');
 });
 
 test('observer rejects mismatched sessions, busy native work, default TTL fallback and changed generations', async (t) => {
   const f = await fixture(cleanupScope(t));
-  assert.match((await f.observer.readiness({ ...f.agent, sessionId: 'other' }))!.detail, /unavailable/);
+  assert.equal((await ready(f.observer, { ...f.agent, sessionId: 'other' }))?.reason, 'observer_missing');
   f.ledger.activeTurns = ['background']; await f.save();
   await assert.rejects(f.observer.prepare(f.agent, true, 1_030_000).ready, /still working/);
   f.ledger.activeTurns = []; f.ledger.transcriptPath = '/missing-transcript'; await f.save();
-  assert.equal(await f.observer.readiness(f.agent, 1_000_000 + 55 * 60_000), null);
-  assert.equal((await f.observer.read('a'))?.ledger?.cache?.source, 'default');
+  assert.equal(await ready(f.observer, f.agent, 1_000_000 + 55 * 60_000), null);
+  assert.equal((await ledgerOf(f.observer)).cache?.source, 'default');
   const manual = await f.observer.prepare(f.agent, false, 1_030_000).ready;
   f.ledger.generation = 'reloaded'; await f.save();
   assert.equal(await f.observer.result('a', manual), null,
@@ -140,14 +173,14 @@ test('a ledger written just before a WSL clock step back stays readable; a far-f
   const f = await fixture(cleanupScope(t));
   // A heartbeat saved at 1_001_800, then the system clock stepped back 1.8 s.
   f.ledger.updatedAt = 1_001_800; await f.save();
-  assert(await f.observer.read('a'));
-  assert.equal(await f.observer.readiness(f.agent, 1_060_000), null);
+  assert.equal(await kindOf(f.observer), 'ledger');
+  assert.equal(await ready(f.observer, f.agent, 1_060_000), null);
   const manual = await f.observer.prepare(f.agent, false, 1_030_000).ready;
   assert.equal(manual.preparedAt, 1_000_000);
   f.ledger.updatedAt = 1_010_000; await f.save();
-  assert(await f.observer.read('a'), 'the tolerance is inclusive');
+  assert.equal(await kindOf(f.observer), 'ledger', 'the tolerance is inclusive');
   f.ledger.updatedAt = 1_010_001; await f.save();
-  assert.equal(await f.observer.read('a'), null);
+  assert.equal(await kindOf(f.observer), 'none');
 });
 
 test('the observer and the server use the same clock-step tolerance', async () => {
@@ -210,33 +243,159 @@ test('release caught in the middle of a ledger write still retires the request',
   assert.equal(await status(), 'settled');
 });
 
-test('opening a session removes closed or long-idle launches of that conversation only', async (t) => {
+test('cleanup removes closed or long-idle launches, judges an unreadable one by its age, and keeps each active one', async (t) => {
   const f = await fixture(cleanupScope(t));
   const day = 24 * 60 * 60_000;
   // File times before 1970 are not applied on Windows; use a present-day clock.
   const present = Date.now();
   f.advance(present);
   const ago = (ms: number) => new Date(1_000_000 + present - ms);
-  const launch = async (id: string, ledger: object, ageMs: number) => {
+  const launch = async (id: string, ledger: object | string, ageMs: number) => {
     const directory = join(f.parent, id);
     await mkdir(join(directory, 'mod'), { recursive: true });
-    await writeFile(join(directory, 'ledger.json'), JSON.stringify(ledger));
+    await writeFile(join(directory, 'ledger.json'), typeof ledger === 'string' ? ledger : JSON.stringify(ledger));
     await utimes(join(directory, 'ledger.json'), ago(ageMs), ago(ageMs));
   };
   await launch('closed', { ...f.ledger, closed: true }, 0);
   await launch('idle', { ...f.ledger }, day + 1);
   await launch('never-started', {}, day + 1);
   await launch('recent', { ...f.ledger }, day - 60_000);
+  await launch('unreadable-old', 'null', day + 1);
+  await launch('unreadable-recent', 'null', day - 60_000);
   await mkdir(join(f.parent, 'preparing'));
   await mkdir(join(f.parent, 'abandoned'));
   await utimes(join(f.parent, 'abandoned'), ago(day + 1), ago(day + 1));
   const other = await f.observer.prepareSession({ ...f.request, agentId: 'b' }, true);
   await f.observer.prepareSession(f.request, true);
   const current = JSON.parse(await readFile(join(f.parent, 'current.json'), 'utf8')).launchId;
+  const everything = (await readdir(f.parent)).filter(name => name !== 'current.json').sort();
+  assert(everything.includes('closed') && everything.includes('idle'), 'opening a session prunes nothing');
+  const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
+  const folder = `observer folder ${basename(f.parent)}`;
+  const notALedger = (id: string) => anInstanceOf(ObserverFileFault,
+    { path: join(f.parent, id, 'ledger.json'), cause: anInstanceOf(z.ZodError) });
+  assertSame(failuresOf(failure).sort(byPath), [[folder, notALedger('unreadable-old')], [folder, notALedger('unreadable-recent')]],
+    'each ledger that could not be read still reaches the cleanup\'s owner');
   const remaining = (await readdir(f.parent)).filter(name => name !== 'current.json').sort();
-  assert.deepEqual(remaining, [current, f.manifest.launchId, 'preparing', 'receipts', 'recent'].sort());
+  assert.deepEqual(remaining, [current, f.manifest.launchId, 'preparing', 'receipts', 'recent', 'unreadable-recent'].sort(),
+    'the active launch is kept; an old launch is pruned by its age even when its ledger cannot be read');
   assert(other.env.CLAUDE_CODE_PLUGIN_DIRS.includes('observers'));
   assert.equal((await readdir(join(f.home, 'plugin-data/auto-compact-for-claude/observers'))).length, 2);
+});
+
+test('a conversation whose active launch cannot be read is left alone, and its fault is delivered', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  f.ledger.closed = true; await f.save();
+  await f.observer.prepareSession(f.request, true);
+  await writeFile(join(f.parent, 'current.json'), '{"launchId":');
+  const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
+  assertSame(failuresOf(failure), [[`observer folder ${basename(f.parent)}`, anInstanceOf(ObserverFileFault,
+    { path: join(f.parent, 'current.json'), cause: anInstanceOf(SyntaxError) })]],
+  'the fault comes back under its conversation\'s folder');
+  assert((await readdir(f.parent)).includes(f.manifest.launchId), 'not knowing the active launch, nothing is removed');
+});
+
+test('a launch still being opened is never pruned, even once it reads as closed', async (t) => {
+  const { files, holdRename } = heldFiles();
+  const f = await fixture(cleanupScope(t), files);
+  const held = holdRename(join(f.parent, 'current.json'));
+  const opening = f.observer.prepareSession(f.request, true);
+  await held.reached;
+  // The publication's temp file sits beside `current.json` while its rename is held.
+  const fresh = (await readdir(f.parent))
+    .find(name => ![f.manifest.launchId, 'receipts'].includes(name) && !name.startsWith('current.json'));
+  assert.ok(fresh, 'the new launch folder exists before its publication lands');
+  await writeFile(join(f.parent, fresh, 'ledger.json'), JSON.stringify({ ...f.ledger, launchId: fresh, closed: true }));
+  await f.observer.pruneLaunches();
+  assert((await readdir(f.parent)).includes(fresh), 'the launch being published is kept');
+  held.release();
+  await opening;
+});
+
+test('launch folders that cannot be removed are delivered once pruning has gone on with the rest', { skip: unreadable }, async (t) => {
+  const f = await fixture(cleanupScope(t));
+  f.ledger.closed = true; await f.save();
+  await f.observer.prepareSession({ ...f.request, agentId: 'b' }, true);
+  await f.observer.prepareSession(f.request, true);
+  // b's folder can no longer have entries removed.
+  const bParent = (await readdir(join(f.home, 'plugin-data/auto-compact-for-claude/observers')))
+    .map(name => join(f.home, 'plugin-data/auto-compact-for-claude/observers', name)).find(path => path !== f.parent);
+  assert.ok(bParent);
+  const bLaunch = JSON.parse(await readFile(join(bParent, 'current.json'), 'utf8')).launchId;
+  const stale = join(bParent, 'stale');
+  await mkdir(stale);
+  await writeFile(join(stale, 'ledger.json'), JSON.stringify({ ...f.ledger, launchId: 'stale', closed: true }));
+  await chmod(bParent, 0o500);
+  cleanupScope(t).defer(() => chmod(bParent, 0o700));
+  const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
+  assertSame(failuresOf(failure), [[`observer folder ${basename(bParent)}`,
+    anInstanceOf(Error, { code: 'EACCES', syscall: 'rmdir', path: stale })]],
+  'the removal failure comes back under b\'s folder, as the file system gave it');
+  assert(!(await readdir(f.parent)).includes(f.manifest.launchId), 'a\'s closed launch was still removed');
+  assert((await readdir(bParent)).includes(bLaunch));
+});
+
+test('a launch whose activity file and its file time cannot be read is judged by its folder\'s age, and the read fault is delivered', { skip: unreadable }, async (t) => {
+  const scope = cleanupScope(t);
+  const f = await fixture(scope);
+  const day = 24 * 60 * 60_000;
+  // File times before 1970 are not applied on Windows; use a fixed present-day clock.
+  const present = Date.UTC(2026, 0, 1);
+  f.advance(present);
+  await f.observer.prepareSession(f.request, true);
+  const sealed = async (id: string, ageMs: number) => {
+    const directory = join(f.parent, id);
+    await mkdir(directory);
+    await writeFile(join(directory, 'ledger.json'), JSON.stringify({ ...f.ledger, launchId: id }));
+    const at = new Date(present - ageMs);
+    await utimes(directory, at, at);
+    // Readable as a folder, but nothing inside it can be reached.
+    await chmod(directory, 0o600);
+    scope.defer(() => chmod(directory, 0o700));
+    return directory;
+  };
+  await sealed('sealed-recent', 60_000);
+  await sealed('sealed-old', day + 60_000);
+  const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
+  const folder = `observer folder ${basename(f.parent)}`;
+  const denied = anInstanceOf(Error, { code: 'EACCES' });
+  const unreadable = (id: string) => anInstanceOf(ObserverFileFault, { path: join(f.parent, id, 'ledger.json'), cause: denied });
+  // The removal's own call, so a second probe of the ledger cannot stand in for it.
+  const removal = anInstanceOf(Error, { code: 'EACCES', syscall: 'unlink', path: join(f.parent, 'sealed-old', 'ledger.json') });
+  assertSame(failuresOf(failure).sort(byPath),
+    [[folder, removal], [folder, unreadable('sealed-old')], [folder, unreadable('sealed-recent')]],
+    'each ledger that could not be read and the old folder\'s removal reach the cleanup\'s owner as itself');
+  assert((await readdir(f.parent)).includes('sealed-recent'), 'a young folder is kept');
+});
+
+test('a sweep delivers every folder\'s failure and still sweeps the other folders', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const old = { id: 'orphan', launchId: f.manifest.launchId, generation: 'generation-1', sessionId: 'native-a',
+    revision: 1, status: 'completed', reason: null, observedAt: 100 };
+  const folders = [];
+  for (const agentId of ['b', 'c', 'd']) {
+    await f.observer.prepareSession({ ...f.request, agentId }, true);
+  }
+  const observers = join(f.home, 'plugin-data/auto-compact-for-claude/observers');
+  for (const name of await readdir(observers)) folders.push(join(observers, name));
+  // One conversation's receipts folder is a link, another holds a receipt that
+  // is a link, and every folder holds a readable orphan.
+  const [linked, faulty, ...rest] = folders;
+  const external = join(f.home, 'external'); await mkdir(external);
+  await rm(join(linked, 'receipts'), { recursive: true, force: true });
+  await symlink(external, join(linked, 'receipts'), process.platform === 'win32' ? 'junction' : 'dir');
+  await writeFile(join(f.home, 'elsewhere.json'), JSON.stringify({ ...old, id: 'linked' }));
+  await symlink(join(f.home, 'elsewhere.json'), join(faulty, 'receipts', 'linked.json'));
+  for (const folder of [faulty, ...rest]) await writeFile(join(folder, 'receipts', 'orphan.json'), JSON.stringify(old));
+  const failure = await f.observer.sweepReceipts([], 1000).then(() => null, (error: unknown) => error);
+  const linkedFile = join(faulty, 'receipts', 'linked.json'), linkedFolder = join(linked, 'receipts');
+  assertSame(failuresOf(failure).sort(byPath), inPathOrder([
+    [linkedFile, [null, anInstanceOf(ObserverFileFault, { path: linkedFile, code: 'not_a_file' })]],
+    [linkedFolder, [null, anInstanceOf(ObserverFileFault, { path: linkedFolder, code: 'not_a_directory' })]],
+  ]),
+    'the unsafe folder and the unreadable receipt are both delivered');
+  for (const folder of [faulty, ...rest])
+    assert(!(await readdir(join(folder, 'receipts'))).includes('orphan.json'), 'every other folder is still swept');
 });
 
 test('durable receipts survive closed-launch pruning and require every native identity field', async (t) => {
@@ -249,6 +408,7 @@ test('durable receipts survive closed-launch pruning and require every native id
   await writeFile(path, JSON.stringify(receipt));
   f.ledger.closed = true; await f.save();
   await f.observer.prepareSession(f.request, true);
+  await f.observer.pruneLaunches();
   assert.equal((await f.observer.receipt('a', operation))?.status, 'completed');
   for (const patch of [{ id: 'foreign' }, { launchId: 'foreign' }, { generation: 'foreign' },
     { revision: operation.revision + 1 }, { sessionId: 'foreign' }]) {
@@ -291,35 +451,160 @@ test('receipt cleanup protects retained work, collects old orphans and never fol
   assert.equal(await readFile(join(external, 'valuable.json'), 'utf8'), '{}');
 });
 
-test('an observer that cannot be read is a fault, not an absent observer', async (t) => {
+test('a receipt that cannot be read is delivered once the sweep has gone on with the other orphans', async (t) => {
   const f = await fixture(cleanupScope(t));
-  assert(await f.observer.read('a'));
-  // Half-written ledger: thrown, so dispatch retries instead of treating it as gone.
+  const receipts = join(f.parent, 'receipts');
+  const old = { id: 'orphan', launchId: f.manifest.launchId, generation: 'generation-1', sessionId: 'native-a',
+    revision: 1, status: 'completed', reason: null, observedAt: 100 };
+  await writeFile(join(receipts, 'orphan.json'), JSON.stringify(old));
+  // A receipt that is a link is no file of ours.
+  await writeFile(join(f.home, 'elsewhere.json'), JSON.stringify({ ...old, id: 'linked' }));
+  await symlink(join(f.home, 'elsewhere.json'), join(receipts, 'linked.json'));
+  assertSame(failuresOf(await f.observer.sweepReceipts([], 1000).then(() => null, (error: unknown) => error)),
+    [[null, anInstanceOf(ObserverFileFault, { path: join(receipts, 'linked.json'), code: 'not_a_file' })]]);
+  assert.deepEqual((await readdir(receipts)).sort(), ['linked.json'], 'the readable orphan was still collected');
+  assert.equal(await readFile(join(f.home, 'elsewhere.json'), 'utf8'), JSON.stringify({ ...old, id: 'linked' }));
+});
+
+test('a ledger caught mid-write is waited for, a malformed one is a fault, and a missing or stale one is absence', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  assert.equal(await kindOf(f.observer), 'ledger');
+  // Half-written ledger: the Mod rewrites it in place, so a parse error is a torn read.
   await writeFile(join(f.directory, 'ledger.json'), '{"version":1,');
-  await assert.rejects(f.observer.read('a'), /could not be read/);
-  await assert.rejects(f.observer.prepare(f.agent, false, Date.now() + 30_000, 'op-1').ready, /could not be read/);
-  assert.deepEqual(await f.observer.readiness(f.agent),
+  assert.equal(await kindOf(f.observer), 'torn');
+  assertSame(await f.observer.prepare(f.agent, false, f.now() + 30_000, 'op-1').ready.then(() => null, (error: unknown) => error),
+    anInstanceOf(ObserverFileFault, { path: join(f.directory, 'ledger.json'), code: 'mid_write' }),
+    'dispatch retries instead of treating it as gone');
+  assert.deepEqual(await ready(f.observer, f.agent),
     { reason: 'observer_unreadable', detail: 'Claude observer status unavailable; retrying' });
-  // Content that parses but is not a ledger is malformed too, even JSON null.
+  // Content that parses but is not a ledger, even JSON null, is a real fault with the schema error as its cause.
   await writeFile(join(f.directory, 'ledger.json'), 'null');
-  await assert.rejects(f.observer.read('a'), /could not be read/);
-  await assert.rejects(f.observer.prepare(f.agent, false, Date.now() + 30_000, 'op-1').ready,
-    (error: Error) => error.constructor.name !== 'Refusal' && /could not be read/.test(error.message));
-  assert.equal((await f.observer.readiness(f.agent))?.reason, 'observer_unreadable');
-  // A genuinely missing or stale observer is absence, and a refusal at dispatch.
+  const fault = await f.observer.read('a').then(() => null, (error: unknown) => error);
+  const malformed = anInstanceOf(ObserverFileFault, { path: join(f.directory, 'ledger.json'), cause: anInstanceOf(z.ZodError) });
+  assertSame(fault, malformed, 'the fault names the ledger and keeps what was wrong as its cause');
+  assertSame(await f.observer.prepare(f.agent, false, f.now() + 30_000, 'op-1').ready.then(() => null, (error: unknown) => error),
+    malformed);
+  assert.equal((await ready(f.observer, f.agent))?.reason, 'observer_fault');
+  // A readable ledger of another session is no observer of this one.
   await f.save();
+  assert.equal(await kindOf(f.observer), 'ledger');
+  await assert.rejects(f.observer.prepare({ ...f.agent, sessionId: 'native-other' }, false, f.now() + 30_000, 'op-1').ready,
+    (error: unknown) => error instanceof Refusal && error.code === 'observer_other_session');
+  // A genuinely missing or stale observer is absence, and a refusal at dispatch.
   f.advance(60_001);
-  assert.equal(await f.observer.read('a'), null);
-  await assert.rejects(f.observer.prepare(f.agent, false, Date.now() + 30_000, 'op-1').ready,
-    (error: Error) => error.constructor.name === 'Refusal');
+  assert.equal(await kindOf(f.observer), 'none');
+  await assert.rejects(f.observer.prepare(f.agent, false, f.now() + 30_000, 'op-1').ready,
+    (error: unknown) => error instanceof Refusal && error.code === 'observer_unavailable');
   await rm(join(f.parent, 'current.json'));
-  assert.equal(await f.observer.read('a'), null);
+  assert.equal(await kindOf(f.observer), 'none');
+});
+
+
+test('a permission fault on the ledger, the request or a receipt keeps its underlying error', { skip: unreadable }, async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready;
+  const receipt = join(f.parent, 'receipts', 'op-1.json');
+  await writeFile(receipt, JSON.stringify({ id: 'op-1', launchId: operation.launchId, generation: operation.generation,
+    sessionId: operation.sessionId, revision: operation.revision, status: 'completed', reason: null, observedAt: 1_000_050 }));
+  await chmod(receipt, 0);
+  // The fault names the file it could not open and keeps the file system's own error as its cause.
+  const denied = (path: string) => anInstanceOf(ObserverFileFault,
+    { path, cause: anInstanceOf(Error, { code: 'EACCES', syscall: 'open', path }) });
+  assertSame(await f.observer.receipt('a', operation).then(() => null, (error: unknown) => error), denied(receipt));
+  await chmod(join(f.directory, 'request.json'), 0);
+  assertSame(await f.observer.cancel(operation, false).then(() => null, (error: unknown) => error),
+    denied(join(f.directory, 'request.json')), 'a retirement that cannot read its request fails with why');
+  await chmod(join(f.directory, 'ledger.json'), 0);
+  assertSame(await f.observer.read('a').then(() => null, (error: unknown) => error), denied(join(f.directory, 'ledger.json')));
+  assert.equal((await ready(f.observer, f.agent))?.reason, 'observer_fault');
+});
+
+test('the active-launch manifest and the native request are replaced whole, so a parse error there is a fault', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready;
+  await writeFile(join(f.directory, 'request.json'), '{"id":"op-1",');
+  await assert.rejects(f.observer.cancel(operation, true), (error: unknown) => error instanceof ObserverFileFault &&
+    error.path === join(f.directory, 'request.json') && error.cause instanceof SyntaxError);
+  await writeFile(join(f.parent, 'current.json'), '{"launchId":');
+  await assert.rejects(f.observer.read('a'), (error: unknown) => error instanceof ObserverFileFault &&
+    error.path === join(f.parent, 'current.json') && error.cause instanceof SyntaxError);
+});
+
+test('an observer file that is a link or over the size limit is a fault, not absence', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const ledger = join(f.directory, 'ledger.json');
+  await writeFile(ledger, JSON.stringify({ ...f.ledger, padding: 'x'.repeat(40_000) }));
+  // Each kind of fault has its own code, so two kinds at one path are two causes.
+  const ledgerFault = (code: string) => anInstanceOf(ObserverFileFault, { path: ledger, code });
+  const readFault = () => f.observer.read('a').then(() => null, (error: unknown) => error);
+  assertSame(await readFault(), ledgerFault('over_size_limit'), 'an oversized ledger');
+  await rm(ledger);
+  await f.save();
+  await rename(ledger, `${ledger}.target`);
+  await symlink(`${ledger}.target`, ledger);
+  assertSame(await readFault(), ledgerFault('not_a_file'), 'a linked ledger');
+  const operation = { id: 'op-1', launchId: f.manifest.launchId, generation: 'generation-1', sessionId: 'native-a', revision: 1 };
+  await writeFile(join(f.parent, 'receipts', 'op-1.json'), 'x'.repeat(40_000));
+  assertSame(await f.observer.receipt('a', operation).then(() => null, (error: unknown) => error),
+    anInstanceOf(ObserverFileFault, { path: join(f.parent, 'receipts', 'op-1.json'), code: 'over_size_limit' }), 'an oversized receipt');
+});
+
+test('a receipt caught mid-write is no answer yet, and a torn ledger is no result yet', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const operation = await f.observer.prepare(f.agent, true, 1_030_000, 'op-1').ready;
+  await writeFile(join(f.parent, 'receipts', 'op-1.json'), '{"id":"op-1","launch');
+  assert.equal(await f.observer.receipt('a', operation), null);
+  await writeFile(join(f.directory, 'ledger.json'), '{"version":1,');
+  assert.equal(await f.observer.result('a', operation), null);
+});
+
+test('retiring a request that was never sent reads neither the ledger nor the receipt', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready;
+  // A ledger that would fault if it were read.
+  await writeFile(join(f.directory, 'ledger.json'), 'null');
+  await f.observer.cancel(operation, false);
+  assert.equal((await requestFile(f.directory)).status, 'settled');
+});
+
+test('a retirement proven by its receipt still delivers the fault of the ledger it could not read', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const operation = await f.observer.prepare(f.agent, true, 1_030_000, 'op-1').ready;
+  await writeFile(join(f.parent, 'receipts', 'op-1.json'), JSON.stringify({ id: 'op-1', launchId: operation.launchId,
+    generation: operation.generation, sessionId: operation.sessionId, revision: operation.revision, status: 'completed',
+    reason: null, observedAt: 1_000_050, preparation: operation.preparation }));
+  await writeFile(join(f.directory, 'ledger.json'), 'null');
+  const failure = await f.observer.cancel(operation, true).then(() => null, (error: unknown) => error);
+  assert.equal((await requestFile(f.directory)).status, 'settled', 'the receipt proves Claude consumed it');
+  assertSame(failure, anInstanceOf(ObserverFileFault, { path: join(f.directory, 'ledger.json'), cause: anInstanceOf(z.ZodError) }),
+    'and the ledger fault still reaches the retirement\'s owner');
+});
+
+test('a session whose observer could not be set up reads so until it opens again, over an earlier launch on disk', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const receipts = join(f.parent, 'receipts');
+  // The receipts folder replaced by a file: setting up the next launch fails.
+  await rm(receipts, { recursive: true });
+  await writeFile(receipts, 'not a folder');
+  // Creating a folder where a file is fails with the file system's own error, whose
+  // code (EEXIST or ENOTDIR) depends on the platform.
+  assertSame(await f.observer.prepareSession(f.request, true).then(() => null, (error: unknown) => error),
+    anInstanceOf(Error, { syscall: 'mkdir', path: receipts }));
+  assert.equal(await kindOf(f.observer), 'setup', 'the failure wins over the earlier launch still on disk');
+  assert.equal((await ready(f.observer, f.agent))?.reason, 'observer_fault');
+  await assert.rejects(f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready,
+    (error: unknown) => error instanceof Refusal && error.code === 'observer_not_set_up',
+    'a request there is refused at once: a running Claude cannot load the observer afterwards');
+  assert.equal(await kindOf(createObserver({ home: f.home, now: f.now })), 'ledger', 'another instance did not see it fail');
+  await rm(receipts);
+  await f.observer.prepareSession(f.request, true);
+  assert.equal(await kindOf(f.observer), 'placeholder', 'a successful open forgets the failure');
 });
 
 test('every observer readiness answer carries its blocked reason code', async (t) => {
   const f = await fixture(cleanupScope(t));
-  const code = async (agent = f.agent, dueAt?: number) => (await f.observer.readiness(agent, dueAt))?.reason;
-  assert.equal(await f.observer.readiness(f.agent, 1_060_000), null);
+  const code = async (agent = f.agent, dueAt?: number) => (await ready(f.observer, agent, dueAt))?.reason;
+  assert.equal(await ready(f.observer, f.agent, 1_060_000), null);
   assert.equal(await code(f.agent, 4_600_000), 'idle_delay_exceeds_cache');
   assert.equal(await code({ ...f.agent, sessionId: 'other' }), 'observer_missing');
   f.ledger.pendingInputs = 1; await f.save();
@@ -345,23 +630,23 @@ test('a placeholder ledger is a starting observer until a turn completes after t
   const preparedAt = 1_005_000;
   const before = { ...f.agent, revision: new Date(preparedAt - 1).toISOString() };
   f.advance(30_000);
-  assert.equal((await f.observer.readiness(before))?.reason, 'observer_starting');
-  assert.equal((await f.observer.read('a'))?.ledger, null, 'a placeholder is neither a fault nor absence');
+  assert.equal((await ready(f.observer, before))?.reason, 'observer_starting');
+  assert.equal(await kindOf(f.observer), 'placeholder', 'a placeholder is neither a fault nor absence');
   // Starting is a fault at dispatch, retried until the send deadline, never a refusal.
   await assert.rejects(f.observer.prepare(before, false, 1_100_000).ready,
     (error: Error) => error.constructor.name !== 'Refusal');
   // A turn that started after preparation and is still running proves nothing yet.
   const running = { ...f.agent, idle: false, revision: new Date(preparedAt + 1).toISOString() };
-  assert.equal((await f.observer.readiness(running))?.reason, 'observer_starting');
+  assert.equal((await ready(f.observer, running))?.reason, 'observer_starting');
   // Once that turn has finished, an attached observer would have written.
   const finished = { ...running, idle: true };
-  assert.equal((await f.observer.readiness(finished))?.reason, 'observer_missing');
+  assert.equal((await ready(f.observer, finished))?.reason, 'observer_missing');
   await assert.rejects(f.observer.prepare(finished, false, 1_100_000).ready,
     (error: Error) => error.constructor.name === 'Refusal');
   // The decision is read from disk, so a restarted plugin gives the same answers.
   const restarted = createObserver({ home: f.home, now: () => 1_035_000 });
-  assert.equal((await restarted.readiness(before))?.reason, 'observer_starting');
-  assert.equal((await restarted.readiness(finished))?.reason, 'observer_missing');
+  assert.equal((await ready(restarted, before))?.reason, 'observer_starting');
+  assert.equal((await ready(restarted, finished))?.reason, 'observer_missing');
 });
 
 test('a placeholder from a launch prepared before preparation times were recorded uses its file time', async (t) => {
@@ -373,9 +658,9 @@ test('a placeholder from a launch prepared before preparation times were recorde
   const present = Date.now();
   await utimes(join(f.parent, launchId, 'ledger.json'), new Date(present), new Date(present));
   const reader = createObserver({ home: f.home, now: () => present + 1_000 });
-  assert.equal((await reader.readiness({ ...f.agent, revision: new Date(present - 1_000).toISOString() }))?.reason,
+  assert.equal((await ready(reader, { ...f.agent, revision: new Date(present - 1_000).toISOString() }))?.reason,
     'observer_starting');
-  assert.equal((await reader.readiness({ ...f.agent, revision: new Date(present + 500).toISOString() }))?.reason,
+  assert.equal((await ready(reader, { ...f.agent, revision: new Date(present + 500).toISOString() }))?.reason,
     'observer_missing');
 });
 
@@ -538,7 +823,7 @@ test('after a reload the gateway sends nothing to the launch the previous instan
   const f = await fixture(scope);
   // The next plugin instance, on the same data directory.
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
-  const host = createGateway({ observer: next, now: f.now, timers: fakeTimers() });
+  const host = createGateway({ observer: next, now: f.now, timers: fakeTimers(), answered: () => {} });
   scope.defer(() => host.stop());
   let sends = 0;
   let sentOnce!: () => void;
@@ -581,25 +866,22 @@ test('requests an earlier instance left prepared are retired as decided, once, a
   const left = await f.observer.prepare(f.agent, false, 1_030_000, 'left').ready;
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
   const offered: unknown[] = [];
-  const reported: unknown[] = [];
-  const report = (error: unknown) => { reported.push(error); };
-  await next.recoverPrepared(request => { offered.push(request); return { sent: false }; }, report);
+  await next.recoverPrepared(request => { offered.push(request); return { sent: false }; });
   assert.deepEqual(offered, [{ id: 'left', preparation: left.preparation }]);
   assert.deepEqual(await requestFile(f.directory), { id: 'left', preparation: left.preparation, status: 'settled' });
-  await next.recoverPrepared(() => assert.fail('a retired request is not offered again'), report);
+  await next.recoverPrepared(() => assert.fail('a retired request is not offered again'));
   // A preparation this instance made is its own attempt's to retire.
   const own = await next.prepare(f.agent, false, 1_030_000, 'own').ready;
-  await next.recoverPrepared(() => assert.fail('an own preparation is not a leftover'), report);
+  await next.recoverPrepared(() => assert.fail('an own preparation is not a leftover'));
   assert.equal((await requestFile(f.directory)).preparation, own.preparation);
   // A leftover still needed for observation stays prepared; one that may have
   // been sent is retired as sent, here without any record that Claude consumed it.
   const kept = await f.observer.prepare(f.agent, false, 1_030_000, 'observed').ready;
   const later = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
-  await later.recoverPrepared(() => null, report);
+  await later.recoverPrepared(() => null);
   assert.equal((await requestFile(f.directory)).status, 'prepared');
-  await later.recoverPrepared(() => ({ sent: true }), report);
+  await later.recoverPrepared(() => ({ sent: true }));
   assert.deepEqual(await requestFile(f.directory), { id: 'observed', preparation: kept.preparation, status: 'cancelled' });
-  assert.deepEqual(reported, []);
 });
 
 test('a native record from another preparation of the same operation settles nothing; one naming none still does', async (t) => {
@@ -640,9 +922,7 @@ test('a retirement counts only a record of its own preparation as Claude having 
   // Startup recovery retires a leftover by the same rule.
   const third = await f.observer.prepare(f.agent, true, 1_030_000, 'operation').ready;
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
-  const reported: unknown[] = [];
-  await next.recoverPrepared(() => ({ sent: true }), error => { reported.push(error); });
-  assert.deepEqual(reported, []);
+  await next.recoverPrepared(() => ({ sent: true }));
   assert.deepEqual(await requestFile(f.directory), { id: 'operation', preparation: third.preparation, status: 'cancelled' });
 });
 
@@ -676,9 +956,10 @@ test('a request that does not validate is never rewritten by a retirement or rec
   await assert.rejects(f.observer.cancel(operation, false));
   assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), malformed);
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
-  const reported: unknown[] = [];
-  await next.recoverPrepared(() => ({ sent: false }), error => { reported.push(error); });
-  assert.equal(reported.length, 1);
+  const failure = await next.recoverPrepared(() => ({ sent: false })).then(() => null, (error: unknown) => error);
+  assertSame(failuresOf(failure), [[`observer folder ${basename(dirname(f.directory))}`,
+    anInstanceOf(ObserverFileFault, { path: join(f.directory, 'request.json'), cause: anInstanceOf(z.ZodError) })]],
+  'the conversation\'s failure is delivered, naming its observer folder');
   assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), malformed);
 });
 
@@ -691,19 +972,26 @@ async function leftover(f: Awaited<ReturnType<typeof fixture>>, agentId: string)
   return directory;
 }
 
-test('recovery reports each conversation it cannot read and still retires the others', async (t) => {
+test('recovery tries every conversation, then delivers each one it could not read under its own folder', async (t) => {
   const f = await fixture(cleanupScope(t));
   const good = await leftover(f, 'good');
+  const folders: string[] = [];
   for (const agentId of ['b', 'c']) {
     const directory = await leftover(f, agentId);
+    folders.push(directory);
     await writeFile(join(directory, '..', 'current.json'), '{ unreadable');
   }
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
-  const reported: unknown[] = [];
-  await next.recoverPrepared(() => ({ sent: false }), error => { reported.push(error); });
-  assert.equal(reported.length, 2, 'each failure is reported on its own');
-  assert(reported.every(error => error instanceof SyntaxError));
-  assert.equal((await requestFile(good)).status, 'settled');
+  const failure = await next.recoverPrepared(() => ({ sent: false })).then(() => null, (error: unknown) => error);
+  // Each conversation's own unreadable manifest, under its own folder.
+  const unreadable = (directory: string): [string, unknown[]] => {
+    const manifest = join(dirname(directory), 'current.json');
+    return [manifest, [`observer folder ${basename(dirname(directory))}`,
+      anInstanceOf(ObserverFileFault, { path: manifest, cause: anInstanceOf(SyntaxError) })]];
+  };
+  assertSame(failuresOf(failure).sort(byPath), inPathOrder(folders.map(unreadable)),
+    'both conversations are delivered together, each under its own folder');
+  assert.equal((await requestFile(good)).status, 'settled', 'and the readable conversation was still retired');
 });
 
 test('a conversation whose retirement is held does not hold another conversation\'s', async (t) => {
@@ -714,8 +1002,7 @@ test('a conversation whose retirement is held does not hold another conversation
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites(files) });
   const heldFirst = holdRename(join(first, 'request.json'));
   const heldSecond = holdRename(join(second, 'request.json'));
-  const reported: unknown[] = [];
-  const recovering = next.recoverPrepared(() => ({ sent: false }), error => { reported.push(error); });
+  const recovering = next.recoverPrepared(() => ({ sent: false }));
   // Both reach their own write while neither has landed.
   await Promise.all([heldFirst.reached, heldSecond.reached]);
   heldSecond.release();
@@ -725,7 +1012,6 @@ test('a conversation whose retirement is held does not hold another conversation
   heldFirst.release();
   await recovering;
   assert.equal((await requestFile(first)).status, 'settled');
-  assert.deepEqual(reported, []);
 });
 
 test('across a reload, a retirement the stopped instance had issued lands before the next instance prepares the same request', async (t) => {
@@ -748,8 +1034,7 @@ test('across a reload, a retirement the stopped instance had issued lands before
   await stopping;
   assert.deepEqual(defects(f.torndown), [], 'the issued retirement landed');
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
-  await next.recoverPrepared(() => assert.fail('the stopped instance already retired its request'),
-    () => assert.fail('nothing fails'));
+  await next.recoverPrepared(() => assert.fail('the stopped instance already retired its request'));
   const second = await next.prepare(f.agent, false, 1_030_000, 'operation').ready;
   const request = await requestFile(f.directory);
   assert.equal(request.status, 'prepared', 'the next instance\'s preparation of the same request is intact');
@@ -877,10 +1162,7 @@ test('a request this instance issued stays its own after its retirement and a ne
   const second = f.observer.prepare(f.agent, false, 1_030_000, 'second');
   assert.equal(await second.ready.then(() => null, (error: unknown) => error), failure);
   await second.retire(false);
-  const reported: unknown[] = [];
-  await f.observer.recoverPrepared(() => assert.fail('a request this instance issued is not a leftover'),
-    error => { reported.push(error); });
-  assert.deepEqual(reported, []);
+  await f.observer.recoverPrepared(() => assert.fail('a request this instance issued is not a leftover'));
   const request = await requestFile(f.directory);
   assert.equal(request.status, 'prepared');
   assert.equal(request.preparation, issued.preparation);

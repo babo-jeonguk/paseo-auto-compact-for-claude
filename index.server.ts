@@ -1,11 +1,12 @@
-import type { PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { createGateway } from "./server/gateway";
 import { createScheduler, TICK_INTERVAL_MS } from "./server/scheduler";
 import { createCachedStore, createStore } from "./server/store";
 import { createStateChanges } from "./server/state-changes";
 import { createObserver } from "./server/observer";
 import { createDurableWrites, type DurableFiles } from "./server/durable";
-import { createReporter } from "./server/report";
+import { createReporter, conversationSubject } from "./server/report";
+import { elapsedNow } from "./server/deadline";
 import { claudeProvider } from "./shared/providers";
 import {
   compactRpc,
@@ -19,17 +20,28 @@ import {
 } from "./shared/rpc";
 import { compactSettings } from "./shared/settings";
 
-// Paseo passes only the server; tests hold file steps through `files`.
-export default function contribute(server: PluginServerContext, options: { files?: DurableFiles } = {}) {
+// The plugin's one log sink: the error object itself, so its stack and cause are logged.
+const consoleLog = (subject: string, error: unknown) => console.error("[auto-compact-for-claude]", subject, error);
+
+// Paseo forwards only an RPC error's message to the screen that called it and
+// logs nothing, so every request and subscription fails through the boundary
+// in `contribute`: the cause is reported under the subject it concerns, and the
+// screen sees this one message, which names no internal reason.
+const REQUEST_FAILED = "Couldn't complete the request. Try again.";
+
+// Paseo passes only the server; tests hold file steps through `files` and
+// record what is logged through `log`.
+export default function contribute(server: PluginServerContext,
+  options: { files?: DurableFiles; log?: (subject: string, error: unknown) => void } = {}) {
   const settings = server.registerSettings(compactSettings);
   // One lifetime for every durable write: the state store and the observer.
   const writes = createDurableWrites(options.files);
   const observer = createObserver({ writes });
-  const host = createGateway({ observer });
   // Work cut off by shutdown recovers from durable state on next start; see
   // server/report.ts for how its errors are told apart from real ones.
-  const reporter = createReporter(message => console.error("[auto-compact-for-claude]", message));
-  const report = reporter.report;
+  const reporter = createReporter(options.log ?? consoleLog, { now: elapsedNow });
+  const reportAs = (subject: string) => (error: unknown) => reporter.report(subject, error);
+  const host = createGateway({ observer, answered: () => reporter.hostAnswered() });
   // The one path every state save takes also feeds this, so screens hear about
   // changes no matter which part of the plugin saved them.
   const changes = createStateChanges();
@@ -37,13 +49,14 @@ export default function contribute(server: PluginServerContext, options: { files
     store: createCachedStore(createStore(undefined, writes), changes.saved),
     gateway: host.gateway,
     receipts: { remove: observer.removeReceipt, sweep: observer.sweepReceipts },
+    pruneLaunches: observer.pruneLaunches,
     settings: async () => {
       const state = await settings.read();
       return state.status === "ready" ? state.values : null;
     },
-    onError: report,
+    reporter,
   });
-  void scheduler.ready.then(() => scheduler.reconcile(host.connected())).catch(report);
+  scheduler.ready.then(() => scheduler.reconcile(host.connected())).catch(reportAs("startup"));
   // Reservations come from native ordinary completion, including when Paseo
   // reports a premature turn end during overlapping compaction/input. Turn ends
   // observe one agent, the tick watches reservations and pending operations,
@@ -52,8 +65,10 @@ export default function contribute(server: PluginServerContext, options: { files
     server.addHook("agent.turn.before", async (event, { paseo }) => {
       host.attach(paseo);
       host.started(event);
-      if (!host.ownTurn(event.agent.id, event.turnId))
-        void scheduler.invalidate(event.agent.id).catch(report);
+      if (!host.ownTurn(event.agent.id, event.turnId)) {
+        const subject = conversationSubject(event.agent.id);
+        scheduler.invalidate(event.agent.id).catch(reportAs(subject));
+      }
     }),
     server.addHook("agent.turn.after", async (event, { paseo }) => {
       host.attach(paseo);
@@ -64,7 +79,8 @@ export default function contribute(server: PluginServerContext, options: { files
       // The event carries no history; observe native activity instead. The
       // scheduler deduplicates the unchanged activity identity a manual compact
       // produces.
-      void scheduler.observe({ kind: "agent", agentId: event.agent.id }).catch(report);
+      const subject = conversationSubject(event.agent.id);
+      scheduler.observe({ kind: "agent", agentId: event.agent.id }).catch(reportAs(subject));
     }),
     ...(
       [
@@ -76,75 +92,86 @@ export default function contribute(server: PluginServerContext, options: { files
     ).map((name) =>
       server.addHook(name, async (event: { agent: { id: string } }, { paseo }: PluginHookContext) => {
         host.attach(paseo);
-        void scheduler.invalidate(event.agent.id).catch(report);
+        const subject = conversationSubject(event.agent.id);
+        scheduler.invalidate(event.agent.id).catch(reportAs(subject));
       })
     ),
     server.addHook("agent.create.after", async (_event, { paseo }) => host.attach(paseo)),
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
       host.attach(paseo);
+      const subject = conversationSubject(request.agentId);
       // Plugin failures must not keep a conversation from opening; without an
       // observer the controls ask the user to reopen the session.
       if (request.purpose === "interactive")
-        await scheduler.invalidate(request.agentId).catch(report);
+        await scheduler.invalidate(request.agentId).catch(reportAs(subject));
       // Add a Claude Mod to this session's environment; never rewrite provider
       // commands or configure, discover, adopt or share another plugin's runtime.
+      // A failure of either step is reported under the conversation.
+      let providers: Record<string, unknown>;
       try {
         const { config } = await paseo.config.get();
-        return await observer.prepareSession(request, claudeProvider(config.providers, request.provider));
+        providers = config.providers;
       } catch (error) {
-        report(error);
+        reporter.report(subject, error);
+        return request;
+      }
+      reporter.hostAnswered();
+      try {
+        return await observer.prepareSession(request, claudeProvider(providers, request.provider));
+      } catch (error) {
+        reporter.report(subject, error);
         return request;
       }
     }),
     settings.subscribe(() => {
       // Settings move no saved state, so the store cannot report the change.
       changes.settingsChanged();
-      void scheduler.tick(host.connected()).catch(report);
+      scheduler.tick(host.connected()).catch(reportAs("tick"));
     }),
   ];
-  server.handle(sessionRpc, async ({ agentId }, { paseo }) => {
+  // The one boundary every RPC and the state subscription run through. For
+  // each call it attaches the host API, reports a failure with its cause under
+  // the request and its conversation, and rejects with the fixed message. A
+  // subscription's work stays pending while it is open, so a failed push closes
+  // it with the fixed message, and an abort or a stop ends it quietly.
+  async function guarded<T>(name: string, agentId: string | undefined, { paseo }: PluginHandlerContext,
+    work: () => T | Promise<T>): Promise<T> {
     host.attach(paseo);
-    return { row: await scheduler.session(agentId) };
-  });
-  server.handle(listRpc, async (_input, { paseo }) => {
-    host.attach(paseo);
-    return {
-      rows: await scheduler.list(),
-      providers: await host.providers(),
-      automaticDispatch: true,
-    };
-  });
-  server.handle(toggleRpc, async ({ agentId, enabled }, { paseo }) => {
-    host.attach(paseo);
-    return { changed: await scheduler.toggle(agentId, enabled) };
-  });
-  server.handle(skipRpc, async ({ agentId, revision }, { paseo }) => {
-    host.attach(paseo);
-    return { changed: await scheduler.skip(agentId, revision) };
-  });
-  server.handle(undoSkipRpc, async ({ agentId, revision, skipId }, { paseo }) => {
-    host.attach(paseo);
-    return { changed: await scheduler.undoSkip(agentId, revision, skipId) };
-  });
-  server.handle(compactRpc, async ({ agentId, revision, operationId, target }, { paseo }) => {
-    host.attach(paseo);
-    return scheduler.compactNow(agentId, revision, operationId, target);
-  });
-  server.handle(operationRpc, async ({ operationId }, { paseo }) => {
-    host.attach(paseo);
-    return { operation: await scheduler.operation(operationId) };
-  });
-  // A block body returns undefined: a returned promise would close the
-  // subscription as soon as it settled.
-  server.handle(stateChangedSubscription, (input, { push, signal }) => {
-    changes.subscribe(input, { push, signal });
-  });
+    const subject = agentId === undefined ? name : `${conversationSubject(agentId)} ${name}`;
+    try {
+      return await work();
+    } catch (error) {
+      reporter.report(subject, error);
+    }
+    // The cause is in the log, not on the error the screen receives.
+    throw new Error(REQUEST_FAILED);
+  }
+  server.handle(sessionRpc, ({ agentId }, context) => guarded(sessionRpc.name, agentId, context,
+    async () => ({ row: await scheduler.session(agentId) })));
+  server.handle(listRpc, (_input, context) => guarded(listRpc.name, undefined, context, async () => ({
+    rows: await scheduler.list(),
+    providers: await host.providers(),
+    automaticDispatch: true,
+  })));
+  server.handle(toggleRpc, ({ agentId, enabled }, context) => guarded(toggleRpc.name, agentId, context,
+    async () => ({ changed: await scheduler.toggle(agentId, enabled) })));
+  server.handle(skipRpc, ({ agentId, revision }, context) => guarded(skipRpc.name, agentId, context,
+    async () => ({ changed: await scheduler.skip(agentId, revision) })));
+  server.handle(undoSkipRpc, ({ agentId, revision, skipId }, context) => guarded(undoSkipRpc.name, agentId, context,
+    async () => ({ changed: await scheduler.undoSkip(agentId, revision, skipId) })));
+  server.handle(compactRpc, ({ agentId, revision, operationId, target }, context) =>
+    guarded(compactRpc.name, agentId, context, () => scheduler.compactNow(agentId, revision, operationId, target)));
+  server.handle(operationRpc, ({ operationId }, context) => guarded(operationRpc.name, undefined, context,
+    async () => ({ operation: await scheduler.operation(operationId) })));
+  server.handle(stateChangedSubscription, (input, context) =>
+    guarded(stateChangedSubscription.name, input.agentId, context,
+      () => changes.subscribe(input, { push: context.push, signal: context.signal })));
   const timer = setInterval(() => {
     // Overlapping ticks are safe: state changes are serialized, the worker never
     // runs one operation twice, and a reservation phase re-checks fresh state.
     // Operation recovery must progress even when native discovery fails/hangs.
-    void scheduler.tick(host.connected()).catch(report);
-    if (host.connected()) void scheduler.observe({ kind: "periodic" }).catch(report);
+    scheduler.tick(host.connected()).catch(reportAs("tick"));
+    if (host.connected()) scheduler.observe({ kind: "periodic" }).catch(reportAs("observation"));
   }, TICK_INTERVAL_MS);
   return async () => {
     // Paseo asks the plugin to stop, then awaits this cleanup before it closes

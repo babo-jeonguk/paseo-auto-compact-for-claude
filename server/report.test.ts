@@ -1,90 +1,183 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import { DeadlineExceeded, Stopped } from "./deadline";
-import { createReporter, REPORT_GRACE_MS } from "./report";
-import { cleanupScope } from "../tests/support/scope";
-import { fakeTimers } from "../tests/support/timers";
+import { ObserverFileFault } from "./model";
+import { assertSame } from "../tests/support/same";
+import { createReporter, REPORT_GRACE_MS, REPORT_REPEAT_MS, SubjectFailure, conversationSubject, operationSubject } from "./report";
 
-test("a defect is reported at once; the host being unavailable only if it outlasts the grace period", async (t) => {
-  const timers = fakeTimers();
-  const lines: string[] = [];
-  const reporter = createReporter(line => lines.push(line), REPORT_GRACE_MS, timers);
-  cleanupScope(t).defer(() => reporter.dispose());
-  reporter.report(new TypeError("broken"));
-  reporter.report(new DeadlineExceeded());
-  reporter.report(new Error("Daemon client closed"));
-  assert.deepEqual(lines, ["TypeError: broken"]);
-  // A grace timer runs within the tick that brings it due, so none ran before the grace period ends.
-  await timers.tick(REPORT_GRACE_MS - 1);
-  assert.deepEqual(lines, ["TypeError: broken"]);
-  await timers.tick(1);
-  assert.deepEqual(lines, ["TypeError: broken", "Error: Compaction deadline exceeded", "Error: Daemon client closed"]);
-  assert.equal(timers.pending, 0);
+// A reporter on a clock the test moves, with every entry it logs.
+function reporter() {
+  let time = 0;
+  const lines: { subject: string; error: unknown }[] = [];
+  const reporter = createReporter((subject, error) => lines.push({ subject, error }), { now: () => time });
+  return { reporter, lines, advance(ms: number) { time += ms; } };
+}
+
+test("a logged entry is the error itself, so its stack and cause are logged with it", () => {
+  const { reporter: r, lines } = reporter();
+  const cause = Object.assign(new Error("EACCES: permission denied, open 'ledger.json'"), { code: "EACCES" });
+  const error = new Error("Claude observer file could not be read", { cause });
+  r.report("conversation a", error);
+  assertSame(lines, [{ subject: "conversation a", error }], "the object, not its text");
+  assert.equal(error.cause, cause, "with its cause");
+});
+
+test("a cause that recurs for one subject is logged once in each repeat window", () => {
+  const { reporter: r, lines, advance } = reporter();
+  // Each pass makes new error objects; the same cause is judged by what they say.
+  const eacces = () => new Error("observer read failed", { cause: Object.assign(new Error("EACCES"), { code: "EACCES" }) });
+  const first = eacces();
+  r.report("conversation a", first);
+  r.report("conversation a", eacces());
+  assertSame(lines, [{ subject: "conversation a", error: first }], "the same cause again is not logged again");
+  const other = eacces();
+  r.report("conversation b", other);
+  const changed = new Error("observer read failed", { cause: Object.assign(new Error("EIO"), { code: "EIO" }) });
+  r.report("conversation a", changed);
+  const logged = [{ subject: "conversation a", error: first }, { subject: "conversation b", error: other },
+    { subject: "conversation a", error: changed }];
+  assertSame(lines, logged, "another subject's cause is its own, and a different cause is logged when it first appears");
+  r.report("conversation a", new Stopped());
+  r.report("conversation a", new DeadlineExceeded());
+  r.report("conversation a", eacces());
+  assertSame(lines, logged, "within the window, a cause the subject already logged stays quiet, whatever came in between");
+  advance(REPORT_REPEAT_MS - 1);
+  r.report("conversation a", eacces());
+  assertSame(lines, logged);
+  advance(1);
+  const again = eacces();
+  r.report("conversation a", again);
+  r.report("conversation a", eacces());
+  assertSame(lines, [...logged, { subject: "conversation a", error: again }],
+    "once the window since it was last logged has passed, the cause is logged again, and a new window starts from that entry");
+});
+
+test("the repeat window is an hour", () => {
+  assert.equal(REPORT_REPEAT_MS, 60 * 60_000);
+});
+
+test("the same cause met twice in one report is logged once", () => {
+  const { reporter: r, lines } = reporter();
+  const first = new Error("EACCES: state.json");
+  r.report("tick", new AggregateError([first, new Error("EACCES: state.json")]));
+  assertSame(lines, [{ subject: "tick", error: first }]);
+});
+
+test("the same fault on two files is two causes, so the second file's is logged when it first appears", () => {
+  const { reporter: r, lines } = reporter();
+  const unsafe = (path: string) => new ObserverFileFault("Unsafe observer receipt directory", path, { code: "not_a_directory" });
+  const a = unsafe("/data/observers/a/receipts"), b = unsafe("/data/observers/b/receipts");
+  r.report("cleanup", a);
+  r.report("cleanup", b);
+  r.report("cleanup", unsafe("/data/observers/a/receipts"));
+  assertSame(lines, [{ subject: "cleanup", error: a }, { subject: "cleanup", error: b }]);
+});
+
+test("one failure handed to several callers is logged once in a window, under the first that reports it", () => {
+  const { reporter: r, lines, advance } = reporter();
+  // A pass that several callers joined rejects each of them with what it met.
+  const failure = new Error("EACCES: listing");
+  r.report("observation", failure);
+  r.report("conversation a", failure);
+  r.report("conversation a", new SubjectFailure("conversation b", failure));
+  assertSame(lines, [{ subject: "observation", error: failure }]);
+  advance(REPORT_REPEAT_MS);
+  r.report("conversation a", failure);
+  assertSame(lines, [{ subject: "observation", error: failure }, { subject: "conversation a", error: failure }],
+    "a window later it is a recurrence");
+});
+
+test("a group is logged cause by cause, each under the subject it belongs to", () => {
+  const { reporter: r, lines } = reporter();
+  const a = new Error("EIO: ledger of a"), b = new TypeError("bad observation of b"), page = new Error("listing page failed");
+  r.report("observation", new AggregateError([
+    new SubjectFailure(conversationSubject("a"), a),
+    new AggregateError([new SubjectFailure(conversationSubject("b"), b), new Stopped()]),
+    page,
+  ]));
+  assertSame(lines, [{ subject: "conversation a", error: a }, { subject: "conversation b", error: b },
+    { subject: "observation", error: page }]);
+  assert.equal(operationSubject("x"), "operation x");
+});
+
+test("the host being unavailable is logged once it has stayed unavailable for the grace period", () => {
+  const { reporter: r, lines, advance } = reporter();
+  r.report("tick", new DeadlineExceeded());
+  advance(REPORT_GRACE_MS - 1);
+  r.report("tick", new Error("Daemon client closed"));
+  assertSame(lines, [], "an outage shorter than the grace period is silent");
+  r.hostAnswered();
+  advance(REPORT_GRACE_MS);
+  r.report("tick", new DeadlineExceeded());
+  assertSame(lines, [], "a host answer starts the measure again");
+  advance(REPORT_GRACE_MS);
+  const lasting = new DeadlineExceeded();
+  r.report("observation", lasting);
+  assertSame(lines, [{ subject: "observation", error: lasting }], "a long outage is logged");
+  advance(1);
+  r.report("tick", new DeadlineExceeded());
+  assertSame(lines, [{ subject: "observation", error: lasting }], "once");
+  r.hostAnswered();
+  r.report("tick", new DeadlineExceeded());
+  advance(REPORT_GRACE_MS);
+  const next = new DeadlineExceeded();
+  r.report("tick", next);
+  assertSame(lines, [{ subject: "observation", error: lasting }, { subject: "tick", error: next }],
+    "a new outage after the host answered is logged again");
   assert.equal(REPORT_GRACE_MS, 30_000);
 });
 
-test("the host becoming unavailable as the plugin shuts down is never reported, but a defect of work already issued is", async () => {
-  const timers = fakeTimers();
-  const lines: string[] = [];
-  const reporter = createReporter(line => lines.push(line), REPORT_GRACE_MS, timers);
-  reporter.report(new DeadlineExceeded()); // a read stalled by the daemon shutting down
-  reporter.report(new Error("Daemon client closed")); // Paseo closed the API before cleanup
-  reporter.dispose(); // cleanup
-  // Work issued before the stop can still fail after it.
-  reporter.report(new TypeError("cut off"));
-  reporter.report(new Error("Daemon client closed"));
-  reporter.report(new Stopped());
-  assert.equal(timers.pending, 0, "disposal cleared every grace timer");
-  await timers.tick(REPORT_GRACE_MS);
-  assert.deepEqual(lines, ["TypeError: cut off"]);
+test("the Paseo client's lost connection and request timeout are the host not answering", () => {
+  const { reporter: r, lines, advance } = reporter();
+  r.report("tick", new DaemonConnectionError("Transport not connected", "DAEMON_CONNECTION_LOST"));
+  advance(REPORT_GRACE_MS - 1);
+  r.report("tick", new DaemonConnectionError("Timed out waiting for connection to send message", "DAEMON_REQUEST_TIMEOUT"));
+  assertSame(lines, [], "a short outage is silent");
+  advance(1);
+  const lasting = new DaemonConnectionError("Transport not connected", "DAEMON_CONNECTION_LOST");
+  r.report("tick", lasting);
+  assertSame(lines, [{ subject: "tick", error: lasting }], "a lasting one is logged");
 });
 
-test("a failing teardown step after disposal is still reported unless the host is gone", () => {
-  const lines: string[] = [];
-  const reporter = createReporter(line => lines.push(line));
-  reporter.dispose();
-  reporter.teardown(new TypeError("unsubscribe broke"));
-  reporter.teardown(new Error("Daemon client closed")); // Paseo closed the API before cleanup
-  reporter.teardown(new DeadlineExceeded());
-  assert.deepEqual(lines, ["TypeError: unsubscribe broke"]);
+test("the plugin's own stop is never logged, and neither is the host closing at shutdown", () => {
+  const { reporter: r, lines, advance } = reporter();
+  r.report("tick", new Stopped());
+  r.report("tick", new DeadlineExceeded());
+  r.dispose();
+  advance(REPORT_GRACE_MS);
+  r.report("tick", new Error("Daemon client closed"));
+  r.report("tick", new Stopped());
+  r.teardown(new Error("Daemon client closed"));
+  r.teardown(new Stopped());
+  assertSame(lines, []);
 });
 
-test("a group of failures is classified cause by cause", async () => {
-  const timers = fakeTimers();
-  const lines: string[] = [];
-  const reporter = createReporter(line => lines.push(line), REPORT_GRACE_MS, timers);
-  reporter.report(new AggregateError([new TypeError("one read broke"), new DeadlineExceeded(),
-    new AggregateError([new RangeError("nested defect"), new Stopped()])], "Observation pass failed"));
-  assert.deepEqual(lines, ["TypeError: one read broke", "RangeError: nested defect"],
-    "every defect in the group is reported at once");
-  await timers.tick(REPORT_GRACE_MS);
-  assert.deepEqual(lines, ["TypeError: one read broke", "RangeError: nested defect",
-    "Error: Compaction deadline exceeded"], "the host condition in it waits out the grace period");
-  reporter.dispose();
-  reporter.teardown(new AggregateError([new Error("Daemon client closed"), new TypeError("release broke")]));
-  assert.equal(lines.at(-1), "TypeError: release broke");
-  assert.equal(lines.length, 4);
+test("after shutdown began, a defect of work already issued is logged once however many owners hand it over", () => {
+  const { reporter: r, lines } = reporter();
+  r.dispose();
+  const failure = new Error("EIO: rename"), removal = new Error("EACCES: rm");
+  r.teardown(failure);
+  r.report("operation x", failure);
+  r.teardown(new AggregateError([failure, removal]));
+  assertSame(lines, [{ subject: "shutdown", error: failure }, { subject: "shutdown", error: removal }]);
 });
 
-test("the plugin's own stop is never reported", async () => {
-  const timers = fakeTimers();
-  const lines: string[] = [];
-  const reporter = createReporter(line => lines.push(line), REPORT_GRACE_MS, timers);
-  reporter.report(new Stopped());
-  assert.equal(timers.pending, 0);
-  reporter.dispose();
-  reporter.teardown(new Stopped());
-  assert.deepEqual(lines, []);
+test("after shutdown began, separately issued failures that read alike are each logged", () => {
+  const { reporter: r, lines } = reporter();
+  r.dispose();
+  const first = new Error("EIO: host refresh"), second = new Error("EIO: host refresh");
+  r.report("conversation a auto-compact.session", first);
+  r.report("conversation a auto-compact.session", second);
+  assertSame(lines, [{ subject: "conversation a auto-compact.session", error: first },
+    { subject: "conversation a auto-compact.session", error: second }]);
 });
 
-test("during teardown a failure handed over by several owners is logged once", () => {
-  const lines: string[] = [];
-  const reporter = createReporter(line => lines.push(line));
-  reporter.dispose();
-  // A nested write, the write around it and a stopped wait can all see one failure.
-  const failure = new Error("EIO: rename");
-  reporter.teardown(failure);
-  reporter.report(failure);
-  reporter.teardown(new AggregateError([failure, new Error("EACCES: rm")]));
-  assert.deepEqual(lines, ["Error: EIO: rename", "Error: EACCES: rm"]);
+test("after shutdown began, a group is still taken apart by subject, so a stop inside it stays quiet", () => {
+  const { reporter: r, lines } = reporter();
+  r.dispose();
+  const defect = new TypeError("bad read of b");
+  r.report("observation", new AggregateError([new SubjectFailure(conversationSubject("a"), new Stopped()),
+    new SubjectFailure(conversationSubject("b"), defect)]));
+  assertSame(lines, [{ subject: "conversation b", error: defect }]);
 });

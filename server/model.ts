@@ -1,6 +1,8 @@
+import { join } from "node:path";
 import { z } from "zod";
-import { CompactOperationSchema, StatusSchema, type Blocked, type CompactTarget, type Row } from "../shared/rpc";
+import { CompactOperationSchema, StatusSchema, type Blocked, type BlockedReason, type CompactTarget, type Row } from "../shared/rpc";
 import type { CacheWindow } from './cache';
+import type { ObserverReading } from './observer';
 
 export type Status = Row["status"];
 export interface Observation {
@@ -18,8 +20,9 @@ export interface Observation {
   activityKey?: string | null;
   observedEndedAt?: number | null;
   cache?: CacheWindow | null;
-  // The observer exists but could not be read just now (see observer.read).
-  observerUnreadable?: boolean;
+  // What reading the conversation's observer found, a real fault included (see
+  // ObserverReading); absent where no observer is read.
+  observer?: ObserverReading;
   // The host reopens this session before its next prompt, because a plugin
   // instance before this one started its observer. Until an ordinary message
   // has done that, nothing is compacted there.
@@ -75,12 +78,64 @@ export type CompactOutcome = { status: "completed" | "failed" | "unknown"; detai
 // A condition that makes sending wrong, not a fault: the attempt ends without
 // retry. Any other error before the dispatch marker is a fault, retried until
 // the send deadline. The worker alone makes this distinction.
-export class Refusal extends Error {}
+// Each refusal says which condition it is by its `code`, so nothing tells
+// refusals apart by their wording; its message is the reason shown to the user.
+export type RefusalCode = BlockedReason | "compaction_running" | "session_unavailable" | "session_unidentified" | "session_busy" |
+  "session_ineligible" | "session_changed" | "resume_required" | "reservation_cancelled" | "observer_unavailable" |
+  "observer_other_session" | "observer_not_set_up" | "claude_working";
+export class Refusal extends Error {
+  readonly code: RefusalCode;
+  constructor(message: string, code: RefusalCode) {
+    super(message);
+    this.code = code;
+  }
+}
+// A file or folder that is not there is the same as one with nothing to do;
+// any other error is a failure worth reporting.
+export const missing = (error: unknown): boolean =>
+  typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+// A file or folder of the observer's that cannot be used as one, which `path`
+// names. Each fault says which condition it is: by the underlying error it
+// keeps as its cause, or, when there is none, by its own `code`. So two kinds
+// at one path are two causes. `modifiedAt` is the file's time when it was read
+// before the fault, so nothing asks the file system for it again.
+export type ObserverFileFaultCode = "not_a_file" | "not_a_directory" | "over_size_limit" | "mid_write";
+type ObserverFileFaultOptions = ({ cause: unknown; code?: never } | { code: ObserverFileFaultCode; cause?: never }) &
+  { modifiedAt?: number };
+export class ObserverFileFault extends Error {
+  readonly path: string;
+  // Declared, not defined, so a fault with a cause has no `code` of its own and
+  // its cause's code is the one found.
+  declare readonly code?: ObserverFileFaultCode;
+  declare readonly modifiedAt?: number;
+  constructor(message: string, path: string, options: ObserverFileFaultOptions) {
+    super(message, "cause" in options ? { cause: options.cause } : undefined);
+    this.path = path;
+    if (options.code !== undefined) this.code = options.code;
+    if (options.modifiedAt !== undefined) this.modifiedAt = options.modifiedAt;
+  }
+}
 
-// Displays may show an unreadable observer as none; dispatch must not act on
-// that, so it throws a fault to retry instead.
+// The one rule for an observer reading nothing may act on, with why: a torn
+// read or a fault is a fault to retry (the fault itself, so its cause is
+// kept), and an observer that could not be set up is a refusal.
+export function unusableObserver(reading: ObserverReading | undefined): { error: unknown } | null {
+  if (reading?.kind === "torn")
+    return { error: new ObserverFileFault("Claude observer could not be read mid-write",
+      join(reading.directory, "ledger.json"), { code: "mid_write" }) };
+  if (reading?.kind === "fault") return { error: reading.error };
+  if (reading?.kind === "setup") return { error: new Refusal("Claude observer could not be set up in this session; reopen it", "observer_not_set_up") };
+  return null;
+}
+// An observer whose read failed or that could not be set up: the status it shows.
+export const observerFaulted = (reading: ObserverReading | undefined) =>
+  reading?.kind === "fault" || reading?.kind === "setup";
+export const OBSERVER_FAULT: Blocked = { reason: "observer_fault", detail: "Claude observer cannot read this session’s activity" };
+
+// Dispatch never acts on an observation whose observer could not be read.
 export function readable<T extends Observation | null>(agent: T): T {
-  if (agent?.observerUnreadable) throw new Error("Claude observer could not be read");
+  const unusable = unusableObserver(agent?.observer);
+  if (unusable) throw unusable.error;
   return agent;
 }
 
@@ -142,7 +197,7 @@ export interface Gateway {
   // every page is read; rejects if the config read or a listing page fails. Each
   // observation settles on its own, so one slow or failing read does not hide
   // the others.
-  list(observe: (observation: Promise<Observation>) => void): Promise<void>;
+  list(observe: (agentId: string, observation: Promise<Observation>) => void): Promise<void>;
   refresh(agentId: string): Promise<Observation | null>;
   compact(
     agentId: string,
@@ -150,7 +205,7 @@ export interface Gateway {
     execution: ExecutionContext
   ): Promise<CompactOutcome>;
   /** Automatic dispatch observes native activity; TTL may use the disclosed default. */
-  readiness?: (expected: Observation, dueAt?: number) => Promise<Blocked | null>;
+  readiness?: (expected: Observation, dueAt?: number) => Blocked | null;
   automatic?: (
     expected: Observation,
     guard: DispatchGuard | undefined,
@@ -159,6 +214,7 @@ export interface Gateway {
   inspect?: (operation: StoredOperation) => Promise<CompactOutcome | null>;
   /** Retire a finished operation's native request; best effort. */
   release?: (operation: StoredOperation) => Promise<void>;
-  /** Retire native requests an earlier plugin instance left prepared, as `decide` says. */
-  recover?: (decide: LeftoverDecision, report: (error: unknown) => void) => Promise<void>;
+  /** Retire native requests an earlier plugin instance left prepared, as `decide` says; rejects with every
+   * conversation's failure once all have been tried. */
+  recover?: (decide: LeftoverDecision) => Promise<void>;
 }
