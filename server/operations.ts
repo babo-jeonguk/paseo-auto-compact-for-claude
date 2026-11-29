@@ -52,9 +52,14 @@ export class OwnershipExpired extends Error {
     this.operationId = operationId;
   }
 }
-// The backoff before a request's next attempt, by the attempt that failed.
-export function retryDelay(_operationId: string, attempt: number): number {
-  return Math.min(1_000 * 2 ** Math.max(0, attempt - 1) + Math.floor(Math.random() * 500), MAX_RETRY_DELAY_MS);
+// The backoff before a request's next attempt, by the attempt that failed. Its
+// jitter is read from the request and attempt, so one request's retry is the
+// same every time, while requests whose faults began together do not all retry
+// at once.
+export function retryDelay(operationId: string, attempt: number): number {
+  const jitter = createHash("sha256").update(`${operationId}:${attempt}`).digest()
+    .readUInt32BE(0) % RETRY_JITTER_MS;
+  return Math.min(RETRY_BASE_MS * 2 ** Math.max(0, attempt - 1) + jitter, MAX_RETRY_DELAY_MS);
 }
 export const mayHaveSent = (operation: StoredOperation) => operation.kind === "legacy" ||
   !(operation.state === "expired" || (operation.state === "failed" && operation.evidence?.dispatchStartedAt === undefined));
@@ -93,6 +98,11 @@ export function syncJobs(state: State) {
 
 // Retries of a fault before the marker; the send deadline bounds how many.
 const MAX_RETRY_DELAY_MS = 30_000;
+// The first retry waits a second, doubling with each attempt.
+const RETRY_BASE_MS = 1_000;
+// Spreads requests whose faults began together, such as several conversations
+// after one outage, by up to half a second, as the random value did.
+const RETRY_JITTER_MS = 500;
 
 type Ending = CompactOutcome | "expired";
 function resultOf(ending: Ending, dispatched: boolean): { code: ResultCode; message: string } {
@@ -203,8 +213,8 @@ export function createOperationWorker(options: {
     delete operation.owner;
   }
   // Sending must start by sendBy, and automatic work within its delivery window.
-  const expiredUnsent = (operation: StoredOperation) =>
-    now() >= sendByOf(operation) || now() > (operation.deliveryExpiresAt ?? Infinity);
+  const expiredUnsent = (operation: StoredOperation, at: number) =>
+    at >= sendByOf(operation) || at > (operation.deliveryExpiresAt ?? Infinity);
   // `owner` takes a failure of the terminal write that outlived its wait, and
   // `fault` a failure of the release, both the run's.
   async function finish(id: string, ending: Ending, owner: (error: unknown) => void, fault: (error: unknown) => void) {
@@ -280,19 +290,23 @@ export function createOperationWorker(options: {
     // Every finish of this run reports through `late`.
     const finishRun = (id: string, ending: Ending) => finish(id, ending, late, reportError);
     try {
-      if (!outcomes.has(candidate.id) && now() < (candidate.nextAttemptAt ?? 0) && now() < deadlineOf(candidate)) return;
-      // Expiry and retained local outcomes can progress even before host attach.
-      if (!connected && !outcomes.has(candidate.id) && !candidate.evidence?.boundary && now() < deadlineOf(candidate)) return;
+      {
+        const at = now();
+        if (!outcomes.has(candidate.id) && at < (candidate.nextAttemptAt ?? 0) && at < deadlineOf(candidate)) return;
+        // Expiry and retained local outcomes can progress even before host attach.
+        if (!connected && !outcomes.has(candidate.id) && !candidate.evidence?.boundary && at < deadlineOf(candidate)) return;
+      }
       // Startup recovery clears owners, so a claim only ever replaces an earlier
       // worker of this process; that worker's later checkpoints then fail.
       const operation = await update(state => {
         const current = state.operations.find(entry => entry.id === candidate.id);
         if (!current || !operationPending(current)) return null;
+        const at = now();
         // A snapshot read before a fault must not skip the wait that fault wrote.
-        if (!outcomes.has(current.id) && now() < (current.nextAttemptAt ?? 0) &&
-            now() < deadlineOf(current)) return null;
+        if (!outcomes.has(current.id) && at < (current.nextAttemptAt ?? 0) &&
+            at < deadlineOf(current)) return null;
         current.owner = owner;
-        current.updatedAt = now();
+        current.updatedAt = at;
         if (current.evidence?.dispatchStartedAt === undefined && !outcomes.has(current.id)) {
           current.state = "dispatching";
           current.attempt = (current.attempt ?? 0) + 1;
@@ -318,7 +332,8 @@ export function createOperationWorker(options: {
       }
       // Sending must start by this time; observation then has its own deadline.
       const sendBy = sendByOf(operation);
-      if (expiredUnsent(operation)) return await finishRun(operation.id, "expired");
+      const at = now();
+      if (expiredUnsent(operation, at)) return await finishRun(operation.id, "expired");
       const read = <T>(work: () => Promise<T>) => readWithin(begin(work), sendBy, now(), timers, late, lifetime.signal);
       // Reading nothing is not evidence of change: an unreadable host, observer
       // or setting is thrown as a fault and retried; only a reading that shows a
@@ -328,10 +343,11 @@ export function createOperationWorker(options: {
       const allowed = async () => {
         const [latest, state] = await waitAll([read(() => settings()), read(() => store.read())]);
         if (!latest) throw new SettingsUnavailable();
+        const at = now();
         return !!agent && operation.reservationEndedAt !== undefined &&
-          now() <= (operation.deliveryExpiresAt ?? Infinity) &&
+          at <= (operation.deliveryExpiresAt ?? Infinity) &&
           automaticBlock({ agentId: operation.agentId, endedAt: operation.reservationEndedAt,
-            settings: latest, disabled: state.disabled, now: now(), agent }) === null;
+            settings: latest, disabled: state.disabled, now: at, agent }) === null;
       };
       // How this request is sent. Only a gateway with an observer dispatches
       // automatic work, so without one an automatic request cannot be sent.
@@ -355,12 +371,13 @@ export function createOperationWorker(options: {
         checkpoint: async (evidence: NonNullable<StoredOperation["evidence"]>) => {
           await update(state => {
             const current = state.operations.find(entry => entry.id === operation.id);
-            if (!held(current) || now() >= deadlineOf({ ...current, evidence: { ...current.evidence, ...evidence } }))
+            const at = now();
+            if (!held(current) || at >= deadlineOf({ ...current, evidence: { ...current.evidence, ...evidence } }))
               throw new OwnershipExpired(operation.id);
             current.evidence = { ...current.evidence, ...evidence,
               invalidated: !!current.evidence?.invalidated || !!evidence.invalidated };
             if (current.evidence.dispatchStartedAt !== undefined) current.state = "observing";
-            current.updatedAt = now();
+            current.updatedAt = at;
           }, late);
           if (evidence.dispatchStartedAt !== undefined) observeUntil = evidence.dispatchStartedAt + OBSERVATION_MS;
         },
@@ -408,14 +425,14 @@ export function createOperationWorker(options: {
           const current = state.operations.find(entry => entry.id === id);
           if (!held(current) || current.evidence?.dispatchStartedAt !== undefined) return "not-classified" as const;
           if (refusal) return refusal;
-          if (expiredUnsent(current)) return "expired" as const;
+          const at = now();
+          if (expiredUnsent(current, at)) return "expired" as const;
           // Never wait past the send deadline: the expiry is reported on time.
-          const delay = Math.min(1_000 * 2 ** Math.max(0, (current.attempt ?? 1) - 1) + Math.floor(Math.random() * 500),
-            MAX_RETRY_DELAY_MS, sendByOf(current) - now());
+          const delay = Math.min(retryDelay(current.id, current.attempt ?? 1), sendByOf(current) - at);
           current.state = "requested";
-          current.nextAttemptAt = now() + delay;
+          current.nextAttemptAt = at + delay;
           delete current.owner;
-          current.updatedAt = now();
+          current.updatedAt = at;
           return delay;
         }, late);
       } catch (writeError) {

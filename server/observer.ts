@@ -212,7 +212,7 @@ async function readObserverFile<S extends z.ZodType>(path: string, schema: S,
 export function createObserver(options: { home?: string; now: () => number; writes?: DurableWrites }) {
   const base = join(options.home ?? process.env.PASEO_HOME ?? join(homedir(), '.paseo'),
     'plugin-data', 'auto-compact-for-claude', 'observers');
-  const now = options.now ?? Date.now;
+  const now = options.now;
   const writes = options.writes ?? createDurableWrites();
   // The observer launch this plugin instance last started for each agent.
   const launchesStartedHere = new Map<string, string>();
@@ -310,11 +310,12 @@ export function createObserver(options: { home?: string; now: () => number; writ
       return { kind: 'placeholder', directory, preparedAt: manifest.value.preparedAt ?? ledgerFile.modifiedAt };
     if (ledgerFile.kind === 'torn') return { kind: 'torn', directory };
     const ledger = ledgerFile.value;
+    const at = now();
     if (ledger.launchId !== manifest.value.launchId || ledger.closed ||
-        now() < ledger.updatedAt - CLOCK_STEP_TOLERANCE_MS || now() - ledger.updatedAt > 60_000)
+        at < ledger.updatedAt - CLOCK_STEP_TOLERANCE_MS || at - ledger.updatedAt > 60_000)
       return { kind: 'none' };
     const cache = await cacheWindow(ledger.cacheRequest, ledger.transcriptPath,
-      ledger.sessionId ?? '', ledger.ordinaryEndedAt, now());
+      ledger.sessionId ?? '', ledger.ordinaryEndedAt, at);
     return { kind: 'ledger', directory, ledger: { ...ledger, cache, cacheDeadline: cache?.deadline ?? null } };
   }
   // Whether a launch other than the active one is due for removal: closed, or
@@ -346,13 +347,14 @@ export function createObserver(options: { home?: string; now: () => number; writ
     if (ledger.kind === 'value' && ledger.value.closed) return { due: true, failures };
     return { due: ledger.kind === 'absent' ? await folderIdle() : idle(ledger.modifiedAt), failures };
   }
-  function reason(ledger: Ledger | undefined, agent: Observation, dueAt = now()): Blocked | null {
+  function reason(ledger: Ledger | undefined, agent: Observation, dueAt?: number): Blocked | null {
     if (!ledger || ledger.sessionId !== agent.sessionId)
       return { reason: 'observer_missing', detail: 'Claude observer unavailable; start a new conversation session' };
     if (claudeWorking(ledger)) return { reason: 'claude_working', detail: 'Claude is still working' };
     if (ledger.cacheDeadline === null) return { reason: 'waiting_for_reply', detail: 'Waiting for an ordinary reply' };
-    if (now() >= ledger.cacheDeadline - 30_000) return { reason: 'cache_window_passed', detail: 'Cache window passed' };
-    if (dueAt >= ledger.cacheDeadline - 30_000) return { reason: 'idle_delay_exceeds_cache',
+    const at = now();
+    if (at >= ledger.cacheDeadline - 30_000) return { reason: 'cache_window_passed', detail: 'Cache window passed' };
+    if ((dueAt ?? at) >= ledger.cacheDeadline - 30_000) return { reason: 'idle_delay_exceeds_cache',
       detail: `Idle delay exceeds the ${ledger.cache?.ttlMinutes}-minute cache window (${ledger.cache?.source})` };
     return null;
   }

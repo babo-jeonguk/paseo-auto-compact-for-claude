@@ -63,6 +63,9 @@ const plainError = 'A plain Error can be told apart only by its wording: give ea
   'classify it by type (CODING_STANDARDS.md "Errors are classified").';
 const definiteAssignment = 'A definite assignment asserts a value present instead of letting the type checker see ' +
   'it set: initialize it, narrow it or handle the case where it is not (CODING_STANDARDS.md "General path first").';
+const ambient = 'Server code takes its clock as a required option and reads it once per decision, and derives ' +
+  'what must vary from its input, so the same input gives the same decision and a test can pin it: no real clock ' +
+  'and no random number (CODING_STANDARDS.md "Decisions apart from effects").';
 const namedTiming = 'A timer or deadline argument is a named constant with an _MS suffix and a comment ' +
   'that says why it has that value (CODING_STANDARDS.md "Named timings").';
 const timer = "/^(setTimeout|setInterval)$/";
@@ -251,6 +254,17 @@ const definiteRules = [{
   message: definiteAssignment,
 }];
 
+// The real clock and a random number in server code: `Date.now` and
+// `Math.random`, called or taken as a value, by name or through the global
+// object with a written key. The plugin's entry point wires the real clock in.
+const globalObject = (name) => `:matches([object.name='${name}'], ` +
+  `[object.object.name=/^global(This)?$/]${writtenKey(name, "object.")})`;
+const ambientRules = [{
+  selector: `MemberExpression${globalObject("Date")}${writtenKey("now")}, ` +
+    `MemberExpression${globalObject("Math")}${writtenKey("random")}`,
+  message: ambient,
+}];
+
 // A built-in promise combinator, by name or with a written key, called or
 // taken as a value. One reached through another name is left to review.
 const combinatorRules = [{
@@ -306,7 +320,7 @@ const directives = {
 // the same list less the one rule it is the boundary for.
 const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules];
 const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
-  ...definiteRules];
+  ...definiteRules, ...ambientRules];
 const without = (rules, boundary) => rules.filter(rule => rule !== boundary);
 
 // A later entry's no-restricted-syntax replaces an earlier one's for the same

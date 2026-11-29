@@ -69,7 +69,7 @@ export function createGateway(options: {
   answered: () => void;
 }) {
   const { observer } = options;
-  const now = options.now ?? Date.now;
+  const now = options.now;
   const timers = options.timers ?? systemTimers;
   const pending = new Map<string, { turnId: string | null }>();
   const busy = new Set<string>();
@@ -300,7 +300,8 @@ export function createGateway(options: {
       const current = await read(gateway.refresh(agentId).then(readable));
       // Running out of time is a fault the worker retries until the send
       // deadline; before then, a worker that is no longer current has stopped.
-      if (now() > startBy || now() >= deadline) throw new SendWindowPassed(id);
+      const at = now();
+      if (at > startBy || at >= deadline) throw new SendWindowPassed(id);
       if (stopped || !execution.current()) throw new Stopped();
       const beforeSend = "Reservation cancelled or session changed before send";
       if (!current) throw new Refusal(beforeSend, "session_unavailable");
@@ -343,9 +344,10 @@ export function createGateway(options: {
         if (native && native.status !== "completed") return native;
         // With an observer, history is only worth reading once Claude reports
         // completion; without one, the command turn's end is the other half.
+        const refetchAt = now();
         if (losses && (!operation || native?.status === "completed") &&
-            now() - lastRefetch >= HISTORY_REFETCH_INTERVAL_MS) {
-          lastRefetch = now();
+            refetchAt - lastRefetch >= HISTORY_REFETCH_INTERVAL_MS) {
+          lastRefetch = refetchAt;
           const at = losses;
           // A failed or late read is evidence of nothing; the next poll reads again.
           const found = await wait(history(agentId, id)).catch(error => { keep(error); return null; });

@@ -119,12 +119,12 @@ export function createReporter(log: (subject: string, error: unknown) => void,
   const isObject = (cause: unknown): cause is object =>
     (typeof cause === "object" && cause !== null) || typeof cause === "function";
 
-  const outage = (subject: string, cause: unknown) => {
+  const outage = (subject: string, cause: unknown, at: number) => {
     if (outageOpenedAt === null) {
-      outageOpenedAt = now();
+      outageOpenedAt = at;
       outageLogged = false;
     }
-    if (!outageLogged && now() - outageOpenedAt >= graceMs) {
+    if (!outageLogged && at - outageOpenedAt >= graceMs) {
       outageLogged = true;
       log(subject, cause);
     }
@@ -166,7 +166,7 @@ export function createReporter(log: (subject: string, error: unknown) => void,
     for (const [label, cause] of attributedCauses(subject, failure)) {
       if (cause instanceof Stopped) continue;
       if (hostUnavailable(cause)) {
-        if (!shuttingDown) outage(label, cause);
+        if (!shuttingDown) outage(label, cause, at);
         continue;
       }
       if (isObject(cause) && recent(objects.get(cause), at)) continue;
