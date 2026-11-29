@@ -54,3 +54,12 @@ export function assertSame(actual: unknown, expected: unknown, message?: string)
   throw new assert.AssertionError({ actual, expected, operator: "assertSame",
     message: message ?? `Expected the same values, each error as the very object:\n${inspect(actual)}\nshould be\n${inspect(expected)}` });
 }
+
+// The error matcher for `assert.rejects` and `assert.throws`: the failure must
+// be the same as `expected` by the rules above, so a test names an error by
+// its type and fields (`anInstanceOf`), or, when the test made it, as the very
+// object, never by its wording.
+export const sameAs = (expected: unknown) => (actual: unknown): true => {
+  assertSame(actual, expected);
+  return true;
+};

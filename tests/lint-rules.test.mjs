@@ -335,6 +335,33 @@ test('server code combines waits only through waitAll', () => {
     passes(file, 'await Promise.all([read(), write()]);');
 });
 
+// An error told apart only by its wording can be classified, tested and
+// deduplicated only by reading its message, so code that throws gives each
+// condition its own type.
+test('server, shared and script code and the server entry point throw no plain Error', () => {
+  const plainError = /give each condition it throws for its own type or code[^]*CODING_STANDARDS\.md "Errors are classified"/;
+  const plain = [
+    "throw new Error('Plugin stopped');",
+    "throw Error('Plugin stopped');",
+    'reject(new Error(`gh ${args[0]} failed`));',
+    "const failure = new Error('state unreadable', { cause: error });",
+    "throw new globalThis.Error('Plugin stopped');",
+    "throw globalThis['Error']('Plugin stopped');",
+  ];
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'scripts/a.ts', 'scripts/a.mjs', 'index.server.ts', 'server/deadline.ts'])
+    for (const code of plain) flags(file, code, plainError);
+  for (const code of [
+    'throw new StateUnreadable(path, error);',
+    "class StateUnreadable extends Error { constructor(path) { super('unreadable'); this.path = path; } }",
+    "throw new AggregateError(failures, 'cleanup failed');",
+    'if (error instanceof Error) report(error);',
+  ]) passes('server/a.ts', code);
+  // The client, the tests and the suites are outside this rule.
+  for (const file of ['client/a.tsx', 'index.client.tsx', 'server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs',
+    'tests/support/a.ts', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'])
+    passes(file, "throw new Error('Plugin stopped');");
+});
+
 test('product timer and deadline arguments are named constants', () => {
   // Server code calls no global timer at all, so its timers are injected ones.
   for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs']) {

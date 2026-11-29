@@ -5,14 +5,14 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped } from "./deadline";
 import { ObserverFileFault, Refusal, type ExecutionContext, type OperationEvidence, type StoredOperation } from "./model";
-import { createGateway, EVIDENCE_POLL_MS } from "./gateway";
+import { createGateway, EVIDENCE_POLL_MS, HostNotAttached, SendWindowPassed } from "./gateway";
 import { createObserver, QUERY_RESTARTED_REFUSAL } from "./observer";
 import { createOperationWorker } from "./operations";
 import { createScheduler } from "./scheduler";
 import { createKeyedQueue, createQueue } from "./queue";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { changes } from "../tests/support/changes";
-import { anInstanceOf, assertSame } from "../tests/support/same";
+import { anInstanceOf, assertSame, sameAs } from "../tests/support/same";
 import { fakeTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
@@ -443,7 +443,7 @@ test('last-moment off policy and expired delivery prevent public send', async (t
     const host = fixture(scope, [], undefined, false, [], { observer: observer(null) });
     // Policy off is a reading; running out of time is not.
     await assert.rejects(host.gateway.automatic!((await host.gateway.refresh('a'))!, guard),
-      guard.expiresAt ? Refusal : /Send deadline passed/);
+      guard.expiresAt ? Refusal : sameAs(anInstanceOf(SendWindowPassed, { name: "SendWindowPassed" })));
     assert.equal(host.sendCount(), 0);
   }
 });
@@ -642,7 +642,7 @@ test("every external gateway wait is bounded, including send and release", async
       await host.clock.tick(49);
       assert.equal(host.clock.timers.pending, 1, `${stalled}: still waiting a moment before the deadline`);
       await host.clock.tick(1);
-      await assert.rejects(attempt, /deadline/i, stalled);
+      await assert.rejects(attempt, DeadlineExceeded, stalled);
       assert.equal(host.sendCount(), 0, stalled);
       assert.equal(host.clock.timers.pending, 0, `${stalled}: nothing is left armed`);
       continue;
@@ -671,7 +671,7 @@ test("stopping the gateway ends a waiting attempt at once and leaves none of its
   const unsent = before.gateway.automatic!(agent);
   await reached;
   before.stop();
-  await assert.rejects(unsent, /stopped/i);
+  await assert.rejects(unsent, Stopped);
   assert.equal(before.sendCount(), 0);
   assert.equal(before.clock.timers.pending, 0, "the read's deadline is cleared");
   // After sending, a history read that never ends is abandoned and the outcome
@@ -1898,4 +1898,63 @@ test("an observer fault in the refresh that verifies completion reaches the atte
   const host = fixture(scope, COMPLETED, undefined, false, undefined, { observer: native });
   assert.equal((await host.gateway.compact("a")).status, "completed", "the session is still the same one");
   assertSame(host.faults, [unreadable]);
+});
+
+// Each condition the gateway throws for has its own type, which its owner
+// classifies, and carries what it concerns.
+test("a gateway with no host attached yet fails with its own type", async () => {
+  const timers = fakeTimers();
+  const host = createGateway({ now: () => START, timers, answered: () => {} });
+  await assert.rejects(host.gateway.refresh("a"), sameAs(anInstanceOf(HostNotAttached, { name: "HostNotAttached" })));
+  host.stop();
+});
+
+test("a call after the gateway stopped is the plugin's own stop: nothing is sent and nothing is reported", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, []);
+  host.stop();
+  await assert.rejects(host.gateway.compact("a"), sameAs(anInstanceOf(Stopped)));
+  assert.equal(host.sendCount(), 0);
+  // The worker classifies it as the stop: the request expires unsent and the
+  // stop is not its cause.
+  const time = host.clock.now();
+  const agent = (await host.gateway.refresh("a"))!;
+  let state: import("./model").State = { version: 1, disabled: [], jobs: [], operations: [{
+    id: "after-stop", agentId: "a", revision: agent.revision!, target: { sessionId: agent.sessionId, activityKey: agent.activityKey ?? null },
+    kind: "manual", state: "requested", createdAt: time, updatedAt: time, result: null, inputFingerprint: "after-stop",
+    sendBy: time + 10_000, attempt: 0 }] };
+  const queue = createQueue();
+  const reporter = testReporter(scope);
+  const worker = createOperationWorker({
+    store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
+    update: change => queue.run(async () => { const next = structuredClone(state); const value = change(next); state = next; return value; }),
+    gateway: host.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: host.clock.now, timers: host.clock.timers, reporter,
+  });
+  await worker.reconcile();
+  assert.equal(state.operations[0].state, "requested", "a stop is retried like any bound, not refused");
+  await host.clock.tick(10_000);
+  await worker.reconcile();
+  worker.stop();
+  assert.equal(state.operations[0].state, "expired");
+  assert.equal(host.sendCount(), 0);
+  reporter.assertReports([]);
+});
+
+test("a send window that passes while the attempt reads fails with its own type, naming the operation", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, [], undefined, false, [], { observer: observer(null) });
+  const agent = (await host.gateway.refresh("a"))!;
+  const refresh = host.ref.refresh;
+  let reads = 0;
+  // The read just before sending ends after the window the guard allows, and
+  // well inside the send deadline, so no wait of the attempt ends it first.
+  host.ref.refresh = async () => {
+    if (++reads === 2) await host.clock.tick(20);
+    return refresh();
+  };
+  const attempt = host.gateway.automatic!(agent, { expiresAt: host.clock.now() + 10, allowed: async () => true }, {
+    id: "late", sendBy: host.clock.now() + 30_000, checkpoint: async () => {}, current: () => true,
+    fault: host.fault, cleanupFault: host.cleanupFault });
+  await assert.rejects(attempt, sameAs(anInstanceOf(SendWindowPassed, { name: "SendWindowPassed", operationId: "late" })));
+  assert.equal(host.sendCount(), 0);
 });

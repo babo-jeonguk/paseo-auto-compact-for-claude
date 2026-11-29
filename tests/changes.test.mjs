@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { changes } from './support/changes.ts';
+import { sameAs } from './support/same.ts';
 
 test('a wait ends at the change that makes its condition hold, or at once if it already holds', async () => {
   const signal = changes();
@@ -20,8 +21,9 @@ test('a wait ends at the change that makes its condition hold, or at once if it 
 test('a condition that throws fails the wait, not the caller of changed()', async () => {
   const signal = changes();
   let broken = false;
-  const waiting = signal.until(() => { if (broken) throw new Error('broken'); return false; });
+  const failure = new Error('broken');
+  const waiting = signal.until(() => { if (broken) throw failure; return false; });
   broken = true;
   assert.doesNotThrow(() => signal.changed());
-  await assert.rejects(waiting, /broken/);
+  await assert.rejects(waiting, sameAs(failure));
 });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createOperationWorker, leftoverRetirement, recoverOperations } from "./operations";
+import { createOperationWorker, leftoverRetirement, OwnershipExpired, recoverOperations, SettingsUnavailable } from "./operations";
 import { createQueue } from "./queue";
 import { TICK_INTERVAL_MS } from "./scheduler";
 import { dueAt } from "./policy";
@@ -8,7 +8,7 @@ import { changes } from "../tests/support/changes";
 import { fakeTimers } from "../tests/support/timers";
 import { cleanupScope, type ScopeContext } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
-import { anInstanceOf } from "../tests/support/same";
+import { anInstanceOf, assertSame } from "../tests/support/same";
 import { drainer } from "../tests/support/drained";
 import { gate, type Gate } from "../tests/support/gate";
 import { DEFAULT_SETTINGS, type Settings } from "../shared/settings";
@@ -648,6 +648,35 @@ test("an unreadable observer or settings is retried, never read as a changed ses
     assert.equal(f.operation.result, null, fault);
     assert.equal(f.sends, 0, fault);
   }
+});
+
+// Settings that cannot be read are a fault of their own type: retried, and the
+// cause of the request's expiry once its send deadline passes.
+test("unreadable settings are retried as their own fault and are the cause an expired request reports", async (t) => {
+  const f = fixture(t);
+  const worker = f.make(async () => null);
+  await worker.reconcile();
+  assert.equal(f.operation.state, "requested");
+  f.advance(180_000);
+  await worker.reconcile();
+  assert.equal(f.operation.state, "expired");
+  assert.equal(f.sends, 0);
+  f.reporter.assertReports([ofOperationA(anInstanceOf(SettingsUnavailable, { name: "SettingsUnavailable" }))]);
+});
+
+test("a checkpoint after the worker's ownership expired fails with its own type, naming the operation", async (t) => {
+  const f = fixture(t);
+  let refused: unknown;
+  f.gateway.compact = async (_id, _expected, execution) => {
+    f.advance(180_000);
+    refused = await execution.checkpoint({ boundary: false }).then(() => null, (error: unknown) => error);
+    throw refused;
+  };
+  await f.make().reconcile();
+  assertSame(refused, anInstanceOf(OwnershipExpired, { name: "OwnershipExpired", operationId: "operation-a" }));
+  assert.equal(f.operation.evidence?.dispatchStartedAt, undefined, "the marker was never written");
+  assert.equal(f.operation.state, "expired");
+  f.reporter.assertReports([ofOperationA(refused)]);
 });
 
 test("a finished operation retires its native request, so it cannot claim a later /compact", async (t) => {

@@ -36,6 +36,22 @@ export function sameActivity(operation: Pick<CompactOperation, "agentId" | "revi
 
 // Only an expired request, or a failure without the persisted dispatch marker,
 // proves that nothing was sent. Legacy history never recorded the marker.
+// The plugin's settings could not be read before sending: a fault the worker
+// retries until the send deadline.
+export class SettingsUnavailable extends Error {
+  override readonly name = "SettingsUnavailable";
+  constructor() { super("Compact settings could not be read"); }
+}
+// A checkpoint from a worker that no longer holds `operationId`, or whose
+// phase deadline has passed: its evidence is not saved.
+export class OwnershipExpired extends Error {
+  override readonly name = "OwnershipExpired";
+  readonly operationId: string;
+  constructor(operationId: string) {
+    super("Compaction worker ownership expired");
+    this.operationId = operationId;
+  }
+}
 export const mayHaveSent = (operation: StoredOperation) => operation.kind === "legacy" ||
   !(operation.state === "expired" || (operation.state === "failed" && operation.evidence?.dispatchStartedAt === undefined));
 

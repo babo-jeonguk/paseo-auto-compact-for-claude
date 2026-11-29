@@ -27,6 +27,21 @@ interface Version {
   pre: string[];
 }
 
+// A version string this script cannot read; `text` is what it was given.
+export class InvalidVersion extends Error {
+  override readonly name = "InvalidVersion";
+  readonly text: string;
+  constructor(text: string) {
+    super(`${JSON.stringify(text)} is not a version`);
+    this.text = text;
+  }
+}
+// The simulation's dependencies pin no Paseo CLI, so there is no baseline.
+export class NoPinnedVersion extends Error {
+  override readonly name = "NoPinnedVersion";
+  constructor() { super("the simulation pins no @getpaseo/cli version"); }
+}
+
 const MARKER = /<!-- paseo-release-watch line=(\S+) version=(\S+) -->/g;
 
 function parseVersion(text: string): Version {

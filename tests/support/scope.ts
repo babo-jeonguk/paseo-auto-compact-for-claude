@@ -29,6 +29,17 @@ export interface CleanupScope {
   run(command: string, args: readonly string[], options: Omit<ChildOptions, "stdio">): Promise<Output>;
 }
 
+// The scope refuses a child an IPC channel, which it could not close for it;
+// `option` names the spawn option that asked for one.
+export class IpcChannelRefused extends Error {
+  override readonly name = "IpcChannelRefused";
+  readonly option: "stdio";
+  constructor(option: "stdio") {
+    super("A child started through the scope takes no IPC channel");
+    this.option = option;
+  }
+}
+
 export type ChildOptions = Omit<SpawnOptions, "timeout" | "detached"> & { timeout: number };
 export type Child = ChildProcess & { temp: string; timedOut: boolean };
 // What run() collected from a child that exited 0, and the child's temp folder.
@@ -88,7 +99,7 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
     async spawn(command, args, { timeout, env = process.env, ...options }) {
       // An IPC channel is not a pipe the scope can close when it cannot reach
       // a process holding it, and no test needs one.
-      if ([options.stdio].flat().includes("ipc")) throw new Error("A child started through the scope takes no IPC channel");
+      if ([options.stdio].flat().includes("ipc")) throw new IpcChannelRefused("stdio");
       // Acquired first, so it goes only once the tree has ended.
       const temp = await scope.folder("compact-child-");
       const child = Object.assign(start(command, args, {

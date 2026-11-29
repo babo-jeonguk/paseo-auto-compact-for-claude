@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { chmod, mkdir, readFile, readdir, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { basename, join, delimiter, dirname } from 'node:path';
-import { createObserver, QUERY_RESTARTED_REFUSAL } from './observer';
+import { createObserver, ObserverStarting, QUERY_RESTARTED_REFUSAL } from './observer';
 import { CLOCK_STEP_TOLERANCE_MS } from './deadline';
 import { z } from 'zod';
 import { observerAsset } from './observer-assets.generated';
@@ -19,7 +19,7 @@ import { fakeTimers } from '../tests/support/timers';
 import { drainer } from '../tests/support/drained';
 import { defects } from '../tests/support/defects';
 import { failuresOf } from '../tests/support/failures';
-import { anInstanceOf, assertSame } from '../tests/support/same';
+import { anInstanceOf, assertSame, sameAs } from '../tests/support/same';
 import type { PluginHandlerContext } from '@getpaseo/plugin/server';
 
 // Orders delivered failures by the file each concerns, for checks whose folders
@@ -627,6 +627,7 @@ test('a placeholder ledger is a starting observer until a turn completes after t
   // A freshly opened session: the observer has not written its first ledger yet.
   f.advance(5_000);
   await f.observer.prepareSession(f.request, true);
+  const launch = join(f.parent, JSON.parse(await readFile(join(f.parent, 'current.json'), 'utf8')).launchId);
   const preparedAt = 1_005_000;
   const before = { ...f.agent, revision: new Date(preparedAt - 1).toISOString() };
   f.advance(30_000);
@@ -634,7 +635,7 @@ test('a placeholder ledger is a starting observer until a turn completes after t
   assert.equal(await kindOf(f.observer), 'placeholder', 'a placeholder is neither a fault nor absence');
   // Starting is a fault at dispatch, retried until the send deadline, never a refusal.
   await assert.rejects(f.observer.prepare(before, false, 1_100_000).ready,
-    (error: Error) => error.constructor.name !== 'Refusal');
+    sameAs(anInstanceOf(ObserverStarting, { name: 'ObserverStarting', path: launch })));
   // A turn that started after preparation and is still running proves nothing yet.
   const running = { ...f.agent, idle: false, revision: new Date(preparedAt + 1).toISOString() };
   assert.equal((await ready(f.observer, running))?.reason, 'observer_starting');
@@ -642,7 +643,7 @@ test('a placeholder ledger is a starting observer until a turn completes after t
   const finished = { ...running, idle: true };
   assert.equal((await ready(f.observer, finished))?.reason, 'observer_missing');
   await assert.rejects(f.observer.prepare(finished, false, 1_100_000).ready,
-    (error: Error) => error.constructor.name === 'Refusal');
+    sameAs(anInstanceOf(Refusal, { code: 'observer_missing' })));
   // The decision is read from disk, so a restarted plugin gives the same answers.
   const restarted = createObserver({ home: f.home, now: () => 1_035_000 });
   assert.equal((await ready(restarted, before))?.reason, 'observer_starting');

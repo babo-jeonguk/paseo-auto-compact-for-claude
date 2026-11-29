@@ -3,12 +3,13 @@ import { test } from "node:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { createCachedStore, createStore } from "./store";
+import { createCachedStore, createStore, StateUnreadable } from "./store";
 import type { State, StateStore } from "./model";
 import { claudeProvider } from "./gateway";
 import { syncJobs } from "./operations";
 import { StatusSchema } from "../shared/rpc";
 import { cleanupScope } from "../tests/support/scope";
+import { anInstanceOf, sameAs } from "../tests/support/same";
 
 const released = new URL("../tests/fixtures/state-v1.0.2.json", import.meta.url);
 // v1.0.2's own state schema, verbatim: what a rollback reads.
@@ -66,7 +67,8 @@ test("file store retains off policies and processed revisions across instances",
   assert.deepEqual((await createStore(path).read()).jobs[1].skip,
     { id: "skip-id", dueAt: 1000, sessionId: "native-b" });
   await writeFile(path, "{broken");
-  await assert.rejects(first.read(), /unreadable/);
+  await assert.rejects(first.read(), sameAs(anInstanceOf(StateUnreadable,
+    { name: "StateUnreadable", path, cause: anInstanceOf(SyntaxError) })));
   assert.equal(await readFile(path, "utf8"), "{broken");
 });
 
@@ -122,10 +124,11 @@ test("the state v1.0.2 really wrote migrates to legacy history and keeps every g
   const written = JSON.parse(await readFile(path, "utf8"));
   assert.equal(written.version, 1, "additive fields keep the version v1.0.2 reads");
   assert.deepEqual(await createStore(path).read(), migrated);
-  await assert.rejects(store.write({ ...migrated, operations: [migrated.operations[0], migrated.operations[0]] }));
+  await assert.rejects(store.write({ ...migrated, operations: [migrated.operations[0], migrated.operations[0]] }),
+    sameAs(anInstanceOf(z.ZodError)));
   assert.deepEqual(await createStore(path).read(), migrated, "invalid write must not replace saved state");
   await writeFile(path, JSON.stringify({ ...written, version: 2 }));
-  await assert.rejects(store.read(), /unreadable/);
+  await assert.rejects(store.read(), sameAs(anInstanceOf(StateUnreadable, { path })));
 });
 
 test("a rollback to v1.0.2 reads our state, keeps attempted activities guarded and rolls forward again", async (t) => {
@@ -216,8 +219,9 @@ test("a failed write leaves the last persisted snapshot readable", async () => {
   const store = createCachedStore(file.inner);
   const state = await store.read();
   state.disabled = ["never-persisted"];
-  file.failWrite(new Error("disk full"));
-  await assert.rejects(store.write(state), /disk full/);
+  const full = new Error("disk full");
+  file.failWrite(full);
+  await assert.rejects(store.write(state), sameAs(full));
   assert.deepEqual((await store.read()).disabled, ["a"]);
   assert.deepEqual(file.saved.disabled, ["a"]);
 });
@@ -241,9 +245,10 @@ test("callers cannot change the cached snapshot through a read or a written obje
 test("a read error is not cached: the next read asks the file again", async () => {
   const file = countingStore();
   const cold = createCachedStore(file.inner);
-  file.failRead(new Error("Auto Compact state is unreadable; automation stopped"));
-  await assert.rejects(cold.read(), /unreadable/);
-  await assert.rejects(cold.read(), /unreadable/);
+  const unreadable = new Error("EIO: state file");
+  file.failRead(unreadable);
+  await assert.rejects(cold.read(), sameAs(unreadable));
+  await assert.rejects(cold.read(), sameAs(unreadable));
   file.failRead(null);
   assert.deepEqual((await cold.read()).disabled, ["a"]);
   assert.equal(file.counts.reads, 3);
@@ -267,13 +272,15 @@ test("the cached file store keeps today's unreadable-state failure and missing-f
   assert.deepEqual(await missing.read(), { version: 1, disabled: [], jobs: [], operations: [] });
   await writeFile(join(root, "corrupt.json"), "{not json");
   const corrupt = createCachedStore(createStore(join(root, "corrupt.json")));
-  await assert.rejects(corrupt.read(), /unreadable; automation stopped/);
-  await assert.rejects(corrupt.read(), /unreadable; automation stopped/);
+  const unreadable = anInstanceOf(StateUnreadable, { path: join(root, "corrupt.json"), cause: anInstanceOf(SyntaxError) });
+  await assert.rejects(corrupt.read(), sameAs(unreadable));
+  await assert.rejects(corrupt.read(), sameAs(unreadable));
   await writeFile(join(root, "corrupt.json"), JSON.stringify({ version: 1, disabled: ["x"], jobs: [], operations: [] }));
   assert.deepEqual((await corrupt.read()).disabled, ["x"]);
 });
 
 test("a read error clears a snapshot that a concurrent read cached, so the next read asks the file", async () => {
+  const unreadable = new Error("EIO: state file");
   const replies: Array<{ settle(): void }> = [];
   let reads = 0;
   const inner: StateStore = {
@@ -282,7 +289,7 @@ test("a read error clears a snapshot that a concurrent read cached, so the next 
       const call = reads;
       return new Promise<State>((resolve, reject) => replies.push({ settle: () => call === 1
         ? resolve({ version: 1, disabled: ["cached"], jobs: [], operations: [] })
-        : reject(new Error("Auto Compact state is unreadable; automation stopped")) }));
+        : reject(unreadable) }));
     },
     write: async () => {},
   };
@@ -291,11 +298,11 @@ test("a read error clears a snapshot that a concurrent read cached, so the next 
   replies[0].settle();
   assert.deepEqual((await first).disabled, ["cached"]);
   replies[1].settle();
-  await assert.rejects(second, /unreadable/);
+  await assert.rejects(second, sameAs(unreadable));
   const third = store.read();
   assert.equal(reads, 3, "the read after an error goes to the file again");
   replies[2].settle();
-  await assert.rejects(third, /unreadable/);
+  await assert.rejects(third, sameAs(unreadable));
 });
 
 test("a blocked reservation reads back with its reason code; records without one, or from a rollback, still load", async (t) => {

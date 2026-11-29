@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import contribute from "../index.server";
+import contribute, { RequestFailed } from "../index.server";
 import { stateChangedSubscription, toggleRpc } from "../shared/rpc";
 import type { Job, State, StoredOperation } from "./model";
 import { changedConversations } from "./state-changes";
@@ -9,6 +9,7 @@ import { drainer } from "../tests/support/drained";
 import { paseoHome, pluginHost } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
 import { held } from "../tests/support/gate";
+import { anInstanceOf, assertSame } from "../tests/support/same";
 
 type Event = { agentId: string | null; revision: number };
 type Subscribe = (input: { agentId?: string },
@@ -141,8 +142,6 @@ test("a change is narrowed to the conversations whose shown state it changes", (
     ["a", "b"]);
 });
 
-// The one message a screen receives for any failure the plugin's boundary logs.
-const REQUEST_FAILED = "Couldn't complete the request. Try again.";
 
 test("a push that fails while the subscription is open ends it with one fixed message, and the cause is logged", async (t) => {
   for (const when of ["throws at once", "rejects later"] as const) {
@@ -158,7 +157,8 @@ test("a push that fails while the subscription is open ends it with one fixed me
     });
     await f.toggle("a", false);
     const error = await subscriber.ended;
-    assert.ok(error instanceof Error && error.message === REQUEST_FAILED, `${when}: the screen learns it is not live`);
+    // The screen receives the boundary's one failure, which names no internal reason.
+    assertSame(error, anInstanceOf(RequestFailed, { request: stateChangedSubscription.name }), `${when}: the screen learns it is not live`);
     f.logged.assertReports([{ subject: "auto-compact.state-changed", error: failure }], `${when}: the cause is logged`);
     await f.toggle("a", true);
     assert.equal(pushes, 2, `${when}: an ended subscription hears nothing more`);

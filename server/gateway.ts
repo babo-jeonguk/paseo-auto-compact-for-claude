@@ -46,6 +46,21 @@ const HISTORY_REFETCH_INTERVAL_MS = 1_000;
 // observer's local files and remembered live events, so polling often costs
 // little and notices completion soon after Claude reports it.
 export const EVIDENCE_POLL_MS = 50;
+// No lifecycle event or plugin request has handed the gateway its host yet.
+export class HostNotAttached extends Error {
+  override readonly name = "HostNotAttached";
+  constructor() { super("Waiting for a conversation lifecycle event or plugin request"); }
+}
+// The window in which `operationId` may start sending passed before the send:
+// a fault the worker retries until the send deadline.
+export class SendWindowPassed extends Error {
+  override readonly name = "SendWindowPassed";
+  readonly operationId: string;
+  constructor(operationId: string) {
+    super("Send deadline passed before send");
+    this.operationId = operationId;
+  }
+}
 export function createGateway(options: {
   observer?: Observer; now?: () => number; timers?: Timers; timeoutMs?: number; pollMs?: number; dispatchTimeoutMs?: number;
   cleanupTimeoutMs?: number;

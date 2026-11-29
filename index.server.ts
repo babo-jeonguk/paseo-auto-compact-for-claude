@@ -29,6 +29,17 @@ const consoleLog = (subject: string, error: unknown) => console.error("[auto-com
 // screen sees this one message, which names no internal reason.
 const REQUEST_FAILED = "Couldn't complete the request. Try again.";
 
+// The one failure a screen receives, for the request or subscription named by
+// `request`; the cause is in the log, never on this error.
+export class RequestFailed extends Error {
+  override readonly name = "RequestFailed";
+  readonly request: string;
+  constructor(request: string) {
+    super(REQUEST_FAILED);
+    this.request = request;
+  }
+}
+
 // Paseo passes only the server; tests hold file steps through `files` and
 // record what is logged through `log`.
 export default function contribute(server: PluginServerContext,

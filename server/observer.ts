@@ -134,6 +134,16 @@ const compatibleBuilds = new Set([observerAsset.version,
   // v1.2.2
   '61b60834478e92325dc73fdb2b9235805997f990fe5ab8664bfef7ccc8f06d61']);
 
+// The session's observer has not written yet and may still be starting, so
+// the send is retried until its deadline; `path` is the launch directory.
+export class ObserverStarting extends Error {
+  override readonly name = 'ObserverStarting';
+  readonly path: string;
+  constructor(message: string, path: string) {
+    super(message);
+    this.path = path;
+  }
+}
 // What a placeholder ledger means. Session open writes `{}` and the observer
 // replaces it on its first write, which it makes at session start and during
 // any turn, `/compact` included. So once any turn (the host's last user message,

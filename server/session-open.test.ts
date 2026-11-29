@@ -3,12 +3,12 @@ import { test } from "node:test";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import type { PluginHookEvents, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
-import contribute from "../index.server";
+import contribute, { RequestFailed } from "../index.server";
 import { cleanupScope } from "../tests/support/scope";
 import { paseoHome, pluginHost } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
 import { changes } from "../tests/support/changes";
-import { anInstanceOf } from "../tests/support/same";
+import { anInstanceOf, sameAs } from "../tests/support/same";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { sessionRpc } from "../shared/rpc";
 
@@ -128,7 +128,7 @@ test("a request whose work fails is logged with its cause under the request, and
   const paseo = { config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => { throw failure; } }) } };
   await assert.rejects(handler<Session>(sessionRpc.name)({ agentId: "a" }, { paseo }),
-    { message: "Couldn't complete the request. Try again." }, "no internal reason reaches the screen");
+    sameAs(anInstanceOf(RequestFailed, { name: "RequestFailed", request: sessionRpc.name })), "no internal reason reaches the screen");
   logged.assertReports([{ subject: "conversation a auto-compact.session", error: failure }]);
 });
 

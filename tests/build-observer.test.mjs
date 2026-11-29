@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { copyFile, mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { inspect } from 'node:util';
+import { cleanupScope } from './support/scope.ts';
+
+const script = fileURLToPath(new URL('../scripts/build-observer.mjs', import.meta.url));
+// Building or checking a small bundle takes well under a second; this bounds
+// only a hung child.
+const BUILD_MS = 15_000;
+
+test('the observer bundle check fails with its own type naming the stale bundle, and passes once it is built', async (t) => {
+  const scope = cleanupScope(t);
+  const root = await scope.folder('compact-build-observer-');
+  await mkdir(join(root, 'scripts'));
+  await mkdir(join(root, 'server'));
+  const copy = join(root, 'scripts', 'build-observer.mjs');
+  await copyFile(script, copy);
+  await writeFile(join(root, 'server', 'observer-source.mjs'), 'export const source = 1;\n');
+  const bundle = join(root, 'server', 'observer-assets.generated.ts');
+  await writeFile(bundle, '// an older build\n');
+  const check = () => scope.run(process.execPath, [copy, '--check'], { timeout: BUILD_MS });
+  const stale = await check().then(() => null, (error) => error);
+  assert.equal(stale?.code, 1, 'a stale bundle fails the check');
+  // The uncaught failure is printed with its type and the bundle it names.
+  assert.ok(stale.stderr.includes('StaleObserverBundle: Observer bundle is stale; run npm run build:observer'), stale.stderr);
+  assert.ok(stale.stderr.includes(`path: ${inspect(bundle)}`), stale.stderr);
+  await scope.run(process.execPath, [copy], { timeout: BUILD_MS });
+  await check();
+});

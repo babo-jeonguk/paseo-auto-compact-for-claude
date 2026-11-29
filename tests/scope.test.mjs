@@ -6,7 +6,8 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { cleanupScope } from './support/scope.ts';
+import { cleanupScope, IpcChannelRefused } from './support/scope.ts';
+import { anInstanceOf, sameAs } from './support/same.ts';
 
 // A test context as the scope sees it: `end()` runs the hooks it registered
 // the way the runner does when the test ends, one after another, once. Given
@@ -106,11 +107,12 @@ test('a folder from the scope lives in the system temp directory until the test 
 test('a fixture whose setup throws after creating its folder leaves nothing behind', async (outer) => {
   const t = context(outer);
   let created;
+  const failure = new Error('setup failed');
   async function fixture(scope) {
     created = await scope.folder('compact-scope-fixture-');
-    throw new Error('setup failed');
+    throw failure;
   }
-  await assert.rejects(fixture(cleanupScope(t)), /setup failed/);
+  await assert.rejects(fixture(cleanupScope(t)), sameAs(failure));
   await t.end();
   await gone(created);
 });
@@ -247,7 +249,8 @@ test('a child cannot be given an IPC channel, which the scope could not close fo
   const c = context(t);
   const scope = cleanupScope(c);
   await assert.rejects(scope.spawn(process.execPath, [program, 'exit', '0'],
-    { timeout: CHILD_MS, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] }), /no IPC channel/);
+    { timeout: CHILD_MS, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] }),
+    sameAs(anInstanceOf(IpcChannelRefused, { name: 'IpcChannelRefused', option: 'stdio' })));
   await c.end();
   assert.deepEqual(c.notes, []);
 });
