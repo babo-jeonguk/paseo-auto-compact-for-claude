@@ -109,3 +109,12 @@ test('an expected type with fields matches only an instance carrying each of the
   assert.throws(() => assertSame(Object.assign(new Error('unreadable'), { path: '/a' }), anInstanceOf(RangeError, { path: '/a' })),
     assert.AssertionError, 'the type is checked with the fields');
 });
+
+test('an expected field must be present, and a symbol-keyed field is checked too', () => {
+  assert.throws(() => assertSame(new Error('unreadable'), anInstanceOf(Error, { code: undefined })), assert.AssertionError,
+    'a field the error does not have is not matched by an expected undefined');
+  const marked = Symbol('marked');
+  const fault = Object.assign(new Error('unreadable'), { [marked]: 'a' });
+  assertSame(fault, anInstanceOf(Error, { [marked]: 'a' }));
+  assert.throws(() => assertSame(fault, anInstanceOf(Error, { [marked]: 'b' })), assert.AssertionError);
+});
