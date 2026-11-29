@@ -15,7 +15,6 @@ import { failuresOf } from "../tests/support/failures";
 import { anInstanceOf, assertSame } from "../tests/support/same";
 import { fakeTimers, undefinedHandleTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
-import { defects } from "../tests/support/defects";
 import { gate, type Gate } from "../tests/support/gate";
 import { cleanupScope, type ScopeContext } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
@@ -2692,7 +2691,7 @@ for (const [at, stopAt] of Object.entries(schedulerStopPoints)) {
     const before = (state: State = f.state) => JSON.stringify({ state, reads: f.counts.reads,
       writes: f.counts.writes, settings: f.counts.settings, readiness: f.counts.readiness,
       refreshes: f.counts.refreshes.length, lists: f.counts.lists, sent: f.calls,
-      receipts: f.receiptCalls.length, errors: defects(f.errors).length });
+      receipts: f.receiptCalls.length, errors: f.errors.length });
     const snapshot = before(lands?.());
     s.stop();
     assert.equal(f.timers.pending, 0, `${at}: stopping ends every wait and clears its timer`);
@@ -2754,7 +2753,7 @@ test("a stopped scheduler starts no read, write, host call or timer for a call m
     { reads: 0, writes: 0, lists: 0, settings: 0, readiness: 0, refreshes: [] },
     "nothing is read, written or asked of the host");
   assert.deepEqual([f.calls, f.receiptCalls.length, f.timers.pending], [0, 0, 0]);
-  f.reporter.assertReported(all => defects(all.map(({ error }) => error)), []);
+  f.reporter.assertReports([]);
 });
 
 // What a pass delivers: every failure it met by the time it completes, each
@@ -2930,7 +2929,7 @@ test("a host read already issued when the scheduler stops still has its failure 
   const defect = new TypeError("host read broke");
   fail(defect);
   await f.drained();
-  f.reporter.assertReported(all => defects(all.map(({ error }) => error)), [defect], "the read's own failure is still handed on");
+  f.reporter.assertReports([{ subject: "conversation a", error: defect }], "the read's own failure is still handed on");
 });
 
 test("a status, list, skip, undo or Compact now request delivers every read that failed, not only the first", async (t) => {

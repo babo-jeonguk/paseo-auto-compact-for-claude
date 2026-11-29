@@ -10,7 +10,6 @@ import { cleanupScope, type ScopeContext } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
 import { anInstanceOf } from "../tests/support/same";
 import { drainer } from "../tests/support/drained";
-import { defects } from "../tests/support/defects";
 import { gate, type Gate } from "../tests/support/gate";
 import { DEFAULT_SETTINGS, type Settings } from "../shared/settings";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, Stopped } from "./deadline";
@@ -465,8 +464,7 @@ for (const [at, stopAt] of Object.entries(stopPoints)) {
     await drained();
     assert.equal(JSON.stringify(f.snapshot), state, `${at}: nothing is written`);
     assert.deepEqual(f.events.slice(events), [], `${at}: nothing is sent or released`);
-    f.reporter.assertReported(all => defects(all.map(({ error }) => error)),
-      met ? [met] : [], `${at}: besides the stop, only a fault the run met before it is reported, once`);
+    f.reporter.assertReports(met ? [{ subject: "operation operation-a", error: met }] : [], `${at}: besides the stop, only a fault the run met before it is reported, once`);
     assert.equal(f.timers.pending, 0, `${at}: no wait or wake-up is armed`);
   });
 }
@@ -489,7 +487,7 @@ test("a worker stopped as its claim lands starts no host or settings read", asyn
   assert.equal(f.operation.state, "dispatching", "the claim landed");
   assert.deepEqual(reads, [], "no read started after the stop");
   assert.deepEqual([f.sends, f.timers.pending], [0, 0]);
-  f.reporter.assertReported(all => defects(all.map(({ error }) => error)), []);
+  f.reporter.assertReports([]);
 });
 
 test("a gateway fault before the dispatch marker is retried; nothing is sent until it passes", async (t) => {
@@ -975,8 +973,7 @@ test("a stop that interrupts a run's expiry still reports the fault its work met
   worker.stop();
   expiring.release();
   await run;
-  f.reporter.assertReported(all => defects(all.map(({ error }) => error)),
-    [late], "no later expiry will report it, so the run does");
+  f.reporter.assertReports([{ subject: "operation operation-a", error: late }], "no later expiry will report it, so the run does");
 });
 
 test("the fault that ends a request is still reported when the expiry's first save fails", async (t) => {
@@ -1140,8 +1137,7 @@ test("a read already issued when the worker stops still has its failure reported
   const defect = new Error("EIO: host read");
   fail(defect);
   await f.until(() => f.errors.includes(defect));
-  f.reporter.assertReported(all => defects(all.map(({ error }) => error)),
-    [defect], "besides the stop itself, only the read's own failure is handed on");
+  f.reporter.assertReports([{ subject: "operation operation-a", error: defect }], "besides the stop itself, only the read's own failure is handed on");
   assert.equal(f.sends, 0);
 });
 

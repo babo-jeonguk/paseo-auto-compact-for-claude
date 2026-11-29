@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped } from "./deadline";
 import { ObserverFileFault, Refusal, type ExecutionContext, type OperationEvidence, type StoredOperation } from "./model";
-import { causeCode } from "../tests/support/faults";
 import { createGateway, EVIDENCE_POLL_MS } from "./gateway";
 import { createObserver, QUERY_RESTARTED_REFUSAL } from "./observer";
 import { createOperationWorker } from "./operations";
@@ -13,7 +12,7 @@ import { createScheduler } from "./scheduler";
 import { createKeyedQueue, createQueue } from "./queue";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { changes } from "../tests/support/changes";
-import { assertSame } from "../tests/support/same";
+import { anInstanceOf, assertSame } from "../tests/support/same";
 import { fakeTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
@@ -526,10 +525,11 @@ test('an observer read caught mid-write is a fault to retry before sending, and 
     const host = fixture(scope, [], undefined, false, [], { observer: native });
     const agent = await host.gateway.refresh('a');
     assert.equal(agent?.observer?.kind, kind);
-    await assert.rejects(host.gateway.compact('a', agent ?? undefined), (error: unknown) => expected === 'refusal'
-      ? error instanceof Refusal && error.code === 'observer_not_set_up'
-      : error instanceof ObserverFileFault && error.path === join('/unused', 'ledger.json') && causeCode(error) === 'mid_write',
-    `${kind}: a ${expected}`);
+    assertSame(await host.gateway.compact('a', agent ?? undefined).then(() => null, (error: unknown) => error),
+      expected === 'refusal'
+        ? anInstanceOf(Refusal, { code: 'observer_not_set_up' })
+        : anInstanceOf(ObserverFileFault, { path: join('/unused', 'ledger.json'), code: 'mid_write' }),
+      `${kind}: a ${expected}`);
     assert.equal(host.sendCount(), 0);
   }
 });

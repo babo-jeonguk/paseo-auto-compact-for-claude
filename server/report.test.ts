@@ -3,7 +3,6 @@ import { test } from "node:test";
 import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import { DeadlineExceeded, Stopped } from "./deadline";
 import { ObserverFileFault } from "./model";
-import { pathOf } from "../tests/support/faults";
 import { assertSame } from "../tests/support/same";
 import { createReporter, REPORT_GRACE_MS, REPORT_REPEAT_MS, SubjectFailure, conversationSubject, operationSubject } from "./report";
 
@@ -67,10 +66,11 @@ test("the same cause met twice in one report is logged once", () => {
 test("the same fault on two files is two causes, so the second file's is logged when it first appears", () => {
   const { reporter: r, lines } = reporter();
   const unsafe = (path: string) => new ObserverFileFault("Unsafe observer receipt directory", path, { code: "not_a_directory" });
+  const a = unsafe("/data/observers/a/receipts"), b = unsafe("/data/observers/b/receipts");
+  r.report("cleanup", a);
+  r.report("cleanup", b);
   r.report("cleanup", unsafe("/data/observers/a/receipts"));
-  r.report("cleanup", unsafe("/data/observers/b/receipts"));
-  r.report("cleanup", unsafe("/data/observers/a/receipts"));
-  assertSame(lines.map(line => pathOf(line.error)), ["/data/observers/a/receipts", "/data/observers/b/receipts"]);
+  assertSame(lines, [{ subject: "cleanup", error: a }, { subject: "cleanup", error: b }]);
 });
 
 test("one failure handed to several callers is logged once in a window, under the first that reports it", () => {

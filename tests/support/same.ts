@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import { inspect } from "node:util";
 
 // An expected entry that an instance of `type` matches when each of `fields`
-// is the same as its own (by these rules, so a field may be another
-// anInstanceOf, such as a cause). For an error the code under test makes
+// (symbol keys included) is present on it and the same as its own (by these
+// rules, so a field may be another anInstanceOf, such as a cause). For an error the code under test makes
 // itself, where there is no object to compare by identity, a test states the
 // type and what the error must carry together instead of picking fields out.
 class OfType {
-  constructor(readonly type: abstract new (...args: never[]) => unknown, readonly fields: Record<string, unknown>) {}
+  constructor(readonly type: abstract new (...args: never[]) => unknown, readonly fields: Record<PropertyKey, unknown>) {}
 }
-export const anInstanceOf = (type: abstract new (...args: never[]) => unknown, fields: Record<string, unknown> = {}) =>
+export const anInstanceOf = (type: abstract new (...args: never[]) => unknown, fields: Record<PropertyKey, unknown> = {}) =>
   new OfType(type, fields);
 
 const isPlain = (value: unknown): value is object =>
@@ -20,14 +20,15 @@ const keysOf = (value: object) =>
 // Whether two values are the same for a test, compared as they are, with
 // nothing converted first: an error is the very object, an array matches
 // element by element, a plain object key by key (symbol keys included), and
-// any other value by Object.is; `anInstanceOf(type)` matches by type. So no other value, however it reads, can stand
-// in for an expected error. An array's hole matches only a hole. An expected
+// any other value by Object.is; `anInstanceOf(type, fields)` matches by type
+// and fields. So no other value, however it reads, can stand in for an
+// expected error. An array's hole matches only a hole. An expected
 // Map, Set or class instance is refused, whatever the actual value is, so a
 // test never gets a comparison this does not make.
 function same(actual: unknown, expected: unknown): boolean {
   if (expected instanceof OfType)
     return actual instanceof expected.type && typeof actual === "object" && actual !== null &&
-      Object.entries(expected.fields).every(([key, field]) => same(Reflect.get(actual, key), field));
+      keysOf(expected.fields).every(key => key in actual && same(Reflect.get(actual, key), Reflect.get(expected.fields, key)));
   if (typeof expected === "object" && expected !== null && !(expected instanceof Error) &&
     !Array.isArray(expected) && !isPlain(expected))
     throw new TypeError(`assertSame compares errors, arrays, plain objects and primitives, not ${inspect(expected)}`);
