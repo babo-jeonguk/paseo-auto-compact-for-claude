@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { inspect } from "node:util";
 
+// An expected entry that any instance of `type` matches, for an error the code
+// under test makes itself, such as a deadline, where there is no object to
+// compare by identity.
+class OfType {
+  constructor(readonly type: abstract new (...args: never[]) => unknown) {}
+}
+export const anInstanceOf = (type: abstract new (...args: never[]) => unknown) => new OfType(type);
+
 const isPlain = (value: unknown): value is object =>
   typeof value === "object" && value !== null && Object.getPrototypeOf(value) === Object.prototype;
 const keysOf = (value: object) =>
@@ -9,11 +17,12 @@ const keysOf = (value: object) =>
 // Whether two values are the same for a test, compared as they are, with
 // nothing converted first: an error is the very object, an array matches
 // element by element, a plain object key by key (symbol keys included), and
-// any other value by Object.is. So no other value, however it reads, can stand
+// any other value by Object.is; `anInstanceOf(type)` matches by type. So no other value, however it reads, can stand
 // in for an expected error. An array's hole matches only a hole. An expected
 // Map, Set or class instance is refused, whatever the actual value is, so a
 // test never gets a comparison this does not make.
 function same(actual: unknown, expected: unknown): boolean {
+  if (expected instanceof OfType) return actual instanceof expected.type;
   if (typeof expected === "object" && expected !== null && !(expected instanceof Error) &&
     !Array.isArray(expected) && !isPlain(expected))
     throw new TypeError(`assertSame compares errors, arrays, plain objects and primitives, not ${inspect(expected)}`);

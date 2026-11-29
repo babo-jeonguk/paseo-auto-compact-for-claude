@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { cleanupScope } from './support/scope.ts';
 import { testReporter } from './support/report.ts';
-import { assertSame } from './support/same.ts';
+import { anInstanceOf, assertSame } from './support/same.ts';
+import { failuresOf } from './support/failures.ts';
+import { SubjectFailure } from '../server/report.ts';
 
 // A test context as the scope sees it: `end()` runs its hooks the way the
 // runner does when the test ends.
@@ -79,4 +81,19 @@ test('an assertion through a view acknowledges every report, so the view states 
   reporter.assertReported(reports => reports.map(({ subject, error }) => [subject, error]),
     [['operation a', denied]]);
   await c.end();
+});
+
+test('an expected type matches any instance of it, and nothing else', () => {
+  assertSame([new RangeError('late')], [anInstanceOf(RangeError)]);
+  assert.throws(() => assertSame(['RangeError: late'], [anInstanceOf(RangeError)]), assert.AssertionError);
+  assert.throws(() => assertSame([new TypeError('late')], [anInstanceOf(RangeError)]), assert.AssertionError);
+});
+
+test('a rejection\'s failures are listed whole, each under the subject it was handed over under', () => {
+  const denied = new Error('EACCES'), busy = new Error('EBUSY');
+  const error = new AggregateError([new SubjectFailure('conversation a', denied), busy,
+    new SubjectFailure('conversation b', new AggregateError([denied]))]);
+  assertSame(failuresOf(error), [['conversation a', denied], [null, busy], ['conversation b', denied]]);
+  assert.throws(() => assertSame(failuresOf(error), [['conversation a', denied], [null, busy]]), assert.AssertionError,
+    'a failure left out fails the check');
 });
