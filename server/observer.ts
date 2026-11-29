@@ -586,7 +586,7 @@ export function createObserver(options: { home?: string; now?: () => number; wri
         if (current.kind === 'placeholder') {
           const placeholder = placeholderReason(current.preparedAt, agent);
           // A starting observer is a fault: retried until the send deadline.
-          if (placeholder.reason === 'observer_starting') throw new Error(placeholder.detail);
+          if (placeholder.reason === 'observer_starting') throw new ObserverStarting(placeholder.detail, current.directory);
           throw new Refusal(placeholder.detail, placeholder.reason);
         }
         if (current.kind !== 'ledger') throw new Refusal('Claude observer unavailable', 'observer_unavailable');

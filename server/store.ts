@@ -124,10 +124,7 @@ export function createStore(
         if (missing(error))
           return { version: 1, disabled: [], jobs: [], operations: [] };
         // Do not discard disabled policies or processed revisions on corruption.
-        throw new Error(
-          "Auto Compact state is unreadable; automation stopped",
-          { cause: error }
-        );
+        throw new StateUnreadable(path, error);
       }
     },
     async write(state: State) {

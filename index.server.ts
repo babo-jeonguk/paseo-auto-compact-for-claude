@@ -155,7 +155,7 @@ export default function contribute(server: PluginServerContext,
       reporter.report(subject, error);
     }
     // The cause is in the log, not on the error the screen receives.
-    throw new Error(REQUEST_FAILED);
+    throw new RequestFailed(name);
   }
   server.handle(sessionRpc, ({ agentId }, context) => guarded(sessionRpc.name, agentId, context,
     async () => ({ row: await scheduler.session(agentId) })));

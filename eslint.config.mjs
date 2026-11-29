@@ -58,6 +58,9 @@ const combinedWait = 'Server code waits on several works through waitAll in serv
   'every work and delivers every failure. A fail-fast combinator consumes the rejection of a work that fails after ' +
   'another already has, and race or any leaves the other works running unowned (CODING_STANDARDS.md ' +
   '"One rule, one place").';
+const plainError = 'A plain Error can be told apart only by its wording: give each condition it throws for its own ' +
+  'type or code, with what the failure concerns (a path, an ID) as a field, so an owner, a test and the reporter ' +
+  'classify it by type (CODING_STANDARDS.md "Errors are classified").';
 const namedTiming = 'A timer or deadline argument is a named constant with an _MS suffix and a comment ' +
   'that says why it has that value (CODING_STANDARDS.md "Named timings").';
 const timer = "/^(setTimeout|setInterval)$/";
@@ -234,6 +237,11 @@ const serverRealTimeRules = [globalTimeout, {
   message: serverRealTime,
 }];
 
+// A plain Error, made with or without `new`, by name or through the global
+// object with a written key. A subclass of Error and the other built-in error
+// types are not this rule's.
+const plainErrorRules = [{ selector: globalCall("/^Error$/"), message: plainError }];
+
 // A built-in promise combinator, by name or with a written key, called or
 // taken as a value. One reached through another name is left to review.
 const combinatorRules = [{
@@ -288,7 +296,7 @@ const directives = {
 // The selectors of each group of files, listed once so a boundary below takes
 // the same list less the one rule it is the boundary for.
 const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules];
-const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules];
+const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules];
 const without = (rules, boundary) => rules.filter(rule => rule !== boundary);
 
 // A later entry's no-restricted-syntax replaces an earlier one's for the same
@@ -326,15 +334,21 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...without(testSupportSyntax, delayedTimeout)] },
   },
   {
+    // The client's own plain errors go with the sub-issue that rewrites them.
     files: product,
     ignores: [...tests, ...server],
     rules: { "no-restricted-syntax": ["error", ...namedTimingRules] },
   },
   {
+    files: ["scripts/**"],
+    ignores: tests,
+    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...plainErrorRules] },
+  },
+  {
     // The plugin's server entry point runs on real time, but it combines
-    // server work as server code does.
+    // server work and throws as server code does.
     files: ["index.server.ts"],
-    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...combinatorRules] },
+    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...combinatorRules, ...plainErrorRules] },
   },
   {
     files: server,

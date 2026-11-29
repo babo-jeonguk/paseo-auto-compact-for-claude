@@ -1925,16 +1925,21 @@ test("a call after the gateway stopped is the plugin's own stop: nothing is sent
     sendBy: time + 10_000, attempt: 0 }] };
   const queue = createQueue();
   const reporter = testReporter(scope);
-  const worker = createOperationWorker({
+  const worker = () => createOperationWorker({
     store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
     update: change => queue.run(async () => { const next = structuredClone(state); const value = change(next); state = next; return value; }),
     gateway: host.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: host.clock.now, timers: host.clock.timers, reporter,
   });
-  await worker.reconcile();
+  const first = worker();
+  await first.reconcile();
   assert.equal(state.operations[0].state, "requested", "a stop is retried like any bound, not refused");
+  // A worker that stops hands on the cause its request carries; a stop is not
+  // one to report. The next worker finds the send deadline passed.
+  first.stop();
   await host.clock.tick(10_000);
-  await worker.reconcile();
-  worker.stop();
+  const next = worker();
+  await next.reconcile();
+  next.stop();
   assert.equal(state.operations[0].state, "expired");
   assert.equal(host.sendCount(), 0);
   reporter.assertReports([]);

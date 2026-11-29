@@ -319,10 +319,10 @@ export function createOperationWorker(options: {
       // or setting is thrown as a fault and retried; only a reading that shows a
       // change ends the attempt.
       const [agent, config] = await waitAll([read(() => gateway.refresh(operation.agentId).then(readable)), read(() => settings())]);
-      if (!config) throw new Error("Compact settings could not be read");
+      if (!config) throw new SettingsUnavailable();
       const allowed = async () => {
         const [latest, state] = await waitAll([read(() => settings()), read(() => store.read())]);
-        if (!latest) throw new Error("Compact settings could not be read");
+        if (!latest) throw new SettingsUnavailable();
         return !!agent && operation.reservationEndedAt !== undefined &&
           now() <= (operation.deliveryExpiresAt ?? Infinity) &&
           automaticBlock({ agentId: operation.agentId, endedAt: operation.reservationEndedAt,
@@ -344,7 +344,7 @@ export function createOperationWorker(options: {
           await update(state => {
             const current = state.operations.find(entry => entry.id === operation.id);
             if (!held(current) || now() >= deadlineOf({ ...current, evidence: { ...current.evidence, ...evidence } }))
-              throw new Error("Compaction worker ownership expired");
+              throw new OwnershipExpired(operation.id);
             current.evidence = { ...current.evidence, ...evidence,
               invalidated: !!current.evidence?.invalidated || !!evidence.invalidated };
             if (current.evidence.dispatchStartedAt !== undefined) current.state = "observing";

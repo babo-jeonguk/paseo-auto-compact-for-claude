@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { promisify } from 'node:util';
+import { inspect, promisify } from 'node:util';
 import { access, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+
+// A check or simulation run that did not end cleanly; `code` and `signal` are how it ended.
+class TestRunFailed extends Error {
+  name = 'TestRunFailed';
+  constructor(code, signal) {
+    super(`Test ${signal ? `received ${signal}` : `exited ${code}`}`);
+    this.code = code;
+    this.signal = signal;
+  }
+}
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const git = async (...args) => (await promisify(execFile)('git', ['-C', root, ...args], { windowsHide: true })).stdout.trim();
@@ -42,7 +52,7 @@ const run = (args) => new Promise((done, fail) => {
   const child = spawn(process.execPath, args, { cwd: checkout, stdio: 'inherit', windowsHide: true,
     env: { ...process.env, GITHUB_SHA: revision } });
   child.on('error', fail);
-  child.on('exit', (code, signal) => code === 0 ? done() : fail(new Error(`Test ${signal ? `received ${signal}` : `exited ${code}`}`)));
+  child.on('exit', (code, signal) => code === 0 ? done() : fail(new TestRunFailed(code, signal)));
 });
 let added = false;
 const linked = [];
@@ -65,7 +75,7 @@ try {
   }
   report.result = 'passed';
 } catch (error) {
-  report.result = 'failed'; report.error = String(error.stack ?? error); process.exitCode = 1;
+  report.result = 'failed'; report.error = inspect(error); process.exitCode = 1;
 } finally {
   try {
     // Unlink dependency junctions before removing the disposable worktree.

@@ -83,7 +83,7 @@ export function createGateway(options: {
   let api: Api | null = null;
   let stopped = false;
   const requireApi = () => {
-    if (!api) throw new Error("Waiting for a conversation lifecycle event or plugin request");
+    if (!api) throw new HostNotAttached();
     return api;
   };
   // A host call that answers tells the reporter, which ends an outage it is
@@ -188,7 +188,7 @@ export function createGateway(options: {
     pinnedCommand((await answered(requireApi().agents.ref(agentId).timeline.refetch({ limit: 200 }))).entries, id);
   async function compact(agentId: string, expected: Observation | undefined, automatic: boolean,
     guard: DispatchGuard | undefined, execution: ExecutionContext): ReturnType<Gateway["compact"]> {
-    if (stopped) throw new Error("Plugin stopped");
+    if (stopped) throw new Stopped();
     // A concurrent dispatch of this conversation is a condition, not a fault.
     if (busy.has(agentId)) throw new Refusal("Compaction already running for this conversation", "compaction_running");
     // `timeoutMs` is the live-observation budget only. Until the dispatch marker
@@ -294,7 +294,7 @@ export function createGateway(options: {
       const current = await read(gateway.refresh(agentId).then(readable));
       // Running out of time is a fault the worker retries until the send
       // deadline; before then, a worker that is no longer current has stopped.
-      if (now() > startBy || now() >= deadline) throw new Error("Send deadline passed before send");
+      if (now() > startBy || now() >= deadline) throw new SendWindowPassed(id);
       if (stopped || !execution.current()) throw new Stopped();
       const beforeSend = "Reservation cancelled or session changed before send";
       if (!current) throw new Refusal(beforeSend, "session_unavailable");
