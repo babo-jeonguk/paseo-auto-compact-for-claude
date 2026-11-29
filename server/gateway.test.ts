@@ -354,6 +354,7 @@ test('just before sending, each reason the attempt must not send is its own refu
       return reads++ === 0 ? answer : answerLater(answer.agent);
     };
     await assert.rejects(host.gateway.compact('a'), refusedWith(code), code);
+    assert.equal(reads, 2, `${code}: refused at the check before sending, which reads the conversation again`);
     assert.equal(host.sendCount(), 0);
   }
   const host = fixture(scope, [], undefined, false, [], { observer: observer(null) });

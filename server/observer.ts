@@ -579,8 +579,9 @@ export function createObserver(options: { home?: string; now?: () => number; wri
           if (placeholder.reason === 'observer_starting') throw new Error(placeholder.detail);
           throw new Refusal(placeholder.detail, placeholder.reason);
         }
-        if (current.kind !== 'ledger' || current.ledger.sessionId !== agent.sessionId)
-          throw new Refusal('Claude observer unavailable', 'observer_unavailable');
+        if (current.kind !== 'ledger') throw new Refusal('Claude observer unavailable', 'observer_unavailable');
+        if (current.ledger.sessionId !== agent.sessionId)
+          throw new Refusal('Claude observer unavailable', 'observer_other_session');
         const { ledger, directory } = current;
         if (claudeWorking(ledger)) throw new Refusal('Claude is still working', 'claude_working');
         if (requireCache) { const blocked = reason(ledger, agent); if (blocked) throw new Refusal(blocked.detail, blocked.reason); }

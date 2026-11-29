@@ -327,7 +327,7 @@ const automatic = (f: Fixture) => {
   f.operation.reservationEndedAt = f.time - dueAt(0, DEFAULT_SETTINGS);
   f.agent.tokens = DEFAULT_SETTINGS.threshold;
   f.gateway.automatic = async (agent, guard, execution) => {
-    if (guard && !await guard.allowed()) throw new Refusal("Reservation cancelled or session changed before send", "reservation_changed");
+    if (guard && !await guard.allowed()) throw new Refusal("Reservation cancelled or session changed before send", "reservation_cancelled");
     return f.gateway.compact(agent.agentId, agent, execution);
   };
 };

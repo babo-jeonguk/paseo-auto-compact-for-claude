@@ -239,9 +239,13 @@ export function createGateway(options: {
         await read(turn.ready);
       }
       const before = await read(gateway.refresh(agentId).then(readable));
-      if (!before?.sessionId || !before.idle || !before.eligible ||
-          (expected && !unchanged({ revision: expected.revision, target: targetOf(expected) }, before)))
-        throw new Refusal("Claude session unavailable, busy or changed", "session_changed");
+      // Each condition is its own refusal; the user reads one reason for all.
+      const unusable = "Claude session unavailable, busy or changed";
+      if (!before?.sessionId) throw new Refusal(unusable, "session_unavailable");
+      if (!before.idle) throw new Refusal(unusable, "session_busy");
+      if (!before.eligible) throw new Refusal(unusable, "session_ineligible");
+      if (expected && !unchanged({ revision: expected.revision, target: targetOf(expected) }, before))
+        throw new Refusal(unusable, "session_changed");
       if (before.resumeRequired) throw new Refusal(SESSION_RESUME_REQUIRED, "resume_required");
       // Both bound only when sending may start. Claude admits the compaction
       // for as long as it can still be observed.
@@ -276,9 +280,12 @@ export function createGateway(options: {
       // deadline; before then, a worker that is no longer current has stopped.
       if (now() > startBy || now() >= deadline) throw new Error("Send deadline passed before send");
       if (stopped || !execution.current()) throw new Stopped();
-      if (!current?.idle || !unchanged({ revision: before.revision, target: targetOf(before) }, current) ||
-          (guard && !await read(guard.allowed())))
-        throw new Refusal("Reservation cancelled or session changed before send", "reservation_changed");
+      const beforeSend = "Reservation cancelled or session changed before send";
+      if (!current) throw new Refusal(beforeSend, "session_unavailable");
+      if (!current.idle) throw new Refusal(beforeSend, "session_busy");
+      if (!unchanged({ revision: before.revision, target: targetOf(before) }, current))
+        throw new Refusal(beforeSend, "session_changed");
+      if (guard && !await read(guard.allowed())) throw new Refusal(beforeSend, "reservation_cancelled");
       if (current.resumeRequired) throw new Refusal(SESSION_RESUME_REQUIRED, "resume_required");
       // Durable marker must precede the external side effect. Recovery never
       // resends once this marker exists, even if a crash preceded ref.send.

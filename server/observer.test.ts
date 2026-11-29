@@ -473,16 +473,16 @@ test('a ledger caught mid-write is waited for, a malformed one is a fault, and a
   await assert.rejects(f.observer.prepare(f.agent, false, f.now() + 30_000, 'op-1').ready,
     (error: unknown) => error instanceof ObserverFileFault && error.path === join(f.directory, 'ledger.json'));
   assert.equal((await ready(f.observer, f.agent))?.reason, 'observer_fault');
-  // A genuinely missing or stale observer is absence, and a refusal at dispatch.
+  // A readable ledger of another session is no observer of this one.
   await f.save();
+  assert.equal(await kindOf(f.observer), 'ledger');
+  await assert.rejects(f.observer.prepare({ ...f.agent, sessionId: 'native-other' }, false, f.now() + 30_000, 'op-1').ready,
+    (error: unknown) => error instanceof Refusal && error.code === 'observer_other_session');
+  // A genuinely missing or stale observer is absence, and a refusal at dispatch.
   f.advance(60_001);
   assert.equal(await kindOf(f.observer), 'none');
   await assert.rejects(f.observer.prepare(f.agent, false, f.now() + 30_000, 'op-1').ready,
     (error: unknown) => error instanceof Refusal && error.code === 'observer_unavailable');
-  // A readable ledger of another session is no observer of this one.
-  await f.save();
-  await assert.rejects(f.observer.prepare({ ...f.agent, sessionId: 'native-other' }, false, f.now() + 30_000, 'op-1').ready,
-    (error: unknown) => error instanceof Refusal && error.code === 'observer_other_session');
   await rm(join(f.parent, 'current.json'));
   assert.equal(await kindOf(f.observer), 'none');
 });
