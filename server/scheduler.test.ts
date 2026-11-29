@@ -3020,6 +3020,41 @@ test("the settings list ends at one deadline, however late a listing page hands 
     "both conversations handed over before the deadline end at that one deadline, not a later one");
 });
 
+test("the settings list's one deadline is elapsed time, so a wall clock stepping back does not extend it", async (t) => {
+  const f = fixture(t);
+  const s = f.make();
+  await s.ready;
+  const page = gate();
+  f.gateway.list = async observe => {
+    observe("a", new Promise<never>(() => {}));
+    await page.pass();
+    observe("b", new Promise<never>(() => {}));
+  };
+  let ended = false;
+  const outcome = failureOf(s.list()).then(error => { ended = true; return error; });
+  await page.reached;
+  await readBound(f);
+  f.advance(-10_000);
+  await f.timers.tick(INSPECT_TIMEOUT_MS - 1);
+  page.release();
+  await f.drained();
+  await f.timers.tick(1);
+  await f.drained();
+  assert.equal(ended, true, "the list ends five elapsed seconds after it started");
+  assert.deepEqual(causesOf(await outcome), [new DeadlineExceeded(), new DeadlineExceeded()]);
+});
+
+test("launch pruning keeps its hourly pace in elapsed time when the wall clock steps back", async (t) => {
+  const f = fixture(t);
+  const s = f.make({ launches: true });
+  await s.ready;
+  await f.until(() => f.launchPrunes === 1);
+  f.advance(-2 * HISTORY_SWEEP_INTERVAL_MS);
+  await f.timers.tick(HISTORY_SWEEP_INTERVAL_MS);
+  await s.tick();
+  assert.equal(f.launchPrunes, 2, "an elapsed hour brings the next pruning, whatever the wall clock says");
+});
+
 // An observation whose observer could not be read for a real reason.
 const faulty = (f: ReturnType<typeof fixture>, error: Error) => { f.agents[0].observer = { kind: "fault", error }; };
 // Asserts every report so far as its subject and error, by identity.

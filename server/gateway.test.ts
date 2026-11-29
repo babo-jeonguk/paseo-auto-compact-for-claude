@@ -315,7 +315,7 @@ const refusedWith = (code: string) => (error: unknown) => error instanceof Refus
 test('before preparing, each reason the session cannot take a compaction is its own refusal', async (t) => {
   const scope = cleanupScope(t);
   const cases: [string, Record<string, unknown>][] = [
-    ['session_unavailable', { persistence: null }],
+    ['session_unidentified', { persistence: null }],
     ['session_busy', { status: 'running' }],
     ['session_ineligible', { labels: { 'paseo.parent-agent-id': 'parent' } }],
   ];
@@ -330,6 +330,10 @@ test('before preparing, each reason the session cannot take a compaction is its 
     await assert.rejects(host.gateway.compact('a'), refusedWith(code), code);
     assert.equal(host.sendCount(), 0);
   }
+  const gone = fixture(scope, []);
+  gone.ref.refresh = async () => null;
+  await assert.rejects(gone.gateway.compact('a'), refusedWith('session_unavailable'), 'a conversation that is gone');
+  assert.equal(gone.sendCount(), 0);
   const host = fixture(scope, []);
   const seen = await host.gateway.refresh('a');
   assert.ok(seen, 'the conversation is read');
