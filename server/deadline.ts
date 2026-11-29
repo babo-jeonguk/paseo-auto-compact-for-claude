@@ -37,6 +37,9 @@ export const CLEANUP_TIMEOUT_MS = 1_000;
 export type Timers = {
   setTimeout(callback: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
+  // Elapsed time on the clock these timers run by, for a bound or an interval
+  // computed ahead: a wall-clock step moves neither.
+  now(): number;
 };
 
 // Elapsed time on a clock a wall-clock step does not move, for measuring how
@@ -51,6 +54,7 @@ export const systemTimers: Timers = {
     return timer;
   },
   clearTimeout(handle) { clearTimeout(handle as ReturnType<typeof setTimeout>); },
+  now: elapsedNow,
 };
 
 // The deadline that applies to the operation's current phase.

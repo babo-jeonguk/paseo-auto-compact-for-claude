@@ -114,6 +114,8 @@ export function createScheduler(options: {
 }) {
   const { gateway } = options;
   const timers = options.timers ?? systemTimers;
+  // Bounds and intervals the scheduler computes ahead run on elapsed time.
+  const elapsed = () => timers.now();
   // The scheduler's one lifetime, which stop() ends; the worker has its own,
   // which stop() ends with it. Every await of a pass waits on it: state reads
   // and transactions, settings and host reads, readiness checks and receipt
@@ -168,13 +170,14 @@ export function createScheduler(options: {
   };
   const queue = createQueue();
   let nextCleanupAt = -Infinity;
-  // Launch pruning has its own hourly clock: it runs outside the state queue,
-  // and a failure is reported without bringing the next pruning forward.
+  // Launch pruning has its own hourly clock in elapsed time: it runs outside
+  // the state queue, and a failure is reported without bringing the next
+  // pruning forward.
   let nextLaunchPruneAt = -Infinity;
   const pruneLaunches = async () => {
     const prune = options.pruneLaunches;
     if (!prune) return;
-    const at = now();
+    const at = elapsed();
     if (at < nextLaunchPruneAt) return;
     nextLaunchPruneAt = at + HISTORY_SWEEP_INTERVAL_MS;
     await wait(begin(() => prune()), Infinity, reportAs("launch pruning"));
@@ -768,8 +771,8 @@ export function createScheduler(options: {
     list: async () => {
       // The listing and every observation it hands over share one deadline,
       // so a page that answers late cannot extend the list.
-      const deadline = now() + INSPECT_TIMEOUT_MS;
-      const collection = collector(() => deadline - now(), "list");
+      const deadline = elapsed() + INSPECT_TIMEOUT_MS;
+      const collection = collector(() => deadline - elapsed(), "list");
       const collected = (async () => {
         await collection.listing(begin(() => gateway.list(collection.observe)));
         const { agents, failures } = await collection.complete();

@@ -3136,7 +3136,7 @@ test("launch folders are pruned at startup and then hourly, outside the state qu
   held.release();
   await s.tick();
   assert.equal(f.launchPrunes, 1, "not again within the hour");
-  f.advance(HISTORY_SWEEP_INTERVAL_MS);
+  await elapse(f, HISTORY_SWEEP_INTERVAL_MS);
   await s.tick();
   await f.until(() => f.launchPrunes === 2);
 });
@@ -3149,7 +3149,7 @@ test("a held history sweep holds no launch pruning, at startup or in an hourly t
   await f.until(() => f.launchPrunes === 1);
   startup.release();
   await s.ready;
-  f.advance(HISTORY_SWEEP_INTERVAL_MS);
+  await elapse(f, HISTORY_SWEEP_INTERVAL_MS);
   const hourly = f.holdReceipts("sweep");
   const tick = s.tick();
   await hourly.reached;
@@ -3168,7 +3168,7 @@ test("a launch pruning that fails is reported under its subject and waits for th
   f.reporter.assertReports([{ subject: "launch pruning", error: denied }]);
   await s.tick();
   assert.equal(f.launchPrunes, 1, "a failure does not bring the next pruning forward");
-  f.advance(HISTORY_SWEEP_INTERVAL_MS);
+  await elapse(f, HISTORY_SWEEP_INTERVAL_MS);
   // The tick waits for the pruning it starts.
   await s.tick();
   assert.equal(f.launchPrunes, 2);

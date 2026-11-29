@@ -72,13 +72,15 @@ export function fakeTimers(onArm: () => void = () => {}, start = 0) {
 // Timers whose handles take the forms `bounded()` must still clear by: an
 // opaque `Timers` may return no handle at all, or reuse a retired one. The
 // handles `fakeTimers()` returns are distinct objects, so it cannot show
-// either. Neither moves time; a test fires a numbered timer itself.
+// either. Neither moves time, so each reads a time that stays at 0; a test
+// fires a numbered timer itself.
 export function undefinedHandleTimers() {
   const cleared: unknown[] = [];
   return {
     cleared,
     setTimeout(_callback: () => void, _ms: number): unknown { return undefined; },
     clearTimeout(handle: unknown) { cleared.push(handle); },
+    now: () => 0,
   };
 }
 
@@ -93,6 +95,7 @@ export function reusedHandleTimers() {
       return id;
     },
     clearTimeout(handle: unknown) { due.delete(handle as number); },
+    now: () => 0,
     get pending() { return due.size; },
     fire(id: number) {
       const callback = due.get(id);
