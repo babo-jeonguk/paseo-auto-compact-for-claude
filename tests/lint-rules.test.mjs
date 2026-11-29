@@ -362,6 +362,34 @@ test('server, shared and script code and the server entry point throw no plain E
     passes(file, "throw new Error('Plugin stopped');");
 });
 
+// A value asserted present hides the case where it is not; product code
+// outside the client narrows it or handles that case.
+test('product code outside the client asserts no value present', () => {
+  const nonNull = /Forbidden non-null assertion/;
+  const definite = /handle the case where it is not[^]*CODING_STANDARDS\.md "General path first"/;
+  for (const file of ['server/a.ts', 'shared/a.ts', 'scripts/a.ts', 'index.server.ts', 'server/deadline.ts']) {
+    for (const code of [
+      'const sendBy = operation.sendBy!;',
+      'files.delete(files.keys().next().value!);',
+      'await observer!.receipt(agentId, evidence.native!.id);',
+    ]) flags(file, code, ...code.split('!').slice(1).map(() => nonNull));
+    for (const code of [
+      'let release!: () => void;',
+      'class Holder { value!: string; }',
+    ]) flags(file, code, definite);
+    for (const code of [
+      'const sendBy = operation.sendBy ?? 0;',
+      'if (!done) files.delete(oldest);',
+      'const ready = !pending;',
+      'if (a !== b) report();',
+      'let release: (() => void) | undefined;',
+      'class Holder { value?: string; }',
+    ]) passes(file, code);
+  }
+  for (const file of ['client/a.tsx', 'index.client.tsx', 'server/a.test.ts', 'tests/support/a.ts'])
+    for (const code of ['const sendBy = operation.sendBy!;', 'let release!: () => void;']) passes(file, code);
+});
+
 test('product timer and deadline arguments are named constants', () => {
   // Server code calls no global timer at all, so its timers are injected ones.
   for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs']) {

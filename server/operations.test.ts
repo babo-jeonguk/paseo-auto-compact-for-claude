@@ -170,6 +170,17 @@ function fixture(t: ScopeContext, options: { agents?: string[] } = {}) {
   };
 }
 
+// `sendBy` is optional for records written before it existed; such a request
+// has no time left to start sending, as its phase deadline already says.
+test("a request stored without a send deadline expires unsent", async (t) => {
+  const f = fixture(t);
+  delete f.operation.sendBy;
+  await f.make().reconcile();
+  assert.equal(f.operation.state, "expired");
+  assert.equal(f.operation.result?.code, "expired_before_dispatch");
+  assert.equal(f.sends, 0);
+});
+
 test("durable requested work is dispatched after restart with the original identity", async (t) => {
   const f = fixture(t); f.recover();
   const deadline = f.operation.sendBy;
