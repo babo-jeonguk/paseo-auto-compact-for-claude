@@ -22,27 +22,38 @@ import type {
   PluginHookEvents,
 } from "@getpaseo/plugin/server";
 
-// A gateway test's clock and timers. Time moves only with `tick`, which moves
-// the timers on with it. The evidence poll is an attempt waiting for its next
-// check, so the clock lets it pass as soon as it is armed, one poll later; any
-// longer wait, such as the deadline of a stalled call, runs only when the test
-// ticks past it.
+// A gateway test's clock and timers. Time moves only when the test moves it:
+// `tick` moves the clock and the timers on; `pollUntil` moves them on one poll
+// each time an attempt has armed its next check, until what the test waits for
+// holds; and `settle` does so until an attempt the test started ends. A longer
+// wait, such as the deadline of a stalled call, passes only as those polls add
+// up or when the test ticks past it.
 const START = 1_000_000;
 function testClock(pollMs: number) {
   let time = START;
   const signal = changes();
-  let moving = false;
-  const timers = fakeTimers(() => { signal.changed(); poll(); });
-  function poll() {
-    if (moving || timers.pendingWithin(pollMs) === 0) return;
-    moving = true;
-    void tick(pollMs).finally(() => { moving = false; poll(); });
-  }
+  const timers = fakeTimers(() => signal.changed());
   async function tick(ms: number) {
     time += ms;
     await timers.tick(ms);
   }
-  return { now: () => time, timers, tick,
+  // `done` is read whenever a timer is armed, so it holds once the poll that
+  // made it true has armed the next one.
+  async function pollUntil(done: () => boolean) {
+    while (!done()) {
+      await signal.until(() => done() || timers.pendingWithin(pollMs) > 0);
+      if (!done()) await tick(pollMs);
+    }
+  }
+  async function settle<T>(work: Promise<T>): Promise<T> {
+    let ended = false;
+    const result = work.finally(() => { ended = true; signal.changed(); });
+    // Returned below, where the test observes how it ended.
+    result.catch(() => {});
+    await pollUntil(() => ended);
+    return result;
+  }
+  return { now: () => time, timers, tick, pollUntil, settle,
     // Resolves once `done` holds when a timer is armed, or at once.
     until: signal.until,
     // Resolves once a timer that `tick(ms)` would run is armed.
@@ -63,7 +74,7 @@ function fixture(
   let answers = 0;
   const host = createGateway({ timeoutMs: 40, now: clock.now, timers: clock.timers, ...options, pollMs,
     answered: () => { answers++; } });
-  // The clock moves on its own while an attempt polls, so the gateway stops
+  // An attempt a test leaves polling waits on its timer, so the gateway stops
   // when the test ends, before anything it was given is released.
   scope.defer(() => host.stop());
   let sends = 0;
@@ -172,7 +183,7 @@ test("gateway requires completed manual boundary from command turn and same pers
     ],
   ] as const) {
     const host = fixture(scope, [...items]);
-    assert.equal((await host.gateway.compact("a")).status, expected);
+    assert.equal((await host.clock.settle(host.gateway.compact("a"))).status, expected);
     assert.equal(host.clock.timers.pending, 0, "an attempt that ends leaves none of its timers armed");
   }
   const changed = fixture(scope,
@@ -180,12 +191,12 @@ test("gateway requires completed manual boundary from command turn and same pers
     { kind: "completed" },
     true
   );
-  assert.equal((await changed.gateway.compact("a")).status, "failed");
+  assert.equal((await changed.clock.settle(changed.gateway.compact("a"))).status, "failed");
   const failed = fixture(scope, [], {
     kind: "failed",
     error: { message: "fixture failure" },
   });
-  assert.equal((await failed.gateway.compact("a")).status, "failed");
+  assert.equal((await failed.clock.settle(failed.gateway.compact("a"))).status, "failed");
   const historicalOnly = fixture(scope,
     [{ type: "compaction", status: "completed", trigger: "manual" }],
     { kind: "completed" },
@@ -193,7 +204,7 @@ test("gateway requires completed manual boundary from command turn and same pers
     []
   );
   assert.equal(
-    (await historicalOnly.gateway.compact("a")).status,
+    (await historicalOnly.clock.settle(historicalOnly.gateway.compact("a"))).status,
     "unknown",
     "historical compaction in a full lifecycle snapshot must not count as a new boundary"
   );
@@ -244,8 +255,7 @@ test("a reservation whose agent later becomes hidden background is skipped inste
 test("completed command ownership is released; stock gateway offers no automatic dispatch", async (t) => {
   const scope = cleanupScope(t);
   const host = fixture(scope, []);
-  const running = host.gateway.compact("a");
-  await running;
+  await host.clock.settle(host.gateway.compact("a"));
   assert.equal(host.ownTurn("a", "compact-1"), false);
   assert.equal(host.gateway.automatic, undefined);
   host.stop();
@@ -254,13 +264,13 @@ test("completed command ownership is released; stock gateway offers no automatic
 type Receipt = { status: 'completed' | 'failed' | 'unknown'; detail: string };
 function observer(result: Receipt | null) {
   const operation = { id: 'operation-1', launchId: 'launch', generation: 'generation',
-    sessionId: 'native-a', revision: 1, preparedAt: Date.now(), expiresAt: Date.now() + 30000,
+    sessionId: 'native-a', revision: 1, preparedAt: START, expiresAt: START + 30000,
     directory: '/unused', status: 'prepared', requireCache: true } as unknown as Prepared;
   const native = {
     read: async () => ({ kind: 'ledger' as const, directory: '/unused', ledger: {
       version: 1 as const, launchId: 'launch', generation: 'generation', sessionId: 'native-a',
-      updatedAt: Date.now(), revision: 1, activeTurns: [], pendingInputs: 0, ordinaryEndedAt: 1000,
-      ordinaryRevision: 1, cacheDeadline: Date.now() + 300000, compact: null, closed: false,
+      updatedAt: START, revision: 1, activeTurns: [], pendingInputs: 0, ordinaryEndedAt: 1000,
+      ordinaryRevision: 1, cacheDeadline: START + 300000, compact: null, closed: false,
     } }),
     prepareSession: async (request: never) => request,
     prepare: (_agent: unknown, _cache: boolean, _expires: number, id: string) =>
@@ -296,7 +306,7 @@ test('automatic public dispatch requires both its own boundary and matching nati
   ] as const) {
     const host = fixture(scope, boundary, undefined, false, boundary, { observer: observer(receipt), timeoutMs: 1_000 });
     const agent = (await host.gateway.refresh('a'))!;
-    assert.equal((await host.gateway.automatic!(agent)).status, expected);
+    assert.equal((await host.clock.settle(host.gateway.automatic!(agent))).status, expected);
     assert.equal(host.sendCount(), 1);
   }
   // Input after the command (a steered message, say) is not evidence either way.
@@ -304,7 +314,7 @@ test('automatic public dispatch requires both its own boundary and matching nati
   const host = fixture(scope, boundary, undefined, false, foreign, {
     observer: observer({ status: 'completed', detail: 'Native PostCompact' }), timeoutMs: 1_000,
   });
-  assert.equal((await host.gateway.automatic!((await host.gateway.refresh('a'))!)).status, 'completed');
+  assert.equal((await host.clock.settle(host.gateway.automatic!((await host.gateway.refresh('a'))!))).status, 'completed');
   assert.equal(host.sendCount(), 1);
 });
 
@@ -389,9 +399,9 @@ async function overlap(scope: CleanupScope, { receipt = { status: 'completed', d
     if (ending) end(ending);
   };
   const saved: OperationEvidence[] = [];
-  const result = await host.gateway.automatic!((await host.gateway.refresh('a'))!, undefined, {
+  const result = await host.clock.settle(host.gateway.automatic!((await host.gateway.refresh('a'))!, undefined, {
     id: 'overlap', sendBy: host.clock.now() + 30_000, checkpoint: async evidence => { saved.push(evidence); }, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
-  });
+  }));
   assert.equal(host.sendCount(), 1, '/compact is never sent twice');
   return { result, evidence: saved.at(-1) };
 }
@@ -464,8 +474,7 @@ test('a second call for a conversation already compacting is a refusal', async (
   const scope = cleanupScope(t);
   const host = fixture(scope, [{ type: "compaction", status: "completed", trigger: "manual" }]);
   const first = host.gateway.compact('a');
-  await assert.rejects(host.gateway.compact('a'), (error: unknown) =>
-    error instanceof Refusal && /already running/.test(error.message));
+  await assert.rejects(host.gateway.compact('a'), refusedWith('compaction_running'));
   assert.equal((await first).status, 'completed');
   assert.equal(host.sendCount(), 1);
 });
@@ -478,8 +487,8 @@ test('Claude admits the compaction for as long as it can be observed, not only u
   native.prepare = (agent, cache, expiresAt, id) => { admitted = expiresAt; return prepare(agent, cache, expiresAt, id); };
   const host = fixture(scope, [], undefined, false, [], { observer: native });
   const sendBy = host.clock.now() + 1_000;
-  await host.gateway.automatic!((await host.gateway.refresh('a'))!, { expiresAt: host.clock.now() + 500, allowed: async () => true },
-    { id: 'late-admission', sendBy, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault });
+  await host.clock.settle(host.gateway.automatic!((await host.gateway.refresh('a'))!, { expiresAt: host.clock.now() + 500, allowed: async () => true },
+    { id: 'late-admission', sendBy, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault }));
   assert.equal(admitted, sendBy + OBSERVATION_MS);
   assert.equal(host.sendCount(), 1);
 });
@@ -541,10 +550,10 @@ test('a session whose observer this plugin instance did not start never receives
   const host = fixture(scope, [], undefined, false, [], { observer: native });
   assert.equal((await host.gateway.refresh('a'))!.resumeRequired, true);
   await assert.rejects(host.gateway.compact('a', (await host.gateway.refresh('a'))!),
-    (error: unknown) => error instanceof Refusal && /resume.*message/i.test(error.message));
+    refusedWith('resume_required'));
   assert.equal(host.sendCount(), 0);
   await assert.rejects(host.gateway.automatic!((await host.gateway.refresh('a'))!),
-    (error: unknown) => error instanceof Refusal && /resume.*message/i.test(error.message));
+    refusedWith('resume_required'));
   assert.equal(host.sendCount(), 0);
 });
 
@@ -651,7 +660,7 @@ test("every external gateway wait is bounded, including send and release", async
     // The send is bounded by its own timeout and the release by the cleanup's.
     await bound(5);
     await host.clock.tick(5);
-    const result = await attempt;
+    const result = await host.clock.settle(attempt);
     assert.equal(result.status, stalled === "release" ? "completed" : "unknown", stalled);
     assert.equal(host.ownTurn("a", "compact-1"), false);
     assert.equal(host.clock.timers.pending, 0, `${stalled}: nothing is left armed`);
@@ -786,7 +795,7 @@ test("a retry prepares a conversation's native request only after an earlier att
   // The next retry prepares once the earlier preparation has landed and been retired.
   const next = host.gateway.automatic!(agent, undefined, execution());
   land();
-  assert.equal((await next).status, "unknown");
+  assert.equal((await host.clock.settle(next)).status, "unknown");
   assert.deepEqual(writes, ["prepare 1", "retire 1", "prepare 2", "retire 2"]);
   assert.equal(host.sendCount(), 1);
 });
@@ -954,10 +963,11 @@ test("failed marker persistence never sends and late send rejection is consumed"
   const host = fixture(scope, []);
   const drained = drainer();
   // A fault before sending is the worker's to retry, so it is thrown, not an outcome.
+  const diskFull = new Error("disk full");
   await assert.rejects(host.gateway.compact("a", undefined, {
     id: "caller-request", sendBy: host.clock.now() + 1000,
-    checkpoint: async () => { throw new Error("disk full"); }, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
-  }), /disk full/);
+    checkpoint: async () => { throw diskFull; }, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+  }), error => error === diskFull);
   assert.equal(host.sendCount(), 0);
   let reject!: (error: Error) => void;
   host.ref.send = async () => new Promise<never>((_resolve, fail) => { reject = fail; });
@@ -965,7 +975,7 @@ test("failed marker persistence never sends and late send rejection is consumed"
   // The send's wait ends with the observation budget.
   await host.clock.armed(40);
   await host.clock.tick(40);
-  assert.equal((await attempt).status, "unknown");
+  assert.equal((await host.clock.settle(attempt)).status, "unknown");
   reject(new Error("late rejection"));
   // An unhandled rejection would be reported while the test still runs.
   await drained();
@@ -1316,9 +1326,9 @@ test("a live view lost while completion is verified is proved again from history
   };
   let reads = 0;
   host.ref.timeline.refetch = async () => { reads++; return { entries: [command("verify"), { turnId: "compact-1", item: BOUNDARY_ITEM }] }; };
-  const result = await host.gateway.automatic!((await refresh().then(() => host.gateway.refresh("a")))!, undefined, {
+  const result = await host.clock.settle(host.gateway.automatic!((await refresh().then(() => host.gateway.refresh("a")))!, undefined, {
     id: "verify", sendBy: host.clock.now() + 30_000, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
-  });
+  }));
   assert.equal(result.status, "completed");
   assert.ok(reads > 0, "the proof seen before the loss was not trusted on its own");
   assert.equal(host.sendCount(), 1);
@@ -1356,9 +1366,9 @@ async function lostView(scope: CleanupScope, lost: typeof LOST_VIEW[number], { l
   host.ref.timeline.refetch = async () => { reads++; return { entries: history(id, lose) }; };
   const id = `lost-${lost}`;
   const saved: OperationEvidence[] = [];
-  const result = await host.gateway.automatic!((await host.gateway.refresh("a"))!, undefined, {
+  const result = await host.clock.settle(host.gateway.automatic!((await host.gateway.refresh("a"))!, undefined, {
     id, sendBy: now(host.clock.now()) + 30_000, checkpoint: async evidence => { saved.push(evidence); }, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
-  });
+  }));
   assert.equal(host.sendCount(), 1, "/compact is never sent twice");
   return { result, evidence: saved.at(-1), reads };
 }
@@ -1440,31 +1450,14 @@ test("a history page read across another lost live view proves nothing, not even
   }
 });
 
-// Counts an attempt's polls and wakes a waiting test on each one, so the test
-// waits for the poll it needs instead of sleeping. It fails at once when the
-// attempt ends while the test still expects it to poll; an attempt that stops
-// reaching the counted call fails at the test runner's bound.
-function pollSignal() {
-  let count = 0;
-  let wake: (() => void) | undefined;
-  return {
-    get count() { return count; },
-    poll() { count++; wake?.(); },
-    async until(done: () => boolean, attempt: Promise<unknown>, why: string) {
-      const ended = attempt.then(() => { throw new Error(why); });
-      ended.catch(() => {}); // only the race below observes it
-      while (!done()) await Promise.race([new Promise<void>(resolve => { wake = resolve; }), ended]);
-    },
-  };
-}
-
 test("after a lost live view, history is read at most once a second while completion is awaited", async (t) => {
   const scope = cleanupScope(t);
-  let time = Date.now();
+  let time = START;
   const native = observer({ status: "completed", detail: "Native PostCompact" });
-  const polls = pollSignal();
+  // Each poll reads the receipt before it decides whether to read history.
+  let polled = false;
   const receipt = native.receipt;
-  native.receipt = (...args) => { polls.poll(); return receipt(...args); };
+  native.receipt = (...args) => { polled = true; return receipt(...args); };
   const host = fixture(scope, [], undefined, false, [], { observer: native, timeoutMs: 120_000, now: () => time });
   const send = host.ref.send;
   let emit!: (message: unknown) => void;
@@ -1483,19 +1476,19 @@ test("after a lost live view, history is read at most once a second while comple
   // Past the live deadline, so the attempt ends even if the test stops early,
   // at a failed assertion or at the test runner's bound.
   scope.defer(() => { time += 120_000; });
-  const until = (done: () => boolean) => polls.until(done, attempt, "the attempt stopped polling");
-  const pollsAfter = (count: number) => { const target = polls.count + count; return until(() => polls.count >= target); };
-  await until(() => reads >= 1);
-  await pollsAfter(5);
+  // Resolves once the attempt has polled again and armed the check after it.
+  const nextPoll = () => { polled = false; return host.clock.pollUntil(() => polled); };
+  await host.clock.pollUntil(() => reads >= 1);
+  await nextPoll();
   assert.equal(reads, 1, "no second read within the same instant");
   time += 999;
-  await pollsAfter(5);
+  await nextPoll();
   assert.equal(reads, 1, "no second read before a second has passed");
   time += 1;
-  await until(() => reads >= 2);
+  await host.clock.pollUntil(() => reads >= 2);
   assert.equal(reads, 2, "one more read once a second has passed");
   time += 120_000;
-  assert.equal((await attempt).status, "unknown");
+  assert.equal((await host.clock.settle(attempt)).status, "unknown");
   assert.equal(host.sendCount(), 1);
 });
 
@@ -1535,7 +1528,7 @@ test("an attempt that ends unknown after a lost live view stays open for reconci
     update: change => queue.run(async () => { const next = structuredClone(state); const value = change(next); state = next; return value; }),
     gateway: host.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: host.clock.now, timers: host.clock.timers, reporter,
   });
-  await worker.reconcile();
+  await host.clock.settle(worker.reconcile());
   worker.stop();
   host.stop();
   reporter.assertReports([]);
@@ -1545,7 +1538,7 @@ test("an attempt that ends unknown after a lost live view stays open for reconci
   assert.equal(state.operations[0].evidence?.invalidated, false);
 });
 
-async function realObserverFixture(scope: CleanupScope, now = () => Date.now()) {
+async function realObserverFixture(scope: CleanupScope, now: () => number) {
   const home = await scope.folder("compact-gateway-restart-");
   const native = createObserver({ home, now });
   await native.prepareSession({
@@ -1619,9 +1612,9 @@ test("live observation reports a confirmed query-restart refusal promptly for bo
     };
     const agent = (await host.gateway.refresh("a"))!;
     const execution = { id: `op-${kind}`, sendBy: time + 30_000, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault };
-    const outcome = kind === "automatic"
-      ? await host.gateway.automatic!(agent, { expiresAt: time + 30_000, allowed: async () => true }, execution)
-      : await host.gateway.compact("a", agent, execution);
+    const outcome = await host.clock.settle(kind === "automatic"
+      ? host.gateway.automatic!(agent, { expiresAt: time + 30_000, allowed: async () => true }, execution)
+      : host.gateway.compact("a", agent, execution));
     assert.equal(outcome.status, "failed", kind);
     assert.match(outcome.detail, /query restarted/i, kind);
     assert.equal(host.sendCount(), 1, kind);
@@ -1646,10 +1639,11 @@ test("a generation change without a matching refusal stays pending until the obs
   });
   const send = host.ref.send;
   const originalResult = obs.native.result;
-  const pollsOnNewGeneration = pollSignal();
+  // Whether a poll has read the request's result since the generation changed.
+  let polledNewGeneration = false;
   obs.native.result = async (agentId, op) => {
     const res = await originalResult(agentId, op);
-    if (obs.ledger.generation === "gen-2") pollsOnNewGeneration.poll();
+    if (obs.ledger.generation === "gen-2") polledNewGeneration = true;
     return res;
   };
   host.ref.send = async (text, options) => {
@@ -1665,19 +1659,20 @@ test("a generation change without a matching refusal stays pending until the obs
     id: "gen-only", sendBy: time + 30_000, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
   });
   void attempt.finally(() => { settled = true; });
-  const until = (done: () => boolean) =>
-    pollsOnNewGeneration.until(done, attempt, "the attempt stopped polling before the deadline");
-  await until(() => pollsOnNewGeneration.count >= 3);
+  // Resolves once a poll has read the new generation's result and armed the
+  // check after it.
+  const pollNewGeneration = () => { polledNewGeneration = false; return host.clock.pollUntil(() => polledNewGeneration); };
+  await pollNewGeneration();
+  await pollNewGeneration();
   assert.equal(settled, false, "a bare generation change must not exit live observation early");
   assert.equal((await obs.readRequest()).status, "prepared");
   time += 59_000;
   await obs.saveLedger();
-  const afterChange = pollsOnNewGeneration.count;
-  await until(() => pollsOnNewGeneration.count >= afterChange + 2);
+  await pollNewGeneration();
   assert.equal(settled, false, "execution must stay pending before the live deadline");
   assert.equal((await obs.readRequest()).status, "prepared");
   time += 61_000;
-  const outcome = await attempt;
+  const outcome = await host.clock.settle(attempt);
   assert.equal(outcome.status, "unknown");
   assert.equal(host.sendCount(), 1);
   assert.equal((await obs.readRequest()).status, "cancelled");
@@ -1780,10 +1775,10 @@ test("the gateway records which preparation of the native request it sends again
     native.preparation(async () => ({ ...native.operation, id, preparation: "preparation-1" }));
   const host = fixture(scope, [], undefined, false, [], { observer: native });
   const saved: OperationEvidence[] = [];
-  await host.gateway.compact("a", (await host.gateway.refresh("a"))!, {
+  await host.clock.settle(host.gateway.compact("a", (await host.gateway.refresh("a"))!, {
     id: "operation-1", sendBy: host.clock.now() + 30_000,
     checkpoint: async evidence => { saved.push(evidence); }, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
-  });
+  }));
   assert.equal(saved[0]?.native?.preparation, "preparation-1");
   assert(saved.every(evidence => evidence.native?.preparation === "preparation-1"));
 });
@@ -1844,7 +1839,7 @@ test("an observer result or receipt that cannot be read is kept while observatio
 
 test("history reads that fail after a lost live view hand over only their last fault", async (t) => {
   const scope = cleanupScope(t);
-  let time = Date.UTC(2026, 0, 1);
+  let time = START;
   const native = observer({ status: "completed", detail: "Native PostCompact" });
   const host = fixture(scope, [], undefined, false, [], { observer: native, timeoutMs: 120_000, now: () => time });
   const send = host.ref.send;
@@ -1865,11 +1860,11 @@ test("history reads that fail after a lost live view hand over only their last f
     id: "history", sendBy: time + 30_000, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
   });
   scope.defer(() => { time += 120_000; });
-  await host.clock.until(() => failures.length >= 1);
+  await host.clock.pollUntil(() => failures.length >= 1);
   time += 1_000;
-  await host.clock.until(() => failures.length >= 2);
+  await host.clock.pollUntil(() => failures.length >= 2);
   time += 120_000;
-  assert.equal((await attempt).status, "unknown");
+  assert.equal((await host.clock.settle(attempt)).status, "unknown");
   assertSame(host.faults, [failures.at(-1)], "one fault for the attempt, and it is the last one");
 });
 

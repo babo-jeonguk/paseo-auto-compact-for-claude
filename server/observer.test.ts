@@ -13,7 +13,6 @@ import { createDurableWrites, type DurableFiles } from './durable';
 import { createGateway } from './gateway';
 import { ObserverFileFault, Refusal } from './model';
 import { Stopped } from './deadline';
-import { SESSION_RESUME_REQUIRED } from '../shared/rpc';
 import { heldFiles } from '../tests/support/files';
 import { fakeTimers } from '../tests/support/timers';
 import { drainer } from '../tests/support/drained';
@@ -143,7 +142,7 @@ test('the compatible pre-fix observer stays readable during rollout; unknown bui
     await writeFile(manifestPath, JSON.stringify({ ...f.manifest, build }));
     assert.equal(await kindOf(f.observer), 'ledger');
     f.ledger.pendingInputs = 1; await f.save();
-    await assert.rejects(f.observer.prepare(f.agent, false, 1_030_000).ready, /still working/);
+    await assert.rejects(f.observer.prepare(f.agent, false, 1_030_000).ready, sameAs(anInstanceOf(Refusal, { code: 'claude_working' })));
   }
   await writeFile(manifestPath, JSON.stringify({ ...f.manifest, build: 'unknown-build' }));
   assert.equal(await kindOf(f.observer), 'none');
@@ -153,7 +152,7 @@ test('observer rejects mismatched sessions, busy native work, default TTL fallba
   const f = await fixture(cleanupScope(t));
   assert.equal((await ready(f.observer, { ...f.agent, sessionId: 'other' }))?.reason, 'observer_missing');
   f.ledger.activeTurns = ['background']; await f.save();
-  await assert.rejects(f.observer.prepare(f.agent, true, 1_030_000).ready, /still working/);
+  await assert.rejects(f.observer.prepare(f.agent, true, 1_030_000).ready, sameAs(anInstanceOf(Refusal, { code: 'claude_working' })));
   f.ledger.activeTurns = []; f.ledger.transcriptPath = '/missing-transcript'; await f.save();
   assert.equal(await ready(f.observer, f.agent, 1_000_000 + 55 * 60_000), null);
   assert.equal((await ledgerOf(f.observer)).cache?.source, 'default');
@@ -246,8 +245,8 @@ test('release caught in the middle of a ledger write still retires the request',
 test('cleanup removes closed or long-idle launches, judges an unreadable one by its age, and keeps each active one', async (t) => {
   const f = await fixture(cleanupScope(t));
   const day = 24 * 60 * 60_000;
-  // File times before 1970 are not applied on Windows; use a present-day clock.
-  const present = Date.now();
+  // File times before 1970 are not applied on Windows; use a present-day time.
+  const present = Date.UTC(2026, 0, 1);
   f.advance(present);
   const ago = (ms: number) => new Date(1_000_000 + present - ms);
   const launch = async (id: string, ledger: object | string, ageMs: number) => {
@@ -446,8 +445,8 @@ test('receipt cleanup protects retained work, collects old orphans and never fol
   await writeFile(join(external, 'valuable.json'), '{}');
   await rm(receipts, { recursive: true });
   await symlink(external, receipts, process.platform === 'win32' ? 'junction' : 'dir');
-  await assert.rejects(f.observer.removeReceipt('a', 'valuable'), /Unsafe/);
-  await assert.rejects(f.observer.sweepReceipts([], Infinity), /Unsafe/);
+  await assert.rejects(f.observer.removeReceipt('a', 'valuable'), sameAs(anInstanceOf(ObserverFileFault, { code: 'not_a_directory', path: receipts })));
+  await assert.rejects(f.observer.sweepReceipts([], Infinity), sameAs(anInstanceOf(ObserverFileFault, { code: 'not_a_directory', path: receipts })));
   assert.equal(await readFile(join(external, 'valuable.json'), 'utf8'), '{}');
 });
 
@@ -656,7 +655,8 @@ test('a placeholder from a launch prepared before preparation times were recorde
   const manifestPath = join(f.parent, 'current.json');
   const { launchId, build } = JSON.parse(await readFile(manifestPath, 'utf8'));
   await writeFile(manifestPath, JSON.stringify({ launchId, build }));
-  const present = Date.now();
+  // A present-day time, as file times before 1970 are not applied on Windows.
+  const present = Date.UTC(2026, 0, 1);
   await utimes(join(f.parent, launchId, 'ledger.json'), new Date(present), new Date(present));
   const reader = createObserver({ home: f.home, now: () => present + 1_000 });
   assert.equal((await ready(reader, { ...f.agent, revision: new Date(present - 1_000).toISOString() }))?.reason,
@@ -841,7 +841,7 @@ test('after a reload the gateway sends nothing to the launch the previous instan
     current: () => true, fault: error => { faults.push(error); }, cleanupFault: error => { faults.push(error); } });
   assert.equal((await host.gateway.refresh('a'))!.resumeRequired, true);
   await assert.rejects(host.gateway.compact('a', undefined, execution('stale')),
-    (error: unknown) => error instanceof Refusal && error.message === SESSION_RESUME_REQUIRED);
+    sameAs(anInstanceOf(Refusal, { code: 'resume_required' })));
   // An ordinary message reopens the session, which prepares a fresh launch.
   const reopened = await next.prepareSession(f.request, true);
   const launchId = reopened.env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter).at(-1)!.split(/[\\/]/).at(-2)!;
@@ -954,7 +954,8 @@ test('a request that does not validate is never rewritten by a retirement or rec
   const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'operation').ready;
   const malformed = JSON.stringify({ ...await requestFile(f.directory), preparation: 5 });
   await writeFile(join(f.directory, 'request.json'), malformed);
-  await assert.rejects(f.observer.cancel(operation, false));
+  await assert.rejects(f.observer.cancel(operation, false), sameAs(anInstanceOf(ObserverFileFault,
+    { path: join(f.directory, 'request.json'), cause: anInstanceOf(z.ZodError) })));
   assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), malformed);
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
   const failure = await next.recoverPrepared(() => ({ sent: false })).then(() => null, (error: unknown) => error);

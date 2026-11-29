@@ -574,7 +574,7 @@ test("a refusal ends the attempt without retry and records that nothing was sent
     await worker.reconcile();
     assert.equal(f.operation.state, "failed", reason);
     assert.equal(f.operation.result?.code, "failed_before_dispatch", reason);
-    assert.match(f.operation.result.message, new RegExp(reason), reason);
+    assert.equal(f.operation.result.message, reason, reason);
     assert.equal(f.operation.evidence?.dispatchStartedAt, undefined, reason);
     f.reporter.assertReports([], "a refusal is not reported as a fault");
   }
@@ -925,7 +925,7 @@ test("a confirmed query-restart refusal finishes as failed_after_dispatch after 
     await f.make().reconcile();
     assert.equal(f.operation.state, "failed", kind);
     assert.equal(f.operation.result?.code, "failed_after_dispatch", kind);
-    assert.match(f.operation.result.message, /query restarted/i, kind);
+    assert.equal(f.operation.result.message, "Claude query restarted before compaction ran", kind);
     assert.equal(f.sends, 0, `${kind}: reconciliation must not send again`);
     assert.deepEqual(released, [`${f.operation.id}:failed`], kind);
   }

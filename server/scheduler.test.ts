@@ -8,7 +8,7 @@ import {
 import { createScheduler, FULL_SCAN_INTERVAL_MS, TICK_INTERVAL_MS } from "./scheduler";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "./deadline";
 import { DELIVERY_WINDOW_MS } from "./policy";
-import { causesOf as everyCause } from "./report";
+import { causesOf as everyCause, SubjectFailure } from "./report";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, type OperationReceipts } from "./retention";
 import { changes } from "../tests/support/changes";
 import { failuresOf } from "../tests/support/failures";
@@ -1258,8 +1258,9 @@ test("operation completion survives reservation replacement and remains queryabl
 test("failed acceptance persistence never sends and the same submission can be retried", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
   const write = f.store.write;
-  f.store.write = async () => { throw new Error("disk full"); };
-  await assert.rejects(s.compactNow("a", f.agents[0].revision!, "request-a"), /disk full/);
+  const diskFull = new Error("disk full");
+  f.store.write = async () => { throw diskFull; };
+  await assert.rejects(s.compactNow("a", f.agents[0].revision!, "request-a"), error => error === diskFull);
   assert.equal(f.calls, 0);
   assert.equal(f.state.operations.length, 0);
   f.store.write = write;
@@ -1540,6 +1541,10 @@ const firstAfter = (f: ReturnType<typeof fixture>, from: number, ...calls: strin
 // and `reached` holds, so a tick past the bound expires that read.
 const readBound = (f: ReturnType<typeof fixture>, reached = () => true) =>
   f.until(() => reached() && f.timers.pendingWithin(INSPECT_TIMEOUT_MS) > 0);
+// A pass's rejection when conversation `agentId`'s read ran out of time: the
+// timeout, handed over as that conversation's.
+const timedOutRead = (agentId: string) =>
+  sameAs(anInstanceOf(SubjectFailure, { subject: `conversation ${agentId}`, cause: anInstanceOf(DeadlineExceeded) }));
 // Moves the clock and the timers on together, so a bound that counts from an
 // earlier moment is checked against the time that has passed since.
 const elapse = async (f: ReturnType<typeof fixture>, ms: number) => {
@@ -1723,7 +1728,7 @@ test("an attention pass applies one conversation's newer reply although another'
     const pass = s.observe({ kind: "periodic" });
     await readBound(f, () => f.counts.refreshes.at(-1) === "a");
     // Handled before the tick: the timeout rejects the pass while later due timers still run.
-    const timedOut = assert.rejects(pass, "a's timeout is still reported");
+    const timedOut = assert.rejects(pass, timedOutRead("a"), "a's timeout is still reported");
     await f.timers.tick(INSPECT_TIMEOUT_MS);
     await timedOut;
     assert.equal(f.state.jobs.find(job => job.agentId === "b")?.activityKey, "launch:b:2",
@@ -1755,7 +1760,7 @@ test("an attention read that never ends stops blocking observation after a minut
   const pass = s.observe({ kind: "periodic" });
   await readBound(f);
   await elapse(f, INSPECT_TIMEOUT_MS);
-  await assert.rejects(pass);
+  await assert.rejects(pass, timedOutRead("a"));
   f.addAgent("b");
   // Only the end of a's read or the single-flight bound starts b's read. The
   // bound counts from when the pass started, not from when its read timed out.
@@ -1965,7 +1970,7 @@ test("a scan that times out keeps observation single-flight until its listing ac
   const first = s.observe({ kind: "full" });
   await readBound(f);
   await f.timers.tick(INSPECT_TIMEOUT_MS);
-  await assert.rejects(first);
+  await assert.rejects(first, sameAs(anInstanceOf(DeadlineExceeded)));
   const second = s.observe({ kind: "full" });
   await f.drained();
   assert.equal(f.counts.lists, 1, "no second listing while the first is still running");
@@ -1984,7 +1989,7 @@ test("a listing that never ends stops blocking observation after a minute", asyn
     const first = s.observe({ kind: "full" });
     await readBound(f);
     await elapse(f, INSPECT_TIMEOUT_MS);
-    await assert.rejects(first);
+    await assert.rejects(first, sameAs(anInstanceOf(DeadlineExceeded)));
     // The single-flight bound counts from when the scan started.
     const next = s.observe({ kind: "agent", agentId: "a" });
     await elapse(f, FULL_SCAN_INTERVAL_MS - INSPECT_TIMEOUT_MS - 1);
@@ -2410,7 +2415,7 @@ test("a refresh that hangs past the deadline does not drop another conversation'
     await full;
     await readBound(f, () => f.counts.refreshes.includes("a"));
     // Handled before the tick: the timeout rejects the read while later due timers still run.
-    const timedOut = assert.rejects(merged[1], "the timeout is still reported");
+    const timedOut = assert.rejects(merged[1], timedOutRead("a"), "a's timeout is still reported to the pass b's reply joined");
     await f.timers.tick(INSPECT_TIMEOUT_MS);
     await timedOut;
     assert.deepEqual(reserved(f), ["b"], "b's finished reply is reserved although a's read is still running");

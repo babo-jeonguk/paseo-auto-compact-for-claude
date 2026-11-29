@@ -90,9 +90,9 @@ test("migration expires old pending work while preserving settings-independent o
   const path = join(root, "state.json");
   const store = createStore(path);
   await writeFile(path, JSON.stringify({ version: 1, disabled: ["a"], jobs: [
-    { agentId: "a", revision: "old", endedAt: Date.now(), status: "scheduled", detail: "Old reservation" },
+    { agentId: "a", revision: "old", endedAt: 1_000_000, status: "scheduled", detail: "Old reservation" },
     { agentId: "b", revision: "done", endedAt: 100, status: "completed", detail: "Completed" },
-    { agentId: "c", revision: "new", endedAt: Date.now(), status: "scheduled", detail: "Native reservation",
+    { agentId: "c", revision: "new", endedAt: 1_000_000, status: "scheduled", detail: "Native reservation",
       activityKey: "launch:generation:1", sessionId: "native" },
   ] }));
   const restored = await store.read();
