@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Linter } from 'eslint';
 import tseslint from 'typescript-eslint';
-import { projectRules } from '../eslint.config.mjs';
+import ts from 'typescript';
+import { projectRules, typedRules } from '../eslint.config.mjs';
 
 // The project rules are syntax selectors, so they are checked without type
 // information against the files they are scoped to.
@@ -20,6 +23,35 @@ const flags = (file, code, ...expected) => {
   for (const pattern of expected) assert(messages.some(message => pattern.test(message)), shown);
 };
 const passes = (file, code) => assert.deepEqual(findings(file, code), [], `${file}: ${code}`);
+
+// The rules that read types are checked with type information: one program,
+// built with the project's compiler options, holds every sample of a test as
+// a file of its own at the path it names, so each sample is linted where the
+// configuration scopes it. Paths are inside the plugin, so imports such as
+// zod resolve as they do for its own files.
+const root = fileURLToPath(new URL('..', import.meta.url));
+const compilerOptions = ts.parseJsonConfigFileContent(
+  ts.readConfigFile(join(root, 'tsconfig.json'), ts.sys.readFile).config, ts.sys, root).options;
+function typedSamples(samples) {
+  const texts = new Map(samples.map(([file, code]) => [join(root, file), code]));
+  const host = ts.createCompilerHost(compilerOptions);
+  const { getSourceFile, fileExists, readFile } = host;
+  host.getSourceFile = (name, version, ...rest) => texts.has(name)
+    ? ts.createSourceFile(name, texts.get(name), version, true) : getSourceFile(name, version, ...rest);
+  host.fileExists = name => texts.has(name) || fileExists(name);
+  host.readFile = name => texts.get(name) ?? readFile(name);
+  const program = ts.createProgram([...texts.keys()].filter(name => /\.tsx?$/.test(name)), compilerOptions, host);
+  const typedLinter = new Linter({ configType: 'flat', cwd: root });
+  const config = [
+    { files: ['**/*.ts', '**/*.tsx'], languageOptions: { parser: tseslint.parser, parserOptions: { programs: [program] } } },
+    { plugins: { '@typescript-eslint': tseslint.plugin } },
+    ...typedRules,
+  ];
+  return (file) => typedLinter.verify(texts.get(join(root, file)), config, join(root, file)).map(({ message, fatal }) => {
+    assert(!fatal, message);
+    return message;
+  });
+}
 
 // The test runner bounds every unit test, so no test starts a real timer of
 // its own, not even to bound a wait.
@@ -417,6 +449,63 @@ test('server code reads neither the real clock nor a random number', () => {
   // outside this rule.
   for (const file of ['index.server.ts', 'client/a.tsx', 'scripts/a.mjs', 'tests/simulation/a.mjs'])
     for (const code of ['const now = Date.now;', 'const id = Math.random();']) passes(file, code);
+});
+
+// A default handles a new member of the union silently; naming every member
+// makes a new one fail the type check. The client's switches go with the
+// change that rewrites its texts.
+test('a switch over a union outside the client names every member, with no default', () => {
+  const union = 'type State = "requested" | "observing" | "succeeded";\n';
+  const missed = `${union}export const status = (state: State) => { switch (state) { case "succeeded": return "done"; default: return "running"; } };\n`;
+  const defaulted = `${union}export const status = (state: State) => { switch (state) { case "succeeded": return "done"; ` +
+    'case "requested": case "observing": return "running"; default: return "other"; } };\n';
+  const named = `${union}export const status = (state: State) => { switch (state) { case "succeeded": return "done"; ` +
+    'case "requested": case "observing": return "running"; } };\n';
+  const text = 'export const label = (name: string) => { switch (name) { case "a": return 1; default: return 0; } };\n';
+  const inScope = ['server/lint-a.ts', 'shared/lint-a.ts', 'scripts/lint-a.ts', 'server/lint-a.test.ts'];
+  const samples = [
+    ...inScope.flatMap(file => [[file.replace('lint-a', 'lint-missed'), missed], [file.replace('lint-a', 'lint-defaulted'), defaulted],
+      [file.replace('lint-a', 'lint-named'), named], [file.replace('lint-a', 'lint-text'), text]]),
+    ['client/lint-missed.tsx', missed], ['index.client.tsx', missed],
+  ];
+  const typed = typedSamples(samples);
+  for (const file of inScope) {
+    const at = (name) => file.replace('lint-a', name);
+    const missing = typed(at('lint-missed'));
+    assert.equal(missing.length, 1, `${at('lint-missed')}: ${missing}`);
+    // The type checker orders the members it lists, not the union's text.
+    const [lead, cases] = missing[0].split(': ');
+    assert.equal(lead, 'Switch is not exhaustive. Cases not matched');
+    assert.deepEqual(cases.split(' | ').sort(), ['"observing"', '"requested"']);
+    const dead = typed(at('lint-defaulted'));
+    assert.equal(dead.length, 1, `${at('lint-defaulted')}: ${dead}`);
+    assert.equal(dead[0], 'The switch statement is exhaustive, so the default case is unnecessary.');
+    assert.deepEqual(typed(at('lint-named')), [], at('lint-named'));
+    assert.deepEqual(typed(at('lint-text')), [], `${at('lint-text')}: a switch over a string keeps its default`);
+  }
+  for (const file of ['client/lint-missed.tsx', 'index.client.tsx']) assert.deepEqual(typed(file), [], file);
+});
+
+// A deprecated call is one its library is removing; its current form is the
+// one to copy.
+test('typed code calls no deprecated API', () => {
+  const deprecated = 'import { z } from "zod";\nexport const schema = z.object({ at: z.number().finite(), id: z.string().uuid() }).passthrough();\n';
+  const current = 'import { z } from "zod";\nexport const schema = z.looseObject({ at: z.number(), id: z.uuid() });\n';
+  const inScope = ['server/lint-a.ts', 'shared/lint-a.ts', 'scripts/lint-a.ts', 'client/lint-a.tsx', 'server/lint-a.test.ts',
+    'tests/support/lint-a.ts'];
+  const typed = typedSamples([
+    ...inScope.flatMap(file => [[file, deprecated], [file.replace('lint-a', 'lint-current'), current]]),
+    // Untyped files have no type information to read deprecations from.
+    ['server/lint-a.mjs', deprecated.replace(/import \{ z \} from "zod";/, "import { z } from 'zod';")],
+  ]);
+  for (const file of inScope) {
+    const found = typed(file);
+    assert.equal(found.length, 3, `${file}: ${found}`);
+    for (const name of ['finite', 'uuid', 'passthrough'])
+      assert(found.some(message => message.startsWith(`\`${name}\` is deprecated`)), `${file}: ${name}: ${found}`);
+    assert.deepEqual(typed(file.replace('lint-a', 'lint-current')), [], file.replace('lint-a', 'lint-current'));
+  }
+  assert.deepEqual(typed('server/lint-a.mjs'), [], 'server/lint-a.mjs');
 });
 
 test('product timer and deadline arguments are named constants', () => {

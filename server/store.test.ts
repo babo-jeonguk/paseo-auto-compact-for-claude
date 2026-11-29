@@ -20,15 +20,15 @@ const V102StateSchema = z.object({
     z.object({
       agentId: z.string(),
       revision: z.string(),
-      endedAt: z.number().finite(),
+      endedAt: z.number(),
       status: StatusSchema,
       detail: z.string(),
-      attemptedAt: z.number().finite().optional(),
+      attemptedAt: z.number().optional(),
       activityKey: z.string().optional(),
       sessionId: z.string().optional(),
       skip: z.object({
         id: z.string().min(1),
-        dueAt: z.number().finite(),
+        dueAt: z.number(),
         sessionId: z.string().min(1),
       }).optional(),
     })
