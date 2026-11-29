@@ -390,6 +390,35 @@ test('product code outside the client asserts no value present', () => {
     for (const code of ['const sendBy = operation.sendBy!;', 'let release!: () => void;']) passes(file, code);
 });
 
+// A decision that reads the real clock or a random number gives different
+// answers for the same input, and a test cannot pin it: server code takes the
+// clock it is given and derives what it needs to vary.
+test('server code reads neither the real clock nor a random number', () => {
+  const ambient = /takes its clock as a required option[^]*CODING_STANDARDS\.md "Decisions apart from effects"/;
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'server/deadline.ts']) {
+    for (const code of [
+      'const delay = base + Math.floor(Math.random() * 500);',
+      'const now = options.now ?? Date.now;',
+      'const at = Date.now();',
+      'const at = globalThis.Date.now();',
+      "const random = Math['random'];",
+      'const at = Date[`now`]();',
+    ]) flags(file, code, ambient);
+    for (const code of [
+      'const at = now();',
+      'const at = timers.now();',
+      "const jitter = createHash('sha256').update(id).digest().readUInt32BE(0) % RETRY_JITTER_MS;",
+      'const parsed = Date.parse(agent.revision);',
+      'const at = performance.now();',
+      'const bound = Math.min(a, b);',
+    ]) passes(file, code);
+  }
+  // The entry point wires the real clock in; the client and the tests are
+  // outside this rule.
+  for (const file of ['index.server.ts', 'client/a.tsx', 'scripts/a.mjs', 'tests/simulation/a.mjs'])
+    for (const code of ['const now = Date.now;', 'const id = Math.random();']) passes(file, code);
+});
+
 test('product timer and deadline arguments are named constants', () => {
   // Server code calls no global timer at all, so its timers are injected ones.
   for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs']) {

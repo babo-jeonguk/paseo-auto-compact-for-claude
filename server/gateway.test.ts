@@ -55,7 +55,7 @@ function fixture(
   outcome: unknown = { kind: "completed" },
   changeSession = false,
   liveItems = items,
-  options: Omit<Parameters<typeof createGateway>[0], "answered"> = {}
+  options: Omit<Parameters<typeof createGateway>[0], "answered" | "now"> & { now?: () => number } = {}
 ) {
   const pollMs = options.pollMs ?? 1;
   const clock = testClock(pollMs);
@@ -1078,8 +1078,9 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
     const current = await read(id);
     return current.kind === 'ledger' ? { ...current, ledger: { ...current.ledger, sessionId: `native-${id}` } } : current;
   };
-  const host = createGateway({ observer: native, answered: () => {} });
-  // It runs on real timers.
+  // It runs on real timers; it lists and reads conversations only, so its
+  // clock never needs to move.
+  const host = createGateway({ observer: native, now: () => START, answered: () => {} });
   scope.defer(() => host.stop());
   host.attach({
     config: { get: async () => ({ config: { providers: {} } }) },

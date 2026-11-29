@@ -52,6 +52,10 @@ export class OwnershipExpired extends Error {
     this.operationId = operationId;
   }
 }
+// The backoff before a request's next attempt, by the attempt that failed.
+export function retryDelay(_operationId: string, attempt: number): number {
+  return Math.min(1_000 * 2 ** Math.max(0, attempt - 1) + Math.floor(Math.random() * 500), MAX_RETRY_DELAY_MS);
+}
 export const mayHaveSent = (operation: StoredOperation) => operation.kind === "legacy" ||
   !(operation.state === "expired" || (operation.state === "failed" && operation.evidence?.dispatchStartedAt === undefined));
 

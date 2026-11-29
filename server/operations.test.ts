@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createOperationWorker, leftoverRetirement, OwnershipExpired, recoverOperations, SettingsUnavailable } from "./operations";
+import { createOperationWorker, leftoverRetirement, OwnershipExpired, recoverOperations, retryDelay, SettingsUnavailable } from "./operations";
 import { createQueue } from "./queue";
 import { TICK_INTERVAL_MS } from "./scheduler";
 import { dueAt } from "./policy";
@@ -22,8 +22,11 @@ type Hook = (execution: ExecutionContext) => Promise<CompactOutcome>;
 // A report of the fixture's one operation, under its own subject.
 const ofOperationA = (error: unknown) => ({ subject: "operation operation-a", error });
 
-function fixture(t: ScopeContext, options: { agents?: string[] } = {}) {
+// `clockStep` moves the clock on by that much each time the worker reads it,
+// so a decision that reads it twice gives its fields two times.
+function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: number } = {}) {
   let time = 1000;
+  const clockStep = options.clockStep ?? 0;
   const observations: Record<string, Observation> = {};
   for (const id of options.agents ?? ["a"]) {
     observations[id] = { agentId: id, revision: "rev", sessionId: id === "a" ? "native" : `native-${id}`,
@@ -121,7 +124,7 @@ function fixture(t: ScopeContext, options: { agents?: string[] } = {}) {
         if (stale) { const value = stale; stale = null; return structuredClone(value); }
         return structuredClone(state);
       }, write: async next => { state = next; signal.changed(); } },
-    update, settings, now: () => time, timers, reporter });
+    update, settings, now: () => { const at = time; time += clockStep; return at; }, timers, reporter });
   return { make, gateway, get errors() { return reporter.errors; }, reporter, calls, events,
     // Waits until the condition holds after a stored state or a recorded event.
     until: signal.until,
@@ -172,6 +175,27 @@ function fixture(t: ScopeContext, options: { agents?: string[] } = {}) {
 
 // `sendBy` is optional for records written before it existed; such a request
 // has no time left to start sending, as its phase deadline already says.
+// The backoff spreads conversations whose faults began together, as a random
+// delay did, and is the same every time for one request's attempt.
+test("a retry's backoff is the same for one request and attempt, doubles within its bounds, and differs across requests", () => {
+  for (let attempt = 1; attempt <= 8; attempt++) {
+    const delay = retryDelay("operation-a", attempt);
+    assert.equal(retryDelay("operation-a", attempt), delay, `attempt ${attempt}: the same every time`);
+    const base = 1_000 * 2 ** (attempt - 1);
+    assert.ok(delay >= Math.min(base, 30_000) && delay < base + 500 && delay <= 30_000, `attempt ${attempt}: ${delay}`);
+  }
+  const first = new Set(Array.from({ length: 20 }, (_, index) => retryDelay(`operation-${index}`, 1)));
+  assert.ok(first.size > 1, "requests whose faults began together do not all retry at once");
+});
+
+test("a retry decision saves one time for its wake-up and its update, the backoff after it", async (t) => {
+  const f = fixture(t, { clockStep: 1 });
+  await f.make(async () => null).reconcile();
+  assert.equal(f.operation.state, "requested");
+  const { nextAttemptAt, updatedAt } = f.operation;
+  assert.equal((nextAttemptAt ?? 0) - updatedAt, retryDelay("operation-a", 1));
+});
+
 test("a request stored without a send deadline expires unsent", async (t) => {
   const f = fixture(t);
   delete f.operation.sendBy;

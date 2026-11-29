@@ -23,13 +23,15 @@ const CHILD_MS = 20_000;
 test("holds what a unit test acquires until the runner's bound stops it", async (t) => {
   const scope = cleanupScope(t);
   const home = await scope.folder("compact-bound-observer-");
-  await createObserver({ home }).prepareSession({
+  // Nothing here compares times, so the clocks never move.
+  const now = () => 1_000_000;
+  await createObserver({ home, now }).prepareSession({
     agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create",
     cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {},
   }, true);
   const store = createStore(join(await scope.folder("compact-bound-store-"), "state.json"));
   const scheduler = createScheduler({
-    store, settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }),
+    store, now, settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }),
     gateway: { list: async () => {}, refresh: async () => null, compact: async () => ({ status: "completed", detail: "" }) },
     reporter: testReporter(scope),
   });

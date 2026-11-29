@@ -62,7 +62,7 @@ export class SendWindowPassed extends Error {
   }
 }
 export function createGateway(options: {
-  observer?: Observer; now?: () => number; timers?: Timers; timeoutMs?: number; pollMs?: number; dispatchTimeoutMs?: number;
+  observer?: Observer; now: () => number; timers?: Timers; timeoutMs?: number; pollMs?: number; dispatchTimeoutMs?: number;
   cleanupTimeoutMs?: number;
   // Called whenever a host call answers, so the reporter can measure how long
   // the host has been unavailable.

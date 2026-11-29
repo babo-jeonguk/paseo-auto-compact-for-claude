@@ -209,7 +209,7 @@ async function readObserverFile<S extends z.ZodType>(path: string, schema: S,
   return { kind: 'value', value: parsed.data, modifiedAt };
 }
 
-export function createObserver(options: { home?: string; now?: () => number; writes?: DurableWrites } = {}) {
+export function createObserver(options: { home?: string; now: () => number; writes?: DurableWrites }) {
   const base = join(options.home ?? process.env.PASEO_HOME ?? join(homedir(), '.paseo'),
     'plugin-data', 'auto-compact-for-claude', 'observers');
   const now = options.now ?? Date.now;

@@ -6,13 +6,13 @@ import {
   type Settings,
 } from "../shared/settings";
 import { createScheduler, FULL_SCAN_INTERVAL_MS, TICK_INTERVAL_MS } from "./scheduler";
-import { DeadlineExceeded, INSPECT_TIMEOUT_MS, Stopped, type Timers } from "./deadline";
+import { DeadlineExceeded, INSPECT_TIMEOUT_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "./deadline";
 import { DELIVERY_WINDOW_MS } from "./policy";
 import { causesOf as everyCause } from "./report";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, type OperationReceipts } from "./retention";
 import { changes } from "../tests/support/changes";
 import { failuresOf } from "../tests/support/failures";
-import { anInstanceOf, assertSame } from "../tests/support/same";
+import { anInstanceOf, assertSame, sameAs } from "../tests/support/same";
 import { fakeTimers, undefinedHandleTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
 import { gate, type Gate } from "../tests/support/gate";
@@ -176,7 +176,9 @@ function fixture(t: ScopeContext, automatic = true) {
     await next.held?.pass();
     if (next.error) throw next.error;
   };
-  const make = (options: { receipts?: boolean; launches?: boolean; timers?: Timers } = {}) =>
+  // `clockStep` moves the wall clock on by that much each time the scheduler
+  // reads it, so a decision that reads it twice gives its fields two times.
+  const make = (options: { receipts?: boolean; launches?: boolean; timers?: Timers; clockStep?: number } = {}) =>
     createScheduler({
       store,
       reporter,
@@ -193,7 +195,7 @@ function fixture(t: ScopeContext, automatic = true) {
           counts.settingsEnded++;
         }
       },
-      now: () => time,
+      now: () => { const at = time; time += options.clockStep ?? 0; return at; },
       timers: options.timers ?? timers,
     });
   const addAgent = (id = "b") => {
@@ -1577,20 +1579,75 @@ test("periodic observation scans every agent first, then only agents holding a r
   assert.deepEqual(reserved(f), ["a", "b", "c"]);
   await s.invalidate("c");
   f.counts.reset();
-  f.advance(10_000);
+  await elapse(f, 10_000);
   await s.observe({ kind: "periodic" });
   assert.equal(f.counts.lists, 0, "no agent listing between full scans");
   assert.deepEqual(f.counts.refreshes.sort(), ["a", "b"], "only conversations that hold a reservation");
-  f.advance(10_000);
+  await elapse(f, 10_000);
   await s.invalidate("a");
   await s.invalidate("b");
   f.counts.reset();
   await s.observe({ kind: "periodic" });
   assert.equal(f.counts.lists, 0, "nothing to watch: no listing at all");
   assert.deepEqual(f.counts.refreshes, [], "nothing to watch: no read at all");
-  f.advance(40_000);
+  await elapse(f, 40_000);
   await s.observe({ kind: "periodic" });
   assert.equal(f.counts.lists, 1, "a full safety scan every minute");
+});
+
+// The wall clock is the time stored state is compared with; how long a pass
+// holds the next, or how long since the last safety scan, is elapsed time, so
+// a wall clock that steps back delays neither.
+test("a wall clock stepping back does not delay the next safety scan", async (t) => {
+  const f = fixture(t);
+  const s = f.make();
+  await s.ready;
+  await s.observe({ kind: "periodic" });
+  assert.equal(f.counts.lists, 1, "the first periodic pass scans every agent");
+  f.advance(-60 * 60_000);
+  await f.timers.tick(FULL_SCAN_INTERVAL_MS - 1);
+  await s.observe({ kind: "periodic" });
+  assert.equal(f.counts.lists, 1, "no scan a moment before a minute has elapsed");
+  await f.timers.tick(1);
+  await s.observe({ kind: "periodic" });
+  assert.equal(f.counts.lists, 2, "a minute of elapsed time later, whatever the wall clock says");
+});
+
+test("a wall clock stepping back does not hold the next pass behind a listing that never ends", async (t) => {
+  const f = fixture(t);
+  const s = f.make();
+  await s.ready;
+  const release = f.holdList();
+  try {
+    const first = s.observe({ kind: "full" });
+    await readBound(f);
+    f.advance(-60 * 60_000);
+    await f.timers.tick(INSPECT_TIMEOUT_MS);
+    await assert.rejects(first, sameAs(anInstanceOf(DeadlineExceeded)));
+    const next = s.observe({ kind: "agent", agentId: "a" });
+    await f.timers.tick(FULL_SCAN_INTERVAL_MS - INSPECT_TIMEOUT_MS - 1);
+    await f.drained();
+    assert.deepEqual(f.counts.refreshes, [], "held a moment before the bound");
+    await f.timers.tick(1);
+    await f.drained();
+    assert.deepEqual(f.counts.refreshes, ["a"], "a minute of elapsed time after the scan started");
+    await next;
+  } finally {
+    release();
+  }
+});
+
+test("Compact now accepts a request with one time: the reservation it ends and the operation's fields", async (t) => {
+  const f = fixture(t);
+  const s = f.make({ clockStep: 1 });
+  await s.ready;
+  assert.equal((await s.compactNow("a", f.agents[0].revision!, "11111111-1111-4111-8111-111111111111")).status, "running");
+  const operation = f.state.operations.find(entry => entry.id === "11111111-1111-4111-8111-111111111111");
+  const job = f.state.jobs.find(entry => entry.agentId === "a");
+  assert.ok(operation && job);
+  assert.equal(operation.sendBy, operation.createdAt + SEND_DEADLINE_MS.manual);
+  assert.equal(job.endedAt, operation.createdAt, "the reservation the request ends is that time too");
+  assert.equal(operation.reservationEndedAt, operation.createdAt);
 });
 
 test("the full safety scan still finds activity no event announced", async (t) => {
@@ -1600,10 +1657,10 @@ test("the full safety scan still finds activity no event announced", async (t) =
   await s.observe({ kind: "periodic" });
   // A reply ended while its turn-ended event was lost.
   f.agents.push(nativeAgent(f, "missed"));
-  f.advance(10_000);
+  await elapse(f, 10_000);
   await s.observe({ kind: "periodic" });
   assert.deepEqual(reserved(f), [], "the targeted pass does not look at unwatched conversations");
-  f.advance(50_000);
+  await elapse(f, 50_000);
   await s.observe({ kind: "periodic" });
   assert.deepEqual(reserved(f), ["missed"]);
 });

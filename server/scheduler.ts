@@ -105,7 +105,7 @@ export function createScheduler(options: {
   store: StateStore;
   gateway: Gateway;
   settings: () => Promise<Settings | null>;
-  now?: () => number;
+  now: () => number;
   reporter: Reporter;
   receipts?: OperationReceipts;
   // Removes launch folders that are no longer needed (the observer's pruneLaunches).
