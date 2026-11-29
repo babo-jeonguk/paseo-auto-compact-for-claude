@@ -8,10 +8,11 @@ import {
 import { createScheduler, FULL_SCAN_INTERVAL_MS, TICK_INTERVAL_MS } from "./scheduler";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, Stopped, type Timers } from "./deadline";
 import { DELIVERY_WINDOW_MS } from "./policy";
-import { causesOf as everyCause, SubjectFailure } from "./report";
+import { causesOf as everyCause } from "./report";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, type OperationReceipts } from "./retention";
 import { changes } from "../tests/support/changes";
-import { assertSame } from "../tests/support/same";
+import { failuresOf } from "../tests/support/failures";
+import { anInstanceOf, assertSame } from "../tests/support/same";
 import { fakeTimers, undefinedHandleTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
 import { defects } from "../tests/support/defects";
@@ -1726,7 +1727,8 @@ test("a full scan reserves one listed conversation's finished reply although ano
     const scan = failureOf(s.observe({ kind: "full" }));
     await readBound(f);
     await f.timers.tick(INSPECT_TIMEOUT_MS);
-    assert.ok(causesOf(await scan).some(cause => cause instanceof DeadlineExceeded), "a's timeout is still reported");
+    assertSame(failuresOf(await scan), [["conversation a", anInstanceOf(DeadlineExceeded)]],
+      "a's timeout is still reported");
     assert.deepEqual(reserved(f), ["b"], "b's reservation is created by the scan");
     // a's observation is not cancelled: the next observation waits for it.
     const from = f.hostCalls.length;
@@ -1970,7 +1972,9 @@ test("a refresh that fails does not end single-flight while a sibling refresh is
   // a fails at once; the merged pass reports it when b's read times out.
   await readBound(f, () => heldB);
   await f.timers.tick(INSPECT_TIMEOUT_MS);
-  await assert.rejects(merged[0], (error: unknown) => causesOf(error).includes(hostFailure));
+  const error = await failureOf(merged[0]);
+  assertSame(failuresOf(error), [["conversation a", hostFailure], ["conversation b", anInstanceOf(DeadlineExceeded)]],
+    "a's failure and b's timeout are both delivered");
   const from = f.hostCalls.length;
   const again = s.observe({ kind: "agent", agentId: "b" });
   await f.drained();
@@ -2326,7 +2330,8 @@ test("one conversation's failed refresh does not drop another conversation's fin
   const merged = [s.observe({ kind: "agent", agentId: "a" }), s.observe({ kind: "agent", agentId: "b" })];
   release();
   await full;
-  await assert.rejects(merged[1], (error: unknown) => causesOf(error).includes(hostFailure), "the failure is still delivered");
+  const error = await failureOf(merged[1]);
+  assertSame(failuresOf(error), [["conversation a", hostFailure]], "the failure is still delivered");
   assert.deepEqual(reserved(f), ["b"], "b's finished reply is reserved without waiting for a full scan");
 });
 
@@ -2756,12 +2761,6 @@ test("a stopped scheduler starts no read, write, host call or timer for a call m
 // conversation's under that conversation, and each later one to the error
 // owner as it arrives.
 const failureOf = (outcome: Promise<unknown>) => outcome.then(() => null, (error: unknown) => error);
-const causesOf = (error: unknown) => {
-  assert.ok(error instanceof Error, `the pass fails with every failure it met, not ${String(error)}`);
-  return everyCause(error).map(cause => cause instanceof SubjectFailure ? cause.cause : cause);
-};
-// The subject each delivered failure is attributed to, or null for the pass's own.
-const subjectsOf = (error: unknown) => everyCause(error).map(cause => cause instanceof SubjectFailure ? cause.subject : null);
 
 test("an observation pass delivers every failure it met, not only the first", async (t) => {
   const f = fixture(t);
@@ -2770,8 +2769,8 @@ test("an observation pass delivers every failure it met, not only the first", as
   const first = new Error("EIO: a"), second = new Error("EIO: b");
   f.gateway.list = async observe => { observe("a", Promise.reject(first)); observe("b", Promise.reject(second)); };
   const failure = await failureOf(s.observe({ kind: "full" }));
-  assertSame(causesOf(failure), [first, second]);
-  assert.deepEqual(subjectsOf(failure), ["conversation a", "conversation b"], "each under the conversation it belongs to");
+  assertSame(failuresOf(failure), [["conversation a", first], ["conversation b", second]],
+    "each under the conversation it belongs to");
   f.reporter.assertErrors([], "on-time failures go to the caller, not also to the owner");
 });
 
@@ -2784,10 +2783,8 @@ test("a pass with an observation that times out and one that fails delivers both
   const outcome = failureOf(s.observe({ kind: "full" }));
   await readBound(f);
   await f.timers.tick(INSPECT_TIMEOUT_MS);
-  const causes = causesOf(await outcome);
-  assert.equal(causes.length, 2);
-  assert.ok(causes.includes(fault), "the real fault is delivered");
-  assert.ok(causes.some(cause => cause instanceof DeadlineExceeded), "and so is the timeout beside it");
+  assertSame(failuresOf(await outcome), [["conversation b", fault], ["conversation a", anInstanceOf(DeadlineExceeded)]],
+    "the real fault and the timeout beside it are both delivered");
 });
 
 test("a listing or observation that fails after the pass stopped waiting on it reaches the error owner", async (t) => {
@@ -2803,7 +2800,8 @@ test("a listing or observation that fails after the pass stopped waiting on it r
   const outcome = failureOf(s.observe({ kind: "full" }));
   await readBound(f);
   await f.timers.tick(INSPECT_TIMEOUT_MS);
-  assert.ok(causesOf(await outcome).every(cause => cause instanceof DeadlineExceeded), "both waits timed out");
+  assertSame(failuresOf(await outcome), [["conversation a", anInstanceOf(DeadlineExceeded)], [null, anInstanceOf(DeadlineExceeded)]],
+    "both waits timed out");
   f.reporter.assertErrors([]);
   const listing = new Error("EIO: listing page"), read = new Error("EIO: ledger read");
   failListing(listing);
@@ -2824,7 +2822,7 @@ test("an observation that starts and fails after its pass completed reaches the 
   await page.reached;
   await readBound(f);
   await f.timers.tick(INSPECT_TIMEOUT_MS);
-  assert.ok(causesOf(await outcome)[0] instanceof DeadlineExceeded, "the listing timed out");
+  assertSame(failuresOf(await outcome), [[null, anInstanceOf(DeadlineExceeded)]], "the listing timed out");
   page.release();
   await f.drained();
   f.reporter.assertErrors([late]);
@@ -2841,9 +2839,9 @@ test("a full scan whose listing page fails records nothing, and still delivers t
     observe("b", Promise.reject(read));
     throw page;
   };
-  const causes = causesOf(await failureOf(s.observe({ kind: "full" })));
-  assert.equal(causes.length, 2, "each failure is delivered once");
-  assert.deepEqual(new Set(causes), new Set([page, read]), "neither failure hides the other");
+  const failure = await failureOf(s.observe({ kind: "full" }));
+  assertSame(failuresOf(failure), [[null, page], ["conversation b", read]],
+    "each failure is delivered once, and neither hides the other");
   assert.deepEqual(reserved(f), [], "a partial full scan records nothing");
 });
 
@@ -2864,9 +2862,10 @@ test("the settings list fails with the failures of the conversations it could no
     await f.drained();
     page.release();
     const error = await outcome;
-    assertSame(causesOf(error), later === "fails" ? [observation, listing] : [observation],
-      `${later}: the list's failure carries the conversation's cause${later === "fails" ? " and the listing's" : ""}`);
-    assert.equal(subjectsOf(error)[0], "conversation b", `${later}: under the conversation it belongs to`);
+    assertSame(failuresOf(error), later === "fails"
+      ? [["conversation b", observation], [null, listing]]
+      : [["conversation b", observation]],
+      `${later}: the list's failure carries the conversation's cause${later === "fails" ? " and the listing's" : ""}, under the conversation it belongs to`);
     f.reporter.assertErrors([], `${later}: the list reports nothing; its caller's boundary logs the failure`);
   }
 });
@@ -2886,7 +2885,7 @@ test("a settings list that outlasts its bound reports an observation's failure a
   await page.reached;
   await readBound(f);
   await elapse(f, INSPECT_TIMEOUT_MS);
-  assert.deepEqual(causesOf(await outcome), [new DeadlineExceeded(), new DeadlineExceeded()],
+  assertSame(failuresOf(await outcome), [["conversation b", anInstanceOf(DeadlineExceeded)], [null, anInstanceOf(DeadlineExceeded)]],
     "the listing and the conversation's read both reach the list's deadline, so the screen offers Retry");
   fail(observation);
   page.release();
@@ -2909,9 +2908,8 @@ test("an incomplete settings list fails at its state read's bound when that read
   assert.equal(settled, false, "the list waits for every read it combined");
   await f.timers.tick(INSPECT_TIMEOUT_MS);
   const error = await outcome;
-  assert.ok(causesOf(error).some(cause => cause instanceof DeadlineExceeded), "the held state read ends at its bound");
-  assertSame(causesOf(error).filter(cause => !(cause instanceof DeadlineExceeded)), [observation],
-    "and the conversation's failure is delivered beside it, so the screen offers Retry");
+  assertSame(failuresOf(error), [[null, anInstanceOf(DeadlineExceeded)], ["conversation b", observation]],
+    "the held state read ends at its bound, and the conversation's failure is delivered beside it, so the screen offers Retry");
   f.reporter.assertErrors([]);
   read.release();
 });
@@ -2959,8 +2957,7 @@ test("a status, list, skip, undo or Compact now request delivers every read that
     held.release();
     const error = await outcome;
     assert.ok(error instanceof AggregateError, `${name}: both failures arrive as one group`);
-    assert.ok(error.errors.length === 2 && error.errors.includes(host) && error.errors.includes(settings),
-      `${name}: the later failure is not lost`);
+    assertSame(failuresOf(error), [[null, settings], [null, host]], `${name}: the later failure is not lost`);
   }
 });
 
@@ -3016,7 +3013,7 @@ test("the settings list ends at one deadline, however late a listing page hands 
   await f.drained();
   await elapse(f, 1);
   const error = await outcome;
-  assert.deepEqual(causesOf(error), [new DeadlineExceeded(), new DeadlineExceeded()],
+  assertSame(failuresOf(error), [["conversation a", anInstanceOf(DeadlineExceeded)], ["conversation b", anInstanceOf(DeadlineExceeded)]],
     "both conversations handed over before the deadline end at that one deadline, not a later one");
 });
 
@@ -3038,10 +3035,12 @@ test("the settings list's one deadline is elapsed time, so a wall clock stepping
   await f.timers.tick(INSPECT_TIMEOUT_MS - 1);
   page.release();
   await f.drained();
+  assert.equal(ended, false, "the list is still pending a moment before the deadline");
   await f.timers.tick(1);
   await f.drained();
   assert.equal(ended, true, "the list ends five elapsed seconds after it started");
-  assert.deepEqual(causesOf(await outcome), [new DeadlineExceeded(), new DeadlineExceeded()]);
+  assertSame(failuresOf(await outcome), [["conversation a", anInstanceOf(DeadlineExceeded)], ["conversation b", anInstanceOf(DeadlineExceeded)]],
+    "both conversations handed over before the deadline end at that one deadline");
 });
 
 test("launch pruning keeps its hourly pace in elapsed time when the wall clock steps back", async (t) => {
@@ -3118,7 +3117,7 @@ test("a session read whose observer fault arrives after the read's bound still r
   await held.reached;
   await readBound(f);
   await f.timers.tick(INSPECT_TIMEOUT_MS);
-  assert.ok(causesOf(await status).some(cause => cause instanceof DeadlineExceeded), "the read timed out");
+  assertSame(failuresOf(await status), [[null, anInstanceOf(DeadlineExceeded)]], "the read timed out");
   const fault = new Error("EACCES: ledger");
   faulty(f, fault);
   held.release();
@@ -3183,7 +3182,7 @@ test("a status read whose settings read fails after the read's bound reports it 
   await held.reached;
   await readBound(f);
   await f.timers.tick(INSPECT_TIMEOUT_MS);
-  assert.ok(causesOf(await status).some(cause => cause instanceof DeadlineExceeded), "the read timed out");
+  assertSame(failuresOf(await status), [[null, anInstanceOf(DeadlineExceeded)]], "the read timed out");
   held.release();
   await f.until(() => f.reporter.reports.length > 0);
   f.reporter.assertReports([{ subject: "settings", error: failure }], "the late failure names the read it concerns");
@@ -3198,7 +3197,7 @@ test("a status read whose host read fails after the read's bound reports it unde
   await held.reached;
   await readBound(f);
   await f.timers.tick(INSPECT_TIMEOUT_MS);
-  assert.ok(causesOf(await status).some(cause => cause instanceof DeadlineExceeded), "the read timed out");
+  assertSame(failuresOf(await status), [[null, anInstanceOf(DeadlineExceeded)]], "the read timed out");
   held.release();
   await f.until(() => f.reporter.reports.length > 0);
   f.reporter.assertReports([{ subject: "conversation a", error: failure }], "the late failure names the conversation it concerns");

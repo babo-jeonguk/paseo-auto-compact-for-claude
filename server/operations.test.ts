@@ -8,6 +8,7 @@ import { changes } from "../tests/support/changes";
 import { fakeTimers } from "../tests/support/timers";
 import { cleanupScope, type ScopeContext } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
+import { anInstanceOf } from "../tests/support/same";
 import { drainer } from "../tests/support/drained";
 import { defects } from "../tests/support/defects";
 import { gate, type Gate } from "../tests/support/gate";
@@ -210,10 +211,9 @@ test("an older run's inspection that fails after a newer run finished the operat
   assert.equal(f.operation.state, "succeeded");
   held.release();
   await f.until(() => f.reporter.errors.includes(late));
-  f.reporter.assertReported(all => all.map(({ subject, error }) =>
-    [subject, error instanceof DeadlineExceeded ? "the inspection's deadline" : error]),
-  [["operation operation-a", "the inspection's deadline"], ["operation operation-a", late]],
-  "the timed-out inspection, which the reporter keeps quiet, then its late failure");
+  f.reporter.assertReported(all => all.map(({ subject, error }) => [subject, error]),
+    [["operation operation-a", anInstanceOf(DeadlineExceeded)], ["operation operation-a", late]],
+    "the timed-out inspection, which the reporter keeps quiet, then its late failure");
 });
 
 test("unconfirmed send remains observable until its fixed deadline, never retried", async (t) => {
