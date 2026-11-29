@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { finishedState, operationRowStatus, operationPending, type CompactOperation, type CompactTarget,
   type ResultCode } from "../shared/rpc";
-import { Refusal, readable, samePreparation, unchanged, type CompactOutcome, type Gateway, type LeftoverRequest,
-  type State, type StateStore, type StoredOperation } from "./model";
+import { Refusal, readable, samePreparation, unchanged, type CompactOutcome, type ExecutionContext, type Gateway,
+  type LeftoverRequest, type Observation, type State, type StateStore, type StoredOperation } from "./model";
 import type { Settings } from "../shared/settings";
-import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, OBSERVATION_MS, readWithin, Stopped, systemTimers,
+import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, OBSERVATION_MS, readWithin, sendByOf, Stopped, systemTimers,
   type Timers } from "./deadline";
 import { waitAll } from "./group";
 import { automaticBlock } from "./policy";
@@ -200,7 +200,7 @@ export function createOperationWorker(options: {
   }
   // Sending must start by sendBy, and automatic work within its delivery window.
   const expiredUnsent = (operation: StoredOperation) =>
-    now() >= operation.sendBy! || now() > (operation.deliveryExpiresAt ?? Infinity);
+    now() >= sendByOf(operation) || now() > (operation.deliveryExpiresAt ?? Infinity);
   // `owner` takes a failure of the terminal write that outlived its wait, and
   // `fault` a failure of the release, both the run's.
   async function finish(id: string, ending: Ending, owner: (error: unknown) => void, fault: (error: unknown) => void) {
@@ -301,9 +301,10 @@ export function createOperationWorker(options: {
       if (remembered) return await finishRun(operation.id, remembered);
       if (operation.evidence?.dispatchStartedAt !== undefined) {
         let result: CompactOutcome | null = null;
-        if (gateway.inspect && (connected || operation.evidence?.boundary)) {
+        const inspect = gateway.inspect;
+        if (inspect && (connected || operation.evidence?.boundary)) {
           try {
-            result = await wait(begin(() => gateway.inspect!(operation)), INSPECT_TIMEOUT_MS, late);
+            result = await wait(begin(() => inspect(operation)), INSPECT_TIMEOUT_MS, late);
           } catch (error) { reportError(error); }
         }
         if (result) return await finishRun(operation.id, result);
@@ -312,7 +313,7 @@ export function createOperationWorker(options: {
         return;
       }
       // Sending must start by this time; observation then has its own deadline.
-      const sendBy = operation.sendBy!;
+      const sendBy = sendByOf(operation);
       if (expiredUnsent(operation)) return await finishRun(operation.id, "expired");
       const read = <T>(work: () => Promise<T>) => readWithin(begin(work), sendBy, now(), timers, late, lifetime.signal);
       // Reading nothing is not evidence of change: an unreadable host, observer
@@ -328,8 +329,15 @@ export function createOperationWorker(options: {
           automaticBlock({ agentId: operation.agentId, endedAt: operation.reservationEndedAt,
             settings: latest, disabled: state.disabled, now: now(), agent }) === null;
       };
-      if (!agent?.eligible || !agent.idle || !unchanged(operation, agent) ||
-          (operation.kind === "automatic" && (!gateway.automatic || !await allowed())))
+      // How this request is sent. Only a gateway with an observer dispatches
+      // automatic work, so without one an automatic request cannot be sent.
+      const automatic = gateway.automatic;
+      const send = operation.kind !== "automatic"
+        ? (target: Observation, execution: ExecutionContext) => gateway.compact(target.agentId, target, execution)
+        : automatic && ((target: Observation, execution: ExecutionContext) => automatic(target,
+          { expiresAt: Math.min(operation.deliveryExpiresAt ?? Infinity, sendBy), allowed }, execution));
+      if (!agent?.eligible || !agent.idle || !unchanged(operation, agent) || !send ||
+          (operation.kind === "automatic" && !await allowed()))
         return await finishRun(operation.id,
           { status: "failed", detail: "Session, activity or policy changed before dispatch" });
       let observeUntil: number | null = null;
@@ -354,9 +362,7 @@ export function createOperationWorker(options: {
         },
       };
       // Before the dispatch marker the gateway throws instead; see below.
-      const outcome = await wait(operation.kind === "automatic"
-        ? gateway.automatic!(agent, { expiresAt: Math.min(operation.deliveryExpiresAt ?? Infinity, sendBy), allowed }, execution)
-        : gateway.compact(agent.agentId, agent, execution), Infinity, late);
+      const outcome = await wait(send(agent, execution), Infinity, late);
       if (outcome.status === "unknown") {
         const saved = (await wait(begin(() => store.read()), Infinity, late)).operations.find(entry => entry.id === operation.id);
         if (saved?.evidence?.dispatchStartedAt !== undefined && !saved.evidence.invalidated && now() < deadlineOf(saved))
@@ -401,7 +407,7 @@ export function createOperationWorker(options: {
           if (expiredUnsent(current)) return "expired" as const;
           // Never wait past the send deadline: the expiry is reported on time.
           const delay = Math.min(1_000 * 2 ** Math.max(0, (current.attempt ?? 1) - 1) + Math.floor(Math.random() * 500),
-            MAX_RETRY_DELAY_MS, current.sendBy! - now());
+            MAX_RETRY_DELAY_MS, sendByOf(current) - now());
           current.state = "requested";
           current.nextAttemptAt = now() + delay;
           delete current.owner;

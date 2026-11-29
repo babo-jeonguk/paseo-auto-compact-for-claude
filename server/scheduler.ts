@@ -559,11 +559,15 @@ export function createScheduler(options: {
     await store.write(state);
   }
   function newOperation(job: Job, agent: Observation, kind: "manual" | "automatic",
-    id: string = randomUUID(), fingerprint: string | null = null): StoredOperation {
+    id: string = randomUUID(), fingerprint: string | null = null, deliveryExpiresAt?: number): StoredOperation {
+    // The delivery window limits when sending may start, not how long it is observed.
+    const deadline = now() + SEND_DEADLINE_MS[kind];
     return { id, agentId: job.agentId, revision: job.revision, kind,
       target: targetOf(agent),
       inputFingerprint: fingerprint, state: "requested", createdAt: now(), updatedAt: now(), result: null,
-      sendBy: now() + SEND_DEADLINE_MS[kind], reservationEndedAt: job.endedAt, attempt: 0 };
+      sendBy: deliveryExpiresAt === undefined ? deadline : Math.min(deadline, deliveryExpiresAt),
+      ...(deliveryExpiresAt === undefined ? {} : { deliveryExpiresAt }),
+      reservationEndedAt: job.endedAt, attempt: 0 };
   }
   // Automatic reservations are per conversation. A candidate's host reads run
   // outside the state queue; as soon as they finish, its decision is re-checked
@@ -687,10 +691,8 @@ export function createScheduler(options: {
               job.operationId = attempted.id;
               changed = true;
             } else {
-              const operation = newOperation(job, outcome.agent, "automatic");
-              // The delivery window limits when sending may start, not how long it is observed.
-              operation.deliveryExpiresAt = dueAt(job.endedAt, outcome.config) + DELIVERY_WINDOW_MS;
-              operation.sendBy = Math.min(operation.sendBy!, operation.deliveryExpiresAt);
+              const operation = newOperation(job, outcome.agent, "automatic", randomUUID(), null,
+                dueAt(job.endedAt, outcome.config) + DELIVERY_WINDOW_MS);
               job.operationId = operation.id;
               state.operations.push(operation);
               changed = true;
@@ -867,17 +869,18 @@ export function createScheduler(options: {
         const answered = storedAnswer(state);
         if (answered) return { result: answered };
         // First, which activity the request is about: without it nothing can be answered.
-        const unidentified = !agent
-          ? UNAVAILABLE
-          : agent.observer?.kind === "torn" || agent.observer?.kind === "fault"
+        if (!agent)
+          return { result: { status: "blocked" as const, detail: UNAVAILABLE, operationId: null,
+            operation: null, code: "blocked" as const } };
+        const unidentified = agent.observer?.kind === "torn" || agent.observer?.kind === "fault"
           ? "Claude observer status unavailable. Try again"
           : agent.revision !== revision
           ? "The conversation changed. Refresh and try again"
           : target && !unchanged({ revision, target }, agent)
           ? "The conversation session or activity changed. Refresh and try again"
           : null;
-        if (unidentified || !agent)
-          return { result: { status: "blocked" as const, detail: unidentified!, operationId: null,
+        if (unidentified)
+          return { result: { status: "blocked" as const, detail: unidentified, operationId: null,
             operation: null, code: "blocked" as const } };
         // Then what already happened to that activity. History sends nothing, so
         // it is answered whatever the live state, such as a session that must
@@ -934,7 +937,7 @@ export function createScheduler(options: {
       return {
         status: "running" as const,
         detail: "Compaction requested; waiting for completed compaction boundary",
-        operationId: prepared.job.operationId!,
+        operationId: prepared.operation.id,
         operation: publicOperation(prepared.operation), code: "accepted" as const,
       };
     },

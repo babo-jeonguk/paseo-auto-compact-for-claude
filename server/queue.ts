@@ -16,12 +16,14 @@ export function createKeyedQueue<K>(): {
 
   function hold(key: K): { ready: Promise<void>; release(after?: Promise<void>): void } {
     const earlier = tails.get(key) ?? settled;
-    let releaseOwn!: (after: Promise<void> | undefined) => void;
+    // A Promise executor runs during construction, so this holder is set before
+    // anything can release the entry.
+    const ownSettle: { release: (after?: Promise<void>) => void } = { release: () => {} };
     // `own` is what this entry's release resolves, apart from the tail so a
     // release before the entry reaches the front still frees the slot only
     // after the entries before it have ended.
     const own = new Promise<void>(resolve => {
-      releaseOwn = after => resolve(after);
+      ownSettle.release = after => resolve(after);
     });
     let released = false;
     // Resolving `own` with `after` makes the tail wait for that work too: the
@@ -42,7 +44,7 @@ export function createKeyedQueue<K>(): {
         // on, and releasing again could free a later entry early.
         if (released) return;
         released = true;
-        releaseOwn(after);
+        ownSettle.release(after);
       },
     };
   }

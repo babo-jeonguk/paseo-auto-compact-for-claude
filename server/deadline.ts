@@ -57,11 +57,15 @@ export const systemTimers: Timers = {
   now: elapsedNow,
 };
 
+// An operation stored without a send deadline, an older record, has already
+// passed it.
+export const sendByOf = (operation: Pick<StoredOperation, "sendBy">): number =>
+  operation.sendBy ?? 0;
 // The deadline that applies to the operation's current phase.
 export const deadlineOf = (operation: Pick<StoredOperation, "sendBy" | "evidence">) =>
   operation.evidence?.dispatchStartedAt !== undefined
     ? operation.evidence.dispatchStartedAt + OBSERVATION_MS
-    : operation.sendBy ?? 0;
+    : sendByOf(operation);
 // No observation of work that must start sending by `sendBy` ends later than
 // this, so Claude may admit its compaction until then.
 export const observationEndBy = (sendBy: number) => sendBy + OBSERVATION_MS;

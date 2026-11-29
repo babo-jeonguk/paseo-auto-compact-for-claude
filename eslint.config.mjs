@@ -61,6 +61,8 @@ const combinedWait = 'Server code waits on several works through waitAll in serv
 const plainError = 'A plain Error can be told apart only by its wording: give each condition it throws for its own ' +
   'type or code, with what the failure concerns (a path, an ID) as a field, so an owner, a test and the reporter ' +
   'classify it by type (CODING_STANDARDS.md "Errors are classified").';
+const definiteAssignment = 'A definite assignment asserts a value present instead of letting the type checker see ' +
+  'it set: initialize it, narrow it or handle the case where it is not (CODING_STANDARDS.md "General path first").';
 const namedTiming = 'A timer or deadline argument is a named constant with an _MS suffix and a comment ' +
   'that says why it has that value (CODING_STANDARDS.md "Named timings").';
 const timer = "/^(setTimeout|setInterval)$/";
@@ -242,6 +244,13 @@ const serverRealTimeRules = [globalTimeout, {
 // types are not this rule's.
 const plainErrorRules = [{ selector: globalCall("/^Error$/"), message: plainError }];
 
+// A variable or class property declared definitely assigned (`let x!`,
+// `x!: T`). Non-null assertions are typescript-eslint's own rule below.
+const definiteRules = [{
+  selector: "VariableDeclarator[definite=true], PropertyDefinition[definite=true]",
+  message: definiteAssignment,
+}];
+
 // A built-in promise combinator, by name or with a written key, called or
 // taken as a value. One reached through another name is left to review.
 const combinatorRules = [{
@@ -296,7 +305,8 @@ const directives = {
 // The selectors of each group of files, listed once so a boundary below takes
 // the same list less the one rule it is the boundary for.
 const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules];
-const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules];
+const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
+  ...definiteRules];
 const without = (rules, boundary) => rules.filter(rule => rule !== boundary);
 
 // A later entry's no-restricted-syntax replaces an earlier one's for the same
@@ -342,18 +352,26 @@ export const projectRules = [
   {
     files: ["scripts/**"],
     ignores: tests,
-    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...plainErrorRules] },
+    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...plainErrorRules, ...definiteRules] },
   },
   {
     // The plugin's server entry point runs on real time, but it combines
     // server work and throws as server code does.
     files: ["index.server.ts"],
-    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...combinatorRules, ...plainErrorRules] },
+    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...combinatorRules, ...plainErrorRules,
+      ...definiteRules] },
   },
   {
     files: server,
     ignores: tests,
     rules: { "no-restricted-syntax": ["error", ...serverSyntax] },
+  },
+  {
+    // A value asserted present hides the case where it is not. The client's
+    // and the tests' assertions go with the sub-issues that rewrite them.
+    files: product,
+    ignores: [...tests, "client/**", "index.client.tsx"],
+    rules: { "@typescript-eslint/no-non-null-assertion": "error" },
   },
   {
     // systemTimers, the one real implementation of the injected Timers

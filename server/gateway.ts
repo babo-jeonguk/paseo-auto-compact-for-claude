@@ -223,6 +223,10 @@ export function createGateway(options: {
     const id = execution.id;
     let operation: Awaited<ReturnType<Observer['prepare']>['ready']> | undefined;
     let preparation: ReturnType<Observer['prepare']> | undefined;
+    // The observer, the prepared request and its native evidence, held together
+    // for the evidence loop below.
+    let prepared: { observer: Observer; operation: Awaited<ReturnType<Observer['prepare']>['ready']>;
+      evidence: NonNullable<OperationEvidence["native"]> } | undefined;
     let turn: ReturnType<typeof turns.hold> | undefined;
     let sent = false, armed = false, ownershipLost = false, releasing = false;
     let boundary = false;
@@ -272,8 +276,10 @@ export function createGateway(options: {
         const { launchId, generation, sessionId, revision } = operation;
         // The preparation names this exact request, so a receipt from another
         // preparation of the same operation cannot settle it.
-        evidence.native = { id, launchId, generation, sessionId, revision,
+        const nativeEvidence = { id, launchId, generation, sessionId, revision,
           ...(operation.preparation ? { preparation: operation.preparation } : {}) };
+        evidence.native = nativeEvidence;
+        prepared = { observer, operation, evidence: nativeEvidence };
         await checkpoint(true);
       } else if (automatic) throw new Refusal("Claude observer unavailable", "observer_unavailable");
       pending.set(agentId, entry);
@@ -332,8 +338,8 @@ export function createGateway(options: {
         .catch(keep);
       while (currentWorker()) {
         await checkpoint();
-        const native = operation ? await observe(observer!.receipt(agentId, evidence.native!)) ??
-          await observe(observer!.result(agentId, operation)) : null;
+        const native = prepared ? await observe(prepared.observer.receipt(agentId, prepared.evidence)) ??
+          await observe(prepared.observer.result(agentId, prepared.operation)) : null;
         if (native && native.status !== "completed") return native;
         // With an observer, history is only worth reading once Claude reports
         // completion; without one, the command turn's end is the other half.

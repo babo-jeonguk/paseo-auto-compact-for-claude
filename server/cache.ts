@@ -79,7 +79,10 @@ export function createCacheReader() {
         }
         cached = { size: stat.size, mtime: stat.mtimeMs, text: buffer.subarray(0, bytesRead).toString('utf8') };
         // Bound memory even when many old sessions have been opened.
-        if (files.size >= 64) files.delete(files.keys().next().value!);
+        if (files.size >= 64) {
+          const oldest = files.keys().next();
+          if (!oldest.done) files.delete(oldest.value);
+        }
         files.set(path, cached);
       }
       return cached.text;
