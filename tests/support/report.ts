@@ -1,5 +1,5 @@
 import { Stopped } from "../../server/deadline";
-import { causesOf, SubjectFailure, type Reporter } from "../../server/report";
+import { attributedCauses, type Reporter } from "../../server/report";
 import type { CleanupScope } from "./scope";
 import { assertSame } from "./same";
 
@@ -23,11 +23,10 @@ export function testReporter(scope: CleanupScope, changed: () => void = () => {}
   let asserted = 0;
   let answers = 0;
   const record = (subject: string, error: unknown) => {
-    for (const cause of causesOf(error)) {
-      if (cause instanceof SubjectFailure) record(cause.subject, cause.cause);
-      else if (!(cause instanceof Stopped)) reports.push({ subject, error: cause });
-    }
+    for (const [label, cause] of attributedCauses(subject, error))
+      if (!(cause instanceof Stopped)) reports.push({ subject: label, error: cause });
   };
+
   scope.defer(() => {
     const unread = reports.slice(asserted);
     if (unread.length === 0) return;

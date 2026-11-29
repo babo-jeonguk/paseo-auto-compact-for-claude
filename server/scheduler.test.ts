@@ -2825,7 +2825,7 @@ test("an observation that starts and fails after its pass completed reaches the 
   assertSame(failuresOf(await outcome), [[null, anInstanceOf(DeadlineExceeded)]], "the listing timed out");
   page.release();
   await f.drained();
-  f.reporter.assertErrors([late]);
+  f.reporter.assertReports([{ subject: "conversation b", error: late }]);
 });
 
 test("a full scan whose listing page fails records nothing, and still delivers the failures of reads already started", async (t) => {

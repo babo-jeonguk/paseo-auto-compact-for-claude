@@ -32,6 +32,21 @@ export class SubjectFailure extends Error {
     this.subject = subject;
   }
 }
+// Every cause of a failure with the subject it belongs to, in order: a group
+// counts as its separate causes, and a cause handed over as a SubjectFailure
+// belongs to that failure's subject. The one rule for attributing a failure,
+// for the reporter, the test reporter and tests.
+export function attributedCauses<S>(subject: S, error: unknown): [S | string, unknown][] {
+  const found: [S | string, unknown][] = [];
+  const take = (label: S | string, failure: unknown) => {
+    for (const cause of causesOf(failure)) {
+      if (cause instanceof SubjectFailure) take(cause.subject, cause.cause);
+      else found.push([label, cause]);
+    }
+  };
+  take(subject, error);
+  return found;
+}
 export const conversationSubject = (agentId: string): string => `conversation ${agentId}`;
 export const operationSubject = (operationId: string): string => `operation ${operationId}`;
 
@@ -147,12 +162,8 @@ export function createReporter(log: (subject: string, error: unknown) => void,
   // repeat window, any label logged the same error object, so one failure
   // handed to several callers is logged once, or, before shutdown, the same
   // label logged the same signature, including twice in one call.
-  const handle = (label: string, failure: unknown, shuttingDown: boolean, at: number) => {
-    for (const cause of causesOf(failure)) {
-      if (cause instanceof SubjectFailure) {
-        handle(cause.subject, cause.cause, shuttingDown, at);
-        continue;
-      }
+  const handle = (subject: string, failure: unknown, shuttingDown: boolean, at: number) => {
+    for (const [label, cause] of attributedCauses(subject, failure)) {
       if (cause instanceof Stopped) continue;
       if (hostUnavailable(cause)) {
         if (!shuttingDown) outage(label, cause);

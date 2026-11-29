@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { inspect } from "node:util";
 
-// An expected entry that any instance of `type` matches, for an error the code
-// under test makes itself, such as a deadline, where there is no object to
-// compare by identity.
+// An expected entry that an instance of `type` matches when each of `fields`
+// is the same as its own (by these rules, so a field may be another
+// anInstanceOf, such as a cause). For an error the code under test makes
+// itself, where there is no object to compare by identity, a test states the
+// type and what the error must carry together instead of picking fields out.
 class OfType {
-  constructor(readonly type: abstract new (...args: never[]) => unknown) {}
+  constructor(readonly type: abstract new (...args: never[]) => unknown, readonly fields: Record<string, unknown>) {}
 }
-export const anInstanceOf = (type: abstract new (...args: never[]) => unknown) => new OfType(type);
+export const anInstanceOf = (type: abstract new (...args: never[]) => unknown, fields: Record<string, unknown> = {}) =>
+  new OfType(type, fields);
 
 const isPlain = (value: unknown): value is object =>
   typeof value === "object" && value !== null && Object.getPrototypeOf(value) === Object.prototype;
@@ -22,7 +25,9 @@ const keysOf = (value: object) =>
 // Map, Set or class instance is refused, whatever the actual value is, so a
 // test never gets a comparison this does not make.
 function same(actual: unknown, expected: unknown): boolean {
-  if (expected instanceof OfType) return actual instanceof expected.type;
+  if (expected instanceof OfType)
+    return actual instanceof expected.type && typeof actual === "object" && actual !== null &&
+      Object.entries(expected.fields).every(([key, field]) => same(Reflect.get(actual, key), field));
   if (typeof expected === "object" && expected !== null && !(expected instanceof Error) &&
     !Array.isArray(expected) && !isPlain(expected))
     throw new TypeError(`assertSame compares errors, arrays, plain objects and primitives, not ${inspect(expected)}`);

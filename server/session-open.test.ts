@@ -8,7 +8,7 @@ import { cleanupScope } from "../tests/support/scope";
 import { paseoHome, pluginHost } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
 import { changes } from "../tests/support/changes";
-import { causeCode } from "../tests/support/faults";
+import { anInstanceOf } from "../tests/support/same";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { sessionRpc } from "../shared/rpc";
 
@@ -46,16 +46,12 @@ test("plugin state or observer failures cannot prevent a Claude session from ope
   // Each failure is logged once with what it concerns: the unreadable state at
   // startup and for the conversation, then the observer that could not be set up.
   await signal.until(() => logged.reports.length >= 3);
-  const entries = logged.reports;
-  logged.assertReported(all => all.map(entry => entry.subject), ["startup", "conversation a", "conversation a"]);
-  assert.ok(entries[0].error instanceof Error && entries[0].error.cause instanceof SyntaxError,
-    "startup logs the unreadable state with what was wrong with it");
-  // Two reads of one unreadable state make two error objects, so compare what
-  // each is and what it wraps rather than its wording.
-  assert.ok(entries[1].error instanceof Error && entries[1].error.cause instanceof SyntaxError,
-    "the conversation meets the same unreadable state, wrapped as it was at startup");
-  assert.equal(causeCode(entries[2].error), "ENOTDIR",
-    "the same unreadable state is not logged twice for the conversation; the observer's failure is");
+  // Two reads of one unreadable state make two errors, each wrapping what was
+  // wrong with it; the conversation logs it once, then the observer's failure.
+  const unreadableState = anInstanceOf(Error, { cause: anInstanceOf(SyntaxError) });
+  logged.assertReports([{ subject: "startup", error: unreadableState }, { subject: "conversation a", error: unreadableState },
+    { subject: "conversation a", error: anInstanceOf(Error, { code: "ENOTDIR" }) }],
+  "each failure is logged once with what it concerns");
 });
 
 test("turn-ended hooks use native activity without reading the deprecated timeline snapshot", async (t) => {
@@ -158,8 +154,9 @@ test("a session whose observer could not be set up when it opened shows Check co
   // folder at startup and log it under their own subjects; the failed setup
   // is logged once, when it happens.
   await signal.until(() => logged.reports.length >= 4);
-  logged.assertReported(all => all.map(({ subject, error }) => [subject, causeCode(error)]).sort(),
-    [["cleanup", "ENOTDIR"], ["conversation a", "ENOTDIR"], ["launch pruning", "ENOTDIR"], ["recovery", "ENOTDIR"]]);
+  const notADirectory = anInstanceOf(Error, { code: "ENOTDIR" });
+  logged.assertReported(all => all.slice().sort((left, right) => left.subject.localeCompare(right.subject)),
+    ["cleanup", "conversation a", "launch pruning", "recovery"].map(subject => ({ subject, error: notADirectory })));
   const { row } = await handler<Session>(sessionRpc.name)({ agentId: "a" }, { paseo });
   assert.equal(row?.blockedReason, "observer_fault", "not the advice to start a new session");
 });

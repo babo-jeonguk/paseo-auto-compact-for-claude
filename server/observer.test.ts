@@ -13,7 +13,6 @@ import { createDurableWrites, type DurableFiles } from './durable';
 import { createGateway } from './gateway';
 import { ObserverFileFault, Refusal } from './model';
 import { Stopped } from './deadline';
-import { SubjectFailure } from './report';
 import { SESSION_RESUME_REQUIRED } from '../shared/rpc';
 import { heldFiles } from '../tests/support/files';
 import { fakeTimers } from '../tests/support/timers';
@@ -23,6 +22,16 @@ import { failuresOf } from '../tests/support/failures';
 import { anInstanceOf, assertSame } from '../tests/support/same';
 import { causeCode, pathOf } from '../tests/support/faults';
 import type { PluginHandlerContext } from '@getpaseo/plugin/server';
+
+// Orders delivered failures by the path each concerns, then by type, for checks
+// whose folders the file system lists in no fixed order.
+const failureKey = (failure: unknown) =>
+  failure instanceof Error ? `${pathOf(failure) ?? ''}\u0000${failure.constructor.name}` : '';
+const byPath = (left: readonly [unknown, unknown], right: readonly [unknown, unknown]) =>
+  failureKey(left[1]).localeCompare(failureKey(right[1]));
+// Expected entries in the same order, each listed beside the path it concerns.
+const inPathOrder = <T>(entries: [string, T][]) =>
+  entries.sort(([left], [right]) => left.localeCompare(right)).map(([, entry]) => entry);
 
 // What a status read sees: the observation carries what reading the observer
 // found, a fault included, as the gateway hands it over.
@@ -262,8 +271,9 @@ test('cleanup removes closed or long-idle launches, judges an unreadable one by 
   assert(everything.includes('closed') && everything.includes('idle'), 'opening a session prunes nothing');
   const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
   const folder = `observer folder ${basename(f.parent)}`;
-  assertSame(failuresOf(failure).map(([subject, fault]) => [subject, fault instanceof ObserverFileFault && fault.path]).sort(),
-    [[folder, join(f.parent, 'unreadable-old', 'ledger.json')], [folder, join(f.parent, 'unreadable-recent', 'ledger.json')]],
+  const notALedger = (id: string) => anInstanceOf(ObserverFileFault,
+    { path: join(f.parent, id, 'ledger.json'), cause: anInstanceOf(z.ZodError) });
+  assertSame(failuresOf(failure).sort(byPath), [[folder, notALedger('unreadable-old')], [folder, notALedger('unreadable-recent')]],
     'each ledger that could not be read still reaches the cleanup\'s owner');
   const remaining = (await readdir(f.parent)).filter(name => name !== 'current.json').sort();
   assert.deepEqual(remaining, [current, f.manifest.launchId, 'preparing', 'receipts', 'recent', 'unreadable-recent'].sort(),
@@ -278,8 +288,9 @@ test('a conversation whose active launch cannot be read is left alone, and its f
   await f.observer.prepareSession(f.request, true);
   await writeFile(join(f.parent, 'current.json'), '{"launchId":');
   const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
-  assert.ok(failure instanceof SubjectFailure && failure.subject === `observer folder ${basename(f.parent)}`,
-    'the fault comes back under its conversation\'s folder');
+  assertSame(failuresOf(failure), [[`observer folder ${basename(f.parent)}`, anInstanceOf(ObserverFileFault,
+    { path: join(f.parent, 'current.json'), cause: anInstanceOf(SyntaxError) })]],
+  'the fault comes back under its conversation\'s folder');
   assert((await readdir(f.parent)).includes(f.manifest.launchId), 'not knowing the active launch, nothing is removed');
 });
 
@@ -344,18 +355,12 @@ test('a launch whose activity file and its file time cannot be read is judged by
   await sealed('sealed-old', day + 60_000);
   const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
   const folder = `observer folder ${basename(f.parent)}`;
+  const denied = anInstanceOf(Error, { code: 'EACCES' });
+  const unreadable = (id: string) => anInstanceOf(ObserverFileFault, { path: join(f.parent, id, 'ledger.json'), cause: denied });
   // The removal's own call, so a second probe of the ledger cannot stand in for it.
-  const syscallOf = (fault: unknown) => fault instanceof Error && 'syscall' in fault ? fault.syscall : undefined;
-  // Each entry keeps its folder, and its path, code and (for a removal) syscall.
-  assertSame(failuresOf(failure).map(([subject, fault]) => fault instanceof ObserverFileFault
-      ? [subject, pathOf(fault), causeCode(fault)]
-      : [subject, dirname(pathOf(fault) ?? ''), causeCode(fault), syscallOf(fault)])
-    .sort((left, right) => String(left[1]).localeCompare(String(right[1]))),
-    [
-      [folder, join(f.parent, 'sealed-old'), 'EACCES', 'unlink'],
-      [folder, join(f.parent, 'sealed-old', 'ledger.json'), 'EACCES'],
-      [folder, join(f.parent, 'sealed-recent', 'ledger.json'), 'EACCES'],
-    ],
+  const removal = anInstanceOf(Error, { code: 'EACCES', syscall: 'unlink', path: join(f.parent, 'sealed-old', 'ledger.json') });
+  assertSame(failuresOf(failure).sort(byPath),
+    [[folder, removal], [folder, unreadable('sealed-old')], [folder, unreadable('sealed-recent')]],
     'each ledger that could not be read and the old folder\'s removal reach the cleanup\'s owner as itself');
   assert((await readdir(f.parent)).includes('sealed-recent'), 'a young folder is kept');
 });
@@ -380,12 +385,11 @@ test('a sweep delivers every folder\'s failure and still sweeps the other folder
   await symlink(join(f.home, 'elsewhere.json'), join(faulty, 'receipts', 'linked.json'));
   for (const folder of [faulty, ...rest]) await writeFile(join(folder, 'receipts', 'orphan.json'), JSON.stringify(old));
   const failure = await f.observer.sweepReceipts([], 1000).then(() => null, (error: unknown) => error);
-  assertSame(failuresOf(failure).map(([subject, fault]) => [subject, pathOf(fault), causeCode(fault)])
-    .sort((left, right) => String(left[1]).localeCompare(String(right[1]))),
-    [
-      [null, join(faulty, 'receipts', 'linked.json'), 'not_a_file'],
-      [null, join(linked, 'receipts'), 'not_a_directory'],
-    ].sort((left, right) => String(left[1]).localeCompare(String(right[1]))),
+  const linkedFile = join(faulty, 'receipts', 'linked.json'), linkedFolder = join(linked, 'receipts');
+  assertSame(failuresOf(failure).sort(byPath), inPathOrder([
+    [linkedFile, [null, anInstanceOf(ObserverFileFault, { path: linkedFile, code: 'not_a_file' })]],
+    [linkedFolder, [null, anInstanceOf(ObserverFileFault, { path: linkedFolder, code: 'not_a_directory' })]],
+  ]),
     'the unsafe folder and the unreadable receipt are both delivered');
   for (const folder of [faulty, ...rest])
     assert(!(await readdir(join(folder, 'receipts'))).includes('orphan.json'), 'every other folder is still swept');
@@ -947,8 +951,9 @@ test('a request that does not validate is never rewritten by a retirement or rec
   assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), malformed);
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
   const failure = await next.recoverPrepared(() => ({ sent: false })).then(() => null, (error: unknown) => error);
-  assert.ok(failure instanceof SubjectFailure, 'the conversation\'s failure is delivered, naming its observer folder');
-  assert.equal(failure.subject, `observer folder ${basename(dirname(f.directory))}`);
+  assertSame(failuresOf(failure), [[`observer folder ${basename(dirname(f.directory))}`,
+    anInstanceOf(ObserverFileFault, { path: join(f.directory, 'request.json'), cause: anInstanceOf(z.ZodError) })]],
+  'the conversation\'s failure is delivered, naming its observer folder');
   assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), malformed);
 });
 
@@ -972,15 +977,14 @@ test('recovery tries every conversation, then delivers each one it could not rea
   }
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
   const failure = await next.recoverPrepared(() => ({ sent: false })).then(() => null, (error: unknown) => error);
-  const failures = failuresOf(failure).sort((left, right) => String(left[0]).localeCompare(String(right[0])));
-  const subjects = folders.map(directory => `observer folder ${basename(dirname(directory))}`).sort();
-  assertSame(failures.map(([subject, error]) => [subject, error]),
-    subjects.map(subject => [subject, anInstanceOf(ObserverFileFault)]),
+  // Each conversation's own unreadable manifest, under its own folder.
+  const unreadable = (directory: string): [string, unknown[]] => {
+    const manifest = join(dirname(directory), 'current.json');
+    return [manifest, [`observer folder ${basename(dirname(directory))}`,
+      anInstanceOf(ObserverFileFault, { path: manifest, cause: anInstanceOf(SyntaxError) })]];
+  };
+  assertSame(failuresOf(failure).sort(byPath), inPathOrder(folders.map(unreadable)),
     'both conversations are delivered together, each under its own folder');
-  // The unreadable manifest is somewhere in each failure's cause chain.
-  const chain = (error: unknown): unknown[] => error instanceof Error ? [error, ...chain(error.cause)] : [error];
-  for (const [, error] of failures)
-    assert(chain(error).some(cause => cause instanceof SyntaxError), 'the unreadable manifest is in its cause chain');
   assert.equal((await requestFile(good)).status, 'settled', 'and the readable conversation was still retired');
 });
 

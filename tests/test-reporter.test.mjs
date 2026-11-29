@@ -97,3 +97,15 @@ test('a rejection\'s failures are listed whole, each under the subject it was ha
   assert.throws(() => assertSame(failuresOf(error), [['conversation a', denied], [null, busy]]), assert.AssertionError,
     'a failure left out fails the check');
 });
+
+test('an expected type with fields matches only an instance carrying each of them, a cause included', () => {
+  const denied = Object.assign(new Error('EACCES'), { code: 'EACCES' });
+  const fault = new RangeError('unreadable', { cause: denied });
+  Object.assign(fault, { path: '/a' });
+  assertSame(fault, anInstanceOf(RangeError, { path: '/a', cause: anInstanceOf(Error, { code: 'EACCES' }) }));
+  assert.throws(() => assertSame(fault, anInstanceOf(RangeError, { path: '/b' })), assert.AssertionError);
+  assert.throws(() => assertSame(fault, anInstanceOf(RangeError, { cause: anInstanceOf(Error, { code: 'EBUSY' }) })),
+    assert.AssertionError);
+  assert.throws(() => assertSame(Object.assign(new Error('unreadable'), { path: '/a' }), anInstanceOf(RangeError, { path: '/a' })),
+    assert.AssertionError, 'the type is checked with the fields');
+});
