@@ -19,6 +19,9 @@ import { Refusal, type CompactOutcome, type ExecutionContext, type Gateway, type
 type Evidence = CompactOutcome | null | ((operation: StoredOperation) => CompactOutcome | null);
 type Hook = (execution: ExecutionContext) => Promise<CompactOutcome>;
 
+// A report of the fixture's one operation, under its own subject.
+const ofOperationA = (error: unknown) => ({ subject: "operation operation-a", error });
+
 function fixture(t: ScopeContext, options: { agents?: string[] } = {}) {
   let time = 1000;
   const observations: Record<string, Observation> = {};
@@ -247,7 +250,7 @@ test("terminal persistence is retried in process and from evidence after restart
     await worker.reconcile();
     assert.equal(f.operation.state, "observing");
     assert.equal(f.sends, 1);
-    f.reporter.assertErrors([f.terminalFailure]);
+    f.reporter.assertReports([ofOperationA(f.terminalFailure)]);
     f.failTerminal = false;
     if (restart) {
       worker.stop(); f.recover(); worker = f.make();
@@ -273,7 +276,7 @@ test("faults before the dispatch marker are retried with persisted backoff until
   assert.equal(f.operation.result?.code, "expired_before_dispatch");
   assert.ok(f.operation.attempt > 3, "the send deadline, not a count, bounds the retries");
   assert.equal(f.sends, 0);
-  f.reporter.assertErrors([disconnected], "only the fault that ended the request is reported");
+  f.reporter.assertReports([ofOperationA(disconnected)], "only the fault that ended the request is reported");
   worker.stop();
 });
 
@@ -464,7 +467,7 @@ for (const [at, stopAt] of Object.entries(stopPoints)) {
     await drained();
     assert.equal(JSON.stringify(f.snapshot), state, `${at}: nothing is written`);
     assert.deepEqual(f.events.slice(events), [], `${at}: nothing is sent or released`);
-    f.reporter.assertReports(met ? [{ subject: "operation operation-a", error: met }] : [], `${at}: besides the stop, only a fault the run met before it is reported, once`);
+    f.reporter.assertReports(met ? [ofOperationA(met)] : [], `${at}: besides the stop, only a fault the run met before it is reported, once`);
     assert.equal(f.timers.pending, 0, `${at}: no wait or wake-up is armed`);
   });
 }
@@ -497,7 +500,7 @@ test("a gateway fault before the dispatch marker is retried; nothing is sent unt
   await worker.reconcile();
   assert.equal(f.operation.state, "requested");
   assert.equal(f.operation.attempt, 1);
-  f.reporter.assertErrors([], "a fault that is retried is not reported");
+  f.reporter.assertReports([], "a fault that is retried is not reported");
   f.gateway.compact = compact;
   f.advance(2000); await worker.reconcile();
   assert.equal(f.operation.state, "succeeded");
@@ -538,7 +541,7 @@ test("a refusal ends the attempt without retry and records that nothing was sent
     assert.equal(f.operation.result?.code, "failed_before_dispatch", reason);
     assert.match(f.operation.result.message, new RegExp(reason), reason);
     assert.equal(f.operation.evidence?.dispatchStartedAt, undefined, reason);
-    f.reporter.assertErrors([], "a refusal is not reported as a fault");
+    f.reporter.assertReports([], "a refusal is not reported as a fault");
   }
 });
 
@@ -672,7 +675,7 @@ test("a fault after the dispatch marker never expires the work as unsent, even p
   await f.make().reconcile();
   assert.equal(f.operation.state, "observing", "marked work is observed, not expired");
   assert.equal(f.operation.result, null);
-  f.reporter.assertErrors([f.readFailure]);
+  f.reporter.assertReports([ofOperationA(f.readFailure)]);
 });
 
 test("conversations run independently: a held send does not delay another conversation", async (t) => {
@@ -906,11 +909,11 @@ test("a fault an attempt's work met explains the run's fault in place of the dea
   });
   await worker.reconcile();
   assert.equal(f.operation.state, "requested", "a fault before the marker is retried");
-  f.reporter.assertErrors([], "a retried fault is not reported");
+  f.reporter.assertReports([], "a retried fault is not reported");
   f.advance(200_000);
   await worker.reconcile();
   assert.equal(f.operation.state, "expired");
-  f.reporter.assertErrors([late], "the fault that ended the request is the work's own, not the deadline");
+  f.reporter.assertReports([ofOperationA(late)], "the fault that ended the request is the work's own, not the deadline");
   worker.stop();
 });
 
@@ -928,11 +931,11 @@ test("a fault an attempt's work hands over while the run classifies its own faul
   classifying.release();
   await run;
   assert.equal(f.operation.state, "requested", "a fault before the marker is retried");
-  f.reporter.assertErrors([], "a retried fault is not reported");
+  f.reporter.assertReports([], "a retried fault is not reported");
   f.advance(200_000);
   await worker.reconcile();
   assert.equal(f.operation.state, "expired");
-  f.reporter.assertErrors([late], "the fault the work met during classification ends the request, not the deadline");
+  f.reporter.assertReports([ofOperationA(late)], "the fault the work met during classification ends the request, not the deadline");
   worker.stop();
 });
 
@@ -955,7 +958,7 @@ test("a fault an attempt's work hands over while its expiry is saved still takes
   expiring.release();
   await run;
   assert.equal(f.operation.state, "expired");
-  f.reporter.assertErrors([late], "the work's own fault ends the request, reported once");
+  f.reporter.assertReports([ofOperationA(late)], "the work's own fault ends the request, reported once");
   worker.stop();
 });
 
@@ -973,7 +976,7 @@ test("a stop that interrupts a run's expiry still reports the fault its work met
   worker.stop();
   expiring.release();
   await run;
-  f.reporter.assertReports([{ subject: "operation operation-a", error: late }], "no later expiry will report it, so the run does");
+  f.reporter.assertReports([ofOperationA(late)], "no later expiry will report it, so the run does");
 });
 
 test("the fault that ends a request is still reported when the expiry's first save fails", async (t) => {
@@ -983,10 +986,10 @@ test("the fault that ends a request is still reported when the expiry's first sa
   // The expiry's terminal write fails once.
   f.failCommit(disk, expired);
   await worker.reconcile();
-  f.reporter.assertErrors([disk], "the failed save is reported");
+  f.reporter.assertReports([ofOperationA(disk)], "the failed save is reported");
   await worker.reconcile();
   assert.equal(f.operation.state, "expired");
-  f.reporter.assertErrors([disk, met], "the expiry written again reports the fault that ended the request");
+  f.reporter.assertReports([ofOperationA(disk), ofOperationA(met)], "the expiry written again reports the fault that ended the request");
   worker.stop();
 });
 
@@ -1009,11 +1012,11 @@ test("a fault an earlier run's work meets after that run ended is reported at on
   assert.ok(earlier, "the first run handed the gateway its execution");
   earlier.fault(late);
   earlier.fault(new Refusal("Claude is still working", "claude_working"));
-  f.reporter.assertErrors([late], "the earlier run's fault is its own and is reported; a refusal never is");
+  f.reporter.assertReports([ofOperationA(late)], "the earlier run's fault is its own and is reported; a refusal never is");
   held.release();
   await retry;
   assert.equal(f.operation.state, "succeeded", "the retry's outcome is unchanged");
-  f.reporter.assertErrors([late]);
+  f.reporter.assertReports([ofOperationA(late)]);
   worker.stop();
 });
 
@@ -1027,7 +1030,7 @@ test("a cleanup failure is reported when it happens, and leaves the run's outcom
   });
   await worker.reconcile();
   assert.equal(f.operation.state, "succeeded");
-  f.reporter.assertErrors([cleanup]);
+  f.reporter.assertReports([ofOperationA(cleanup)]);
   worker.stop();
 });
 
@@ -1036,11 +1039,11 @@ test("a fault beside a retried run's own is reported at once, and the run's own 
   const thrown = new Error("EBUSY"), beside = new Error("EACCES: request.json");
   f.hook("a", async execution => { execution.fault(beside); throw thrown; });
   await worker.reconcile();
-  f.reporter.assertErrors([beside], "it can no longer become the request's cause");
+  f.reporter.assertReports([ofOperationA(beside)], "it can no longer become the request's cause");
   f.advance(200_000);
   await worker.reconcile();
   assert.equal(f.operation.state, "expired");
-  f.reporter.assertErrors([beside, thrown]);
+  f.reporter.assertReports([ofOperationA(beside), ofOperationA(thrown)]);
   worker.stop();
 });
 
@@ -1055,10 +1058,10 @@ test("a cleanup failure is reported while its run is still going", async (t) => 
   });
   const run = worker.reconcile();
   await held.reached;
-  f.reporter.assertErrors([cleanup], "it never explains the attempt, so nothing waits for the run to end");
+  f.reporter.assertReports([ofOperationA(cleanup)], "it never explains the attempt, so nothing waits for the run to end");
   held.release();
   await run;
-  f.reporter.assertErrors([cleanup]);
+  f.reporter.assertReports([ofOperationA(cleanup)]);
   worker.stop();
 });
 
@@ -1086,7 +1089,7 @@ test("a failure the work meets while the expiry is saved is the cause, whatever 
   expiring.release();
   await run;
   assert.equal(f.operation.state, "expired");
-  f.reporter.assertErrors([late], "this run's own failure ends the request, the same as during classification");
+  f.reporter.assertReports([ofOperationA(late)], "this run's own failure ends the request, the same as during classification");
   worker.stop();
 });
 
@@ -1098,7 +1101,7 @@ test("a group of failures counts as its separate failures: one is the cause, the
   });
   await worker.reconcile();
   assert.equal(f.operation.state, "requested", "the fault is retried");
-  f.reporter.assertErrors([removal], "the failure beside the cause is reported at once");
+  f.reporter.assertReports([ofOperationA(removal)], "the failure beside the cause is reported at once");
   // The retry's own cause replaces it: only the fault that finally ends the request is reported.
   const deadline = new DeadlineExceeded();
   f.hook("a", async () => { throw deadline; });
@@ -1106,7 +1109,7 @@ test("a group of failures counts as its separate failures: one is the cause, the
   await worker.reconcile();
   assert.equal(f.operation.state, "requested");
   worker.stop();
-  f.reporter.assertErrors([removal, deadline], "the stop reports the cause the request carries; the reporter keeps a deadline quiet");
+  f.reporter.assertReports([ofOperationA(removal), ofOperationA(deadline)], "the stop reports the cause the request carries; the reporter keeps a deadline quiet");
 });
 
 test("a cleanup failure of a retried run is reported once, whatever a later retry carries", async (t) => {
@@ -1119,7 +1122,7 @@ test("a cleanup failure of a retried run is reported once, whatever a later retr
   await worker.reconcile();
   assert.equal(f.operation.state, "requested", "the deadline-only retry is retried again");
   worker.stop();
-  f.reporter.assertErrors([cleanup, deadline],
+  f.reporter.assertReports([ofOperationA(cleanup), ofOperationA(deadline)],
     "the cleanup failure was reported when it happened; the stop reports the cause the request carries");
 });
 
@@ -1137,7 +1140,7 @@ test("a read already issued when the worker stops still has its failure reported
   const defect = new Error("EIO: host read");
   fail(defect);
   await f.until(() => f.errors.includes(defect));
-  f.reporter.assertReports([{ subject: "operation operation-a", error: defect }], "besides the stop itself, only the read's own failure is handed on");
+  f.reporter.assertReports([ofOperationA(defect)], "besides the stop itself, only the read's own failure is handed on");
   assert.equal(f.sends, 0);
 });
 
@@ -1153,9 +1156,9 @@ test("a pre-send read that fails after its sibling already failed still reaches 
   settings.release();
   await run;
   assert.equal(f.operation.state, "requested", "the fault is retried before the send deadline");
-  f.reporter.assertErrors([late], "the failure beside the run's cause is reported once");
+  f.reporter.assertReports([ofOperationA(late)], "the failure beside the run's cause is reported once");
   worker.stop();
-  f.reporter.assertErrors([late, host], "the request's cause is reported when the worker stops before it expires");
+  f.reporter.assertReports([ofOperationA(late), ofOperationA(host)], "the request's cause is reported when the worker stops before it expires");
 });
 
 test("a refusal grouped with a sibling's failure still ends the attempt at once, and the failure is reported", async (t) => {
@@ -1174,7 +1177,7 @@ test("a refusal grouped with a sibling's failure still ends the attempt at once,
     assert.equal(f.operation.state, "failed", `${order}: a refusal is not retried`);
     assert.equal(f.operation.result?.code, "failed_before_dispatch", `${order}: nothing was sent`);
     assert.equal(f.operation.result?.message, refusal.message, `${order}: the refusal gives the reason`);
-    f.reporter.assertErrors([failure], `${order}: the failure beside it is reported once`);
+    f.reporter.assertReports([ofOperationA(failure)], `${order}: the failure beside it is reported once`);
   }
 });
 
@@ -1182,7 +1185,7 @@ test("a reconcile whose state read fails rejects with it and reports nothing its
   const f = fixture(t);
   f.failReads = 1;
   await assert.rejects(f.make().reconcile(), error => error === f.readFailure);
-  f.reporter.assertErrors([], "its caller owns the failure, so it is logged once");
+  f.reporter.assertReports([], "its caller owns the failure, so it is logged once");
 });
 
 test("a finished operation's release that fails is reported under its operation; its own deadline is not", async (t) => {
@@ -1206,7 +1209,7 @@ test("a finished operation's release that fails is reported under its operation;
     }
     await run;
     assert.equal(f.operation.state, "unknown", `${release}: the operation has ended either way`);
-    f.reporter.assertReports(release === "fails" ? [{ subject: "operation operation-a", error: denied }] : [],
+    f.reporter.assertReports(release === "fails" ? [ofOperationA(denied)] : [],
       `${release}: a request left prepared by a failed release is visible`);
   }
 });
@@ -1221,7 +1224,7 @@ test("an observer fault on the dispatch read is the run's cause as itself, and a
   f.advance(180_000);
   await worker.reconcile();
   assert.equal(f.operation.state, "expired");
-  f.reporter.assertErrors([eacces], "the request's cause is the underlying error itself");
+  f.reporter.assertReports([ofOperationA(eacces)], "the request's cause is the underlying error itself");
   const g = fixture(t);
   g.gateway.refresh = async () => ({ ...g.agent, observer: { kind: "setup" } });
   await g.make().reconcile();
@@ -1244,7 +1247,7 @@ test("a dispatch read that fulfills with an observer fault after its bound still
   assert.equal(f.operation.state, "requested", "the read timed out and is retried");
   held.release();
   await f.until(() => f.errors.includes(eacces));
-  f.reporter.assertErrors([eacces], "the late fault is the work's own failure, handed over as it arrives");
+  f.reporter.assertReports([ofOperationA(eacces)], "the late fault is the work's own failure, handed over as it arrives");
 });
 
 test("a finished operation's release that fails after its run ended is still reported under its operation", async (t) => {
@@ -1262,5 +1265,5 @@ test("a finished operation's release that fails after its run ended is still rep
   await run;
   held.release();
   await f.until(() => f.reporter.reports.length > 0);
-  f.reporter.assertReports([{ subject: "operation operation-a", error: denied }]);
+  f.reporter.assertReports([ofOperationA(denied)]);
 });

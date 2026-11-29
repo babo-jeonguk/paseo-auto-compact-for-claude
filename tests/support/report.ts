@@ -10,8 +10,8 @@ export type Report = { subject: string; error: unknown };
 // plugin's reporter does (server/report.ts); the plugin's own stop is never a
 // report. `reports` and `errors` show what was reported so far, for a wait or
 // a computation, and acknowledge nothing. A test acknowledges reports only by
-// asserting every one reported so far (`assertReports`, `assertErrors`, or
-// `assertReported` through a view that states what it leaves out); when the
+// asserting every one reported so far, each with its subject (`assertReports`,
+// or `assertReported` through a view that states what it leaves out); when the
 // test ends, the cleanup scope fails it on any report no assertion covered,
 // so a defect that reaches the reporter cannot pass the suite unseen. `log`
 // records what a plugin's own reporter logs, for createReporter() and the
@@ -55,9 +55,6 @@ export function testReporter(scope: CleanupScope, changed: () => void = () => {}
     assertReported,
     // Asserts every report so far, with its subject.
     assertReports: (expected: Report[], message?: string) => assertReported(all => all, expected, message),
-    // Asserts every error reported so far.
-    assertErrors: (expected: unknown[], message?: string) =>
-      assertReported(all => all.map(report => report.error), expected, message),
     // How often the code under test said the host answered.
     get answers() { return answers; },
   };

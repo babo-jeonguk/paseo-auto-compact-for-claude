@@ -1537,7 +1537,7 @@ test("an attempt that ends unknown after a lost live view stays open for reconci
   await worker.reconcile();
   worker.stop();
   host.stop();
-  reporter.assertErrors([]);
+  reporter.assertReports([]);
   assert.equal(host.sendCount(), 1);
   assert.equal(state.operations[0].state, "observing", "left for reconciliation, not finished");
   assert.equal(state.operations[0].result, null);

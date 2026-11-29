@@ -154,7 +154,7 @@ test("offline ticks retry removal failures; successful sweeps run hourly and tol
   f.failRemoval(true);
   const s = f.make(); await s.ready;
   assert(await s.operation("old"));
-  f.reporter.assertErrors([f.removalFailure], "the failed removal is reported");
+  f.reporter.assertReports([{ subject: "cleanup", error: f.removalFailure }], "the failed removal is reported");
   f.failRemoval(false); await s.tick(false);
   assert.equal(await s.operation("old"), null);
   const sweeps = f.sweeps;

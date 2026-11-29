@@ -19,38 +19,38 @@ test("a logged entry is the error itself, so its stack and cause are logged with
   const cause = Object.assign(new Error("EACCES: permission denied, open 'ledger.json'"), { code: "EACCES" });
   const error = new Error("Claude observer file could not be read", { cause });
   r.report("conversation a", error);
-  assert.equal(lines.length, 1);
-  assert.equal(lines[0].subject, "conversation a");
-  assert.equal(lines[0].error, error, "the object, not its text");
-  assert.equal(lines[0].error.cause, cause, "with its cause");
+  assertSame(lines, [{ subject: "conversation a", error }], "the object, not its text");
+  assert.equal(error.cause, cause, "with its cause");
 });
 
 test("a cause that recurs for one subject is logged once in each repeat window", () => {
   const { reporter: r, lines, advance } = reporter();
   // Each pass makes new error objects; the same cause is judged by what they say.
   const eacces = () => new Error("observer read failed", { cause: Object.assign(new Error("EACCES"), { code: "EACCES" }) });
+  const first = eacces();
+  r.report("conversation a", first);
   r.report("conversation a", eacces());
-  r.report("conversation a", eacces());
-  assert.equal(lines.length, 1, "the same cause again is not logged again");
-  r.report("conversation b", eacces());
-  assert.equal(lines.length, 2, "another subject's cause is its own");
+  assertSame(lines, [{ subject: "conversation a", error: first }], "the same cause again is not logged again");
+  const other = eacces();
+  r.report("conversation b", other);
   const changed = new Error("observer read failed", { cause: Object.assign(new Error("EIO"), { code: "EIO" }) });
   r.report("conversation a", changed);
-  assert.equal(lines.length, 3, "a different cause is logged when it first appears");
+  const logged = [{ subject: "conversation a", error: first }, { subject: "conversation b", error: other },
+    { subject: "conversation a", error: changed }];
+  assertSame(lines, logged, "another subject's cause is its own, and a different cause is logged when it first appears");
   r.report("conversation a", new Stopped());
   r.report("conversation a", new DeadlineExceeded());
   r.report("conversation a", eacces());
-  assert.equal(lines.length, 3, "within the window, a cause the subject already logged stays quiet, whatever came in between");
+  assertSame(lines, logged, "within the window, a cause the subject already logged stays quiet, whatever came in between");
   advance(REPORT_REPEAT_MS - 1);
   r.report("conversation a", eacces());
-  assert.equal(lines.length, 3);
+  assertSame(lines, logged);
   advance(1);
+  const again = eacces();
+  r.report("conversation a", again);
   r.report("conversation a", eacces());
-  assert.equal(lines.length, 4, "once the window since it was last logged has passed, the cause is logged again");
-  r.report("conversation a", eacces());
-  assert.equal(lines.length, 4, "and a new window starts from that entry");
-  assertSame(lines.map(line => line.subject),
-    ["conversation a", "conversation b", "conversation a", "conversation a"]);
+  assertSame(lines, [...logged, { subject: "conversation a", error: again }],
+    "once the window since it was last logged has passed, the cause is logged again, and a new window starts from that entry");
 });
 
 test("the repeat window is an hour", () => {
@@ -59,8 +59,9 @@ test("the repeat window is an hour", () => {
 
 test("the same cause met twice in one report is logged once", () => {
   const { reporter: r, lines } = reporter();
-  r.report("tick", new AggregateError([new Error("EACCES: state.json"), new Error("EACCES: state.json")]));
-  assert.equal(lines.length, 1);
+  const first = new Error("EACCES: state.json");
+  r.report("tick", new AggregateError([first, new Error("EACCES: state.json")]));
+  assertSame(lines, [{ subject: "tick", error: first }]);
 });
 
 test("the same fault on two files is two causes, so the second file's is logged when it first appears", () => {
@@ -83,7 +84,8 @@ test("one failure handed to several callers is logged once in a window, under th
   assertSame(lines, [{ subject: "observation", error: failure }]);
   advance(REPORT_REPEAT_MS);
   r.report("conversation a", failure);
-  assertSame(lines.map(line => line.subject), ["observation", "conversation a"], "a window later it is a recurrence");
+  assertSame(lines, [{ subject: "observation", error: failure }, { subject: "conversation a", error: failure }],
+    "a window later it is a recurrence");
 });
 
 test("a group is logged cause by cause, each under the subject it belongs to", () => {
@@ -94,8 +96,8 @@ test("a group is logged cause by cause, each under the subject it belongs to", (
     new AggregateError([new SubjectFailure(conversationSubject("b"), b), new Stopped()]),
     page,
   ]));
-  assertSame(lines.map(line => [line.subject, line.error]),
-    [["conversation a", a], ["conversation b", b], ["observation", page]]);
+  assertSame(lines, [{ subject: "conversation a", error: a }, { subject: "conversation b", error: b },
+    { subject: "observation", error: page }]);
   assert.equal(operationSubject("x"), "operation x");
 });
 
@@ -115,12 +117,14 @@ test("the host being unavailable is logged once it has stayed unavailable for th
   assertSame(lines, [{ subject: "observation", error: lasting }], "a long outage is logged");
   advance(1);
   r.report("tick", new DeadlineExceeded());
-  assert.equal(lines.length, 1, "once");
+  assertSame(lines, [{ subject: "observation", error: lasting }], "once");
   r.hostAnswered();
   r.report("tick", new DeadlineExceeded());
   advance(REPORT_GRACE_MS);
-  r.report("tick", new DeadlineExceeded());
-  assert.equal(lines.length, 2, "a new outage after the host answered is logged again");
+  const next = new DeadlineExceeded();
+  r.report("tick", next);
+  assertSame(lines, [{ subject: "observation", error: lasting }, { subject: "tick", error: next }],
+    "a new outage after the host answered is logged again");
   assert.equal(REPORT_GRACE_MS, 30_000);
 });
 
@@ -156,7 +160,7 @@ test("after shutdown began, a defect of work already issued is logged once howev
   r.teardown(failure);
   r.report("operation x", failure);
   r.teardown(new AggregateError([failure, removal]));
-  assertSame(lines.map(line => [line.subject, line.error]), [["shutdown", failure], ["shutdown", removal]]);
+  assertSame(lines, [{ subject: "shutdown", error: failure }, { subject: "shutdown", error: removal }]);
 });
 
 test("after shutdown began, separately issued failures that read alike are each logged", () => {
@@ -165,7 +169,8 @@ test("after shutdown began, separately issued failures that read alike are each 
   const first = new Error("EIO: host refresh"), second = new Error("EIO: host refresh");
   r.report("conversation a auto-compact.session", first);
   r.report("conversation a auto-compact.session", second);
-  assertSame(lines.map(line => line.error), [first, second]);
+  assertSame(lines, [{ subject: "conversation a auto-compact.session", error: first },
+    { subject: "conversation a auto-compact.session", error: second }]);
 });
 
 test("after shutdown began, a group is still taken apart by subject, so a stop inside it stays quiet", () => {

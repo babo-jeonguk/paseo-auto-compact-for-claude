@@ -36,8 +36,11 @@ test('an assertion over every report so far acknowledges them, and one that leav
   assert.throws(() => reporter.assertReports([]), assert.AssertionError);
   reporter.assertReports([{ subject: 'cleanup', error: denied }]);
   reporter.report('launch pruning', busy);
-  assert.throws(() => reporter.assertErrors([busy]), assert.AssertionError, 'the assertion covers every report so far');
-  reporter.assertErrors([denied, busy]);
+  assert.throws(() => reporter.assertReports([{ subject: 'launch pruning', error: busy }]), assert.AssertionError,
+    'the assertion covers every report so far');
+  assert.throws(() => reporter.assertReports([{ subject: 'cleanup', error: denied }, { subject: 'cleanup', error: busy }]),
+    assert.AssertionError, 'a report under another subject fails it');
+  reporter.assertReports([{ subject: 'cleanup', error: denied }, { subject: 'launch pruning', error: busy }]);
   await c.end();
 });
 
@@ -46,14 +49,14 @@ test('an assertion takes an error as the very object, so one that reads alike fa
   const reporter = testReporter(cleanupScope(c));
   const denied = new Error('EACCES');
   reporter.report('cleanup', denied);
-  assert.throws(() => reporter.assertErrors([new Error('EACCES')]), assert.AssertionError);
   assert.throws(() => reporter.assertReports([{ subject: 'cleanup', error: new Error('EACCES') }]), assert.AssertionError);
-  reporter.assertErrors([denied]);
+  reporter.assertReports([{ subject: 'cleanup', error: denied }]);
   // Nothing is converted before it is compared, so not even an expected
   // error's own description stands in for it.
   reporter.report('cleanup', 'error #2: Error: EACCES');
-  assert.throws(() => reporter.assertErrors([denied, new Error('EACCES')]), assert.AssertionError);
-  reporter.assertErrors([denied, 'error #2: Error: EACCES']);
+  assert.throws(() => reporter.assertReports([{ subject: 'cleanup', error: denied }, { subject: 'cleanup', error: new Error('EACCES') }]),
+    assert.AssertionError);
+  reporter.assertReports([{ subject: 'cleanup', error: denied }, { subject: 'cleanup', error: 'error #2: Error: EACCES' }]);
   await c.end();
 });
 

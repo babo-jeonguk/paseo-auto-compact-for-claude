@@ -2770,7 +2770,7 @@ test("an observation pass delivers every failure it met, not only the first", as
   const failure = await failureOf(s.observe({ kind: "full" }));
   assertSame(failuresOf(failure), [["conversation a", first], ["conversation b", second]],
     "each under the conversation it belongs to");
-  f.reporter.assertErrors([], "on-time failures go to the caller, not also to the owner");
+  f.reporter.assertReports([], "on-time failures go to the caller, not also to the owner");
 });
 
 test("a pass with an observation that times out and one that fails delivers both", async (t) => {
@@ -2801,7 +2801,7 @@ test("a listing or observation that fails after the pass stopped waiting on it r
   await f.timers.tick(INSPECT_TIMEOUT_MS);
   assertSame(failuresOf(await outcome), [["conversation a", anInstanceOf(DeadlineExceeded)], [null, anInstanceOf(DeadlineExceeded)]],
     "both waits timed out");
-  f.reporter.assertErrors([]);
+  f.reporter.assertReports([]);
   const listing = new Error("EIO: listing page"), read = new Error("EIO: ledger read");
   failListing(listing);
   failRead(read);
@@ -2865,7 +2865,7 @@ test("the settings list fails with the failures of the conversations it could no
       ? [["conversation b", observation], [null, listing]]
       : [["conversation b", observation]],
       `${later}: the list's failure carries the conversation's cause${later === "fails" ? " and the listing's" : ""}, under the conversation it belongs to`);
-    f.reporter.assertErrors([], `${later}: the list reports nothing; its caller's boundary logs the failure`);
+    f.reporter.assertReports([], `${later}: the list reports nothing; its caller's boundary logs the failure`);
   }
 });
 
@@ -2909,7 +2909,7 @@ test("an incomplete settings list fails at its state read's bound when that read
   const error = await outcome;
   assertSame(failuresOf(error), [[null, anInstanceOf(DeadlineExceeded)], ["conversation b", observation]],
     "the held state read ends at its bound, and the conversation's failure is delivered beside it, so the screen offers Retry");
-  f.reporter.assertErrors([]);
+  f.reporter.assertReports([]);
   read.release();
 });
 
@@ -2975,7 +2975,7 @@ test("a tick delivers its reconcile's failure while its reservation pass still s
   assert.equal(await outcome, failure, "the tick rejects with the reconcile's failure, which is no longer lost");
   await waitForStatus(f, "completed");
   assert.deepEqual(f.sent, ["a"], "the reservation pass ran beside it");
-  f.reporter.assertErrors([], "the reconcile reports nothing itself; the tick's caller does");
+  f.reporter.assertReports([], "the reconcile reports nothing itself; the tick's caller does");
 });
 
 test("a startup settings read that fails for a reason other than the host is reported, and recovery goes on", async (t) => {
