@@ -26,10 +26,10 @@ const PreparedIdentitySchema = z.object({
 });
 const LedgerSchema = z.object({
   version: z.literal(1), launchId: z.string(), generation: z.string(),
-  sessionId: z.string().nullable(), updatedAt: z.number().finite(), revision: z.number().int().nonnegative(),
+  sessionId: z.string().nullable(), updatedAt: z.number(), revision: z.number().int().nonnegative(),
   activeTurns: z.array(z.string()), pendingInputs: z.number().int().nonnegative(),
-  ordinaryEndedAt: z.number().finite().nullable(), ordinaryRevision: z.number().int().nullable(),
-  cacheRequest: z.object({ startedAt: z.number().finite(), model: z.string().nullable(),
+  ordinaryEndedAt: z.number().nullable(), ordinaryRevision: z.number().int().nullable(),
+  cacheRequest: z.object({ startedAt: z.number(), model: z.string().nullable(),
     policy: z.object({ ttl: z.enum(['5m', '1h']).nullable(),
       source: z.enum(['settings', 'environment', 'default']) }) }).nullable().default(null),
   transcriptPath: z.string().nullable().default(null), clockEpoch: z.number().int().default(0),
@@ -63,16 +63,16 @@ export const claudeWorking = (ledger: Pick<Ledger, 'activeTurns' | 'pendingInput
 const ReceiptSchema = z.object({
   id: z.string(), launchId: z.string(), generation: z.string(), sessionId: z.string().nullable(),
   revision: z.number().int(), status: z.enum(['completed', 'failed', 'unknown']),
-  reason: z.string().nullable(), observedAt: z.number().finite(),
+  reason: z.string().nullable(), observedAt: z.number(),
   refusal: z.string().nullable().optional(),
   preparation: z.string().optional(),
   prepared: PreparedIdentitySchema.nullable().optional(),
 });
 // request.json as its retirement paths read it: the empty placeholder session
 // open writes, a prepared request, and a retired one.
-const RequestSchema = z.object({
+const RequestSchema = z.looseObject({
   id: z.string().optional(), preparation: z.string().optional(), status: z.string().optional(),
-}).passthrough();
+});
 type NativeRecord = {
   id: string | null; launchId: string; generation: string; sessionId: string | null;
   revision: number; status: 'running' | 'completed' | 'failed' | 'unknown'; reason?: string | null;
@@ -105,8 +105,8 @@ function matchNativeRecord(record: NativeRecord, operation: NativeOperation) {
   return null;
 }
 // `preparedAt` is absent from launches prepared by earlier releases.
-const ManifestSchema = z.object({ launchId: z.string().uuid(), build: z.string(),
-  preparedAt: z.number().finite().optional() });
+const ManifestSchema = z.object({ launchId: z.uuid(), build: z.string(),
+  preparedAt: z.number().optional() });
 // Ledgers and receipts are small; anything larger is not one of ours.
 const MAX_FILE_BYTES = 32_768;
 // A running observer refreshes its ledger every few seconds, so a launch left

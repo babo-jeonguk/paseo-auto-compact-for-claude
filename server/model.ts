@@ -33,15 +33,15 @@ export interface Observation {
 export const JobSchema = z.object({
   agentId: z.string(),
   revision: z.string(),
-  endedAt: z.number().finite(),
+  endedAt: z.number(),
   status: StatusSchema,
   detail: z.string(),
   // The BlockedReason of a blocked reservation, read as a plain string so a
   // code from a newer release still reads after a rollback (knownBlockedReason).
   blockedReason: z.string().optional(),
-  attemptedAt: z.number().finite().optional(),
+  attemptedAt: z.number().optional(),
   operationId: z.string().optional(),
-  skip: z.object({ id: z.string().min(1), dueAt: z.number().finite(), sessionId: z.string().min(1) }).optional(),
+  skip: z.object({ id: z.string().min(1), dueAt: z.number(), sessionId: z.string().min(1) }).optional(),
   activityKey: z.string().optional(),
   sessionId: z.string().optional(),
 });
@@ -54,7 +54,7 @@ export const NativeOperationSchema = z.object({ id: z.string(), launchId: z.stri
 export type NativeOperation = z.infer<typeof NativeOperationSchema>;
 export const OperationEvidenceSchema = z.object({
   native: NativeOperationSchema.optional(),
-  dispatchStartedAt: z.number().finite().optional(),
+  dispatchStartedAt: z.number().optional(),
   turnId: z.string().optional(),
   boundary: z.boolean().optional(),
   invalidated: z.boolean().optional(),
@@ -158,11 +158,11 @@ export const StoredOperationSchema = CompactOperationSchema.extend({
   // Canonical caller input; null identifies legacy records with no request token contract.
   inputFingerprint: z.string().nullable(),
   // The dispatch marker must be written by this time (see deadline.ts).
-  sendBy: z.number().finite().optional(),
-  deliveryExpiresAt: z.number().finite().optional(),
-  reservationEndedAt: z.number().finite().optional(),
+  sendBy: z.number().optional(),
+  deliveryExpiresAt: z.number().optional(),
+  reservationEndedAt: z.number().optional(),
   attempt: z.number().int().nonnegative().optional(),
-  nextAttemptAt: z.number().finite().optional(),
+  nextAttemptAt: z.number().optional(),
   // The worker that claimed it last; checkpoints from any earlier worker fail.
   owner: z.string().optional(),
   evidence: OperationEvidenceSchema.optional(),

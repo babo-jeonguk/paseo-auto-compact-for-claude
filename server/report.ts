@@ -72,7 +72,7 @@ function text(value: unknown): string {
     case "undefined": return String(value);
     case "symbol": return value.toString();
     case "function": return value.name;
-    default: return value === null ? "null" : Object.prototype.toString.call(value);
+    case "object": return value === null ? "null" : Object.prototype.toString.call(value);
   }
 }
 

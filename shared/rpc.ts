@@ -28,8 +28,8 @@ export const CompactOperationSchema = z.object({
   // Releases before operations did not record who asked; their history is "legacy".
   kind: z.enum(["manual", "automatic", "legacy"]),
   state: OperationStateSchema,
-  createdAt: z.number().finite(),
-  updatedAt: z.number().finite(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
   // One of RESULT_CODES; read as a plain string so a code from a newer release
   // still reads after a rollback.
   result: z.object({ code: z.string(), message: z.string() }).nullable(),
@@ -51,7 +51,7 @@ export function operationRowStatus(operation: Pick<CompactOperation, "state">) {
   switch (operation.state) {
     case "succeeded": return "completed" as const;
     case "failed": case "unknown": case "expired": return operation.state;
-    default: return "running" as const;
+    case "requested": case "dispatching": case "observing": return "running" as const;
   }
 }
 export const finishedState = (status: "completed" | "failed" | "unknown" | "expired") =>
@@ -162,7 +162,7 @@ export const compactRpc = defineRpc({
   input: z.object({
     agentId: z.string(), revision: z.string(),
     // Optional only for clients mounted before the upgrade. New clients supply both.
-    operationId: z.string().uuid().optional(),
+    operationId: z.uuid().optional(),
     target: CompactTargetSchema.optional(),
   }),
   output: z.object({

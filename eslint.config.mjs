@@ -395,6 +395,31 @@ export const projectRules = [
   },
 ];
 
+// Rules that read types, so they apply where type information is: every
+// TypeScript file.
+export const typedRules = [
+  {
+    // A switch over a union names every member and has no default, so a new
+    // member fails the type check where it must be handled. A switch over a
+    // wider type, such as a string, keeps its default. The client's switches
+    // go with the sub-issue that rewrites its texts.
+    files: typed,
+    ignores: ["client/**", "index.client.tsx"],
+    rules: {
+      "@typescript-eslint/switch-exhaustiveness-check": ["error", {
+        considerDefaultExhaustiveForUnions: false,
+        allowDefaultCaseForExhaustiveSwitch: false,
+      }],
+    },
+  },
+  {
+    // A deprecated API is one its library is removing; its current form is
+    // the one to copy.
+    files: typed,
+    rules: { "@typescript-eslint/no-deprecated": "error" },
+  },
+];
+
 export default defineConfig([
   globalIgnores([
     "**/node_modules/",
@@ -457,4 +482,5 @@ export default defineConfig([
     languageOptions: { globals: { window: "readonly" } },
   },
   ...projectRules,
+  ...typedRules,
 ]);
