@@ -5,10 +5,11 @@ import { createCachedStore, createStore } from "./server/store";
 import { createStateChanges } from "./server/state-changes";
 import { createObserver } from "./server/observer";
 import { createDurableWrites, type DurableFiles } from "./server/durable";
-import { createReporter, conversationSubject } from "./server/report";
+import { createReporter, clientDefect, clientSubject, conversationSubject } from "./server/report";
 import { elapsedNow } from "./server/deadline";
 import { claudeProvider } from "./shared/providers";
 import {
+  clientDefectRpc,
   compactRpc,
   listRpc,
   operationRpc,
@@ -178,6 +179,12 @@ export default function contribute(server: PluginServerContext,
     guarded(compactRpc.name, agentId, context, () => scheduler.compactNow(agentId, revision, operationId, target)));
   server.handle(operationRpc, ({ operationId }, context) => guarded(operationRpc.name, undefined, context,
     async () => ({ operation: await scheduler.operation(operationId) })));
+  // The client has no log of its own, so its defect report is logged here.
+  server.handle(clientDefectRpc, ({ subject, chain }, context) => guarded(clientDefectRpc.name, undefined, context,
+    async () => {
+      reporter.report(clientSubject(subject), clientDefect(chain));
+      return {};
+    }));
   server.handle(stateChangedSubscription, (input, context) =>
     guarded(stateChangedSubscription.name, input.agentId, context,
       () => changes.subscribe(input, { push: context.push, signal: context.signal })));
@@ -202,7 +209,7 @@ export default function contribute(server: PluginServerContext,
     host.stop();
     // A settings subscription may end asynchronously, after the reporter is
     // disposed; a defect in it is still logged.
-    for (const stop of stops) void Promise.resolve(stop()).catch(reporter.teardown);
+    for (const stop of stops) Promise.resolve(stop()).catch(reporter.teardown);
     await writes.drain();
   };
 }
