@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { z } from "zod";
 import contribute from "../index.server";
-import { ClientDefect } from "./report";
+import { ClientDefect, clientDefect, logLine } from "./report";
 import { cleanupScope } from "../tests/support/scope";
 import { paseoHome, pluginHost } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
@@ -78,4 +78,28 @@ test("an oversized or malformed client report, its subject included, is refused 
   ];
   for (const input of refused) await assert.rejects(report(input), sameAs(anInstanceOf(z.ZodError)));
   // Nothing refused reached the log; the test reporter fails the test on anything unasserted.
+});
+
+test("the log line of a client defect holds every cause it sent", () => {
+  const chain = Array.from({ length: CLIENT_DEFECT_LIMITS.causes + 1 },
+    (_, depth) => ({ kind: "error" as const, name: "Error", message: `level-${depth}-marker` }));
+  const line = logLine("client discovery", clientDefect(chain));
+  for (const entry of chain) assert.ok(line.includes(entry.message), `${entry.message} is in the log line`);
+});
+
+test("a client stack that lists only frames is logged under the error's name and message", () => {
+  // JavaScriptCore and SpiderMonkey leave the "Name: message" line out of a stack.
+  const frames = "reconcile@http://localhost/client.js:10:5\nrefresh@http://localhost/client.js:20:3";
+  const defect = clientDefect([{ kind: "error", name: "TypeError", message: "frames-only-marker", stack: frames }]);
+  assert.equal(defect.stack, `TypeError: frames-only-marker\n${frames}`);
+  const sent = `TypeError: v8-marker\n    at reconcile (client/discovery.ts:10:5)`;
+  assert.equal(clientDefect([{ kind: "error", name: "TypeError", message: "v8-marker", stack: sent }]).stack, sent,
+    "a stack that starts with that line is kept as sent");
+  assert.ok(logLine("client discovery", defect).includes("frames-only-marker"));
+  // V8 writes the name alone for an empty message, and a longer first line is another error's header.
+  const bare = "Error\n    at reconcile (client/discovery.ts:10:5)";
+  assert.equal(clientDefect([{ kind: "error", name: "Error", message: "", stack: bare }]).stack, bare);
+  const longer = "TypeError: v8-marker and more\n    at reconcile (client/discovery.ts:10:5)";
+  assert.equal(clientDefect([{ kind: "error", name: "TypeError", message: "v8-marker", stack: longer }]).stack,
+    `TypeError: v8-marker\n${longer}`);
 });

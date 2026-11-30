@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { installDiscovery } from "../client/discovery.ts";
-import { DIRECTORY_REFRESH_MS } from "../client/cadence.ts";
+import { DIRECTORY_REFRESH_MS, createSessionSignals } from "../client/cadence.ts";
 import { changes } from "./support/changes.ts";
 import { drainer } from "./support/drained.ts";
 import { gate } from "./support/gate.ts";
@@ -20,6 +20,10 @@ const agent = (id, fields = {}) => ({ id, provider: "claude", workspaceId: "w", 
 function discovery(scope, options = {}) {
   const signal = changes();
   const timers = fakeTimers();
+  // The cadence's own signals on the same timers; each time the status
+  // controls are told the host is back is counted.
+  const signals = createSessionSignals(timers);
+  signals.onHostReconnected(() => { state.reconnects++; signal.changed(); });
   const listeners = new Set();
   const surfaceListeners = new Set();
   const state = { lists: 0, listFailure: options.listFailure ?? null, registerFailure: options.registerFailure ?? null,
@@ -56,14 +60,17 @@ function discovery(scope, options = {}) {
       surfaceListeners.add(listener);
       return () => { surfaceListeners.delete(listener); };
     } },
-    signals: {
-      hostReconnected: () => { state.reconnects++; signal.changed(); },
-      onSessionRecovered: () => () => {},
-    },
+    signals,
     timers,
     report: (subject, error) => { state.reports.push({ subject, error }); signal.changed(); },
   }));
   return { state, signal, timers, emit: update => { for (const listener of listeners) listener(update); },
+    // A conversation's status read that succeeds after a failure.
+    recover: () => {
+      const status = signals.sessionFailures("host:recovering");
+      status.record("failure");
+      status.record("success");
+    },
     // The app being shown or hidden, as Paseo's app state reports it.
     surface: active => { for (const listener of surfaceListeners) listener(active); } };
 }
@@ -150,5 +157,19 @@ test("the safety refresh that comes due during a slow refresh runs once after it
   assert.equal(state.lists, 2);
   await timers.jump(DIRECTORY_REFRESH_MS);
   await signal.until(() => state.lists === 3);
+  assertSame(state.reports, []);
+});
+
+test("a status read that recovers refreshes the conversation list and tells the status controls once", async (t) => {
+  const scope = cleanupScope(t);
+  const drained = drainer();
+  const fixture = discovery(scope);
+  const { state, signal, timers } = fixture;
+  await signal.until(() => state.registered.length === 1);
+  fixture.recover();
+  await timers.tick(0);
+  await signal.until(() => state.lists === 2);
+  await drained();
+  assert.equal(state.reconnects, 1);
   assertSame(state.reports, []);
 });

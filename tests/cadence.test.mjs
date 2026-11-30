@@ -174,36 +174,117 @@ test("a status read that recovers after failures says the host is reachable agai
 
 test("a listener added while the signals are told waits for the next one", async () => {
   const timers = fakeTimers();
-  const { hostReconnected, onHostReconnected, onSessionRecovered, sessionFailures } = createSessionSignals(timers);
+  const { onHostReconnected, onSessionRecovered, sessionFailures } = createSessionSignals(timers);
   const told = [];
-  onSessionRecovered(() => { told.push("recovered"); onSessionRecovered(() => told.push("added on recovery")); });
-  onHostReconnected(() => { told.push("reconnected"); onHostReconnected(() => told.push("added on reconnect")); });
+  let added = false;
+  onSessionRecovered(() => {
+    told.push("recovered");
+    if (added) return;
+    added = true;
+    onSessionRecovered(() => told.push("added on recovery"));
+    // A status control mounted by discovery's work waits too, though its group is told after discovery.
+    onHostReconnected(() => told.push("status added on recovery"));
+  });
   const read = statusRead(sessionFailures("host:conversation-added"));
   await read("failure");
   await read("success");
   await timers.tick(0);
-  hostReconnected();
-  assert.deepEqual(told, ["recovered", "reconnected"]);
+  assert.deepEqual(told, ["recovered"]);
+  await read("failure");
+  await read("success");
+  await timers.tick(0);
+  assert.deepEqual(told, ["recovered", "recovered", "added on recovery", "status added on recovery"]);
+  const reconnects = createSessionSignals(fakeTimers());
+  const heard = [];
+  reconnects.onHostReconnected(() => {
+    heard.push("reconnected");
+    reconnects.onHostReconnected(() => heard.push("added on reconnect"));
+  });
+  reconnects.hostFailed();
+  reconnects.hostReconnected();
+  assert.deepEqual(heard, ["reconnected"]);
 });
 
-test("recoveries recorded before the signal is told share one delivery, which every listener registered by then hears", async () => {
+test("a recovery resets every conversation's backoff when it is recorded, so a failure after it keeps its count", async () => {
   const timers = fakeTimers();
-  const { onSessionRecovered, sessionFailures } = createSessionSignals(timers);
+  const { sessionFailures } = createSessionSignals(timers);
+  const a = statusRead(sessionFailures("host:conversation-a")), b = sessionFailures("host:conversation-b");
+  await a("failure");
+  for (let i = 0; i < 2; i++) b.record("failure");
+  await a("success");
+  assert.equal(b.count(), 0, "every conversation starts over from the ten-second poll at once");
+  b.record("failure");
+  await timers.tick(0);
+  assert.equal(b.count(), 1, "the failure after the recovery is not erased when the recovery is told");
+});
+
+test("recoveries recorded before the signal is told share one delivery: discovery hears it, then each status control", async () => {
+  const timers = fakeTimers();
+  const { onHostReconnected, onSessionRecovered, sessionFailures } = createSessionSignals(timers);
   const told = [];
-  onSessionRecovered(() => told.push("first"));
+  onSessionRecovered(() => told.push("discovery"));
+  onHostReconnected(() => told.push("status"));
   const a = statusRead(sessionFailures("host:conversation-a")), b = statusRead(sessionFailures("host:conversation-b"));
   await a("failure");
-  await b("failure");
   await a("success");
+  await b("failure");
   await b("success");
-  onSessionRecovered(() => told.push("added before delivery"));
+  onHostReconnected(() => told.push("status added before delivery"));
+  assert.deepEqual(told, [], "nothing is told inside a read");
   await timers.tick(0);
   await timers.tick(0);
-  assert.deepEqual(told, ["first", "added before delivery"], "two conversations recovering together restart the reads once");
+  assert.deepEqual(told, ["discovery", "status", "status added before delivery"],
+    "two conversations recovering together restart the reads once");
   await a("failure");
   await a("success");
   await timers.tick(0);
-  assert.deepEqual(told, ["first", "added before delivery", "first", "added before delivery"], "a later recovery is told again");
+  assert.deepEqual(told.slice(3), ["discovery", "status", "status added before delivery"], "a later recovery is told again");
+});
+
+test("a host event after discovery failed tells every status control at once, once per outage", () => {
+  const { hostFailed, hostReconnected, onHostReconnected, sessionFailures } = createSessionSignals(fakeTimers());
+  const failures = sessionFailures("host:conversation-outage");
+  const told = [];
+  onHostReconnected(() => told.push(failures.count()));
+  hostFailed();
+  failures.record("failure");
+  hostReconnected();
+  assert.deepEqual(told, [0], "told after every backoff was reset");
+  hostReconnected();
+  assert.deepEqual(told, [0], "upserts during a turn do not tell the controls again");
+  hostFailed();
+  hostReconnected();
+  assert.deepEqual(told, [0, 0], "the next outage is told again");
+});
+
+test("a discovery failure after a recovery was recorded is a new outage that the next host event announces", async () => {
+  const timers = fakeTimers();
+  const { hostFailed, hostReconnected, onHostReconnected, sessionFailures } = createSessionSignals(timers);
+  const told = [];
+  onHostReconnected(() => told.push("status"));
+  const read = statusRead(sessionFailures("host:conversation-newer"));
+  await read("failure");
+  await read("success");
+  hostFailed();
+  await timers.tick(0);
+  assert.deepEqual(told, ["status"], "the recovery is told");
+  hostReconnected();
+  assert.deepEqual(told, ["status", "status"], "and the newer outage is announced");
+});
+
+test("a host event after a recorded recovery is not announced again", async () => {
+  const timers = fakeTimers();
+  const { hostFailed, hostReconnected, onHostReconnected, sessionFailures } = createSessionSignals(timers);
+  const told = [];
+  onHostReconnected(() => told.push("status"));
+  hostFailed();
+  const read = statusRead(sessionFailures("host:conversation-shared"));
+  await read("failure");
+  await read("success");
+  hostReconnected();
+  assert.deepEqual(told, [], "the recovery already announced this outage");
+  await timers.tick(0);
+  assert.deepEqual(told, ["status"], "and tells the status controls once, on its later task");
 });
 
 test("a recovery after a delivery whose listener threw is still told", async () => {
@@ -239,7 +320,7 @@ test("a recovery listener that throws does not change the read that recorded the
 
 test("a detected reconnect resets every conversation's backoff before it tells each mounted status control to refresh", async () => {
   const timers = fakeTimers();
-  const { hostReconnected, onHostReconnected, onSessionRecovered, sessionFailures } = createSessionSignals(timers);
+  const { hostFailed, hostReconnected, onHostReconnected, onSessionRecovered, sessionFailures } = createSessionSignals(timers);
   const a = sessionFailures("host:reconnect-a"), b = sessionFailures("host:reconnect-b");
   for (let i = 0; i < 3; i++) { a.record("failure"); b.record("failure"); }
   assert.equal(sessionPollDelay({ active: true, failures: a.count() }), 30_000);
@@ -247,6 +328,8 @@ test("a detected reconnect resets every conversation's backoff before it tells e
   const stopFirst = onHostReconnected(() => refreshed.push(["first", a.count(), b.count()]));
   onHostReconnected(() => refreshed.push(["second", a.count(), b.count()]));
   onSessionRecovered(() => recovered.push("recovered"));
+  // Discovery failed to read the host, then heard from it.
+  hostFailed();
   hostReconnected();
   assert.deepEqual(refreshed, [["first", 0, 0], ["second", 0, 0]], "every control is told, after every backoff was reset");
   assert.equal(sessionPollDelay({ active: true, failures: b.count() }), 10_000, "back to the ten-second poll");
@@ -254,6 +337,7 @@ test("a detected reconnect resets every conversation's backoff before it tells e
   await timers.tick(0);
   assert.deepEqual(recovered, [], "a read after a reported reconnect is not another recovery");
   stopFirst();
+  hostFailed();
   hostReconnected();
   assert.deepEqual(refreshed.map(([name]) => name), ["first", "second", "second"], "an unsubscribed listener is not called");
 });
