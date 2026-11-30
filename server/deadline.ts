@@ -28,6 +28,10 @@ export const OBSERVATION_MS = 180_000;
 // gateway call watches itself. Evidence checks continue to OBSERVATION_MS.
 export const SEND_TIMEOUT_MS = 30_000;
 export const LIVE_OBSERVATION_MS = 120_000;
+// The dispatch marker's save, waited on by the gateway in elapsed time. A
+// state save takes milliseconds, so this bounds only a stuck disk; a save that
+// outlasts it is abandoned and nothing is sent.
+export const MARKER_SAVE_TIMEOUT_MS = 30_000;
 // Releasing the native request and the subscription after a call.
 export const CLEANUP_TIMEOUT_MS = 1_000;
 

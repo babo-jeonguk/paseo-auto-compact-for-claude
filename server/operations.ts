@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { finishedState, operationRowStatus, operationPending, type CompactOperation, type CompactTarget,
   type ResultCode } from "../shared/rpc";
-import { Refusal, readable, samePreparation, unchanged, type CompactOutcome, type ExecutionContext, type Gateway,
+import { Refusal, readable, samePreparation, unchanged, type AttemptEvidence, type CompactOutcome, type ExecutionContext, type Gateway,
   type LeftoverRequest, type Observation, type State, type StateStore, type StoredOperation } from "./model";
 import type { Settings } from "../shared/settings";
 import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, OBSERVATION_MS, readWithin, sendByOf, Stopped, systemTimers,
@@ -364,15 +364,7 @@ export function createOperationWorker(options: {
         return await finishRun(operation.id,
           { status: "failed", detail: "Session, activity or policy changed before dispatch" });
       let observeUntil: number | null = null;
-      const execution = {
-        id: operation.id, sendBy: sendBy,
-        // The gateway asks this right before sending and again at the dispatch
-        // marker, so a stopped worker sends nothing. It reads no clock itself:
-        // the gate's own time decides.
-        current: (at: number) => live() && at < (observeUntil ?? sendBy),
-        fault: late,
-        cleanupFault: reportError,
-        checkpoint: async (evidence: NonNullable<StoredOperation["evidence"]>) => {
+      const checkpoint = async (evidence: NonNullable<StoredOperation["evidence"]>) => {
           await update(state => {
             const current = state.operations.find(entry => entry.id === operation.id);
             const at = now();
@@ -386,6 +378,21 @@ export function createOperationWorker(options: {
             current.updatedAt = at;
           }, late);
           if (evidence.dispatchStartedAt !== undefined) observeUntil = evidence.dispatchStartedAt + OBSERVATION_MS;
+      };
+      const execution = {
+        id: operation.id, sendBy: sendBy,
+        // The gateway asks this right before sending and again at the dispatch
+        // marker, so a stopped worker sends nothing. It reads no clock itself:
+        // the gate's own time decides.
+        current: (at: number) => live() && at < (observeUntil ?? sendBy),
+        fault: late,
+        cleanupFault: reportError,
+        checkpoint,
+        // Not implemented yet: stamps a time read outside the transaction.
+        dispatch: async (evidence: AttemptEvidence) => {
+          const at = now();
+          await checkpoint({ ...evidence, dispatchStartedAt: at });
+          return at;
         },
       };
       // Before the dispatch marker the gateway throws instead; see below.

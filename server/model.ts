@@ -60,11 +60,20 @@ export const OperationEvidenceSchema = z.object({
   invalidated: z.boolean().optional(),
 });
 export type OperationEvidence = z.infer<typeof OperationEvidenceSchema>;
+// Evidence an attempt saves as it goes. The dispatch marker's time is never
+// part of it: only the worker writes it, when it admits the marker.
+export type AttemptEvidence = Omit<OperationEvidence, "dispatchStartedAt">;
 export interface ExecutionContext {
   id: string;
-  // The dispatch marker must be written by this time (see deadline.ts).
+  // The dispatch marker must be admitted by this time (see deadline.ts).
   sendBy: number;
-  checkpoint(evidence: OperationEvidence): Promise<void>;
+  // Admits the dispatch marker and stamps its time in one state transaction,
+  // saving `evidence` with it, and resolves with that time. Refused when the
+  // worker no longer holds the request, the request is already marked, its
+  // send deadline has passed, or `abandoned` was aborted before the
+  // transaction ran.
+  dispatch(evidence: AttemptEvidence, abandoned: AbortSignal): Promise<number>;
+  checkpoint(evidence: AttemptEvidence): Promise<void>;
   // Whether the worker that started the attempt still holds it at `at`, the
   // time of the gate that asks, so one gate decides on one time.
   current(at: number): boolean;

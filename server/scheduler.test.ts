@@ -306,6 +306,9 @@ function waitForAgentStatus(f: ReturnType<typeof fixture>, agentId: string,
 }
 
 
+// An attempt that never abandons its dispatch marker.
+const unabandoned = new AbortController().signal;
+
 test("defaults remain 200,000 tokens and 55 minutes; invalid settings rejected", () => {
   assert.equal(DEFAULT_SETTINGS.threshold, 200_000);
   assert.equal(DEFAULT_SETTINGS.idleMinutes, 55);
@@ -715,7 +718,7 @@ test("ambiguous in-flight restart and failed compact never retry automatically",
   let sends = 0;
   f.gateway.automatic = async (_agent, _guard, execution) => {
     sends++;
-    await execution.checkpoint({ dispatchStartedAt: f.time });
+    await execution.dispatch({}, unabandoned);
     return new Promise(() => {});
   };
   f.advance(55 * 60_000);
@@ -1276,7 +1279,7 @@ test("restart observes a dispatched operation and an old worker cannot overwrite
   let reached!: () => void;
   const reaching = new Promise<void>(resolve => { reached = resolve; });
   f.gateway.compact = async (_id, _agent, execution) => {
-    await execution.checkpoint({ dispatchStartedAt: f.time });
+    await execution.dispatch({}, unabandoned);
     await new Promise<void>(resolve => { release = resolve; reached(); });
     return { status: "completed", detail: "Late completion" };
   };
@@ -1361,7 +1364,7 @@ test("every write derives the jobs' attempt fields from their operations", async
   let reached!: () => void;
   const reaching = new Promise<void>(resolve => { reached = resolve; });
   f.gateway.compact = async (_id, _agent, execution) => {
-    await execution.checkpoint({ dispatchStartedAt: f.time });
+    await execution.dispatch({}, unabandoned);
     await new Promise<void>(resolve => { release = resolve; reached(); });
     return { status: "completed", detail: "Completed" };
   };

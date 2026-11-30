@@ -87,6 +87,10 @@ async function fixture(scope: CleanupScope, files?: DurableFiles) {
     now: () => time, advance(ms: number) { time += ms; } };
 }
 
+// The worker's admission of the dispatch marker, for an attempt whose test does
+// not look at it: admitted at once.
+const admitted = async () => 0;
+
 test('observer session preparation preserves provider environment and ignores history/non-Claude sessions', async (t) => {
   const f = await fixture(cleanupScope(t));
   assert.equal(f.prepared.env.OTHER, 'preserved');
@@ -837,7 +841,7 @@ test('after a reload the gateway sends nothing to the launch the previous instan
   } as unknown as PluginHandlerContext['paseo']);
   // The worker's part in each attempt; nothing here is late, so its owner is handed nothing.
   const faults: unknown[] = [];
-  const execution = (id: string): ExecutionContext => ({ id, sendBy: f.now() + 10_000, checkpoint: async () => {},
+  const execution = (id: string): ExecutionContext => ({ id, sendBy: f.now() + 10_000, dispatch: admitted, checkpoint: async () => {},
     current: () => true, fault: error => { faults.push(error); }, cleanupFault: error => { faults.push(error); } });
   assert.equal((await host.gateway.refresh('a'))!.resumeRequired, true);
   await assert.rejects(host.gateway.compact('a', undefined, execution('stale')),
