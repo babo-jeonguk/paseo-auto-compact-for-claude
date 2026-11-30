@@ -4,12 +4,14 @@
 // chain already holds, or the limit.
 export function causeChain(value: unknown, limit = Infinity): unknown[] {
   const chain: unknown[] = [value];
+  const seen = new Set<unknown>([value]);
   while (chain.length < limit) {
     const last = chain[chain.length - 1];
     if (!(last instanceof Error)) break;
     const cause: unknown = last.cause;
-    if (cause === null || cause === undefined || chain.includes(cause)) break;
+    if (cause === null || cause === undefined || seen.has(cause)) break;
     chain.push(cause);
+    seen.add(cause);
   }
   return chain;
 }
