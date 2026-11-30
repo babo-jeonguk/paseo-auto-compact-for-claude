@@ -7,6 +7,7 @@ import { createStore } from "./store";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import type { Gateway, Observation, State, StoredOperation } from "./model";
 import { changes } from "../tests/support/changes";
+import { fakeTimers } from "../tests/support/timers";
 import { assertSame } from "../tests/support/same";
 import { testReporter } from "../tests/support/report";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
@@ -95,6 +96,8 @@ async function fixture(scope: CleanupScope) {
     compact: async () => { sends++; return { status: "completed", detail: "completed" }; } };
   // Background work is awaited by the state it commits, not by elapsed time.
   const signal = changes();
+  // The scheduler's timers run only when a test moves them on.
+  const timers = fakeTimers(signal.changed);
   let stored = state;
   const store = { read: disk.read, write: async (next: State) => {
     if (failCommit && !next.operations.some(op => op.id === "old")) throw commitFailure;
@@ -116,20 +119,24 @@ async function fixture(scope: CleanupScope) {
   };
   return { agent, disk, removed, reporter, get errors() { return reporter.errors; }, committed,
     commitFailure, removalFailure,
-    // Each scheduler runs on real timers, so it stops when the test ends,
-    // before the folder its store writes to is removed.
+    // Each scheduler's timers run only when a test moves them on; it stops
+    // when the test ends, before the folder its store writes to is removed.
+    timers,
     make() {
       // Registered first, so a test body still running after its test ended
       // cannot start a scheduler the scope would not stop.
       let scheduler: ReturnType<typeof createScheduler> | undefined;
       scope.defer(() => scheduler?.stop());
-      scheduler = createScheduler({ store, gateway, receipts, now: () => time,
+      scheduler = createScheduler({ store, gateway, receipts, now: () => time, timers,
         settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }), reporter });
       return scheduler;
     },
     get sends() { return sends; }, get sweeps() { return sweeps; },
     failCommit(value: boolean) { failCommit = value; }, failRemoval(value: boolean) { failRemoval = value; },
+    // Moves the wall clock only, as a clock step does.
     advance(ms: number) { time += ms; },
+    // Moves the wall clock and elapsed time on together.
+    async elapse(ms: number) { time += ms; await timers.tick(ms); },
   };
 }
 
@@ -149,7 +156,7 @@ test("cleanup survives a state commit failure and restart after receipt deletion
   second.stop();
 });
 
-test("offline ticks retry removal failures; successful sweeps run hourly and tolerate clock rollback", async (t) => {
+test("offline ticks retry removal failures; successful sweeps run hourly in elapsed time, whatever the wall clock does", async (t) => {
   const f = await fixture(cleanupScope(t));
   f.failRemoval(true);
   const s = f.make(); await s.ready;
@@ -159,8 +166,11 @@ test("offline ticks retry removal failures; successful sweeps run hourly and tol
   assert.equal(await s.operation("old"), null);
   const sweeps = f.sweeps;
   await s.tick(false); assert.equal(f.sweeps, sweeps);
-  f.advance(HISTORY_SWEEP_INTERVAL_MS); await s.tick(false); assert.equal(f.sweeps, sweeps + 1);
-  f.advance(-2 * HISTORY_SWEEP_INTERVAL_MS); await s.tick(false); assert.equal(f.sweeps, sweeps + 2);
+  await f.elapse(HISTORY_SWEEP_INTERVAL_MS); await s.tick(false); assert.equal(f.sweeps, sweeps + 1);
+  f.advance(-2 * HISTORY_SWEEP_INTERVAL_MS); await s.tick(false);
+  assert.equal(f.sweeps, sweeps + 1, "a wall clock stepping back brings no sweep before an elapsed hour");
+  await f.timers.tick(HISTORY_SWEEP_INTERVAL_MS); await s.tick(false);
+  assert.equal(f.sweeps, sweeps + 2, "and delays none");
   s.stop();
 });
 
