@@ -433,9 +433,9 @@ export function createOperationWorker(options: {
           if (refusal) return refusal;
           const at = now();
           if (expiredUnsent(current, at)) return "expired" as const;
-          // Never wait past the send deadline. The expiry is reported on time
-          // because the wake-up is armed for the saved time, however long the
-          // save took.
+          // Never wait past the send deadline. Once this is saved, the wake-up
+          // is armed for what is left until the saved time, at once if it has
+          // passed, and the periodic pass checks the saved time again.
           const delay = Math.min(retryDelay(current.id, current.attempt ?? 1), sendByOf(current) - at);
           current.state = "requested";
           current.nextAttemptAt = at + delay;
