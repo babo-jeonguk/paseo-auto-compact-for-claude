@@ -20,6 +20,8 @@ type Subscriber = {
   listener: (now: number) => void;
   nextAt: (now: number) => number | null;
   next?: number | null;
+  /** The `now` this subscriber was last told at; none before its first delivery. */
+  deliveredAt?: number;
 };
 
 export const systemClockTimers: ClockTimers = {
@@ -28,49 +30,46 @@ export const systemClockTimers: ClockTimers = {
   clearTimeout: handle => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
-export function createSharedClock(timers: Partial<ClockTimers> = {}): SharedClock {
-  const clock: ClockTimers = { ...systemClockTimers, ...timers };
+export function createSharedClock(timers: ClockTimers): SharedClock {
   const subscribers = new Set<Subscriber>();
   let handle: unknown = null;
   let scheduledAt: number | null = null;
 
   // Recompute each boundary and arm one timer for the earliest, all at `now`.
-  // A subscriber told in this wake may report a boundary already at or before
-  // `now` until it renders, so that boundary is dropped instead of armed again.
-  const schedule = (now: number, delivered?: ReadonlySet<Subscriber>) => {
+  // A boundary at or before the time its control was told about is the one it
+  // has not rendered yet, so it is never armed again, inside a wake or between.
+  const schedule = (now: number) => {
     let at: number | null = null;
     for (const subscriber of subscribers) {
-      if (delivered?.has(subscriber)) {
-        const next = subscriber.nextAt(now);
-        subscriber.next = next !== null && next > now ? next : null;
-      } else if (subscriber.next == null || subscriber.next > now) {
-        // An overdue boundary is still undelivered: keep it so the timer runs at once.
-        subscriber.next = subscriber.nextAt(now);
-      }
-      if (subscriber.next !== null && (at === null || subscriber.next < at)) at = subscriber.next;
+      // An overdue boundary is still undelivered: keep it so the timer runs at once.
+      if (subscriber.next == null || subscriber.next > now) subscriber.next = subscriber.nextAt(now);
+      if (subscriber.next != null && subscriber.deliveredAt !== undefined && subscriber.next <= subscriber.deliveredAt)
+        subscriber.next = null;
+      if (subscriber.next != null && (at === null || subscriber.next < at)) at = subscriber.next;
     }
     if (at === scheduledAt && (at === null || at > now)) return;
-    if (handle !== null) clock.clearTimeout(handle);
+    if (handle !== null) timers.clearTimeout(handle);
     handle = null;
     scheduledAt = at;
-    if (at !== null) handle = clock.setTimeout(fire, Math.max(0, at - now));
+    if (at !== null) handle = timers.setTimeout(fire, Math.max(0, at - now));
   };
 
-  const reschedule = () => schedule(clock.now());
+  const reschedule = () => schedule(timers.now());
 
   // A wake reads the clock once, so the boundaries it keeps and the time the
   // listeners see agree. Collect the due subscribers and their boundaries
   // first, arm the next timer before telling anyone, then deliver in order: a
   // listener that throws reaches the caller, but the clock is already armed.
   const wake = (due: (subscriber: Subscriber, now: number) => boolean) => {
-    const now = clock.now();
+    const now = timers.now();
     const delivered: Subscriber[] = [];
     for (const subscriber of subscribers) {
       if (!due(subscriber, now)) continue;
       subscriber.next = null;
+      subscriber.deliveredAt = now;
       delivered.push(subscriber);
     }
-    schedule(now, new Set(delivered));
+    schedule(now);
     for (const subscriber of delivered) subscriber.listener(now);
   };
   const notify = () => wake(() => true);
@@ -90,7 +89,7 @@ export function createSharedClock(timers: Partial<ClockTimers> = {}): SharedCloc
     };
   };
 
-  return { subscribe, reschedule, notify, now: () => clock.now() };
+  return { subscribe, reschedule, notify, now: () => timers.now() };
 }
 
-export const sharedClock: SharedClock = createSharedClock();
+export const sharedClock: SharedClock = createSharedClock(systemClockTimers);

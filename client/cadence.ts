@@ -32,7 +32,7 @@ export function createSessionSignals(timers: Pick<ClockTimers, "setTimeout">): S
   // resolved, as TanStack Query defers its own notifications. Only the
   // listeners still registered when that task runs are told.
   const deliver = () => {
-    for (const listener of recoveryListeners) listener();
+    for (const listener of [...recoveryListeners]) listener();
   };
 
   // A status poll that recovers after failures is a reconnect signal for discovery.
@@ -51,7 +51,7 @@ export function createSessionSignals(timers: Pick<ClockTimers, "setTimeout">): S
   // reset every count before telling a listener to refresh.
   const hostReconnected = () => {
     failuresBySession.clear();
-    for (const listener of reconnectListeners) listener();
+    for (const listener of [...reconnectListeners]) listener();
   };
 
   // Every control of one conversation shares its backoff, however many are mounted.
