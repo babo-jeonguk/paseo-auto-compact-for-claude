@@ -11,6 +11,12 @@ export interface SaveSteps {
 }
 
 // Saves one setting and tells the control how it ended.
-export function saveSetting(_steps: SaveSteps, _report: ClientReport): void {
-  throw new Error("not implemented");
+export function saveSetting(steps: SaveSteps, report: ClientReport): void {
+  (async () => {
+    steps.saving?.(true);
+    const saved = await steps.save();
+    steps.saving?.(false);
+    if (saved) steps.saved();
+    else steps.refused?.();
+  })().catch(error => report("settings save", error));
 }

@@ -22,6 +22,8 @@ import { useQuery } from "@tanstack/react-query";
 import { compactSettings } from "../shared/settings";
 import { listRpc } from "../shared/rpc";
 import { formatTokenThreshold, parseTokenThreshold } from "./format";
+import { useReport } from "./report";
+import { saveSetting } from "./settings-save";
 import { settingsListQuery } from "./settings-list";
 import { useStateChanges } from "./state-events";
 import { useSurfaceActive } from "./surface";
@@ -53,6 +55,7 @@ function NumberSetting({
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const toast = useToast();
+  const report = useReport();
   useEffect(() => {
     if (!editing) setText(formatted);
   }, [formatted, editing]);
@@ -71,24 +74,22 @@ function NumberSetting({
     setEditing(false);
     setError(null);
   };
-  async function commit() {
+  function commit() {
     if (!valid || parsed === null || disabled || saving) return;
     if (parsed === value) {
       cancel();
       return;
     }
-    setSaving(true);
     setError(null);
-    try {
-      if (await save(parsed)) {
+    saveSetting({
+      save: () => save(parsed),
+      saving: setSaving,
+      saved: () => {
         setEditing(false);
         toast.show(`${label} updated`, { variant: "success" });
-      } else setError("Couldn’t save. Try again.");
-    } catch {
-      setError("Couldn’t save. Try again.");
-    } finally {
-      setSaving(false);
-    }
+      },
+      refused: () => setError("Couldn’t save. Try again."),
+    }, report);
   }
   const iconButton = {
     width: 32,
@@ -126,7 +127,9 @@ function NumberSetting({
             autoFocus
             selectTextOnFocus
             editable={!disabled && !saving}
-            onSubmitEditing={() => void commit()}
+            onSubmitEditing={() => {
+              commit();
+            }}
             onKeyPress={(event) => {
               if (event.nativeEvent.key === "Escape" && !saving) cancel();
             }}
@@ -156,7 +159,9 @@ function NumberSetting({
             accessibilityRole="button"
             accessibilityLabel={`Save ${label}`}
             disabled={!valid || disabled || saving}
-            onPress={() => void commit()}
+            onPress={() => {
+              commit();
+            }}
             style={[
               iconButton,
               {
@@ -212,6 +217,7 @@ export function CompactSettingsScreen({ theme, host }: PluginSurfaceProps) {
   const settings = useSettings(compactSettings);
   const list = useRpc(listRpc);
   const toast = useToast();
+  const report = useReport();
   const live = useStateChanges({ hostId: host.id });
   const active = useSurfaceActive();
   const query = useQuery(settingsListQuery({
@@ -248,17 +254,20 @@ export function CompactSettingsScreen({ theme, host }: PluginSurfaceProps) {
                 label="Auto compact"
                 value={settings.values.enabled}
                 disabled={settings.saving}
-                onValueChange={(enabled) =>
-                  void settings
-                    .save({ ...settings.values, enabled }, settings.revision)
-                    .then((saved) => {
-                      if (saved)
-                        toast.show(
-                          `Auto compact turned ${enabled ? "on" : "off"}`,
-                          { variant: "success" }
-                        );
-                    })
-                }
+                onValueChange={(enabled) => {
+                  saveSetting({
+                    save: () =>
+                      settings.save(
+                        { ...settings.values, enabled },
+                        settings.revision
+                      ),
+                    saved: () =>
+                      toast.show(
+                        `Auto compact turned ${enabled ? "on" : "off"}`,
+                        { variant: "success" }
+                      ),
+                  }, report);
+                }}
               />
               <NumberSetting
                 label="Token threshold"
@@ -297,7 +306,9 @@ export function CompactSettingsScreen({ theme, host }: PluginSurfaceProps) {
                 <SettingsAction
                   label="Couldn’t load providers"
                   actionLabel="Retry"
-                  onPress={() => void query.refetch()}
+                  onPress={() => {
+                    query.refetch().catch(error => report("settings providers", error));
+                  }}
                 />
               ) : query.isPending ? (
                 <SettingsRow label="Loading providers…" />
@@ -322,25 +333,25 @@ export function CompactSettingsScreen({ theme, host }: PluginSurfaceProps) {
                         const others = settings.values.disabledProviders.filter(
                           (id) => id !== provider.id
                         );
-                        void settings
-                          .save(
-                            {
-                              ...settings.values,
-                              disabledProviders: enabled
-                                ? others
-                                : [...others, provider.id].sort(),
-                            },
-                            settings.revision
-                          )
-                          .then((saved) => {
-                            if (saved)
-                              toast.show(
-                                `${provider.label} turned ${
-                                  enabled ? "on" : "off"
-                                }`,
-                                { variant: "success" }
-                              );
-                          });
+                        saveSetting({
+                          save: () =>
+                            settings.save(
+                              {
+                                ...settings.values,
+                                disabledProviders: enabled
+                                  ? others
+                                  : [...others, provider.id].sort(),
+                              },
+                              settings.revision
+                            ),
+                          saved: () =>
+                            toast.show(
+                              `${provider.label} turned ${
+                                enabled ? "on" : "off"
+                              }`,
+                              { variant: "success" }
+                            ),
+                        }, report);
                       }}
                     />
                   );
@@ -368,7 +379,9 @@ export function CompactSettingsScreen({ theme, host }: PluginSurfaceProps) {
               label="Couldn’t load settings"
               hint={settings.error}
               actionLabel="Retry"
-              onPress={() => void settings.reload()}
+              onPress={() => {
+                settings.reload().catch(error => report("settings reload", error));
+              }}
             />
             {settings.status === "invalid" ? (
               <SettingsAction
@@ -376,7 +389,9 @@ export function CompactSettingsScreen({ theme, host }: PluginSurfaceProps) {
                 hint="200,000 tokens · 55 min"
                 actionLabel="Reset"
                 disabled={settings.saving}
-                onPress={() => void settings.reset()}
+                onPress={() => {
+                  settings.reset().catch(error => report("settings reset", error));
+                }}
               />
             ) : null}
           </SettingsCard>
