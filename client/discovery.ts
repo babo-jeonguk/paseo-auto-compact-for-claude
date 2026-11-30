@@ -29,8 +29,9 @@ export function installDiscovery(options: DiscoveryOptions): () => void {
   let providers: Record<string, unknown> | null = null;
   let version = 0;
   let stopped = false;
-  let waiting = false; // an immediate refresh is queued and has not started
-  let timer: unknown = null; // the safety refresh, armed by whichever run is starting
+  let waiting = false; // a refresh is queued and has not started
+  let waitingTrigger: DirectoryTrigger = "mount"; // the latest trigger the waiting refresh serves
+  let timer: unknown = null; // the one cadence timer, when a trigger's delay is not zero
   let active = options.surface.active;
   // The host failure the last refresh ended with: the next host event means the
   // host is reachable again.
@@ -49,18 +50,6 @@ export function installDiscovery(options: DiscoveryOptions): () => void {
     if (timer === null) return;
     options.timers.clearTimeout(timer);
     timer = null;
-  };
-
-  // A run arms the next safety refresh before it reads, so a defect in the read
-  // cannot leave discovery without one.
-  const armSafetyRefresh = () => {
-    clearTimer();
-    const delay = directoryRefreshDelay({ trigger: "interval", active });
-    if (delay === false) return;
-    timer = options.timers.setTimeout(() => {
-      timer = null;
-      start();
-    }, delay);
   };
 
   function reconcile(agent: DiscoveredAgent) {
@@ -134,23 +123,44 @@ export function installDiscovery(options: DiscoveryOptions): () => void {
   }
 
   // At most one refresh waits in the queue: a trigger while one runs queues
-  // exactly one more, and further triggers share it.
-  function start() {
-    if (stopped || waiting) return;
+  // exactly one more, and further triggers share it under the latest trigger.
+  function start(trigger: DirectoryTrigger) {
+    if (stopped) return;
+    if (waiting) {
+      waitingTrigger = trigger;
+      return;
+    }
     waiting = true;
+    waitingTrigger = trigger;
     queue.run(async () => {
+      const queued = waitingTrigger;
       waiting = false;
       if (stopped) return;
-      armSafetyRefresh();
+      // The surface may have hidden while this run waited: the trigger that
+      // queued it decides whether it still reads.
+      if (directoryRefreshDelay({ trigger: queued, active }) === false) return;
+      // The safety refresh is armed through the cadence before the read, so a
+      // defect in the read cannot leave discovery without one.
+      schedule("interval");
       await refreshDirectory();
     }).catch(error => options.report("discovery", error));
   }
 
+  // The one consumer of the cadence's delay: no delay does nothing, no wait
+  // starts a run, and a wait arms the one timer to start one later.
   function schedule(trigger: DirectoryTrigger) {
     if (stopped) return;
     const delay = directoryRefreshDelay({ trigger, active });
     if (delay === false) return;
-    start();
+    if (delay === 0) {
+      start(trigger);
+      return;
+    }
+    clearTimer();
+    timer = options.timers.setTimeout(() => {
+      timer = null;
+      start(trigger);
+    }, delay);
   }
 
   // Upserts arrive repeatedly during a turn, so broadcast once per outage.
