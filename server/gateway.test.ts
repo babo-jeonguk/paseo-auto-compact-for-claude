@@ -1090,14 +1090,15 @@ test("a marker save that outlasts the send deadline but not its own bound is sti
 test("a marker save that outlasts its bound is abandoned, and the attempt ends at that deadline with nothing sent", async (t) => {
   const scope = cleanupScope(t);
   const host = fixture(scope, [{ type: "compaction", status: "completed", trigger: "manual" }]);
-  // The signal the gateway hands the admission it waits on.
-  const admission: { signal?: AbortSignal } = {};
+  // The signal the gateway hands the admission it waits on, once it has asked.
+  const admission: { signal?: AbortSignal } = {}, asked = gate();
   const attempt = host.gateway.compact("a", undefined, {
     id: "stuck-marker", sendBy: host.clock.now() + MARKER_SAVE_TIMEOUT_MS * 2,
     fault: host.fault, cleanupFault: host.cleanupFault, checkpoint: async () => {}, current: () => true,
-    dispatch: (_evidence, signal) => { admission.signal = signal; return new Promise<never>(() => {}); },
+    dispatch: async (_evidence, signal) => { admission.signal = signal; await asked.pass(); },
   });
-  await host.clock.armed(MARKER_SAVE_TIMEOUT_MS);
+  // The wait on the admission is armed as soon as it is asked for.
+  await asked.reached;
   await host.clock.tick(MARKER_SAVE_TIMEOUT_MS - 1);
   assert.equal(admission.signal?.aborted, false, "waited on until its bound");
   await host.clock.tick(1);
@@ -1850,7 +1851,10 @@ test("stopping the plugin after dispatch preserves request.json so a query-resta
   const agent = (await host.gateway.refresh("a"))!;
   const outcome = await host.gateway.compact("a", agent, {
     id: "stop-after-dispatch", sendBy: time + 30_000,
-    dispatch: admit, checkpoint: async evidence => { saved = evidence; }, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+    // What the worker stores: the marker stamped when it is admitted, and each later checkpoint merged into it.
+    dispatch: async evidence => { saved = { ...evidence, dispatchStartedAt: time }; },
+    checkpoint: async evidence => { saved = { ...saved, ...evidence }; },
+    current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
   });
   assert.equal(outcome.status, "unknown");
   assert.equal(host.sendCount(), 1);
