@@ -6,13 +6,13 @@ import {
   type Settings,
 } from "../shared/settings";
 import { createScheduler, FULL_SCAN_INTERVAL_MS, TICK_INTERVAL_MS } from "./scheduler";
-import { DeadlineExceeded, INSPECT_TIMEOUT_MS, Stopped, type Timers } from "./deadline";
-import { DELIVERY_WINDOW_MS } from "./policy";
-import { causesOf as everyCause } from "./report";
+import { DeadlineExceeded, INSPECT_TIMEOUT_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "./deadline";
+import { DELIVERY_WINDOW_MS, dueAt } from "./policy";
+import { causesOf as everyCause, SubjectFailure } from "./report";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, type OperationReceipts } from "./retention";
 import { changes } from "../tests/support/changes";
 import { failuresOf } from "../tests/support/failures";
-import { anInstanceOf, assertSame } from "../tests/support/same";
+import { anInstanceOf, assertSame, sameAs } from "../tests/support/same";
 import { fakeTimers, undefinedHandleTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
 import { gate, type Gate } from "../tests/support/gate";
@@ -176,7 +176,9 @@ function fixture(t: ScopeContext, automatic = true) {
     await next.held?.pass();
     if (next.error) throw next.error;
   };
-  const make = (options: { receipts?: boolean; launches?: boolean; timers?: Timers } = {}) =>
+  // `clockStep` moves the wall clock on by that much each time the scheduler
+  // reads it, so a decision that reads it twice gives its fields two times.
+  const make = (options: { receipts?: boolean; launches?: boolean; timers?: Timers; clockStep?: number } = {}) =>
     createScheduler({
       store,
       reporter,
@@ -193,7 +195,7 @@ function fixture(t: ScopeContext, automatic = true) {
           counts.settingsEnded++;
         }
       },
-      now: () => time,
+      now: () => { const at = time; time += options.clockStep ?? 0; return at; },
       timers: options.timers ?? timers,
     });
   const addAgent = (id = "b") => {
@@ -303,6 +305,9 @@ function waitForAgentStatus(f: ReturnType<typeof fixture>, agentId: string,
   return f.until(() => f.state.jobs.find((job) => job.agentId === agentId)?.status === status);
 }
 
+
+// An attempt that never abandons its dispatch marker.
+const unabandoned = new AbortController().signal;
 
 test("defaults remain 200,000 tokens and 55 minutes; invalid settings rejected", () => {
   assert.equal(DEFAULT_SETTINGS.threshold, 200_000);
@@ -713,7 +718,7 @@ test("ambiguous in-flight restart and failed compact never retry automatically",
   let sends = 0;
   f.gateway.automatic = async (_agent, _guard, execution) => {
     sends++;
-    await execution.checkpoint({ dispatchStartedAt: f.time });
+    await execution.dispatch({}, unabandoned);
     return new Promise(() => {});
   };
   f.advance(55 * 60_000);
@@ -1256,8 +1261,9 @@ test("operation completion survives reservation replacement and remains queryabl
 test("failed acceptance persistence never sends and the same submission can be retried", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
   const write = f.store.write;
-  f.store.write = async () => { throw new Error("disk full"); };
-  await assert.rejects(s.compactNow("a", f.agents[0].revision!, "request-a"), /disk full/);
+  const diskFull = new Error("disk full");
+  f.store.write = async () => { throw diskFull; };
+  await assert.rejects(s.compactNow("a", f.agents[0].revision!, "request-a"), error => error === diskFull);
   assert.equal(f.calls, 0);
   assert.equal(f.state.operations.length, 0);
   f.store.write = write;
@@ -1273,7 +1279,7 @@ test("restart observes a dispatched operation and an old worker cannot overwrite
   let reached!: () => void;
   const reaching = new Promise<void>(resolve => { reached = resolve; });
   f.gateway.compact = async (_id, _agent, execution) => {
-    await execution.checkpoint({ dispatchStartedAt: f.time });
+    await execution.dispatch({}, unabandoned);
     await new Promise<void>(resolve => { release = resolve; reached(); });
     return { status: "completed", detail: "Late completion" };
   };
@@ -1358,7 +1364,7 @@ test("every write derives the jobs' attempt fields from their operations", async
   let reached!: () => void;
   const reaching = new Promise<void>(resolve => { reached = resolve; });
   f.gateway.compact = async (_id, _agent, execution) => {
-    await execution.checkpoint({ dispatchStartedAt: f.time });
+    await execution.dispatch({}, unabandoned);
     await new Promise<void>(resolve => { release = resolve; reached(); });
     return { status: "completed", detail: "Completed" };
   };
@@ -1538,6 +1544,10 @@ const firstAfter = (f: ReturnType<typeof fixture>, from: number, ...calls: strin
 // and `reached` holds, so a tick past the bound expires that read.
 const readBound = (f: ReturnType<typeof fixture>, reached = () => true) =>
   f.until(() => reached() && f.timers.pendingWithin(INSPECT_TIMEOUT_MS) > 0);
+// A pass's rejection when conversation `agentId`'s read ran out of time: the
+// timeout, handed over as that conversation's.
+const timedOutRead = (agentId: string) =>
+  sameAs(anInstanceOf(SubjectFailure, { subject: `conversation ${agentId}`, cause: anInstanceOf(DeadlineExceeded) }));
 // Moves the clock and the timers on together, so a bound that counts from an
 // earlier moment is checked against the time that has passed since.
 const elapse = async (f: ReturnType<typeof fixture>, ms: number) => {
@@ -1577,20 +1587,82 @@ test("periodic observation scans every agent first, then only agents holding a r
   assert.deepEqual(reserved(f), ["a", "b", "c"]);
   await s.invalidate("c");
   f.counts.reset();
-  f.advance(10_000);
+  await elapse(f, 10_000);
   await s.observe({ kind: "periodic" });
   assert.equal(f.counts.lists, 0, "no agent listing between full scans");
   assert.deepEqual(f.counts.refreshes.sort(), ["a", "b"], "only conversations that hold a reservation");
-  f.advance(10_000);
+  await elapse(f, 10_000);
   await s.invalidate("a");
   await s.invalidate("b");
   f.counts.reset();
   await s.observe({ kind: "periodic" });
   assert.equal(f.counts.lists, 0, "nothing to watch: no listing at all");
   assert.deepEqual(f.counts.refreshes, [], "nothing to watch: no read at all");
-  f.advance(40_000);
+  await elapse(f, 40_000);
   await s.observe({ kind: "periodic" });
   assert.equal(f.counts.lists, 1, "a full safety scan every minute");
+});
+
+// The wall clock is the time stored state is compared with; how long a pass
+// holds the next, or how long since the last safety scan, is elapsed time, so
+// a wall clock that steps back delays neither.
+test("a wall clock stepping back does not delay the next safety scan", async (t) => {
+  const f = fixture(t);
+  const s = f.make();
+  await s.ready;
+  await s.observe({ kind: "periodic" });
+  assert.equal(f.counts.lists, 1, "the first periodic pass scans every agent");
+  f.advance(-60 * 60_000);
+  await f.timers.tick(FULL_SCAN_INTERVAL_MS - 1);
+  await s.observe({ kind: "periodic" });
+  assert.equal(f.counts.lists, 1, "no scan a moment before a minute has elapsed");
+  await f.timers.tick(1);
+  await s.observe({ kind: "periodic" });
+  assert.equal(f.counts.lists, 2, "a minute of elapsed time later, whatever the wall clock says");
+});
+
+test("a wall clock stepping back does not hold the next pass behind a listing that never ends", async (t) => {
+  const f = fixture(t);
+  const s = f.make();
+  await s.ready;
+  const release = f.holdList();
+  try {
+    const first = s.observe({ kind: "full" });
+    await readBound(f);
+    f.advance(-60 * 60_000);
+    await f.timers.tick(INSPECT_TIMEOUT_MS);
+    await assert.rejects(first, sameAs(anInstanceOf(DeadlineExceeded)));
+    const next = s.observe({ kind: "agent", agentId: "a" });
+    await f.timers.tick(FULL_SCAN_INTERVAL_MS - INSPECT_TIMEOUT_MS - 1);
+    await f.drained();
+    assert.deepEqual(f.counts.refreshes, [], "held a moment before the bound");
+    await f.timers.tick(1);
+    await f.drained();
+    assert.deepEqual(f.counts.refreshes, ["a"], "a minute of elapsed time after the scan started");
+    await next;
+  } finally {
+    release();
+  }
+});
+
+test("Compact now accepts a request with one time: the reservation it ends and the operation's fields", async (t) => {
+  const f = fixture(t);
+  const s = f.make({ clockStep: 1 });
+  await s.ready;
+  // The acceptance write, before the worker moves the operation on.
+  const held = f.holdWrite();
+  const accepted = s.compactNow("a", f.agents[0].revision!, "11111111-1111-4111-8111-111111111111");
+  await held.reached;
+  const written = held.carries();
+  held.release();
+  assert.equal((await accepted).status, "running");
+  const operation = written?.operations.find(entry => entry.id === "11111111-1111-4111-8111-111111111111");
+  const job = written?.jobs.find(entry => entry.agentId === "a");
+  assert.ok(operation && job);
+  assert.equal(operation.updatedAt, operation.createdAt);
+  assert.equal(operation.sendBy, operation.createdAt + SEND_DEADLINE_MS.manual);
+  assert.equal(job.endedAt, operation.createdAt, "the reservation the request ends is that time too");
+  assert.equal(operation.reservationEndedAt, operation.createdAt);
 });
 
 test("the full safety scan still finds activity no event announced", async (t) => {
@@ -1600,10 +1672,10 @@ test("the full safety scan still finds activity no event announced", async (t) =
   await s.observe({ kind: "periodic" });
   // A reply ended while its turn-ended event was lost.
   f.agents.push(nativeAgent(f, "missed"));
-  f.advance(10_000);
+  await elapse(f, 10_000);
   await s.observe({ kind: "periodic" });
   assert.deepEqual(reserved(f), [], "the targeted pass does not look at unwatched conversations");
-  f.advance(50_000);
+  await elapse(f, 50_000);
   await s.observe({ kind: "periodic" });
   assert.deepEqual(reserved(f), ["missed"]);
 });
@@ -1666,7 +1738,7 @@ test("an attention pass applies one conversation's newer reply although another'
     const pass = s.observe({ kind: "periodic" });
     await readBound(f, () => f.counts.refreshes.at(-1) === "a");
     // Handled before the tick: the timeout rejects the pass while later due timers still run.
-    const timedOut = assert.rejects(pass, "a's timeout is still reported");
+    const timedOut = assert.rejects(pass, timedOutRead("a"), "a's timeout is still reported");
     await f.timers.tick(INSPECT_TIMEOUT_MS);
     await timedOut;
     assert.equal(f.state.jobs.find(job => job.agentId === "b")?.activityKey, "launch:b:2",
@@ -1698,7 +1770,7 @@ test("an attention read that never ends stops blocking observation after a minut
   const pass = s.observe({ kind: "periodic" });
   await readBound(f);
   await elapse(f, INSPECT_TIMEOUT_MS);
-  await assert.rejects(pass);
+  await assert.rejects(pass, timedOutRead("a"));
   f.addAgent("b");
   // Only the end of a's read or the single-flight bound starts b's read. The
   // bound counts from when the pass started, not from when its read timed out.
@@ -1908,7 +1980,7 @@ test("a scan that times out keeps observation single-flight until its listing ac
   const first = s.observe({ kind: "full" });
   await readBound(f);
   await f.timers.tick(INSPECT_TIMEOUT_MS);
-  await assert.rejects(first);
+  await assert.rejects(first, sameAs(anInstanceOf(DeadlineExceeded)));
   const second = s.observe({ kind: "full" });
   await f.drained();
   assert.equal(f.counts.lists, 1, "no second listing while the first is still running");
@@ -1927,7 +1999,7 @@ test("a listing that never ends stops blocking observation after a minute", asyn
     const first = s.observe({ kind: "full" });
     await readBound(f);
     await elapse(f, INSPECT_TIMEOUT_MS);
-    await assert.rejects(first);
+    await assert.rejects(first, sameAs(anInstanceOf(DeadlineExceeded)));
     // The single-flight bound counts from when the scan started.
     const next = s.observe({ kind: "agent", agentId: "a" });
     await elapse(f, FULL_SCAN_INTERVAL_MS - INSPECT_TIMEOUT_MS - 1);
@@ -2353,7 +2425,7 @@ test("a refresh that hangs past the deadline does not drop another conversation'
     await full;
     await readBound(f, () => f.counts.refreshes.includes("a"));
     // Handled before the tick: the timeout rejects the read while later due timers still run.
-    const timedOut = assert.rejects(merged[1], "the timeout is still reported");
+    const timedOut = assert.rejects(merged[1], timedOutRead("a"), "a's timeout is still reported to the pass b's reply joined");
     await f.timers.tick(INSPECT_TIMEOUT_MS);
     await timedOut;
     assert.deepEqual(reserved(f), ["b"], "b's finished reply is reserved although a's read is still running");
@@ -2513,7 +2585,7 @@ async function retired(f: ReturnType<typeof fixture>) {
       target: { sessionId: "native-a", activityKey: null }, kind: "manual", state: "succeeded",
       createdAt: f.time - HISTORY_RETENTION_MS, updatedAt: f.time - HISTORY_RETENTION_MS, inputFingerprint: null,
       result: { code: "completed", message: "done" } });
-  f.advance(HISTORY_SWEEP_INTERVAL_MS);
+  await elapse(f, HISTORY_SWEEP_INTERVAL_MS);
   return s;
 }
 // Each await of a pass, held: what the scheduler reaches while the test holds it.
@@ -3040,6 +3112,42 @@ test("the settings list's one deadline is elapsed time, so a wall clock stepping
   assert.equal(ended, true, "the list ends five elapsed seconds after it started");
   assertSame(failuresOf(await outcome), [["conversation a", anInstanceOf(DeadlineExceeded)], ["conversation b", anInstanceOf(DeadlineExceeded)]],
     "both conversations handed over before the deadline end at that one deadline");
+});
+
+test("the hourly history sweep keeps its pace in elapsed time, whatever the wall clock does", async (t) => {
+  const f = fixture(t);
+  const s = f.make({ receipts: true });
+  await s.ready;
+  const sweeps = () => f.receiptCalls.filter(call => call === "sweep").length;
+  assert.equal(sweeps(), 1, "recovery sweeps at startup");
+  f.advance(2 * HISTORY_SWEEP_INTERVAL_MS);
+  await f.timers.tick(HISTORY_SWEEP_INTERVAL_MS - 1);
+  await s.tick();
+  assert.equal(sweeps(), 1, "a wall clock stepping forward sweeps no sooner");
+  await f.timers.tick(1);
+  await s.tick();
+  assert.equal(sweeps(), 2, "an elapsed hour brings the next sweep");
+  f.advance(-3 * HISTORY_SWEEP_INTERVAL_MS);
+  await f.timers.tick(HISTORY_SWEEP_INTERVAL_MS);
+  await s.tick();
+  assert.equal(sweeps(), 3, "and a wall clock stepping back delays none");
+});
+
+test("recovery expires reservations against the one time it read", async (t) => {
+  const f = fixture(t);
+  const endedAt = f.time;
+  await f.store.write({ version: 1, disabled: [], operations: [], jobs: [{ agentId: "a", revision: revisionOf(f.agents[0]),
+    endedAt, status: "scheduled", detail: "due", activityKey: "k", sessionId: "native-a" }] });
+  const held = gate();
+  f.holdSettings(0, held.pass);
+  const s = f.make({ clockStep: 1 });
+  await held.reached;
+  // Recovery reads the clock a moment before the reservation is due; a second
+  // read would be at its due time.
+  f.advance(dueAt(endedAt, DEFAULT_SETTINGS) - 1 - f.time);
+  held.release();
+  await s.ready;
+  assert.equal(f.state.jobs[0].status, "scheduled", "not yet due at the time recovery read");
 });
 
 test("launch pruning keeps its hourly pace in elapsed time when the wall clock steps back", async (t) => {

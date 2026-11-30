@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { finishedState, operationRowStatus, operationPending, type CompactOperation, type CompactTarget,
   type ResultCode } from "../shared/rpc";
-import { Refusal, readable, samePreparation, unchanged, type CompactOutcome, type Gateway, type LeftoverRequest,
-  type State, type StateStore, type StoredOperation } from "./model";
+import { Refusal, readable, samePreparation, unchanged, type AttemptEvidence, type CompactOutcome, type ExecutionContext, type Gateway,
+  type LeftoverRequest, type Observation, type OperationEvidence, type State, type StateStore, type StoredOperation } from "./model";
 import type { Settings } from "../shared/settings";
-import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, OBSERVATION_MS, readWithin, Stopped, systemTimers,
+import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, readWithin, sendByOf, Stopped, systemTimers,
   type Timers } from "./deadline";
 import { waitAll } from "./group";
 import { automaticBlock } from "./policy";
@@ -36,6 +36,31 @@ export function sameActivity(operation: Pick<CompactOperation, "agentId" | "revi
 
 // Only an expired request, or a failure without the persisted dispatch marker,
 // proves that nothing was sent. Legacy history never recorded the marker.
+// The plugin's settings could not be read before sending: a fault the worker
+// retries until the send deadline.
+export class SettingsUnavailable extends Error {
+  override readonly name = "SettingsUnavailable";
+  constructor() { super("Compact settings could not be read"); }
+}
+// A checkpoint from a worker that no longer holds `operationId`, or whose
+// phase deadline has passed: its evidence is not saved.
+export class OwnershipExpired extends Error {
+  override readonly name = "OwnershipExpired";
+  readonly operationId: string;
+  constructor(operationId: string) {
+    super("Compaction worker ownership expired");
+    this.operationId = operationId;
+  }
+}
+// The backoff before a request's next attempt, by the attempt that failed. Its
+// jitter is read from the request and attempt, so one request's retry is the
+// same every time, while requests whose faults began together do not all retry
+// at once.
+export function retryDelay(operationId: string, attempt: number): number {
+  const jitter = createHash("sha256").update(`${operationId}:${attempt}`).digest()
+    .readUInt32BE(0) % RETRY_JITTER_MS;
+  return Math.min(RETRY_BASE_MS * 2 ** Math.max(0, attempt - 1) + jitter, MAX_RETRY_DELAY_MS);
+}
 export const mayHaveSent = (operation: StoredOperation) => operation.kind === "legacy" ||
   !(operation.state === "expired" || (operation.state === "failed" && operation.evidence?.dispatchStartedAt === undefined));
 
@@ -73,6 +98,11 @@ export function syncJobs(state: State) {
 
 // Retries of a fault before the marker; the send deadline bounds how many.
 const MAX_RETRY_DELAY_MS = 30_000;
+// The first retry waits a second, doubling with each attempt.
+const RETRY_BASE_MS = 1_000;
+// Spreads requests whose faults began together, such as several conversations
+// after one outage, by up to half a second, as the random value did.
+const RETRY_JITTER_MS = 500;
 
 type Ending = CompactOutcome | "expired";
 function resultOf(ending: Ending, dispatched: boolean): { code: ResultCode; message: string } {
@@ -183,8 +213,8 @@ export function createOperationWorker(options: {
     delete operation.owner;
   }
   // Sending must start by sendBy, and automatic work within its delivery window.
-  const expiredUnsent = (operation: StoredOperation) =>
-    now() >= operation.sendBy! || now() > (operation.deliveryExpiresAt ?? Infinity);
+  const expiredUnsent = (operation: StoredOperation, at: number) =>
+    at >= sendByOf(operation) || at > (operation.deliveryExpiresAt ?? Infinity);
   // `owner` takes a failure of the terminal write that outlived its wait, and
   // `fault` a failure of the release, both the run's.
   async function finish(id: string, ending: Ending, owner: (error: unknown) => void, fault: (error: unknown) => void) {
@@ -205,14 +235,17 @@ export function createOperationWorker(options: {
   // One owner of this worker's retry wake-ups. A retry saved by a worker that
   // has stopped since schedules nothing, and a newer wake-up replaces the old
   // one so a conversation's retry is neither doubled nor delayed by another.
-  function armRetry(id: string, delay: number) {
+  function armRetry(id: string, nextAttemptAt: number) {
     if (!live()) return;
     const previous = retries.get(id);
     if (previous !== undefined) timers.clearTimeout(previous);
+    // The delay is what is left of the saved time, so a save that took long
+    // does not push the retry back.
+    const remaining = Math.max(0, nextAttemptAt - now());
     const timer = timers.setTimeout(() => {
       retries.delete(id);
       reconcile(lastConnected).catch(reportShared);
-    }, delay);
+    }, remaining);
     retries.set(id, timer);
   }
   // Every reconcile scans all pending work: conversations run independently and
@@ -260,19 +293,23 @@ export function createOperationWorker(options: {
     // Every finish of this run reports through `late`.
     const finishRun = (id: string, ending: Ending) => finish(id, ending, late, reportError);
     try {
-      if (!outcomes.has(candidate.id) && now() < (candidate.nextAttemptAt ?? 0) && now() < deadlineOf(candidate)) return;
-      // Expiry and retained local outcomes can progress even before host attach.
-      if (!connected && !outcomes.has(candidate.id) && !candidate.evidence?.boundary && now() < deadlineOf(candidate)) return;
+      {
+        const at = now();
+        if (!outcomes.has(candidate.id) && at < (candidate.nextAttemptAt ?? 0) && at < deadlineOf(candidate)) return;
+        // Expiry and retained local outcomes can progress even before host attach.
+        if (!connected && !outcomes.has(candidate.id) && !candidate.evidence?.boundary && at < deadlineOf(candidate)) return;
+      }
       // Startup recovery clears owners, so a claim only ever replaces an earlier
       // worker of this process; that worker's later checkpoints then fail.
       const operation = await update(state => {
         const current = state.operations.find(entry => entry.id === candidate.id);
         if (!current || !operationPending(current)) return null;
+        const at = now();
         // A snapshot read before a fault must not skip the wait that fault wrote.
-        if (!outcomes.has(current.id) && now() < (current.nextAttemptAt ?? 0) &&
-            now() < deadlineOf(current)) return null;
+        if (!outcomes.has(current.id) && at < (current.nextAttemptAt ?? 0) &&
+            at < deadlineOf(current)) return null;
         current.owner = owner;
-        current.updatedAt = now();
+        current.updatedAt = at;
         if (current.evidence?.dispatchStartedAt === undefined && !outcomes.has(current.id)) {
           current.state = "dispatching";
           current.attempt = (current.attempt ?? 0) + 1;
@@ -285,9 +322,10 @@ export function createOperationWorker(options: {
       if (remembered) return await finishRun(operation.id, remembered);
       if (operation.evidence?.dispatchStartedAt !== undefined) {
         let result: CompactOutcome | null = null;
-        if (gateway.inspect && (connected || operation.evidence?.boundary)) {
+        const inspect = gateway.inspect;
+        if (inspect && (connected || operation.evidence?.boundary)) {
           try {
-            result = await wait(begin(() => gateway.inspect!(operation)), INSPECT_TIMEOUT_MS, late);
+            result = await wait(begin(() => inspect(operation)), INSPECT_TIMEOUT_MS, late);
           } catch (error) { reportError(error); }
         }
         if (result) return await finishRun(operation.id, result);
@@ -296,51 +334,88 @@ export function createOperationWorker(options: {
         return;
       }
       // Sending must start by this time; observation then has its own deadline.
-      const sendBy = operation.sendBy!;
-      if (expiredUnsent(operation)) return await finishRun(operation.id, "expired");
-      const read = <T>(work: () => Promise<T>) => readWithin(begin(work), sendBy, now(), timers, late, lifetime.signal);
+      const sendBy = sendByOf(operation);
+      const at = now();
+      if (expiredUnsent(operation, at)) return await finishRun(operation.id, "expired");
+      const read = <T>(work: () => Promise<T>) => readWithin(begin(work), sendBy - now(), timers, late, lifetime.signal);
       // Reading nothing is not evidence of change: an unreadable host, observer
       // or setting is thrown as a fault and retried; only a reading that shows a
       // change ends the attempt.
       const [agent, config] = await waitAll([read(() => gateway.refresh(operation.agentId).then(readable)), read(() => settings())]);
-      if (!config) throw new Error("Compact settings could not be read");
+      if (!config) throw new SettingsUnavailable();
       const allowed = async () => {
         const [latest, state] = await waitAll([read(() => settings()), read(() => store.read())]);
-        if (!latest) throw new Error("Compact settings could not be read");
+        if (!latest) throw new SettingsUnavailable();
+        const at = now();
         return !!agent && operation.reservationEndedAt !== undefined &&
-          now() <= (operation.deliveryExpiresAt ?? Infinity) &&
+          at <= (operation.deliveryExpiresAt ?? Infinity) &&
           automaticBlock({ agentId: operation.agentId, endedAt: operation.reservationEndedAt,
-            settings: latest, disabled: state.disabled, now: now(), agent }) === null;
+            settings: latest, disabled: state.disabled, now: at, agent }) === null;
       };
-      if (!agent?.eligible || !agent.idle || !unchanged(operation, agent) ||
-          (operation.kind === "automatic" && (!gateway.automatic || !await allowed())))
+      // How this request is sent. Only a gateway with an observer dispatches
+      // automatic work, so without one an automatic request cannot be sent.
+      const automatic = gateway.automatic;
+      const send = operation.kind !== "automatic"
+        ? (target: Observation, execution: ExecutionContext) => gateway.compact(target.agentId, target, execution)
+        : automatic && ((target: Observation, execution: ExecutionContext) => automatic(target,
+          { expiresAt: Math.min(operation.deliveryExpiresAt ?? Infinity, sendBy), allowed }, execution));
+      if (!agent?.eligible || !agent.idle || !unchanged(operation, agent) || !send ||
+          (operation.kind === "automatic" && !await allowed()))
         return await finishRun(operation.id,
           { status: "failed", detail: "Session, activity or policy changed before dispatch" });
       let observeUntil: number | null = null;
-      const execution = {
-        id: operation.id, sendBy: sendBy,
-        // The gateway asks this right before sending and again at the dispatch
-        // marker, so a stopped worker sends nothing.
-        current: () => live() && now() < (observeUntil ?? sendBy),
-        fault: late,
-        cleanupFault: reportError,
-        checkpoint: async (evidence: NonNullable<StoredOperation["evidence"]>) => {
+      // What both saves write: the stored evidence, then what this attempt
+      // found, with invalidation either already holds. The dispatch marker's
+      // time is never what an attempt brings: a save keeps the stored one, or
+      // its absence, and only dispatch's own transaction ever sets it.
+      const merge = (stored: StoredOperation["evidence"], incoming: AttemptEvidence): OperationEvidence => {
+        const merged: OperationEvidence = { ...stored, ...incoming,
+          invalidated: !!stored?.invalidated || !!incoming.invalidated };
+        if (stored?.dispatchStartedAt === undefined) delete merged.dispatchStartedAt;
+        else merged.dispatchStartedAt = stored.dispatchStartedAt;
+        return merged;
+      };
+      const checkpoint = async (evidence: AttemptEvidence) => {
           await update(state => {
             const current = state.operations.find(entry => entry.id === operation.id);
-            if (!held(current) || now() >= deadlineOf({ ...current, evidence: { ...current.evidence, ...evidence } }))
-              throw new Error("Compaction worker ownership expired");
-            current.evidence = { ...current.evidence, ...evidence,
-              invalidated: !!current.evidence?.invalidated || !!evidence.invalidated };
-            if (current.evidence.dispatchStartedAt !== undefined) current.state = "observing";
-            current.updatedAt = now();
+            const at = now();
+            // The deadline of the phase the stored operation is in now: its
+            // send deadline before the marker, its observation deadline after.
+            if (!held(current) || at >= deadlineOf(current))
+              throw new OwnershipExpired(operation.id);
+            current.evidence = merge(current.evidence, evidence);
+            current.updatedAt = at;
           }, late);
-          if (evidence.dispatchStartedAt !== undefined) observeUntil = evidence.dispatchStartedAt + OBSERVATION_MS;
+      };
+      const execution = {
+        id: operation.id, sendBy: sendBy,
+        // The gateway asks this right before sending and again after the
+        // dispatch marker, so a stopped worker sends nothing. It reads no clock
+        // itself: the gate's own time decides.
+        current: (at: number) => live() && at < (observeUntil ?? sendBy),
+        fault: late,
+        cleanupFault: reportError,
+        checkpoint,
+        // The dispatch marker's one owner: admitted and stamped in one
+        // transaction, from the one time that transaction reads.
+        // The attempt is then current until the marked record's own deadline,
+        // the one recovery and reconciliation also use.
+        dispatch: async (evidence: AttemptEvidence, abandoned: AbortSignal) => {
+          observeUntil = await update(state => {
+            if (abandoned.aborted) throw new Stopped();
+            const current = state.operations.find(entry => entry.id === operation.id);
+            const at = now();
+            if (!held(current) || current.evidence?.dispatchStartedAt !== undefined || at >= deadlineOf(current))
+              throw new OwnershipExpired(operation.id);
+            current.evidence = { ...merge(current.evidence, evidence), dispatchStartedAt: at };
+            current.state = "observing";
+            current.updatedAt = at;
+            return deadlineOf(current);
+          }, late);
         },
       };
       // Before the dispatch marker the gateway throws instead; see below.
-      const outcome = await wait(operation.kind === "automatic"
-        ? gateway.automatic!(agent, { expiresAt: Math.min(operation.deliveryExpiresAt ?? Infinity, sendBy), allowed }, execution)
-        : gateway.compact(agent.agentId, agent, execution), Infinity, late);
+      const outcome = await wait(send(agent, execution), Infinity, late);
       if (outcome.status === "unknown") {
         const saved = (await wait(begin(() => store.read()), Infinity, late)).operations.find(entry => entry.id === operation.id);
         if (saved?.evidence?.dispatchStartedAt !== undefined && !saved.evidence.invalidated && now() < deadlineOf(saved))
@@ -382,15 +457,17 @@ export function createOperationWorker(options: {
           const current = state.operations.find(entry => entry.id === id);
           if (!held(current) || current.evidence?.dispatchStartedAt !== undefined) return "not-classified" as const;
           if (refusal) return refusal;
-          if (expiredUnsent(current)) return "expired" as const;
-          // Never wait past the send deadline: the expiry is reported on time.
-          const delay = Math.min(1_000 * 2 ** Math.max(0, (current.attempt ?? 1) - 1) + Math.floor(Math.random() * 500),
-            MAX_RETRY_DELAY_MS, current.sendBy! - now());
+          const at = now();
+          if (expiredUnsent(current, at)) return "expired" as const;
+          // Never wait past the send deadline. Once this is saved, the wake-up
+          // is armed for what is left until the saved time, at once if it has
+          // passed, and the periodic pass checks the saved time again.
+          const delay = Math.min(retryDelay(current.id, current.attempt ?? 1), sendByOf(current) - at);
           current.state = "requested";
-          current.nextAttemptAt = now() + delay;
+          current.nextAttemptAt = at + delay;
           delete current.owner;
-          current.updatedAt = now();
-          return delay;
+          current.updatedAt = at;
+          return current.nextAttemptAt;
         }, late);
       } catch (writeError) {
         // The classification was not saved, so nothing carries the run's cause on.

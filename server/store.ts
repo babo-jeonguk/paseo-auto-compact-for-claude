@@ -9,6 +9,17 @@ import { createDurableWrites, type DurableWrites } from "./durable";
 
 // Jobs as v1.0.2 wrote them, plus their operation link. Unknown keys are dropped,
 // just as v1.0.2 drops ours.
+// The state file is there but cannot be read as state: `path` names it and the
+// cause says why. Automation stops rather than replace the policies it holds.
+export class StateUnreadable extends Error {
+  override readonly name = "StateUnreadable";
+  readonly path: string;
+  constructor(path: string, cause: unknown) {
+    super("Auto Compact state is unreadable; automation stopped", { cause });
+    this.path = path;
+  }
+}
+
 const LegacyStateSchema = z.object({
   version: z.literal(1),
   disabled: z.array(z.string()),
@@ -113,10 +124,7 @@ export function createStore(
         if (missing(error))
           return { version: 1, disabled: [], jobs: [], operations: [] };
         // Do not discard disabled policies or processed revisions on corruption.
-        throw new Error(
-          "Auto Compact state is unreadable; automation stopped",
-          { cause: error }
-        );
+        throw new StateUnreadable(path, error);
       }
     },
     async write(state: State) {

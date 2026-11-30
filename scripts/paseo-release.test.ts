@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { anInstanceOf, sameAs } from "../tests/support/same";
 import {
   commentBody,
   compareVersions,
+  InvalidVersion,
+  NoPinnedVersion,
   issueBody,
   issueTitle,
   newestTested,
@@ -20,7 +23,7 @@ test("versions order by their core, then a prerelease below its release", () => 
   assert.equal(compareVersions("0.17.0-beta.2", "0.17.0-beta.10"), -1, "numeric identifiers compare as numbers");
   assert.equal(compareVersions("0.17.0-beta.2", "0.17.0-beta.2"), 0);
   assert.equal(compareVersions("0.17.0-beta", "0.17.0-beta.1"), -1, "a shorter prerelease sorts first");
-  assert.throws(() => compareVersions("next", "0.16.1"));
+  assert.throws(() => compareVersions("next", "0.16.1"), sameAs(anInstanceOf(InvalidVersion, { name: "InvalidVersion", text: "next" })));
 });
 
 test("the baseline is the newest Paseo CLI the simulation pins", () => {
@@ -33,7 +36,7 @@ test("the baseline is the newest Paseo CLI the simulation pins", () => {
   };
   assert.equal(newestTested(dependencies), "0.16.0");
   assert.equal(newestTested({ ...dependencies, "@getpaseo/cli-0-17-beta": "npm:@getpaseo/cli@0.17.0-beta.1" }), "0.17.0-beta.1");
-  assert.throws(() => newestTested({ "playwright-core": "1.58.2" }));
+  assert.throws(() => newestTested({ "playwright-core": "1.58.2" }), sameAs(anInstanceOf(NoPinnedVersion, { name: "NoPinnedVersion" })));
 });
 
 test("a new line's betas and its first release are watched; patches are not", () => {

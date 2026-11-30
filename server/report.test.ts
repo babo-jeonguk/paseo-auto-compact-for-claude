@@ -23,6 +23,20 @@ test("a logged entry is the error itself, so its stack and cause are logged with
   assert.equal(error.cause, cause, "with its cause");
 });
 
+// One report is one decision: whether an outage has lasted the grace period
+// is judged at the time that report read, so a clock that moves on every read
+// cannot make the outage's first failure look as if it had lasted.
+test("a host outage is measured from the one time each report reads", () => {
+  let time = 0;
+  const lines: unknown[] = [];
+  const r = createReporter((_subject, error) => lines.push(error), { now: () => time++, graceMs: 1 });
+  r.report("tick", new DeadlineExceeded());
+  assertSame(lines, [], "the outage's first failure has lasted no time at all");
+  const lasting = new DeadlineExceeded();
+  r.report("tick", lasting);
+  assertSame(lines, [lasting], "the next report, a moment later, finds it lasted the grace period");
+});
+
 test("a cause that recurs for one subject is logged once in each repeat window", () => {
   const { reporter: r, lines, advance } = reporter();
   // Each pass makes new error objects; the same cause is judged by what they say.

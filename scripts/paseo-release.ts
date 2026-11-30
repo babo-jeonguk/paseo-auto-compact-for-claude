@@ -27,11 +27,26 @@ interface Version {
   pre: string[];
 }
 
+// A version string this script cannot read; `text` is what it was given.
+export class InvalidVersion extends Error {
+  override readonly name = "InvalidVersion";
+  readonly text: string;
+  constructor(text: string) {
+    super(`${JSON.stringify(text)} is not a version`);
+    this.text = text;
+  }
+}
+// The simulation's dependencies pin no Paseo CLI, so there is no baseline.
+export class NoPinnedVersion extends Error {
+  override readonly name = "NoPinnedVersion";
+  constructor() { super("the simulation pins no @getpaseo/cli version"); }
+}
+
 const MARKER = /<!-- paseo-release-watch line=(\S+) version=(\S+) -->/g;
 
 function parseVersion(text: string): Version {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/.exec(text.trim());
-  if (!match) throw new Error(`${JSON.stringify(text)} is not a version`);
+  if (!match) throw new InvalidVersion(text);
   return {
     core: [Number(match[1]), Number(match[2]), Number(match[3])],
     pre: match[4] ? match[4].split(".") : [],
@@ -66,8 +81,9 @@ const CLI_SPEC = /^npm:@getpaseo\/cli@(.+)$/;
 /** The newest `@getpaseo/cli` version among the simulation's aliased dependencies. */
 export function newestTested(dependencies: Record<string, string>): string {
   const versions = Object.values(dependencies).flatMap((spec) => CLI_SPEC.exec(spec)?.[1] ?? []);
-  if (!versions.length) throw new Error("the simulation pins no @getpaseo/cli version");
-  return versions.sort(compareVersions).at(-1)!;
+  const newest = versions.sort(compareVersions).at(-1);
+  if (newest === undefined) throw new NoPinnedVersion();
+  return newest;
 }
 
 function lineOf(version: string): string {

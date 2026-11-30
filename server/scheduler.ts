@@ -45,7 +45,8 @@ type Decision = { candidate: Candidate; outcome: ReservationOutcome };
 // The periodic pass that fires due reservations and moves pending operations
 // on. Its interval adds at most this much to when a due reservation is
 // considered, small next to the 30 s margin kept before a cache deadline;
-// host reads within the pass can add more.
+// host reads within the pass can add more. Both intervals are elapsed time,
+// so a wall clock stepping back delays neither.
 export const TICK_INTERVAL_MS = 10_000;
 export const FULL_SCAN_INTERVAL_MS = 60_000;
 export type ObservationScope =
@@ -105,7 +106,7 @@ export function createScheduler(options: {
   store: StateStore;
   gateway: Gateway;
   settings: () => Promise<Settings | null>;
-  now?: () => number;
+  now: () => number;
   reporter: Reporter;
   receipts?: OperationReceipts;
   // Removes launch folders that are no longer needed (the observer's pruneLaunches).
@@ -161,7 +162,7 @@ export function createScheduler(options: {
     return wait(intake(begin(() => gateway.refresh(id))), INSPECT_TIMEOUT_MS,
       error => report(subject, error));
   };
-  const now = options.now ?? Date.now;
+  const now = options.now;
   const receiptFiles = options.receipts;
   const receipts: OperationReceipts | undefined = receiptFiles && {
     remove: (agentId, operationId) => wait(begin(() => receiptFiles.remove(agentId, operationId)), Infinity,
@@ -169,6 +170,8 @@ export function createScheduler(options: {
     sweep: (retained, cutoff) => wait(begin(() => receiptFiles.sweep(retained, cutoff)), Infinity, reportAs("cleanup")),
   };
   const queue = createQueue();
+  // The history sweep's next run, in elapsed time: a wall-clock step moves it
+  // neither way.
   let nextCleanupAt = -Infinity;
   // Launch pruning has its own hourly clock in elapsed time: it runs outside
   // the state queue, and a failure is reported without bringing the next
@@ -228,10 +231,15 @@ export function createScheduler(options: {
   function planFor(scope: ObservationScope): Plan {
     const plan = newPlan();
     if (scope.kind === "agent") plan.agentIds.add(scope.agentId);
-    else if (scope.kind === "full" || now() >= nextFullScanAt) {
-      plan.full = true;
-      nextFullScanAt = now() + FULL_SCAN_INTERVAL_MS;
-    } else plan.attention = true;
+    else {
+      // How long since the last full scan is elapsed time, so a wall clock
+      // stepping back does not delay the next one.
+      const at = elapsed();
+      if (scope.kind === "full" || at >= nextFullScanAt) {
+        plan.full = true;
+        nextFullScanAt = at + FULL_SCAN_INTERVAL_MS;
+      } else plan.attention = true;
+    }
     return plan;
   }
   const mergePlan = (target: Plan, source: Plan) => {
@@ -328,18 +336,19 @@ export function createScheduler(options: {
     throw delivered(failures);
   }
   // One pass holds the conversation reads it started, and any raw host work
-  // they left behind, until it ends or a full scan interval passes.
+  // they left behind, until it ends or a full scan interval of elapsed time
+  // passes, so a wall clock stepping back does not hold the next pass.
   function start(plan: Plan): Promise<void> {
     const group = createGroup();
-    flight = { group, startedAt: now() };
+    flight = { group, startedAt: elapsed() };
     return group.track(runPlan(plan, group));
   }
   const flying = () =>
     flight !== null && live() && flight.group.busy() &&
-    now() < flight.startedAt + FULL_SCAN_INTERVAL_MS;
+    elapsed() < flight.startedAt + FULL_SCAN_INTERVAL_MS;
   async function landed(last: Flight) {
     try {
-      await wait(last.group.idle(), last.startedAt + FULL_SCAN_INTERVAL_MS - now());
+      await wait(last.group.idle(), last.startedAt + FULL_SCAN_INTERVAL_MS - elapsed());
     } catch (error) {
       // The bound's own end is the expected end of the hold; anything else is a
       // defect of the pass.
@@ -390,9 +399,10 @@ export function createScheduler(options: {
         config = null;
       }
     }
-    recoverOperations(state, now());
+    const at = now();
+    recoverOperations(state, at);
     for (const job of state.jobs) {
-      if (config && !terminal(job) && job.status !== "running" && now() >= due(job, config)) {
+      if (config && !terminal(job) && job.status !== "running" && at >= due(job, config)) {
         job.status = "expired";
         job.detail =
           "Reservation elapsed while plugin was stopped; waiting for new conversation activity";
@@ -406,8 +416,10 @@ export function createScheduler(options: {
   }
   async function cleanup() {
     if (!receipts) return;
+    const sweepAt = elapsed();
+    if (sweepAt < nextCleanupAt) return;
+    // Retention is measured on the wall clock, which the stored times use.
     const at = now();
-    if (at < nextCleanupAt && nextCleanupAt <= at + HISTORY_SWEEP_INTERVAL_MS) return;
     const failures: unknown[] = [];
     try {
       const state = await store.read();
@@ -417,7 +429,7 @@ export function createScheduler(options: {
       if (result.changed) await store.write(state);
       // Only sweep orphans after the authoritative state commit succeeds.
       await receipts.sweep(state.operations, at - HISTORY_RETENTION_MS);
-      nextCleanupAt = result.backlog ? -Infinity : at + HISTORY_SWEEP_INTERVAL_MS;
+      nextCleanupAt = result.backlog ? -Infinity : sweepAt + HISTORY_SWEEP_INTERVAL_MS;
     } catch (error) { failures.push(error); }
     // One pass's failures are one report; a thrown failure above leaves the
     // next pass due, so the removals it could not save are retried.
@@ -558,12 +570,17 @@ export function createScheduler(options: {
     state.operations.push(operation);
     await store.write(state);
   }
-  function newOperation(job: Job, agent: Observation, kind: "manual" | "automatic",
-    id: string = randomUUID(), fingerprint: string | null = null): StoredOperation {
+  function newOperation(job: Job, agent: Observation, kind: "manual" | "automatic", at: number,
+    options: { id?: string; fingerprint?: string | null; deliveryExpiresAt?: number } = {}): StoredOperation {
+    const { id = randomUUID(), fingerprint = null, deliveryExpiresAt } = options;
+    // The delivery window limits when sending may start, not how long it is observed.
+    const deadline = at + SEND_DEADLINE_MS[kind];
     return { id, agentId: job.agentId, revision: job.revision, kind,
       target: targetOf(agent),
-      inputFingerprint: fingerprint, state: "requested", createdAt: now(), updatedAt: now(), result: null,
-      sendBy: now() + SEND_DEADLINE_MS[kind], reservationEndedAt: job.endedAt, attempt: 0 };
+      inputFingerprint: fingerprint, state: "requested", createdAt: at, updatedAt: at, result: null,
+      sendBy: deliveryExpiresAt === undefined ? deadline : Math.min(deadline, deliveryExpiresAt),
+      ...(deliveryExpiresAt === undefined ? {} : { deliveryExpiresAt }),
+      reservationEndedAt: job.endedAt, attempt: 0 };
   }
   // Automatic reservations are per conversation. A candidate's host reads run
   // outside the state queue; as soon as they finish, its decision is re-checked
@@ -579,7 +596,7 @@ export function createScheduler(options: {
     const phaseConfig = config;
     // One policy call for every phase; `now` is read at the decision.
     const policy = (input: { agentId: string; endedAt: number; settings: Settings;
-      disabled: readonly string[]; agent?: Observation }) => automaticBlock({ ...input, now: now() });
+      disabled: readonly string[]; agent?: Observation }, at = now()) => automaticBlock({ ...input, now: at });
     // Phase A: read state under the queue and apply the timing policy. A
     // conversation already being inspected by an earlier tick is left alone.
     const { candidates, disabled } = await serialize(async () => {
@@ -656,6 +673,7 @@ export function createScheduler(options: {
     async function apply(decision: Decision): Promise<boolean> {
       return serialize(async () => {
         const state = await store.read();
+        const at = now();
         const { candidate, outcome } = decision;
         const job = state.jobs.find(entry => entry.agentId === candidate.agentId);
         if (!job || terminal(job) || job.status === "running") return false;
@@ -673,7 +691,7 @@ export function createScheduler(options: {
         } else if (!pendingOf(state, job.agentId)) {
           // A toggle or a closed delivery window during inspection wins.
           const block = policy({ agentId: job.agentId, endedAt: job.endedAt,
-            settings: outcome.config, disabled: state.disabled, agent: outcome.agent });
+            settings: outcome.config, disabled: state.disabled, agent: outcome.agent }, at);
           if (block) {
             job.status = block === "late" ? "expired" : "blocked";
             job.detail = block === "late" ? LATE_DURING_INSPECTION : POLICY_CHANGED;
@@ -687,10 +705,8 @@ export function createScheduler(options: {
               job.operationId = attempted.id;
               changed = true;
             } else {
-              const operation = newOperation(job, outcome.agent, "automatic");
-              // The delivery window limits when sending may start, not how long it is observed.
-              operation.deliveryExpiresAt = dueAt(job.endedAt, outcome.config) + DELIVERY_WINDOW_MS;
-              operation.sendBy = Math.min(operation.sendBy!, operation.deliveryExpiresAt);
+              const operation = newOperation(job, outcome.agent, "automatic", at, {
+                deliveryExpiresAt: dueAt(job.endedAt, outcome.config) + DELIVERY_WINDOW_MS });
               job.operationId = operation.id;
               state.operations.push(operation);
               changed = true;
@@ -867,17 +883,18 @@ export function createScheduler(options: {
         const answered = storedAnswer(state);
         if (answered) return { result: answered };
         // First, which activity the request is about: without it nothing can be answered.
-        const unidentified = !agent
-          ? UNAVAILABLE
-          : agent.observer?.kind === "torn" || agent.observer?.kind === "fault"
+        if (!agent)
+          return { result: { status: "blocked" as const, detail: UNAVAILABLE, operationId: null,
+            operation: null, code: "blocked" as const } };
+        const unidentified = agent.observer?.kind === "torn" || agent.observer?.kind === "fault"
           ? "Claude observer status unavailable. Try again"
           : agent.revision !== revision
           ? "The conversation changed. Refresh and try again"
           : target && !unchanged({ revision, target }, agent)
           ? "The conversation session or activity changed. Refresh and try again"
           : null;
-        if (unidentified || !agent)
-          return { result: { status: "blocked" as const, detail: unidentified!, operationId: null,
+        if (unidentified)
+          return { result: { status: "blocked" as const, detail: unidentified, operationId: null,
             operation: null, code: "blocked" as const } };
         // Then what already happened to that activity. History sends nothing, so
         // it is answered whatever the live state, such as a session that must
@@ -908,10 +925,11 @@ export function createScheduler(options: {
         if (refused)
           return { result: { status: "blocked" as const, detail: refused, operationId: null,
             operation: null, code: "blocked" as const } };
+        const at = now();
         job = {
           agentId,
           revision,
-          endedAt: now(),
+          endedAt: at,
           operationId,
           status: "scheduled",
           detail: "Explicit manual request",
@@ -922,7 +940,7 @@ export function createScheduler(options: {
           ...state.jobs.filter((entry) => entry.agentId !== agentId),
           job,
         ];
-        const operation = newOperation(job, agent, "manual", operationId, fingerprint);
+        const operation = newOperation(job, agent, "manual", at, { id: operationId, fingerprint });
         await reserve(job, state, operation);
         return { job, agent, operation };
       });
@@ -934,7 +952,7 @@ export function createScheduler(options: {
       return {
         status: "running" as const,
         detail: "Compaction requested; waiting for completed compaction boundary",
-        operationId: prepared.job.operationId!,
+        operationId: prepared.operation.id,
         operation: publicOperation(prepared.operation), code: "accepted" as const,
       };
     },

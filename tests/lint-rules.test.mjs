@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Linter } from 'eslint';
 import tseslint from 'typescript-eslint';
-import { projectRules } from '../eslint.config.mjs';
+import ts from 'typescript';
+import { projectRules, typedRules } from '../eslint.config.mjs';
 
 // The project rules are syntax selectors, so they are checked without type
 // information against the files they are scoped to.
@@ -20,6 +23,40 @@ const flags = (file, code, ...expected) => {
   for (const pattern of expected) assert(messages.some(message => pattern.test(message)), shown);
 };
 const passes = (file, code) => assert.deepEqual(findings(file, code), [], `${file}: ${code}`);
+
+// The rules that read types are checked with type information: one program,
+// built with the project's compiler options, holds every sample of a test as
+// a file of its own at the path it names, so each sample is linted where the
+// configuration scopes it. Paths are inside the plugin, so imports such as
+// zod resolve as they do for its own files.
+const root = fileURLToPath(new URL('..', import.meta.url));
+const compilerOptions = ts.parseJsonConfigFileContent(
+  ts.readConfigFile(join(root, 'tsconfig.json'), ts.sys.readFile).config, ts.sys, root).options;
+function typedSamples(samples) {
+  const texts = new Map(samples.map(([file, code]) => [join(root, file), code]));
+  // TypeScript asks for files by forward-slash paths on every platform;
+  // resolving one gives the platform's form the samples are keyed by.
+  const sample = name => texts.get(resolve(name));
+  const host = ts.createCompilerHost(compilerOptions);
+  const { getSourceFile, fileExists, readFile } = host;
+  host.getSourceFile = (name, version, ...rest) => {
+    const text = sample(name);
+    return text === undefined ? getSourceFile(name, version, ...rest) : ts.createSourceFile(name, text, version, true);
+  };
+  host.fileExists = name => sample(name) !== undefined || fileExists(name);
+  host.readFile = name => sample(name) ?? readFile(name);
+  const program = ts.createProgram([...texts.keys()].filter(name => /\.tsx?$/.test(name)), compilerOptions, host);
+  const typedLinter = new Linter({ configType: 'flat', cwd: root });
+  const config = [
+    { files: ['**/*.ts', '**/*.tsx'], languageOptions: { parser: tseslint.parser, parserOptions: { programs: [program] } } },
+    { plugins: { '@typescript-eslint': tseslint.plugin } },
+    ...typedRules,
+  ];
+  return (file) => typedLinter.verify(texts.get(join(root, file)), config, join(root, file)).map(({ message, fatal }) => {
+    assert(!fatal, message);
+    return message;
+  });
+}
 
 // The test runner bounds every unit test, so no test starts a real timer of
 // its own, not even to bound a wait.
@@ -333,6 +370,210 @@ test('server code combines waits only through waitAll', () => {
   }
   for (const file of ['client/a.tsx', 'scripts/a.ts', 'server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts', 'tests/simulation/a.mjs'])
     passes(file, 'await Promise.all([read(), write()]);');
+});
+
+// An error told apart only by its wording can be classified, tested and
+// deduplicated only by reading its message, so code that throws gives each
+// condition its own type.
+test('server, shared and script code and the server entry point throw no plain Error', () => {
+  const plainError = /give each condition it throws for its own type or code[^]*CODING_STANDARDS\.md "Errors are classified"/;
+  const plain = [
+    "throw new Error('Plugin stopped');",
+    "throw Error('Plugin stopped');",
+    'reject(new Error(`gh ${args[0]} failed`));',
+    "const failure = new Error('state unreadable', { cause: error });",
+    "throw new globalThis.Error('Plugin stopped');",
+    "throw globalThis['Error']('Plugin stopped');",
+  ];
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'scripts/a.ts', 'scripts/a.mjs', 'index.server.ts', 'server/deadline.ts'])
+    for (const code of plain) flags(file, code, plainError);
+  for (const code of [
+    'throw new StateUnreadable(path, error);',
+    "class StateUnreadable extends Error { constructor(path) { super('unreadable'); this.path = path; } }",
+    "throw new AggregateError(failures, 'cleanup failed');",
+    'if (error instanceof Error) report(error);',
+  ]) passes('server/a.ts', code);
+  // The client, the tests and the suites are outside this rule.
+  for (const file of ['client/a.tsx', 'index.client.tsx', 'server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs',
+    'tests/support/a.ts', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'])
+    passes(file, "throw new Error('Plugin stopped');");
+});
+
+// A value asserted present hides the case where it is not; product code
+// outside the client narrows it or handles that case.
+test('product code outside the client asserts no value present', () => {
+  const nonNull = /Forbidden non-null assertion/;
+  const definite = /handle the case where it is not[^]*CODING_STANDARDS\.md "General path first"/;
+  for (const file of ['server/a.ts', 'shared/a.ts', 'scripts/a.ts', 'index.server.ts', 'server/deadline.ts']) {
+    for (const code of [
+      'const sendBy = operation.sendBy!;',
+      'files.delete(files.keys().next().value!);',
+      'await observer!.receipt(agentId, evidence.native!.id);',
+    ]) flags(file, code, ...code.split('!').slice(1).map(() => nonNull));
+    for (const code of [
+      'let release!: () => void;',
+      'class Holder { value!: string; }',
+    ]) flags(file, code, definite);
+    for (const code of [
+      'const sendBy = operation.sendBy ?? 0;',
+      'if (!done) files.delete(oldest);',
+      'const ready = !pending;',
+      'if (a !== b) report();',
+      'let release: (() => void) | undefined;',
+      'class Holder { value?: string; }',
+    ]) passes(file, code);
+  }
+  for (const file of ['client/a.tsx', 'index.client.tsx', 'server/a.test.ts', 'tests/support/a.ts'])
+    for (const code of ['const sendBy = operation.sendBy!;', 'let release!: () => void;']) passes(file, code);
+});
+
+// A decision that reads the real clock or a random number gives different
+// answers for the same input, and a test cannot pin it: server code takes the
+// clock it is given and derives what it needs to vary.
+test('server code reads neither the real clock nor a random number', () => {
+  const ambient = /takes its clock as a required option[^]*CODING_STANDARDS\.md "Decisions apart from effects"/;
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'server/deadline.ts']) {
+    for (const code of [
+      'const delay = base + Math.floor(Math.random() * 500);',
+      'const now = options.now ?? Date.now;',
+      'const at = Date.now();',
+      'const at = globalThis.Date.now();',
+      "const random = Math['random'];",
+      'const at = Date[`now`]();',
+    ]) flags(file, code, ambient);
+    for (const code of [
+      'const at = now();',
+      'const at = timers.now();',
+      "const jitter = createHash('sha256').update(id).digest().readUInt32BE(0) % RETRY_JITTER_MS;",
+      'const parsed = Date.parse(agent.revision);',
+      'const at = performance.now();',
+      'const bound = Math.min(a, b);',
+    ]) passes(file, code);
+  }
+  // The entry point wires the real clock in; the client and the tests are
+  // outside this rule.
+  for (const file of ['index.server.ts', 'client/a.tsx', 'scripts/a.mjs', 'tests/simulation/a.mjs'])
+    for (const code of ['const now = Date.now;', 'const id = Math.random();']) passes(file, code);
+});
+
+// A default handles a new member of the union silently; naming every member
+// makes a new one fail the type check. The client's switches go with the
+// change that rewrites its texts.
+test('a switch over a union outside the client names every member, with no default', () => {
+  const union = 'type State = "requested" | "observing" | "succeeded";\n';
+  const missed = `${union}export const status = (state: State) => { switch (state) { case "succeeded": return "done"; default: return "running"; } };\n`;
+  const defaulted = `${union}export const status = (state: State) => { switch (state) { case "succeeded": return "done"; ` +
+    'case "requested": case "observing": return "running"; default: return "other"; } };\n';
+  const named = `${union}export const status = (state: State) => { switch (state) { case "succeeded": return "done"; ` +
+    'case "requested": case "observing": return "running"; } };\n';
+  const text = 'export const label = (name: string) => { switch (name) { case "a": return 1; default: return 0; } };\n';
+  const inScope = ['server/lint-a.ts', 'shared/lint-a.ts', 'scripts/lint-a.ts', 'server/lint-a.test.ts'];
+  const samples = [
+    ...inScope.flatMap(file => [[file.replace('lint-a', 'lint-missed'), missed], [file.replace('lint-a', 'lint-defaulted'), defaulted],
+      [file.replace('lint-a', 'lint-named'), named], [file.replace('lint-a', 'lint-text'), text]]),
+    ['client/lint-missed.tsx', missed], ['index.client.tsx', missed],
+  ];
+  const typed = typedSamples(samples);
+  for (const file of inScope) {
+    const at = (name) => file.replace('lint-a', name);
+    const missing = typed(at('lint-missed'));
+    assert.equal(missing.length, 1, `${at('lint-missed')}: ${missing}`);
+    // The type checker orders the members it lists, not the union's text.
+    const [lead, cases] = missing[0].split(': ');
+    assert.equal(lead, 'Switch is not exhaustive. Cases not matched');
+    assert.deepEqual(cases.split(' | ').sort(), ['"observing"', '"requested"']);
+    const dead = typed(at('lint-defaulted'));
+    assert.equal(dead.length, 1, `${at('lint-defaulted')}: ${dead}`);
+    assert.equal(dead[0], 'The switch statement is exhaustive, so the default case is unnecessary.');
+    assert.deepEqual(typed(at('lint-named')), [], at('lint-named'));
+    assert.deepEqual(typed(at('lint-text')), [], `${at('lint-text')}: a switch over a string keeps its default`);
+  }
+  for (const file of ['client/lint-missed.tsx', 'index.client.tsx']) assert.deepEqual(typed(file), [], file);
+});
+
+// A deprecated call is one its library is removing; its current form is the
+// one to copy.
+test('typed code calls no deprecated API', () => {
+  const deprecated = 'import { z } from "zod";\nexport const schema = z.object({ at: z.number().finite(), id: z.string().uuid() }).passthrough();\n';
+  const current = 'import { z } from "zod";\nexport const schema = z.looseObject({ at: z.number(), id: z.uuid() });\n';
+  const inScope = ['server/lint-a.ts', 'shared/lint-a.ts', 'scripts/lint-a.ts', 'client/lint-a.tsx', 'server/lint-a.test.ts',
+    'tests/support/lint-a.ts'];
+  const typed = typedSamples([
+    ...inScope.flatMap(file => [[file, deprecated], [file.replace('lint-a', 'lint-current'), current]]),
+    // Untyped files have no type information to read deprecations from.
+    ['server/lint-a.mjs', deprecated.replace(/import \{ z \} from "zod";/, "import { z } from 'zod';")],
+  ]);
+  for (const file of inScope) {
+    const found = typed(file);
+    assert.equal(found.length, 3, `${file}: ${found}`);
+    for (const name of ['finite', 'uuid', 'passthrough'])
+      assert(found.some(message => message.startsWith(`\`${name}\` is deprecated`)), `${file}: ${name}: ${found}`);
+    assert.deepEqual(typed(file.replace('lint-a', 'lint-current')), [], file.replace('lint-a', 'lint-current'));
+  }
+  assert.deepEqual(typed('server/lint-a.mjs'), [], 'server/lint-a.mjs');
+});
+
+// A check that passes on any error, or on one whose wording matches, passes on
+// the wrong error too.
+test('unit tests name an error by its type, fields or identity, never by its wording', () => {
+  const loose = [
+    'await assert.rejects(work);',
+    'assert.throws(() => parse(text));',
+    'await assert.rejects(work, /disk full/);',
+    "await assert.rejects(work, 'disk full');",
+    'assert.throws(() => parse(text), `bad ${name}`);',
+    "await assert['rejects'](work, /busy/);",
+    'await assert.rejects(work, guard ? Refusal : /window/);',
+    "await assert.rejects(work, guard ? 'busy' : Refusal);",
+    "await assert.rejects(work, { message: 'disk full' });",
+    "await assert.rejects(work, { name: 'Refusal', 'message': /busy/ });",
+    "assert.equal(error.constructor.name, 'Refusal');",
+    'assert.match(error.message, /busy/);',
+    'assert.doesNotMatch(failure.message, /EIO/);',
+  ];
+  for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts', 'tests/support/scope.ts']) {
+    for (const code of loose) flags(file, code, /by its type, its code or fields/);
+    for (const code of [
+      'await assert.rejects(work, Refusal);',
+      "await assert.rejects(work, Refusal, 'a refusal, not a fault');",
+      "await assert.rejects(work, sameAs(anInstanceOf(Refusal, { code: 'claude_working' })));",
+      'await assert.rejects(work, error => error === made);',
+      'await assert.rejects(work, guard ? Refusal : sameAs(anInstanceOf(SendWindowPassed)));',
+      "assert.throws(() => parse(text), { name: 'SyntaxError' });",
+      'assert.match(state.jobs[0].detail, /no longer eligible/);',
+      "assert.equal(error.name, 'Refusal');",
+    ]) passes(file, code);
+  }
+  // Product code and the suites that run real processes are other rules' scope.
+  for (const file of ['server/a.ts', 'client/a.tsx', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'])
+    for (const code of loose) passes(file, code);
+});
+
+// The real clock differs on every run, so a test that reads it can pass or
+// fail by when it runs.
+test('unit tests read no real clock', () => {
+  const realClock = [
+    'const at = Date.now();',
+    'const now = Date.now;',
+    'const at = globalThis.Date.now();',
+    "const at = globalThis['Date'].now();",
+    'const stamp = new Date().toISOString();',
+    'const text = Date();',
+    'const today = new globalThis.Date();',
+  ];
+  for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts', 'tests/support/scope.ts']) {
+    for (const code of realClock) flags(file, code, /never the real clock/);
+    for (const code of [
+      'const stamp = new Date(1_000).toISOString();',
+      'const present = Date.UTC(2026, 0, 1);',
+      'const at = timers.now();',
+      'const at = Date.parse(text);',
+    ]) passes(file, code);
+  }
+  // The entry point wires the real clock in, and the simulation and E2E suites
+  // run real processes on real time.
+  for (const file of ['index.server.ts', 'client/a.tsx', 'scripts/a.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'])
+    for (const code of realClock) passes(file, code);
 });
 
 test('product timer and deadline arguments are named constants', () => {

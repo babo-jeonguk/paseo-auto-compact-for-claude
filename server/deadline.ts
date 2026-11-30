@@ -28,6 +28,10 @@ export const OBSERVATION_MS = 180_000;
 // gateway call watches itself. Evidence checks continue to OBSERVATION_MS.
 export const SEND_TIMEOUT_MS = 30_000;
 export const LIVE_OBSERVATION_MS = 120_000;
+// The dispatch marker's save, waited on by the gateway in elapsed time. A
+// state save takes milliseconds, so this bounds only a stuck disk; a save that
+// outlasts it is abandoned and nothing is sent.
+export const MARKER_SAVE_TIMEOUT_MS = 30_000;
 // Releasing the native request and the subscription after a call.
 export const CLEANUP_TIMEOUT_MS = 1_000;
 
@@ -57,11 +61,15 @@ export const systemTimers: Timers = {
   now: elapsedNow,
 };
 
+// An operation stored without a send deadline, an older record, has already
+// passed it.
+export const sendByOf = (operation: Pick<StoredOperation, "sendBy">): number =>
+  operation.sendBy ?? 0;
 // The deadline that applies to the operation's current phase.
 export const deadlineOf = (operation: Pick<StoredOperation, "sendBy" | "evidence">) =>
   operation.evidence?.dispatchStartedAt !== undefined
     ? operation.evidence.dispatchStartedAt + OBSERVATION_MS
-    : operation.sendBy ?? 0;
+    : sendByOf(operation);
 // No observation of work that must start sending by `sendBy` ends later than
 // this, so Claude may admit its compaction until then.
 export const observationEndBy = (sendBy: number) => sendBy + OBSERVATION_MS;
@@ -147,7 +155,8 @@ export const pause = (milliseconds: number, timers: Timers, stop?: AbortSignal) 
     limit(milliseconds, timers, stop, resolve, () => reject(new Stopped()));
   });
 
-// A pre-send read: at most INSPECT_TIMEOUT_MS, and never past `deadline`.
-export const readWithin = <T>(work: Promise<T>, deadline: number, now: number, timers: Timers,
+// A read: at most INSPECT_TIMEOUT_MS, and never past what is left of its
+// deadline. `remaining` is the time left as a duration, subtracted on one clock.
+export const readWithin = <T>(work: Promise<T>, remaining: number, timers: Timers,
   late: (error: unknown) => void, stop?: AbortSignal) =>
-  bounded(work, Math.min(INSPECT_TIMEOUT_MS, deadline - now), timers, late, stop);
+  bounded(work, Math.min(INSPECT_TIMEOUT_MS, remaining), timers, late, stop);

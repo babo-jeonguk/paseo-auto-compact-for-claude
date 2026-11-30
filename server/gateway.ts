@@ -1,9 +1,9 @@
 import type { PluginHandlerContext, PluginHookEvents } from "@getpaseo/plugin/server";
-import { Refusal, readable, targetOf, unchanged, type Gateway, type Observation, type DispatchGuard, type ExecutionContext,
-  type LeftoverDecision, type OperationEvidence, type StoredOperation } from "./model";
+import { Refusal, readable, targetOf, unchanged, type AttemptEvidence, type Gateway, type Observation, type DispatchGuard,
+  type ExecutionContext, type LeftoverDecision, type OperationEvidence, type StoredOperation } from "./model";
 import { claudeWorking, type createObserver, type ObserverReading } from "./observer";
-import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVATION_MS, observationEndBy, pause, readWithin,
-  SEND_TIMEOUT_MS, Stopped, systemTimers, type Timers } from "./deadline";
+import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVATION_MS, MARKER_SAVE_TIMEOUT_MS, observationEndBy,
+  pause, readWithin, SEND_TIMEOUT_MS, Stopped, systemTimers, type Timers } from "./deadline";
 import { claudeProvider } from "../shared/providers";
 import { SESSION_RESUME_REQUIRED } from "../shared/rpc";
 import { createKeyedQueue } from "./queue";
@@ -37,7 +37,7 @@ function pinnedCommand(entries: ReadonlyArray<{ turnId?: string | null; item: Ti
 const LOST_VIEW = new Set(["subscription_restored", "replacement", "error"]);
 const RECOVERED = "Recovered matching native completion and command boundary";
 // Unchanged evidence is still checkpointed this often, as a sign of progress.
-const CHECKPOINT_INTERVAL_MS = 5_000;
+export const CHECKPOINT_INTERVAL_MS = 5_000;
 // After a lost live view, history is read at most this often while completion
 // is awaited: a 200-entry page on every 50 ms poll would load the host for
 // nothing, and a second is small next to the two-minute live observation.
@@ -46,15 +46,30 @@ const HISTORY_REFETCH_INTERVAL_MS = 1_000;
 // observer's local files and remembered live events, so polling often costs
 // little and notices completion soon after Claude reports it.
 export const EVIDENCE_POLL_MS = 50;
+// No lifecycle event or plugin request has handed the gateway its host yet.
+export class HostNotAttached extends Error {
+  override readonly name = "HostNotAttached";
+  constructor() { super("Waiting for a conversation lifecycle event or plugin request"); }
+}
+// The window in which `operationId` may start sending passed before the send:
+// a fault the worker retries until the send deadline.
+export class SendWindowPassed extends Error {
+  override readonly name = "SendWindowPassed";
+  readonly operationId: string;
+  constructor(operationId: string) {
+    super("Send deadline passed before send");
+    this.operationId = operationId;
+  }
+}
 export function createGateway(options: {
-  observer?: Observer; now?: () => number; timers?: Timers; timeoutMs?: number; pollMs?: number; dispatchTimeoutMs?: number;
+  observer?: Observer; now: () => number; timers?: Timers; timeoutMs?: number; pollMs?: number; dispatchTimeoutMs?: number;
   cleanupTimeoutMs?: number;
   // Called whenever a host call answers, so the reporter can measure how long
   // the host has been unavailable.
   answered: () => void;
 }) {
   const { observer } = options;
-  const now = options.now ?? Date.now;
+  const now = options.now;
   const timers = options.timers ?? systemTimers;
   const pending = new Map<string, { turnId: string | null }>();
   const busy = new Set<string>();
@@ -68,7 +83,7 @@ export function createGateway(options: {
   let api: Api | null = null;
   let stopped = false;
   const requireApi = () => {
-    if (!api) throw new Error("Waiting for a conversation lifecycle event or plugin request");
+    if (!api) throw new HostNotAttached();
     return api;
   };
   // A host call that answers tells the reporter, which ends an outage it is
@@ -173,18 +188,24 @@ export function createGateway(options: {
     pinnedCommand((await answered(requireApi().agents.ref(agentId).timeline.refetch({ limit: 200 }))).entries, id);
   async function compact(agentId: string, expected: Observation | undefined, automatic: boolean,
     guard: DispatchGuard | undefined, execution: ExecutionContext): ReturnType<Gateway["compact"]> {
-    if (stopped) throw new Error("Plugin stopped");
+    if (stopped) throw new Stopped();
     // A concurrent dispatch of this conversation is a condition, not a fault.
     if (busy.has(agentId)) throw new Refusal("Compaction already running for this conversation", "compaction_running");
     // `timeoutMs` is the live-observation budget only. Until the dispatch marker
     // the send deadline applies; after it a fresh observation budget, so a late
-    // send is still observed in full.
+    // send is still observed in full. Until the marker the time left is wall
+    // time (sendBy is stored); after it, elapsed time, so a wall step moves
+    // neither the budget nor the polls.
     const live = options.timeoutMs ?? LIVE_OBSERVATION_MS;
     const sendBy = execution.sendBy;
-    let deadline = sendBy;
-    const wait = <T>(work: Promise<T>) => bounded(work, deadline - now(), timers, execution.fault, stopping.signal);
-    const read = <T>(work: Promise<T>) => readWithin(work, deadline, now(), timers, execution.fault, stopping.signal);
-    const currentWorker = () => !stopped && execution.current() && now() < deadline;
+    let liveUntil: number | null = null;
+    const remaining = () => liveUntil === null ? sendBy - now() : liveUntil - timers.now();
+    const wait = <T>(work: Promise<T>) => bounded(work, remaining(), timers, execution.fault, stopping.signal);
+    const read = <T>(work: Promise<T>) => readWithin(work, remaining(), timers, execution.fault, stopping.signal);
+    const currentWorker = () => {
+      const at = now();
+      return !stopped && execution.current(at) && remaining() > 0;
+    };
     // The attempt's last fault from a report it could not read. It proves nothing
     // about the outcome, but the attempt's owner hears it once at the end. A
     // wait's own deadline or stop is that wait's end, not a fault.
@@ -208,6 +229,10 @@ export function createGateway(options: {
     const id = execution.id;
     let operation: Awaited<ReturnType<Observer['prepare']>['ready']> | undefined;
     let preparation: ReturnType<Observer['prepare']> | undefined;
+    // The observer, the prepared request and its native evidence, held together
+    // for the evidence loop below.
+    let prepared: { observer: Observer; operation: Awaited<ReturnType<Observer['prepare']>['ready']>;
+      evidence: NonNullable<OperationEvidence["native"]> } | undefined;
     let turn: ReturnType<typeof turns.hold> | undefined;
     let sent = false, armed = false, ownershipLost = false, releasing = false;
     let boundary = false;
@@ -218,20 +243,28 @@ export function createGateway(options: {
     let pinned: { turnId: string; boundary: boolean } | null = null;
     const proof = () => losses ? { turnId: pinned?.turnId ?? null, boundary: !!pinned?.boundary }
       : { turnId: entry.turnId, boundary };
-    const evidence: OperationEvidence = {};
+    const evidence: AttemptEvidence = {};
     const entry = { turnId: null as string | null };
     let subscription: ReturnType<typeof ref.timeline.subscribe> | undefined;
     const endings = new Map<string, End>();
-    let saved = "", lastCheckpoint = 0;
-    async function checkpoint(force = false) {
+    let saved = "", lastCheckpoint = -Infinity;
+    // The evidence both saves carry: what this attempt has found so far, with
+    // any invalidation. A lost live view is not a change: the evidence stays
+    // valid, so reconciliation keeps checking it until the observation deadline.
+    const attemptEvidence = (): AttemptEvidence => {
       const { turnId, boundary } = proof();
-      // A lost live view is not a change: the evidence stays valid, so
-      // reconciliation keeps checking it until the observation deadline.
-      const value = { ...evidence, ...(turnId ? { turnId } : {}), boundary, invalidated: ownershipLost };
-      const serialized = JSON.stringify(value);
-      if (!force && serialized === saved && now() - lastCheckpoint < CHECKPOINT_INTERVAL_MS) return;
+      return { ...evidence, ...(turnId ? { turnId } : {}), boundary, invalidated: ownershipLost };
+    };
+    // One record of what a save carried, on the elapsed clock the interval
+    // uses, whichever save it was.
+    const recordSaved = (value: AttemptEvidence) => {
+      saved = JSON.stringify(value); lastCheckpoint = timers.now();
+    };
+    async function checkpoint(force = false) {
+      const value = attemptEvidence();
+      if (!force && JSON.stringify(value) === saved && timers.now() - lastCheckpoint < CHECKPOINT_INTERVAL_MS) return;
       await wait(execution.checkpoint(value));
-      saved = serialized; lastCheckpoint = now();
+      recordSaved(value);
     }
     try {
       if (observer) {
@@ -257,8 +290,10 @@ export function createGateway(options: {
         const { launchId, generation, sessionId, revision } = operation;
         // The preparation names this exact request, so a receipt from another
         // preparation of the same operation cannot settle it.
-        evidence.native = { id, launchId, generation, sessionId, revision,
+        const nativeEvidence = { id, launchId, generation, sessionId, revision,
           ...(operation.preparation ? { preparation: operation.preparation } : {}) };
+        evidence.native = nativeEvidence;
+        prepared = { observer, operation, evidence: nativeEvidence };
         await checkpoint(true);
       } else if (automatic) throw new Refusal("Claude observer unavailable", "observer_unavailable");
       pending.set(agentId, entry);
@@ -274,13 +309,14 @@ export function createGateway(options: {
       // The Paseo client rejects readiness it never reached once the
       // subscription is released, which only this attempt's cleanup does: a
       // rejection then is that release's result, not a fault of the read.
-      await readWithin(answered(subscription.ready), deadline, now(), timers,
+      await readWithin(answered(subscription.ready), remaining(), timers,
         error => { if (!releasing) execution.fault(error); }, stopping.signal);
       const current = await read(gateway.refresh(agentId).then(readable));
       // Running out of time is a fault the worker retries until the send
       // deadline; before then, a worker that is no longer current has stopped.
-      if (now() > startBy || now() >= deadline) throw new Error("Send deadline passed before send");
-      if (stopped || !execution.current()) throw new Stopped();
+      const at = now();
+      if (at > startBy || at >= sendBy) throw new SendWindowPassed(id);
+      if (stopped || !execution.current(at)) throw new Stopped();
       const beforeSend = "Reservation cancelled or session changed before send";
       if (!current) throw new Refusal(beforeSend, "session_unavailable");
       if (!current.idle) throw new Refusal(beforeSend, "session_busy");
@@ -288,11 +324,20 @@ export function createGateway(options: {
         throw new Refusal(beforeSend, "session_changed");
       if (guard && !await read(guard.allowed())) throw new Refusal(beforeSend, "reservation_cancelled");
       if (current.resumeRequired) throw new Refusal(SESSION_RESUME_REQUIRED, "resume_required");
-      // Durable marker must precede the external side effect. Recovery never
-      // resends once this marker exists, even if a crash preceded ref.send.
-      evidence.dispatchStartedAt = now();
-      await checkpoint(true);
-      deadline = now() + live;
+      // The worker admits the durable marker, stamped in its own state
+      // transaction, before the external side effect. Recovery never resends
+      // once it exists. The save is waited on up to its own bound, not the send
+      // deadline: one that outlasts the bound is abandoned with nothing sent.
+      const value = attemptEvidence();
+      const admission = new AbortController();
+      try {
+        await bounded(execution.dispatch(value, admission.signal), MARKER_SAVE_TIMEOUT_MS, timers,
+          execution.fault, stopping.signal);
+      } finally {
+        admission.abort();
+      }
+      recordSaved(value);
+      liveUntil = timers.now() + live;
       if (!currentWorker())
         return { status: "unknown", detail: "Worker stopped at dispatch boundary; no automatic retry" };
       // The host may have reopened the session while the marker was written.
@@ -312,19 +357,20 @@ export function createGateway(options: {
       // A rejection/timeout may still mean delivery. Inspect evidence until the
       // original deadline; a rejection after the send's own wait ended goes to
       // the attempt's owner through bounded().
-      await bounded(send, Math.min(options.dispatchTimeoutMs ?? SEND_TIMEOUT_MS, deadline - now()), timers, execution.fault,
+      await bounded(send, Math.min(options.dispatchTimeoutMs ?? SEND_TIMEOUT_MS, remaining()), timers, execution.fault,
         stopping.signal)
         .catch(keep);
       while (currentWorker()) {
         await checkpoint();
-        const native = operation ? await observe(observer!.receipt(agentId, evidence.native!)) ??
-          await observe(observer!.result(agentId, operation)) : null;
+        const native = prepared ? await observe(prepared.observer.receipt(agentId, prepared.evidence)) ??
+          await observe(prepared.observer.result(agentId, prepared.operation)) : null;
         if (native && native.status !== "completed") return native;
         // With an observer, history is only worth reading once Claude reports
         // completion; without one, the command turn's end is the other half.
+        const refetchAt = timers.now();
         if (losses && (!operation || native?.status === "completed") &&
-            now() - lastRefetch >= HISTORY_REFETCH_INTERVAL_MS) {
-          lastRefetch = now();
+            refetchAt - lastRefetch >= HISTORY_REFETCH_INTERVAL_MS) {
+          lastRefetch = refetchAt;
           const at = losses;
           // A failed or late read is evidence of nothing; the next poll reads again.
           const found = await wait(history(agentId, id)).catch(error => { keep(error); return null; });
@@ -356,7 +402,7 @@ export function createGateway(options: {
           if (losses === at) return { status: "completed", detail: "Compaction completed in the same Claude session" };
         }
         // The next check, or the deadline if it comes first; the loop then ends.
-        await pause(Math.min(options.pollMs ?? EVIDENCE_POLL_MS, deadline - now()), timers, stopping.signal);
+        await pause(Math.min(options.pollMs ?? EVIDENCE_POLL_MS, remaining()), timers, stopping.signal);
       }
       return { status: "unknown", detail: "Compaction completion unconfirmed; no automatic retry" };
     } catch (error) {

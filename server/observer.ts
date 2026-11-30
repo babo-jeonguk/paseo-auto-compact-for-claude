@@ -26,10 +26,10 @@ const PreparedIdentitySchema = z.object({
 });
 const LedgerSchema = z.object({
   version: z.literal(1), launchId: z.string(), generation: z.string(),
-  sessionId: z.string().nullable(), updatedAt: z.number().finite(), revision: z.number().int().nonnegative(),
+  sessionId: z.string().nullable(), updatedAt: z.number(), revision: z.number().int().nonnegative(),
   activeTurns: z.array(z.string()), pendingInputs: z.number().int().nonnegative(),
-  ordinaryEndedAt: z.number().finite().nullable(), ordinaryRevision: z.number().int().nullable(),
-  cacheRequest: z.object({ startedAt: z.number().finite(), model: z.string().nullable(),
+  ordinaryEndedAt: z.number().nullable(), ordinaryRevision: z.number().int().nullable(),
+  cacheRequest: z.object({ startedAt: z.number(), model: z.string().nullable(),
     policy: z.object({ ttl: z.enum(['5m', '1h']).nullable(),
       source: z.enum(['settings', 'environment', 'default']) }) }).nullable().default(null),
   transcriptPath: z.string().nullable().default(null), clockEpoch: z.number().int().default(0),
@@ -63,16 +63,16 @@ export const claudeWorking = (ledger: Pick<Ledger, 'activeTurns' | 'pendingInput
 const ReceiptSchema = z.object({
   id: z.string(), launchId: z.string(), generation: z.string(), sessionId: z.string().nullable(),
   revision: z.number().int(), status: z.enum(['completed', 'failed', 'unknown']),
-  reason: z.string().nullable(), observedAt: z.number().finite(),
+  reason: z.string().nullable(), observedAt: z.number(),
   refusal: z.string().nullable().optional(),
   preparation: z.string().optional(),
   prepared: PreparedIdentitySchema.nullable().optional(),
 });
 // request.json as its retirement paths read it: the empty placeholder session
 // open writes, a prepared request, and a retired one.
-const RequestSchema = z.object({
+const RequestSchema = z.looseObject({
   id: z.string().optional(), preparation: z.string().optional(), status: z.string().optional(),
-}).passthrough();
+});
 type NativeRecord = {
   id: string | null; launchId: string; generation: string; sessionId: string | null;
   revision: number; status: 'running' | 'completed' | 'failed' | 'unknown'; reason?: string | null;
@@ -105,13 +105,20 @@ function matchNativeRecord(record: NativeRecord, operation: NativeOperation) {
   return null;
 }
 // `preparedAt` is absent from launches prepared by earlier releases.
-const ManifestSchema = z.object({ launchId: z.string().uuid(), build: z.string(),
-  preparedAt: z.number().finite().optional() });
+const ManifestSchema = z.object({ launchId: z.uuid(), build: z.string(),
+  preparedAt: z.number().optional() });
 // Ledgers and receipts are small; anything larger is not one of ours.
 const MAX_FILE_BYTES = 32_768;
 // A running observer refreshes its ledger every few seconds, so a launch left
 // idle this long belongs to an ended process.
 const LAUNCH_IDLE_MS = 24 * 60 * 60_000;
+// A running observer rewrites its ledger every five seconds, so one not written
+// for a minute belongs to a launch that has ended.
+const LEDGER_STALE_MS = 60_000;
+// Sending stops this long before the cache deadline so the compaction can still
+// read the cache; the observer source applies the same margin when it admits
+// /compact.
+export const CACHE_DEADLINE_MARGIN_MS = 30_000;
 // The input-counting, command-guard, cancellation, clock-step and restart-refusal
 // fixes keep the same ledger and reservation contract, as do comment-only edits.
 // The per-preparation check keeps that contract too: its new checkedPreparation
@@ -134,6 +141,16 @@ const compatibleBuilds = new Set([observerAsset.version,
   // v1.2.2
   '61b60834478e92325dc73fdb2b9235805997f990fe5ab8664bfef7ccc8f06d61']);
 
+// The session's observer has not written yet and may still be starting, so
+// the send is retried until its deadline; `path` is the launch directory.
+export class ObserverStarting extends Error {
+  override readonly name = 'ObserverStarting';
+  readonly path: string;
+  constructor(message: string, path: string) {
+    super(message);
+    this.path = path;
+  }
+}
 // What a placeholder ledger means. Session open writes `{}` and the observer
 // replaces it on its first write, which it makes at session start and during
 // any turn, `/compact` included. So once any turn (the host's last user message,
@@ -199,10 +216,10 @@ async function readObserverFile<S extends z.ZodType>(path: string, schema: S,
   return { kind: 'value', value: parsed.data, modifiedAt };
 }
 
-export function createObserver(options: { home?: string; now?: () => number; writes?: DurableWrites } = {}) {
+export function createObserver(options: { home?: string; now: () => number; writes?: DurableWrites }) {
   const base = join(options.home ?? process.env.PASEO_HOME ?? join(homedir(), '.paseo'),
     'plugin-data', 'auto-compact-for-claude', 'observers');
-  const now = options.now ?? Date.now;
+  const now = options.now;
   const writes = options.writes ?? createDurableWrites();
   // The observer launch this plugin instance last started for each agent.
   const launchesStartedHere = new Map<string, string>();
@@ -300,11 +317,12 @@ export function createObserver(options: { home?: string; now?: () => number; wri
       return { kind: 'placeholder', directory, preparedAt: manifest.value.preparedAt ?? ledgerFile.modifiedAt };
     if (ledgerFile.kind === 'torn') return { kind: 'torn', directory };
     const ledger = ledgerFile.value;
+    const at = now();
     if (ledger.launchId !== manifest.value.launchId || ledger.closed ||
-        now() < ledger.updatedAt - CLOCK_STEP_TOLERANCE_MS || now() - ledger.updatedAt > 60_000)
+        at < ledger.updatedAt - CLOCK_STEP_TOLERANCE_MS || at - ledger.updatedAt > LEDGER_STALE_MS)
       return { kind: 'none' };
     const cache = await cacheWindow(ledger.cacheRequest, ledger.transcriptPath,
-      ledger.sessionId ?? '', ledger.ordinaryEndedAt, now());
+      ledger.sessionId ?? '', ledger.ordinaryEndedAt, at);
     return { kind: 'ledger', directory, ledger: { ...ledger, cache, cacheDeadline: cache?.deadline ?? null } };
   }
   // Whether a launch other than the active one is due for removal: closed, or
@@ -336,13 +354,14 @@ export function createObserver(options: { home?: string; now?: () => number; wri
     if (ledger.kind === 'value' && ledger.value.closed) return { due: true, failures };
     return { due: ledger.kind === 'absent' ? await folderIdle() : idle(ledger.modifiedAt), failures };
   }
-  function reason(ledger: Ledger | undefined, agent: Observation, dueAt = now()): Blocked | null {
+  function reason(ledger: Ledger | undefined, agent: Observation, at: number, dueAt?: number): Blocked | null {
     if (!ledger || ledger.sessionId !== agent.sessionId)
       return { reason: 'observer_missing', detail: 'Claude observer unavailable; start a new conversation session' };
     if (claudeWorking(ledger)) return { reason: 'claude_working', detail: 'Claude is still working' };
     if (ledger.cacheDeadline === null) return { reason: 'waiting_for_reply', detail: 'Waiting for an ordinary reply' };
-    if (now() >= ledger.cacheDeadline - 30_000) return { reason: 'cache_window_passed', detail: 'Cache window passed' };
-    if (dueAt >= ledger.cacheDeadline - 30_000) return { reason: 'idle_delay_exceeds_cache',
+    const cutoff = ledger.cacheDeadline - CACHE_DEADLINE_MARGIN_MS;
+    if (at >= cutoff) return { reason: 'cache_window_passed', detail: 'Cache window passed' };
+    if ((dueAt ?? at) >= cutoff) return { reason: 'idle_delay_exceeds_cache',
       detail: `Idle delay exceeds the ${ledger.cache?.ttlMinutes}-minute cache window (${ledger.cache?.source})` };
     return null;
   }
@@ -554,7 +573,7 @@ export function createObserver(options: { home?: string; now?: () => number; wri
       if (current?.kind === 'torn')
         return { reason: 'observer_unreadable', detail: 'Claude observer status unavailable; retrying' };
       if (current?.kind === 'placeholder') return placeholderReason(current.preparedAt, agent);
-      return reason(current?.kind === 'ledger' ? current.ledger : undefined, agent, dueAt);
+      return reason(current?.kind === 'ledger' ? current.ledger : undefined, agent, now(), dueAt);
     },
     // Preparing a conversation's native request: `ready` is its outcome, and
     // `retire(sent)` retires exactly this preparation once its file work has
@@ -576,7 +595,7 @@ export function createObserver(options: { home?: string; now?: () => number; wri
         if (current.kind === 'placeholder') {
           const placeholder = placeholderReason(current.preparedAt, agent);
           // A starting observer is a fault: retried until the send deadline.
-          if (placeholder.reason === 'observer_starting') throw new Error(placeholder.detail);
+          if (placeholder.reason === 'observer_starting') throw new ObserverStarting(placeholder.detail, current.directory);
           throw new Refusal(placeholder.detail, placeholder.reason);
         }
         if (current.kind !== 'ledger') throw new Refusal('Claude observer unavailable', 'observer_unavailable');
@@ -584,9 +603,10 @@ export function createObserver(options: { home?: string; now?: () => number; wri
           throw new Refusal('Claude observer unavailable', 'observer_other_session');
         const { ledger, directory } = current;
         if (claudeWorking(ledger)) throw new Refusal('Claude is still working', 'claude_working');
-        if (requireCache) { const blocked = reason(ledger, agent); if (blocked) throw new Refusal(blocked.detail, blocked.reason); }
+        const at = now();
+        if (requireCache) { const blocked = reason(ledger, agent, at); if (blocked) throw new Refusal(blocked.detail, blocked.reason); }
         const request = { id, preparation, launchId: ledger.launchId, generation: ledger.generation,
-          sessionId: ledger.sessionId, revision: ledger.revision, preparedAt: now(), expiresAt,
+          sessionId: ledger.sessionId, revision: ledger.revision, preparedAt: at, expiresAt,
           requireCache, cacheDeadline: ledger.cacheDeadline, clockEpoch: ledger.clockEpoch, status: 'prepared' };
         const receipts = join(key, 'receipts');
         const path = join(directory, 'request.json');

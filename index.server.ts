@@ -29,6 +29,17 @@ const consoleLog = (subject: string, error: unknown) => console.error("[auto-com
 // screen sees this one message, which names no internal reason.
 const REQUEST_FAILED = "Couldn't complete the request. Try again.";
 
+// The one failure a screen receives, for the request or subscription named by
+// `request`; the cause is in the log, never on this error.
+export class RequestFailed extends Error {
+  override readonly name = "RequestFailed";
+  readonly request: string;
+  constructor(request: string) {
+    super(REQUEST_FAILED);
+    this.request = request;
+  }
+}
+
 // Paseo passes only the server; tests hold file steps through `files` and
 // record what is logged through `log`.
 export default function contribute(server: PluginServerContext,
@@ -36,17 +47,21 @@ export default function contribute(server: PluginServerContext,
   const settings = server.registerSettings(compactSettings);
   // One lifetime for every durable write: the state store and the observer.
   const writes = createDurableWrites(options.files);
-  const observer = createObserver({ writes });
+  // Stored times and Claude's own records are wall-clock times, so the
+  // components compare them with the wall clock; how long something lasted is
+  // measured on the elapsed clock.
+  const observer = createObserver({ writes, now: Date.now });
   // Work cut off by shutdown recovers from durable state on next start; see
   // server/report.ts for how its errors are told apart from real ones.
   const reporter = createReporter(options.log ?? consoleLog, { now: elapsedNow });
   const reportAs = (subject: string) => (error: unknown) => reporter.report(subject, error);
-  const host = createGateway({ observer, answered: () => reporter.hostAnswered() });
+  const host = createGateway({ observer, now: Date.now, answered: () => reporter.hostAnswered() });
   // The one path every state save takes also feeds this, so screens hear about
   // changes no matter which part of the plugin saved them.
   const changes = createStateChanges();
   const scheduler = createScheduler({
     store: createCachedStore(createStore(undefined, writes), changes.saved),
+    now: Date.now,
     gateway: host.gateway,
     receipts: { remove: observer.removeReceipt, sweep: observer.sweepReceipts },
     pruneLaunches: observer.pruneLaunches,
@@ -144,7 +159,7 @@ export default function contribute(server: PluginServerContext,
       reporter.report(subject, error);
     }
     // The cause is in the log, not on the error the screen receives.
-    throw new Error(REQUEST_FAILED);
+    throw new RequestFailed(name);
   }
   server.handle(sessionRpc, ({ agentId }, context) => guarded(sessionRpc.name, agentId, context,
     async () => ({ row: await scheduler.session(agentId) })));

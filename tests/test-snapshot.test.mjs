@@ -58,7 +58,10 @@ test('snapshot keeps testing its recorded commit while the source advances, prop
   const report = JSON.parse(await readFile(join(reports, directory, 'snapshot.json'), 'utf8'));
   assert.equal(report.revision, revision);
   assert.equal(report.result, 'failed');
-  assert.match(report.error, /Test exited 7/, 'the check read the original value, then deliberately failed');
+  // The report keeps the failed run's own type and its exit fields: the check
+  // read the original value, then deliberately exited 7.
+  assert.ok(report.error.startsWith('TestRunFailed: '), report.error);
+  assert.ok(report.error.includes('code: 7,') && report.error.includes('signal: null'), report.error);
   assert.equal(report.cleanupError, undefined);
   assert.equal((await git('worktree', 'list', '--porcelain')).stdout.match(/^worktree /gm).length, 1);
   assert.equal(await readFile(join(repo, 'node_modules/keep'), 'utf8'), 'shared dependencies');

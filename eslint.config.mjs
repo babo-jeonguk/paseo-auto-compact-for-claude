@@ -58,6 +58,21 @@ const combinedWait = 'Server code waits on several works through waitAll in serv
   'every work and delivers every failure. A fail-fast combinator consumes the rejection of a work that fails after ' +
   'another already has, and race or any leaves the other works running unowned (CODING_STANDARDS.md ' +
   '"One rule, one place").';
+const plainError = 'A plain Error can be told apart only by its wording: give each condition it throws for its own ' +
+  'type or code, with what the failure concerns (a path, an ID) as a field, so an owner, a test and the reporter ' +
+  'classify it by type (CODING_STANDARDS.md "Errors are classified").';
+const definiteAssignment = 'A definite assignment asserts a value present instead of letting the type checker see ' +
+  'it set: initialize it, narrow it or handle the case where it is not (CODING_STANDARDS.md "General path first").';
+const looseMatcher = 'A test names an error by its type, its code or fields, or, when the test made it, by ' +
+  'identity, never by its wording or its constructor\'s name: give assert.rejects and assert.throws a class, ' +
+  'sameAs(anInstanceOf(Type, fields)) from tests/support/same.ts, or `error => error === made` ' +
+  '(CODING_STANDARDS.md "Tests").';
+const testClock = 'A unit test reads time from its fake clock or a fixed value, never the real clock, so it ' +
+  'gives the same result whenever it runs: no Date.now, no Date() and no new Date() without an argument ' +
+  '(CODING_STANDARDS.md "Tests").';
+const ambient = 'Server code takes its clock as a required option and reads it once per decision, and derives ' +
+  'what must vary from its input, so the same input gives the same decision and a test can pin it: no real clock ' +
+  'and no random number (CODING_STANDARDS.md "Decisions apart from effects").';
 const namedTiming = 'A timer or deadline argument is a named constant with an _MS suffix and a comment ' +
   'that says why it has that value (CODING_STANDARDS.md "Named timings").';
 const timer = "/^(setTimeout|setInterval)$/";
@@ -82,6 +97,10 @@ const writtenAt = (field, key) => {
 // "callee." and "object." for one below it).
 const writtenKeyMatching = (key, path = "") => writtenAt(`${path}property`, key);
 const writtenKey = (name, path = "") => writtenKeyMatching(`'${name}'`, path);
+// A member of the built-in `name`, by name or through the global object with a
+// written key.
+const globalObject = (name) => `:matches([object.name='${name}'], ` +
+  `[object.object.name=/^global(This)?$/]${writtenKey(name, "object.")})`;
 // The timer modules loaded at run time, named by a string or a template
 // without interpolation: import(), require(), or process.getBuiltinModule()
 // (also through the global object).
@@ -108,6 +127,10 @@ const literal = (call, position) =>
 // the one boundary for it.
 const delayed = (names) => `${globalCall(names)}[arguments.length>1]:not([arguments.1.value=0])`;
 const delayedTimeout = { selector: delayed("/^setTimeout$/"), message: realTime };
+// An assert call by its method name, written as a name or a key.
+const assertCall = (names) => `CallExpression[callee.object.name='assert']${writtenKeyMatching(names, "callee.")}`;
+const errorCheck = assertCall("/^(rejects|throws)$/");
+const wordingLiteral = "/^(Literal|TemplateLiteral)$/";
 // Rules for every unit test and its support modules.
 const unitTestRules = [
         delayedTimeout,
@@ -146,6 +169,39 @@ const unitTestRules = [
         {
           selector: timersLoad,
           message: realTime,
+        },
+        {
+          // A rejection or throw check that accepts any error.
+          selector: `${errorCheck}[arguments.length<2]`,
+          message: looseMatcher,
+        },
+        {
+          // A string, template or regex as the matcher, alone or as a branch
+          // of a conditional; a string there is only the failure's message.
+          selector: `${errorCheck} > :nth-child(2):matches([type=${wordingLiteral}], ` +
+            `ConditionalExpression:matches([consequent.type=${wordingLiteral}], [alternate.type=${wordingLiteral}]))`,
+          message: looseMatcher,
+        },
+        {
+          // A validation object that names the message.
+          selector: `${errorCheck} > ObjectExpression:nth-child(2) > Property${writtenAt("key", "'message'")}`,
+          message: looseMatcher,
+        },
+        {
+          selector: `MemberExpression${writtenKey("name")}${writtenKey("constructor", "object.")}`,
+          message: looseMatcher,
+        },
+        {
+          // A pattern over an error's message.
+          selector: `${assertCall("/^(match|doesNotMatch)$/")} > MemberExpression:nth-child(1)${writtenKey("message")}`,
+          message: looseMatcher,
+        },
+        {
+          // The real clock: Date.now called or taken as a value, Date() as a
+          // function, which gives the time as text, and new Date() with no time.
+          selector: `MemberExpression${globalObject("Date")}${writtenKey("now")}, ` +
+            `${globalCall("/^Date$/")}:matches(CallExpression, [arguments.length=0])`,
+          message: testClock,
         },
         {
           // A wait inside finally: it runs only when the test body ends on its
@@ -234,6 +290,27 @@ const serverRealTimeRules = [globalTimeout, {
   message: serverRealTime,
 }];
 
+// A plain Error, made with or without `new`, by name or through the global
+// object with a written key. A subclass of Error and the other built-in error
+// types are not this rule's.
+const plainErrorRules = [{ selector: globalCall("/^Error$/"), message: plainError }];
+
+// A variable or class property declared definitely assigned (`let x!`,
+// `x!: T`). Non-null assertions are typescript-eslint's own rule below.
+const definiteRules = [{
+  selector: "VariableDeclarator[definite=true], PropertyDefinition[definite=true]",
+  message: definiteAssignment,
+}];
+
+// The real clock and a random number in server code: `Date.now` and
+// `Math.random`, called or taken as a value, by name or through the global
+// object with a written key. The plugin's entry point wires the real clock in.
+const ambientRules = [{
+  selector: `MemberExpression${globalObject("Date")}${writtenKey("now")}, ` +
+    `MemberExpression${globalObject("Math")}${writtenKey("random")}`,
+  message: ambient,
+}];
+
 // A built-in promise combinator, by name or with a written key, called or
 // taken as a value. One reached through another name is left to review.
 const combinatorRules = [{
@@ -288,7 +365,8 @@ const directives = {
 // The selectors of each group of files, listed once so a boundary below takes
 // the same list less the one rule it is the boundary for.
 const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules];
-const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules];
+const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
+  ...definiteRules, ...ambientRules];
 const without = (rules, boundary) => rules.filter(rule => rule !== boundary);
 
 // A later entry's no-restricted-syntax replaces an earlier one's for the same
@@ -326,15 +404,22 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...without(testSupportSyntax, delayedTimeout)] },
   },
   {
+    // The client's own plain errors go with the sub-issue that rewrites them.
     files: product,
     ignores: [...tests, ...server],
     rules: { "no-restricted-syntax": ["error", ...namedTimingRules] },
   },
   {
+    files: ["scripts/**"],
+    ignores: tests,
+    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...plainErrorRules, ...definiteRules] },
+  },
+  {
     // The plugin's server entry point runs on real time, but it combines
-    // server work as server code does.
+    // server work and throws as server code does.
     files: ["index.server.ts"],
-    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...combinatorRules] },
+    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...combinatorRules, ...plainErrorRules,
+      ...definiteRules] },
   },
   {
     files: server,
@@ -342,10 +427,42 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...serverSyntax] },
   },
   {
+    // A value asserted present hides the case where it is not. The client's
+    // and the tests' assertions go with the sub-issues that rewrite them.
+    files: product,
+    ignores: [...tests, "client/**", "index.client.tsx"],
+    rules: { "@typescript-eslint/no-non-null-assertion": "error" },
+  },
+  {
     // systemTimers, the one real implementation of the injected Timers
     // (CODING_STANDARDS.md "Decisions apart from effects").
     files: ["server/deadline.ts"],
     rules: { "no-restricted-syntax": ["error", ...without(serverSyntax, globalTimeout)] },
+  },
+];
+
+// Rules that read types, so they apply where type information is: every
+// TypeScript file.
+export const typedRules = [
+  {
+    // A switch over a union names every member and has no default, so a new
+    // member fails the type check where it must be handled. A switch over a
+    // wider type, such as a string, keeps its default. The client's switches
+    // go with the sub-issue that rewrites its texts.
+    files: typed,
+    ignores: ["client/**", "index.client.tsx"],
+    rules: {
+      "@typescript-eslint/switch-exhaustiveness-check": ["error", {
+        considerDefaultExhaustiveForUnions: false,
+        allowDefaultCaseForExhaustiveSwitch: false,
+      }],
+    },
+  },
+  {
+    // A deprecated API is one its library is removing; its current form is
+    // the one to copy.
+    files: typed,
+    rules: { "@typescript-eslint/no-deprecated": "error" },
   },
 ];
 
@@ -411,4 +528,5 @@ export default defineConfig([
     languageOptions: { globals: { window: "readonly" } },
   },
   ...projectRules,
+  ...typedRules,
 ]);
