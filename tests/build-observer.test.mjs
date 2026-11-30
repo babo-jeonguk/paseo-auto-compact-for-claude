@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { realpathSync } from 'node:fs';
 import { copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,10 +11,14 @@ const script = fileURLToPath(new URL('../scripts/build-observer.mjs', import.met
 // Building or checking a small bundle takes well under a second; this bounds
 // only a hung child.
 const BUILD_MS = 15_000;
+// Node runs a script from its real path, as `realpathSync` gives it, so the
+// bundle the script names is under the real temp folder (on macOS, /var is a
+// link to /private/var).
+const realFolder = async (scope) => realpathSync(await scope.folder('compact-build-observer-'));
 
 test('the observer bundle check fails with its own type naming the stale bundle, and passes once it is built', async (t) => {
   const scope = cleanupScope(t);
-  const root = await scope.folder('compact-build-observer-');
+  const root = await realFolder(scope);
   await mkdir(join(root, 'scripts'));
   await mkdir(join(root, 'server'));
   const copy = join(root, 'scripts', 'build-observer.mjs');
@@ -33,7 +38,7 @@ test('the observer bundle check fails with its own type naming the stale bundle,
 
 test('a bundle the check cannot read fails the check with the read failure, not as stale', async (t) => {
   const scope = cleanupScope(t);
-  const root = await scope.folder('compact-build-observer-');
+  const root = await realFolder(scope);
   await mkdir(join(root, 'scripts'));
   await mkdir(join(root, 'server'));
   const copy = join(root, 'scripts', 'build-observer.mjs');
@@ -49,7 +54,7 @@ test('a bundle the check cannot read fails the check with the read failure, not 
 
 test('a missing bundle fails the check as stale', async (t) => {
   const scope = cleanupScope(t);
-  const root = await scope.folder('compact-build-observer-');
+  const root = await realFolder(scope);
   await mkdir(join(root, 'scripts'));
   await mkdir(join(root, 'server'));
   const copy = join(root, 'scripts', 'build-observer.mjs');
