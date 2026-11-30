@@ -546,8 +546,12 @@ test("live observation lasts its budget in elapsed time from the send, whatever 
     await host.clock.tick(1);
     await host.clock.armed(1);
     assert.equal(settled, false, `${step}: a wall step does not end the attempt early`);
-    await host.clock.tick(sentAt + 1_000 - host.clock.now());
-    assert.equal((await host.clock.settle(ended)).status, "unknown", `${step}: ended by the elapsed budget`);
+    // Polls move time on a millisecond each, up to a moment before the budget ends.
+    await host.clock.pollUntil(() => host.clock.now() >= sentAt + 1_000 - 1);
+    assert.equal(settled, false, `${step}: still observed a moment before the budget ends`);
+    await host.clock.tick(1);
+    // No more time passes: the attempt ends at the budget itself.
+    assert.equal((await ended).status, "unknown", `${step}: ended by the elapsed budget`);
     host.stop();
   }
 });
@@ -560,6 +564,9 @@ test("unchanged evidence is saved again only once its interval has passed in ela
   let saves = 0, sent = false;
   const send = host.ref.send;
   host.ref.send = async (text, options) => { sent = true; return send(text, options); };
+  let emit!: (message: unknown) => void;
+  const subscribe = host.ref.timeline.subscribe;
+  host.ref.timeline.subscribe = listener => { emit = listener; return subscribe(listener); };
   const attempt = host.gateway.compact("a", undefined, {
     id: "checkpoint-interval", sendBy: host.clock.now() + 30_000, current: () => true,
     fault: host.fault, cleanupFault: host.cleanupFault,
@@ -579,8 +586,14 @@ test("unchanged evidence is saved again only once its interval has passed in ela
   await host.clock.tick(lastSaveAt + CHECKPOINT_INTERVAL_MS - host.clock.now());
   await host.clock.until(() => saves > before);
   assert.equal(saves, before + 1, "saved again once the interval has passed");
-  await host.clock.tick(120_000);
-  assert.equal((await host.clock.settle(attempt)).status, "unknown");
+  // The command's boundary arrives: changed evidence, saved at the next poll
+  // however recent the last save, before the attempt completes on it.
+  const unchanged = saves, changedAt = host.clock.now();
+  emit({ agentId: "a", event: { type: "timeline", provider: "claude", turnId: "compact-1",
+    item: { type: "compaction", status: "completed", trigger: "manual" } } });
+  assert.equal((await host.clock.settle(attempt)).status, "completed");
+  assert.equal(saves, unchanged + 1, "changed evidence is saved once");
+  assert.ok(host.clock.now() - changedAt < CHECKPOINT_INTERVAL_MS, "within the interval of the last save");
 });
 
 test('a send that starts just before its deadline is still observed in full', async (t) => {

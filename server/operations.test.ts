@@ -208,7 +208,26 @@ test("a retry whose save is held wakes at the time it was saved for, not a backo
   held.release();
   await run;
   assert.equal(f.operation.nextAttemptAt, 1000 + delay, "saved for the decision's time plus the backoff");
+  assert.equal(f.timers.pendingWithin(delay - slow - 1), 0, "not armed before the saved time");
   assert.equal(f.timers.pendingWithin(delay - slow), 1, "the wake-up is armed for what is left of it");
+  worker.stop();
+  f.reporter.assertReports([ofOperationA(anInstanceOf(SettingsUnavailable))],
+    "the request's cause is reported when the worker stops before it expires");
+});
+
+test("a retry whose save lands after it was due wakes at once", async (t) => {
+  const f = fixture(t), worker = f.make(async () => null);
+  cleanupScope(t).defer(() => worker.stop());
+  const held = f.holdCommit(retrying);
+  const run = worker.reconcile();
+  await held.reached;
+  const delay = retryDelay("operation-a", 1);
+  f.advance(delay + 100);
+  await f.timers.tick(delay + 100);
+  held.release();
+  await run;
+  assert.equal(f.operation.nextAttemptAt, 1000 + delay);
+  assert.equal(f.timers.pendingWithin(0), 1, "armed to run at once");
   worker.stop();
   f.reporter.assertReports([ofOperationA(anInstanceOf(SettingsUnavailable))],
     "the request's cause is reported when the worker stops before it expires");

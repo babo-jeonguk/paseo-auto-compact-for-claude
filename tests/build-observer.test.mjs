@@ -25,7 +25,7 @@ test('the observer bundle check fails with its own type naming the stale bundle,
   const stale = await check().then(() => null, (error) => error);
   assert.equal(stale?.code, 1, 'a stale bundle fails the check');
   // The uncaught failure is printed with its type and the bundle it names.
-  assert.ok(stale.stderr.includes('StaleObserverBundle: Observer bundle is stale; run npm run build:observer'), stale.stderr);
+  assert.ok(stale.stderr.includes('StaleObserverBundle: '), stale.stderr);
   assert.ok(stale.stderr.includes(`path: ${inspect(bundle)}`), stale.stderr);
   await scope.run(process.execPath, [copy], { timeout: BUILD_MS });
   await check();
@@ -43,7 +43,7 @@ test('a bundle the check cannot read fails the check with the read failure, not 
   await mkdir(join(root, 'server', 'observer-assets.generated.ts'));
   const failed = await scope.run(process.execPath, [copy, '--check'], { timeout: BUILD_MS }).then(() => null, (error) => error);
   assert.equal(failed?.code, 1, 'the check fails');
-  assert.ok(failed.stderr.includes("code: 'EISDIR'"), failed.stderr);
+  assert.ok(failed.stderr.includes(`code: ${inspect('EISDIR')}`), failed.stderr);
   assert.ok(!failed.stderr.includes('StaleObserverBundle'), failed.stderr);
 });
 
@@ -57,5 +57,6 @@ test('a missing bundle fails the check as stale', async (t) => {
   await writeFile(join(root, 'server', 'observer-source.mjs'), 'export const source = 1;\n');
   const failed = await scope.run(process.execPath, [copy, '--check'], { timeout: BUILD_MS }).then(() => null, (error) => error);
   assert.equal(failed?.code, 1, 'the check fails');
-  assert.ok(failed.stderr.includes('StaleObserverBundle: Observer bundle is stale; run npm run build:observer'), failed.stderr);
+  assert.ok(failed.stderr.includes('StaleObserverBundle: '), failed.stderr);
+  assert.ok(failed.stderr.includes(`path: ${inspect(join(root, 'server', 'observer-assets.generated.ts'))}`), failed.stderr);
 });

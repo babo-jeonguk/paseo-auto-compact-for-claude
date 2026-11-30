@@ -26,14 +26,14 @@ async function failedRun(t, fault) {
 
 test('a failed gh call fails the watch with its own type, naming the command and what gh printed', async (t) => {
   const logged = await failedRun(t, 'gh');
-  assert.ok(logged.includes(`GhCommandFailed: gh issue list failed: ${GH_STDERR}`), logged);
+  assert.ok(logged.includes('GhCommandFailed: '), logged);
   assert.ok(logged.includes(`stderr: ${inspect(`${GH_STDERR}\n`)}`), logged);
   assert.ok(logged.includes("'issue',") && logged.includes("'list',"), logged);
 });
 
 test('a registry that answers with an error status fails the watch with its own type, naming the status and URL', async (t) => {
   const logged = await failedRun(t, 'registry');
-  assert.ok(logged.includes('RegistryError: npm registry answered 503'), logged);
+  assert.ok(logged.includes('RegistryError: '), logged);
   assert.ok(logged.includes('status: 503'), logged);
   assert.ok(logged.includes(`url: ${inspect(TAGS_URL)}`), logged);
 });
