@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Linter } from 'eslint';
 import tseslint from 'typescript-eslint';
@@ -34,12 +34,17 @@ const compilerOptions = ts.parseJsonConfigFileContent(
   ts.readConfigFile(join(root, 'tsconfig.json'), ts.sys.readFile).config, ts.sys, root).options;
 function typedSamples(samples) {
   const texts = new Map(samples.map(([file, code]) => [join(root, file), code]));
+  // TypeScript asks for files by forward-slash paths on every platform;
+  // resolving one gives the platform's form the samples are keyed by.
+  const sample = name => texts.get(resolve(name));
   const host = ts.createCompilerHost(compilerOptions);
   const { getSourceFile, fileExists, readFile } = host;
-  host.getSourceFile = (name, version, ...rest) => texts.has(name)
-    ? ts.createSourceFile(name, texts.get(name), version, true) : getSourceFile(name, version, ...rest);
-  host.fileExists = name => texts.has(name) || fileExists(name);
-  host.readFile = name => texts.get(name) ?? readFile(name);
+  host.getSourceFile = (name, version, ...rest) => {
+    const text = sample(name);
+    return text === undefined ? getSourceFile(name, version, ...rest) : ts.createSourceFile(name, text, version, true);
+  };
+  host.fileExists = name => sample(name) !== undefined || fileExists(name);
+  host.readFile = name => sample(name) ?? readFile(name);
   const program = ts.createProgram([...texts.keys()].filter(name => /\.tsx?$/.test(name)), compilerOptions, host);
   const typedLinter = new Linter({ configType: 'flat', cwd: root });
   const config = [
