@@ -14,7 +14,7 @@ export interface DiscoveryOptions {
   register(agent: DiscoveredAgent, workspaceId: string): { remove(): void };
   // `active` is whether the app is visible when discovery is installed.
   surface: { active: boolean; onChange(listener: (active: boolean) => void): () => void };
-  signals: Pick<SessionSignals, "hostReconnected" | "onSessionRecovered">;
+  signals: Pick<SessionSignals, "hostFailed" | "hostReconnected" | "onSessionRecovered">;
   timers: Pick<ClockTimers, "setTimeout" | "clearTimeout">;
   report: ClientReport;
 }
@@ -36,14 +36,15 @@ export function installDiscovery(options: DiscoveryOptions): () => void {
   // The host failure the last refresh ended with: the next host event means the
   // host is reachable again.
   let hostFailure: { error: unknown } | null = null;
-  let announced = false; // this outage already refreshed mounted status controls
 
   // The host not answering is state, not a defect: it is not reported, and the
   // next host event retries discovery without destroying an already open
-  // control.
+  // control. A stopped discovery changes nothing, as every other path after an
+  // await checks `stopped`.
   const hostFailed = (error: unknown) => {
+    if (stopped) return;
     hostFailure = { error };
-    announced = false;
+    options.signals.hostFailed();
   };
 
   const clearTimer = () => {
@@ -163,14 +164,6 @@ export function installDiscovery(options: DiscoveryOptions): () => void {
     }, delay);
   }
 
-  // Upserts arrive repeatedly during a turn, so broadcast once per outage.
-  function reconnected(force = false) {
-    schedule("reconnect");
-    if (announced && !force) return;
-    announced = true;
-    options.signals.hostReconnected();
-  }
-
   const unsubscribe = options.paseo.agents.subscribe((update) => {
     if (update.kind !== "upsert") {
       schedule("agents-changed");
@@ -179,10 +172,18 @@ export function installDiscovery(options: DiscoveryOptions): () => void {
     const { agent } = update;
     observed.set(agent.id, { agent, version: ++version });
     reconcile(agent);
-    if (hostFailure) reconnected();
+    // Upserts arrive repeatedly during a turn; the cadence announces a
+    // reconnect once per outage, so no later upsert in the same outage tells a
+    // control again.
+    if (hostFailure) {
+      schedule("reconnect");
+      options.signals.hostReconnected();
+    }
   });
   schedule("mount");
-  const stopRecovered = options.signals.onSessionRecovered(() => reconnected(true));
+  // The recovery itself already told the status controls; discovery only
+  // refreshes the conversation list.
+  const stopRecovered = options.signals.onSessionRecovered(() => schedule("reconnect"));
   const stopSurface = options.surface.onChange(next => {
     const was = active;
     active = next;
