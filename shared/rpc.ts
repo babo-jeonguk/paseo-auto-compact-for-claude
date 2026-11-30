@@ -214,7 +214,10 @@ export const clientDefectRpc = defineRpc({
   name: "auto-compact.client-defect",
   input: z.object({
     subject: z.string().min(1).max(CLIENT_DEFECT_LIMITS.subject),
-    chain: z.array(ClientDefectEntrySchema).min(1).max(CLIENT_DEFECT_LIMITS.causes + 1),
+    // A value that is not an error ends the chain, so only the last entry may be one.
+    chain: z.array(ClientDefectEntrySchema).min(1).max(CLIENT_DEFECT_LIMITS.causes + 1)
+      .refine(chain => chain.every((entry, index) => entry.kind === "error" || index === chain.length - 1),
+        { message: "Only the last entry of a client defect's chain may be a value" }),
   }),
   output: z.object({}),
 });
