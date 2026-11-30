@@ -4,7 +4,7 @@ import { finishedState, operationRowStatus, operationPending, type CompactOperat
 import { Refusal, readable, samePreparation, unchanged, type AttemptEvidence, type CompactOutcome, type ExecutionContext, type Gateway,
   type LeftoverRequest, type Observation, type OperationEvidence, type State, type StateStore, type StoredOperation } from "./model";
 import type { Settings } from "../shared/settings";
-import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, OBSERVATION_MS, readWithin, sendByOf, Stopped, systemTimers,
+import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, readWithin, sendByOf, Stopped, systemTimers,
   type Timers } from "./deadline";
 import { waitAll } from "./group";
 import { automaticBlock } from "./policy";
@@ -398,8 +398,10 @@ export function createOperationWorker(options: {
         checkpoint,
         // The dispatch marker's one owner: admitted and stamped in one
         // transaction, from the one time that transaction reads.
+        // The attempt is then current until the marked record's own deadline,
+        // the one recovery and reconciliation also use.
         dispatch: async (evidence: AttemptEvidence, abandoned: AbortSignal) => {
-          const at = await update(state => {
+          observeUntil = await update(state => {
             if (abandoned.aborted) throw new Stopped();
             const current = state.operations.find(entry => entry.id === operation.id);
             const at = now();
@@ -408,9 +410,8 @@ export function createOperationWorker(options: {
             current.evidence = { ...merge(current.evidence, evidence), dispatchStartedAt: at };
             current.state = "observing";
             current.updatedAt = at;
-            return at;
+            return deadlineOf(current);
           }, late);
-          observeUntil = at + OBSERVATION_MS;
         },
       };
       // Before the dispatch marker the gateway throws instead; see below.
