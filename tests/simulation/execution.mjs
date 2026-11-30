@@ -20,7 +20,12 @@ export async function acquireNativeSlot(directory = join(tmpdir(), 'auto-compact
     await mkdir(directory);
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
-    const owner = await readFile(join(directory, 'owner.json'), 'utf8').catch(() => 'initializing');
+    // The owner writes its file just after taking the slot; any other read
+    // failure is its own.
+    const owner = await readFile(join(directory, 'owner.json'), 'utf8').catch((readError) => {
+      if (readError.code === 'ENOENT') return 'initializing';
+      throw readError;
+    });
     throw new NativeSlotOwned(directory, owner, error);
   }
   try {
