@@ -5,7 +5,8 @@ import { inspect } from 'node:util';
 import { cleanupScope } from './support/scope.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const faults = fileURLToPath(new URL('./support/watch-faults.mjs', import.meta.url));
+// `--import` takes a module specifier, so on Windows a path must be a file URL.
+const faults = new URL('./support/watch-faults.mjs', import.meta.url).href;
 const TAGS_URL = 'https://registry.npmjs.org/-/package/@getpaseo%2Fcli/dist-tags';
 // What the faked gh prints when it fails; the preload reads it from the child's environment.
 const GH_STDERR = 'gh: authentication required';
