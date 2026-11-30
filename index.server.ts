@@ -5,7 +5,7 @@ import { createCachedStore, createStore } from "./server/store";
 import { createStateChanges } from "./server/state-changes";
 import { createObserver } from "./server/observer";
 import { createDurableWrites, type DurableFiles } from "./server/durable";
-import { createReporter, clientDefect, clientSubject, conversationSubject } from "./server/report";
+import { createReporter, clientDefect, clientSubject, conversationSubject, logLine } from "./server/report";
 import { elapsedNow } from "./server/deadline";
 import { claudeProvider } from "./shared/providers";
 import {
@@ -21,8 +21,8 @@ import {
 } from "./shared/rpc";
 import { compactSettings } from "./shared/settings";
 
-// The plugin's one log sink: the error object itself, so its stack and cause are logged.
-const consoleLog = (subject: string, error: unknown) => console.error("[auto-compact-for-claude]", subject, error);
+// The plugin's one log sink: the error object itself, printed with its stack and causes.
+const consoleLog = (subject: string, error: unknown) => console.error(logLine(subject, error));
 
 // Paseo forwards only an RPC error's message to the screen that called it and
 // logs nothing, so every request and subscription fails through the boundary

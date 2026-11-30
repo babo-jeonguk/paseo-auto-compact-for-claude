@@ -1,11 +1,21 @@
+import { formatWithOptions } from "node:util";
 import { DeadlineExceeded, Stopped } from "./deadline";
-import type { ClientDefectEntry } from "../shared/rpc";
+import { CLIENT_DEFECT_LIMITS, type ClientDefectEntry } from "../shared/rpc";
 import { causeChain } from "../shared/causes";
 import { describe } from "../shared/describe";
 
 // The Paseo client's own codes for a lost connection and a request that timed
 // out waiting for one (`DaemonConnectionError` in @getpaseo/client).
 const HOST_CONNECTION_CODES: readonly unknown[] = ["DAEMON_CONNECTION_LOST", "DAEMON_REQUEST_TIMEOUT"];
+
+// How deep a logged error and its causes are printed: deep enough for every
+// cause a client report carries.
+export const LOGGED_CAUSE_DEPTH = CLIENT_DEFECT_LIMITS.causes;
+// The one line a failure is logged as: the error object itself, printed deep
+// enough that a client defect keeps every cause it sent whole.
+export function logLine(subject: string, error: unknown): string {
+  return formatWithOptions({ depth: LOGGED_CAUSE_DEPTH }, "[auto-compact-for-claude]", subject, error);
+}
 // A defect in the plugin's client, rebuilt from the report it sent: its name,
 // message, code and stack, with each cause it sent as its own ClientDefect.
 export class ClientDefect extends Error {
@@ -19,7 +29,15 @@ export class ClientDefect extends Error {
     if (entry.kind === "error") {
       this.name = entry.name;
       this.code = entry.code ?? null;
-      this.stack = entry.stack ?? `${entry.name}: ${entry.message}`;
+      // V8 and Hermes start a stack with the "name: message" line that
+      // Error.prototype.toString builds; JavaScriptCore and SpiderMonkey list
+      // frames only, so the line is put back at this read boundary.
+      const header = Error.prototype.toString.call(this);
+      const stack = entry.stack;
+      if (stack === undefined) this.stack = header;
+      else if (stack === header || stack.startsWith(`${header}\n`)) this.stack = stack;
+      else if (header === "") this.stack = stack;
+      else this.stack = `${header}\n${stack}`;
     } else {
       this.name = "ClientDefect";
       this.code = null;
