@@ -12,7 +12,7 @@ import { anInstanceOf, assertSame } from "../tests/support/same";
 import { drainer } from "../tests/support/drained";
 import { gate, type Gate } from "../tests/support/gate";
 import { DEFAULT_SETTINGS, type Settings } from "../shared/settings";
-import { DeadlineExceeded, INSPECT_TIMEOUT_MS, Stopped } from "./deadline";
+import { DeadlineExceeded, INSPECT_TIMEOUT_MS, OBSERVATION_MS, Stopped } from "./deadline";
 import { Refusal, type CompactOutcome, type ExecutionContext, type Gateway, type Observation,
   type State, type StoredOperation } from "./model";
 
@@ -261,12 +261,13 @@ test("the dispatch marker and its save carry the one time the worker admitted it
   // Each read moves the clock on, and the admission's read is the last moment
   // of the send window: a second read would be at the send deadline itself.
   const f = fixture(t, { clockStep: 1 });
-  let saved: StoredOperation | undefined;
-  const sendBy = f.operation.sendBy ?? 0;
+  let saved: StoredOperation | undefined, current: boolean[] = [];
+  const sendBy = f.operation.sendBy ?? 0, cutoff = sendBy - 1 + OBSERVATION_MS;
   f.hook("a", async execution => {
     f.advance(sendBy - 1 - f.time);
     await execution.dispatch({ turnId: "turn-a" }, unabandoned);
     saved = structuredClone(f.operation);
+    current = [execution.current(sendBy), execution.current(cutoff - 1), execution.current(cutoff)];
     return { status: "completed", detail: "matching evidence" };
   });
   await f.make().reconcile();
@@ -274,6 +275,8 @@ test("the dispatch marker and its save carry the one time the worker admitted it
   assert.equal(saved.evidence?.dispatchStartedAt, sendBy - 1, "stamped with the time the admission read");
   assert.equal(saved.evidence?.turnId, "turn-a", "the evidence is saved with it");
   assert.equal(saved.updatedAt, sendBy - 1, "the save is stamped with the same time");
+  assert.deepEqual(current, [true, true, false],
+    "once admitted, the attempt is current past the send deadline, until the observation deadline from its marker");
 });
 
 test("a dispatch marker abandoned while its admission waits in the queue is refused as a wait its caller ended", async (t) => {

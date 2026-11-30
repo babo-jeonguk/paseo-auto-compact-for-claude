@@ -4,7 +4,7 @@ import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped } from "./deadline";
-import { ObserverFileFault, Refusal, targetOf, type ExecutionContext, type OperationEvidence, type State,
+import { ObserverFileFault, Refusal, targetOf, type AttemptEvidence, type ExecutionContext, type OperationEvidence, type State,
   type StoredOperation } from "./model";
 import { CHECKPOINT_INTERVAL_MS, createGateway, EVIDENCE_POLL_MS, HostNotAttached, SendWindowPassed } from "./gateway";
 import { createObserver, QUERY_RESTARTED_REFUSAL } from "./observer";
@@ -567,7 +567,7 @@ test("unchanged evidence is saved again only once its interval has passed in ela
   let skew = 0, wall = () => START;
   const host = fixture(scope, [], undefined, false, [], { timeoutMs: 120_000, now: () => wall() + skew });
   wall = host.clock.now;
-  let saves = 0, sent = false;
+  let saves = 0, sent = false, last: AttemptEvidence | null = null;
   const send = host.ref.send;
   host.ref.send = async (text, options) => { sent = true; return send(text, options); };
   let emit!: (message: unknown) => void;
@@ -576,7 +576,7 @@ test("unchanged evidence is saved again only once its interval has passed in ela
   const attempt = host.gateway.compact("a", undefined, {
     id: "checkpoint-interval", sendBy: host.clock.now() + 30_000, current: () => true,
     fault: host.fault, cleanupFault: host.cleanupFault,
-    dispatch: admit, checkpoint: async () => { saves++; },
+    dispatch: admit, checkpoint: async evidence => { saves++; last = evidence; },
   });
   await host.clock.pollUntil(() => sent);
   // Polls go on; the evidence they would save has not changed.
@@ -601,6 +601,7 @@ test("unchanged evidence is saved again only once its interval has passed in ela
   emit({ agentId: "a", event: { type: "subscription_restored" } });
   await host.clock.pollUntil(() => saves > unchanged);
   assert.equal(saves, unchanged + 1, "changed evidence is saved once");
+  assert.deepEqual(last, { boundary: false, invalidated: false }, "the save carries the changed evidence: no turn proven");
   assert.ok(host.clock.now() - changedAt < CHECKPOINT_INTERVAL_MS, "within the interval of the last save");
   assert.equal(settled, false, "the attempt is still observed");
   host.stop();
@@ -1096,7 +1097,7 @@ test("a marker save that outlasts the send deadline but not its own bound is sti
 // The real worker behind the gateway, with its marker admission given up on:
 // while it waits in the state queue, or once its save is applied and held.
 for (const phase of ["queued", "applied"] as const) {
-  test(`a marker admission given up on while ${phase === "queued" ? "it waits in the queue is refused, and the request is retried" : "its save is held still lands, and the request is observed, never resent"}`, async (t) => {
+  test(`a marker admission given up on while ${phase === "queued" ? "it waits in the queue is refused, and the request is retried" : "its publication is held still lands, and the request is observed, never resent"}`, async (t) => {
     const scope = cleanupScope(t);
     const host = fixture(scope, [{ type: "compaction", status: "completed", trigger: "manual" }]);
     const time = host.clock.now();
@@ -1109,23 +1110,30 @@ for (const phase of ["queued", "applied"] as const) {
       createdAt: time, updatedAt: time, result: null, inputFingerprint: "given-up", sendBy: time + MARKER_SAVE_TIMEOUT_MS * 2, attempt: 0 }] };
     const queue = createQueue(), held = gate();
     // Queued: a transaction ahead of the admission holds the queue from the
-    // read just before sending. Applied: the save that writes the marker is
-    // held once it has landed.
-    let marking: (() => void) | null = null;
+    // read just before sending. Applied: the admission's transaction has
+    // written the marker, and its publication is held.
+    let marking: (() => void) | null = null, classifying: (() => void) | null = null, admissionAsked = false;
     const asked = new Promise<void>(resolve => { marking = resolve; });
+    // The worker asks for its classification of the attempt's end.
+    const classified = new Promise<void>(resolve => { classifying = resolve; });
+    // The transaction holding the queue, once it is queued.
+    let ahead: Promise<void> = Promise.resolve();
     if (phase === "queued") {
       const subscribe = host.ref.timeline.subscribe;
-      host.ref.timeline.subscribe = listener => { void queue.run(() => held.pass()); return subscribe(listener); };
+      host.ref.timeline.subscribe = listener => { ahead = queue.run(() => held.pass()); return subscribe(listener); };
     }
     const update = <T>(change: (state: State) => T) => {
-      if (phase === "queued" && state.operations[0].state === "dispatching") marking?.();
+      if (admissionAsked) classifying?.();
+      else if (phase === "queued" && state.operations[0].state === "dispatching") { admissionAsked = true; marking?.(); }
       return queue.run(async () => {
         const next = structuredClone(state);
         const value = change(next);
         const marked = next.operations[0].evidence?.dispatchStartedAt !== undefined &&
           state.operations[0].evidence?.dispatchStartedAt === undefined;
+        // Applied: the marker is written, and its publication held until the
+        // gateway has given up on it.
+        if (phase === "applied" && marked) { admissionAsked = true; marking?.(); await held.pass(); }
         state = next;
-        if (phase === "applied" && marked) { marking?.(); await held.pass(); }
         return value;
       });
     };
@@ -1140,8 +1148,12 @@ for (const phase of ["queued", "applied"] as const) {
     // The gateway's wait on the admission is armed once it has asked for it.
     await asked;
     await host.clock.tick(MARKER_SAVE_TIMEOUT_MS);
+    // Released only once the worker has asked to classify the attempt, so its
+    // classification decides on the marker its own transaction finds.
+    await classified;
     held.release();
     await host.clock.settle(run);
+    await ahead;
     assert.equal(host.sendCount(), 0, "nothing is sent once the gateway gave up on the admission");
     const operation = state.operations[0];
     const gaveUp = anInstanceOf(DeadlineExceeded);
@@ -1170,14 +1182,16 @@ test("a marker save that outlasts its bound is abandoned, and the attempt ends a
   const host = fixture(scope, [{ type: "compaction", status: "completed", trigger: "manual" }]);
   // The signal the gateway hands the admission it waits on, once it has asked.
   const admission: { signal?: AbortSignal } = {}, asked = gate();
+  // The agreed bound on the marker's save: 30 seconds of elapsed time.
+  const bound = 30_000;
   const attempt = host.gateway.compact("a", undefined, {
-    id: "stuck-marker", sendBy: host.clock.now() + MARKER_SAVE_TIMEOUT_MS * 2,
+    id: "stuck-marker", sendBy: host.clock.now() + bound * 2,
     fault: host.fault, cleanupFault: host.cleanupFault, checkpoint: async () => {}, current: () => true,
     dispatch: async (_evidence, signal) => { admission.signal = signal; await asked.pass(); },
   });
   // The wait on the admission is armed as soon as it is asked for.
   await asked.reached;
-  await host.clock.tick(MARKER_SAVE_TIMEOUT_MS - 1);
+  await host.clock.tick(bound - 1);
   assert.equal(admission.signal?.aborted, false, "waited on until its bound");
   await host.clock.tick(1);
   const ended = await attempt.then(() => null, (error: unknown) => error);

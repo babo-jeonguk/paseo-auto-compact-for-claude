@@ -4,6 +4,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createDurableWrites, type DurableFiles } from "./durable";
 import { createScheduler } from "./scheduler";
+import { Stopped } from "./deadline";
 import { createCachedStore, createStore } from "./store";
 import type { Gateway, Observation, State } from "./model";
 import { DEFAULT_SETTINGS } from "../shared/settings";
@@ -94,7 +95,7 @@ for (const save of ["checkpoint", "marker"] as const) for (const phase of ["issu
     const scope = cleanupScope(t);
     const path = join(await scope.folder("compact-shutdown-"), "state.json");
     const { files, holdRename, holdWrite } = heldFiles();
-    let held: ReturnType<typeof holdWrite> | undefined;
+    let held: ReturnType<typeof holdWrite> | undefined, saveEnded: unknown = null;
     let reach!: () => void;
     const reached = new Promise<void>(resolve => { reach = resolve; });
     const old = instance(scope, path, files, {
@@ -102,8 +103,8 @@ for (const save of ["checkpoint", "marker"] as const) for (const phase of ["issu
         held = phase === "issued" ? holdRename(path) : holdWrite(path);
         void held.reached.then(reach);
         const evidence = { native: { ...native, id: execution.id } };
-        await (save === "marker" ? execution.dispatch(evidence, new AbortController().signal) : execution.checkpoint(evidence))
-          .catch(() => {});
+        saveEnded = await (save === "marker" ? execution.dispatch(evidence, new AbortController().signal)
+          : execution.checkpoint(evidence)).then(() => "saved", (error: unknown) => error);
         return { status: "unknown", detail: "stopped" };
       },
     });
@@ -114,6 +115,7 @@ for (const save of ["checkpoint", "marker"] as const) for (const phase of ["issu
     const stopping = old.stop();
     held!.release();
     await stopping;
+    assert.ok(saveEnded instanceof Stopped, `the stopped worker's wait on its save ends with the stop, not ${String(saveEnded)}`);
     // The next instance never sends work its predecessor may have sent.
     let sends = 0;
     const next = instance(scope, path, undefined, { compact: async () => { sends++; return { status: "completed", detail: "done" }; } });
