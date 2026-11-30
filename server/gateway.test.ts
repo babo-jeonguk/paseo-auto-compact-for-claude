@@ -597,12 +597,16 @@ test("unchanged evidence is saved again only once its interval has passed in ela
   // however recent the last save.
   let settled = false;
   const ended = attempt.finally(() => { settled = true; });
+  // Changed while the attempt waits for its next poll.
+  await host.clock.armed(1);
   const unchanged = saves, changedAt = host.clock.now();
   emit({ agentId: "a", event: { type: "subscription_restored" } });
-  await host.clock.pollUntil(() => saves > unchanged);
-  assert.equal(saves, unchanged + 1, "changed evidence is saved once");
+  // One poll, and the next one armed once it has saved.
+  await host.clock.tick(1);
+  await host.clock.armed(1);
+  assert.equal(saves, unchanged + 1, "changed evidence is saved once, at the next poll");
   assert.deepEqual(last, { boundary: false, invalidated: false }, "the save carries the changed evidence: no turn proven");
-  assert.ok(host.clock.now() - changedAt < CHECKPOINT_INTERVAL_MS, "within the interval of the last save");
+  assert.equal(host.clock.now() - changedAt, 1, "one poll after the change");
   assert.equal(settled, false, "the attempt is still observed");
   host.stop();
   assert.equal((await ended).status, "unknown");
@@ -1112,10 +1116,10 @@ for (const phase of ["queued", "applied"] as const) {
     // Queued: a transaction ahead of the admission holds the queue from the
     // read just before sending. Applied: the admission's transaction has
     // written the marker, and its publication is held.
-    let marking: (() => void) | null = null, classifying: (() => void) | null = null, admissionAsked = false;
+    let marking: (() => void) | null = null, askClassification: (() => void) | null = null, admissionAsked = false;
     const asked = new Promise<void>(resolve => { marking = resolve; });
     // The worker asks for its classification of the attempt's end.
-    const classified = new Promise<void>(resolve => { classifying = resolve; });
+    const classificationAsked = new Promise<void>(resolve => { askClassification = resolve; });
     // The transaction holding the queue, once it is queued.
     let ahead: Promise<void> = Promise.resolve();
     if (phase === "queued") {
@@ -1123,7 +1127,7 @@ for (const phase of ["queued", "applied"] as const) {
       host.ref.timeline.subscribe = listener => { ahead = queue.run(() => held.pass()); return subscribe(listener); };
     }
     const update = <T>(change: (state: State) => T) => {
-      if (admissionAsked) classifying?.();
+      if (admissionAsked) askClassification?.();
       else if (phase === "queued" && state.operations[0].state === "dispatching") { admissionAsked = true; marking?.(); }
       return queue.run(async () => {
         const next = structuredClone(state);
@@ -1150,7 +1154,7 @@ for (const phase of ["queued", "applied"] as const) {
     await host.clock.tick(MARKER_SAVE_TIMEOUT_MS);
     // Released only once the worker has asked to classify the attempt, so its
     // classification decides on the marker its own transaction finds.
-    await classified;
+    await classificationAsked;
     held.release();
     await host.clock.settle(run);
     await ahead;
@@ -1183,15 +1187,15 @@ test("a marker save that outlasts its bound is abandoned, and the attempt ends a
   // The signal the gateway hands the admission it waits on, once it has asked.
   const admission: { signal?: AbortSignal } = {}, asked = gate();
   // The agreed bound on the marker's save: 30 seconds of elapsed time.
-  const bound = 30_000;
+  const EXPECTED_MARKER_SAVE_TIMEOUT_MS = 30_000;
   const attempt = host.gateway.compact("a", undefined, {
-    id: "stuck-marker", sendBy: host.clock.now() + bound * 2,
+    id: "stuck-marker", sendBy: host.clock.now() + EXPECTED_MARKER_SAVE_TIMEOUT_MS * 2,
     fault: host.fault, cleanupFault: host.cleanupFault, checkpoint: async () => {}, current: () => true,
     dispatch: async (_evidence, signal) => { admission.signal = signal; await asked.pass(); },
   });
   // The wait on the admission is armed as soon as it is asked for.
   await asked.reached;
-  await host.clock.tick(bound - 1);
+  await host.clock.tick(EXPECTED_MARKER_SAVE_TIMEOUT_MS - 1);
   assert.equal(admission.signal?.aborted, false, "waited on until its bound");
   await host.clock.tick(1);
   const ended = await attempt.then(() => null, (error: unknown) => error);
