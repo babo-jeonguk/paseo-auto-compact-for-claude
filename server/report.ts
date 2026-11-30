@@ -1,5 +1,6 @@
 import { DeadlineExceeded, Stopped } from "./deadline";
 import type { ClientDefectEntry } from "../shared/rpc";
+import { causeChain } from "../shared/causes";
 import { describe } from "../shared/describe";
 
 // The Paseo client's own codes for a lost connection and a request that timed
@@ -105,23 +106,14 @@ export interface Reporter {
 const fieldOf = (error: Error, field: "code" | "path"): string => field in error ? describe(Reflect.get(error, field)) : "";
 
 // One cause is judged by what it says, including its cause chain: its name,
-// message, code and the path it concerns. A new object for the same trouble
-// with the same file is not logged again for the same subject, and the same
-// trouble with another file is another cause.
+// message, code and the path it concerns, with a value that is not an error
+// judged by its own text. A new object for the same trouble with the same file
+// is not logged again for the same subject, and the same trouble with another
+// file is another cause.
 function signature(cause: unknown): string {
-  const parts: string[] = [];
-  const seen = new Set<unknown>();
-  let current: unknown = cause;
-  while (current !== null && current !== undefined && !seen.has(current)) {
-    seen.add(current);
-    if (!(current instanceof Error)) {
-      parts.push(describe(current));
-      break;
-    }
-    parts.push([current.name, current.message, fieldOf(current, "code"), fieldOf(current, "path")].join("\u0000"));
-    current = current.cause;
-  }
-  return parts.join("\u0001");
+  return causeChain(cause).map(current => current instanceof Error
+    ? [current.name, current.message, fieldOf(current, "code"), fieldOf(current, "path")].join("\u0000")
+    : describe(current)).join("\u0001");
 }
 
 export function createReporter(log: (subject: string, error: unknown) => void,

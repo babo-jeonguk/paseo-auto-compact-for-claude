@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
 import { CLIENT_DEFECT_LIMITS, type ClientDefectEntry, type ClientDefectReport } from "../shared/rpc";
+import { causeChain } from "../shared/causes";
 import { describe } from "../shared/describe";
 
 // Reports a defect in the client's own background work, naming the work it
@@ -24,24 +25,14 @@ const errorEntry = (error: Error): ErrorEntry => {
   return entry;
 };
 
-// The defect and its causes in order: an error is described, a value that is
-// not an error ends the chain as its description, a cycle stops it, and so does
-// the contract's cause limit.
-const chainOf = (error: unknown): ClientDefectEntry[] => {
-  const chain: ClientDefectEntry[] = [];
-  const seen = new Set<unknown>();
-  let current: unknown = error;
-  while (current instanceof Error) {
-    chain.push(errorEntry(current));
-    seen.add(current);
-    if (chain.length > CLIENT_DEFECT_LIMITS.causes) return chain;
-    const cause: unknown = current.cause;
-    if (cause === null || cause === undefined || seen.has(cause)) return chain;
-    current = cause;
-  }
-  chain.push({ kind: "value", description: cut(describe(current), CLIENT_DEFECT_LIMITS.message) });
-  return chain;
-};
+// The defect and its causes in order, as the contract sends them: an error is
+// described, a value that is not an error is its description, and the chain
+// stops at a cycle or the contract's cause limit.
+const chainOf = (error: unknown): ClientDefectEntry[] =>
+  causeChain(error, CLIENT_DEFECT_LIMITS.causes + 1).map(value =>
+    value instanceof Error
+      ? errorEntry(value)
+      : { kind: "value", description: cut(describe(value), CLIENT_DEFECT_LIMITS.message) });
 
 export function createClientReporter(send: (input: ClientDefectReport) => Promise<unknown>): ClientReport {
   return (subject, error) => {
