@@ -46,3 +46,16 @@ test('a bundle the check cannot read fails the check with the read failure, not 
   assert.ok(failed.stderr.includes("code: 'EISDIR'"), failed.stderr);
   assert.ok(!failed.stderr.includes('StaleObserverBundle'), failed.stderr);
 });
+
+test('a missing bundle fails the check as stale', async (t) => {
+  const scope = cleanupScope(t);
+  const root = await scope.folder('compact-build-observer-');
+  await mkdir(join(root, 'scripts'));
+  await mkdir(join(root, 'server'));
+  const copy = join(root, 'scripts', 'build-observer.mjs');
+  await copyFile(script, copy);
+  await writeFile(join(root, 'server', 'observer-source.mjs'), 'export const source = 1;\n');
+  const failed = await scope.run(process.execPath, [copy, '--check'], { timeout: BUILD_MS }).then(() => null, (error) => error);
+  assert.equal(failed?.code, 1, 'the check fails');
+  assert.ok(failed.stderr.includes('StaleObserverBundle: Observer bundle is stale; run npm run build:observer'), failed.stderr);
+});

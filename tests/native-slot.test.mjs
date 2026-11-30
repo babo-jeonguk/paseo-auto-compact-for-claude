@@ -25,3 +25,11 @@ test('an owner file that cannot be read fails with that read failure, not as a s
   await rm(join(directory, 'owner.json'), { recursive: true });
   await release();
 });
+
+test('a slot whose owner has not written its file yet is owned, by an owner still starting', async (t) => {
+  const directory = join(await cleanupScope(t).folder('compact-slot-'), 'lock');
+  // The lock folder is taken before its owner file is written.
+  await mkdir(directory);
+  await assert.rejects(acquireNativeSlot(directory),
+    sameAs(anInstanceOf(NativeSlotOwned, { directory, owner: 'initializing' })));
+});
