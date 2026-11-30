@@ -11,7 +11,7 @@ export interface SharedClock {
   subscribe(listener: (now: number) => void, nextAt: (now: number) => number | null): () => void;
   /** Recompute the earliest boundary after a subscriber's inputs changed (call after each render). */
   reschedule(): void;
-  /** Notify every subscriber now (e.g. the app returned to the foreground), then reschedule. */
+  /** Arm the next timer, then tell every current subscriber now, in order (e.g. the app returned to the foreground). A listener that throws ends that round; the timer is already armed. */
   notify(): void;
   now(): number;
 }
@@ -36,15 +36,19 @@ export function createSharedClock(timers: ClockTimers): SharedClock {
   let scheduledAt: number | null = null;
 
   // Recompute each boundary and arm one timer for the earliest, all at `now`.
-  // A boundary at or before the time its control was told about is the one it
-  // has not rendered yet, so it is never armed again, inside a wake or between.
+  // A boundary still ahead is always armed. A newly computed boundary that has
+  // passed is armed only if it is later than the time its control was last
+  // told: one at or before it is the boundary the control has not rendered
+  // yet, so it is never armed again, inside a wake or between.
   const schedule = (now: number) => {
     let at: number | null = null;
     for (const subscriber of subscribers) {
       // An overdue boundary is still undelivered: keep it so the timer runs at once.
-      if (subscriber.next == null || subscriber.next > now) subscriber.next = subscriber.nextAt(now);
-      if (subscriber.next != null && subscriber.deliveredAt !== undefined && subscriber.next <= subscriber.deliveredAt)
-        subscriber.next = null;
+      if (subscriber.next == null || subscriber.next > now) {
+        const next = subscriber.nextAt(now);
+        const told = next != null && next <= now && subscriber.deliveredAt !== undefined && next <= subscriber.deliveredAt;
+        subscriber.next = told ? null : next;
+      }
       if (subscriber.next != null && (at === null || subscriber.next < at)) at = subscriber.next;
     }
     if (at === scheduledAt && (at === null || at > now)) return;
