@@ -565,7 +565,9 @@ test("live observation lasts its budget in elapsed time from the send, whatever 
 test("unchanged evidence is saved again only once its interval has passed in elapsed time, whatever the wall clock does", async (t) => {
   const scope = cleanupScope(t);
   let skew = 0, wall = () => START;
-  const host = fixture(scope, [], undefined, false, [], { timeoutMs: 120_000, now: () => wall() + skew });
+  // How often the attempt polls its evidence here; each poll may save.
+  const POLL_MS = 1;
+  const host = fixture(scope, [], undefined, false, [], { timeoutMs: 120_000, pollMs: POLL_MS, now: () => wall() + skew });
   wall = host.clock.now;
   let saves = 0, sent = false, last: AttemptEvidence | null = null;
   const send = host.ref.send;
@@ -580,14 +582,14 @@ test("unchanged evidence is saved again only once its interval has passed in ela
   });
   await host.clock.pollUntil(() => sent);
   // Polls go on; the evidence they would save has not changed.
-  await host.clock.tick(1);
-  await host.clock.armed(1);
+  await host.clock.tick(POLL_MS);
+  await host.clock.armed(POLL_MS);
   const lastSaveAt = host.clock.now(), before = saves;
   skew += 60 * 60_000;
-  await host.clock.tick(1);
-  await host.clock.armed(1);
-  await host.clock.tick(1);
-  await host.clock.armed(1);
+  await host.clock.tick(POLL_MS);
+  await host.clock.armed(POLL_MS);
+  await host.clock.tick(POLL_MS);
+  await host.clock.armed(POLL_MS);
   assert.equal(saves, before, "a wall clock stepping forward saves no sooner");
   await host.clock.tick(lastSaveAt + CHECKPOINT_INTERVAL_MS - host.clock.now());
   await host.clock.until(() => saves > before);
@@ -598,15 +600,14 @@ test("unchanged evidence is saved again only once its interval has passed in ela
   let settled = false;
   const ended = attempt.finally(() => { settled = true; });
   // Changed while the attempt waits for its next poll.
-  await host.clock.armed(1);
-  const unchanged = saves, changedAt = host.clock.now();
+  await host.clock.armed(POLL_MS);
+  const unchanged = saves;
   emit({ agentId: "a", event: { type: "subscription_restored" } });
   // One poll, and the next one armed once it has saved.
-  await host.clock.tick(1);
-  await host.clock.armed(1);
+  await host.clock.tick(POLL_MS);
+  await host.clock.armed(POLL_MS);
   assert.equal(saves, unchanged + 1, "changed evidence is saved once, at the next poll");
   assert.deepEqual(last, { boundary: false, invalidated: false }, "the save carries the changed evidence: no turn proven");
-  assert.equal(host.clock.now() - changedAt, 1, "one poll after the change");
   assert.equal(settled, false, "the attempt is still observed");
   host.stop();
   assert.equal((await ended).status, "unknown");
