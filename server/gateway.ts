@@ -6,7 +6,7 @@ import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVA
   pause, readWithin, SEND_TIMEOUT_MS, Stopped, systemTimers, type Timers } from "./deadline";
 import { claudeProvider } from "../shared/providers";
 import { SESSION_RESUME_REQUIRED } from "../shared/rpc";
-import { createKeyedQueue } from "./queue";
+import { createKeyedQueue } from "../shared/queue";
 import { waitAll } from "./group";
 export { claudeProvider } from "../shared/providers";
 

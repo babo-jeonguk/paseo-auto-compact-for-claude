@@ -11,7 +11,7 @@ import { createOperationWorker, leftoverRetirement, recoverOperations, inputFing
 import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "./policy";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
 import { createGroup, failureOf, waitAll } from "./group";
-import { createQueue } from "./queue";
+import { createQueue } from "../shared/queue";
 import { conversationSubject, hostUnavailable, SubjectFailure, type Reporter } from "./report";
 
 // A failure is the plugin's own stop, or a conversation's stop inside its subject.

@@ -10,7 +10,7 @@ import { CHECKPOINT_INTERVAL_MS, createGateway, EVIDENCE_POLL_MS, HostNotAttache
 import { createObserver, QUERY_RESTARTED_REFUSAL } from "./observer";
 import { createOperationWorker } from "./operations";
 import { createScheduler } from "./scheduler";
-import { createKeyedQueue, createQueue } from "./queue";
+import { createKeyedQueue, createQueue } from "../shared/queue";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { changes } from "../tests/support/changes";
 import { anInstanceOf, assertSame, sameAs } from "../tests/support/same";
