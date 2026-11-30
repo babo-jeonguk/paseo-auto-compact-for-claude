@@ -209,6 +209,9 @@ test("a retry whose save is held wakes at the time it was saved for, not a backo
   await run;
   assert.equal(f.operation.nextAttemptAt, 1000 + delay, "saved for the decision's time plus the backoff");
   assert.equal(f.timers.pendingWithin(delay - slow), 1, "the wake-up is armed for what is left of it");
+  worker.stop();
+  f.reporter.assertReports([ofOperationA(anInstanceOf(SettingsUnavailable))],
+    "the request's cause is reported when the worker stops before it expires");
 });
 
 test("a dispatch marker that reaches the worker after the send deadline is refused, and the request expires unsent", async (t) => {
