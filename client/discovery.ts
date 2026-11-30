@@ -181,8 +181,8 @@ export function installDiscovery(options: DiscoveryOptions): () => void {
     }
   });
   schedule("mount");
-  // The recovery itself already told the status controls; discovery only
-  // refreshes the conversation list.
+  // The cadence tells the status controls about a recovery itself, right
+  // after this listener; discovery only refreshes the conversation list.
   const stopRecovered = options.signals.onSessionRecovered(() => schedule("reconnect"));
   const stopSurface = options.surface.onChange(next => {
     const was = active;

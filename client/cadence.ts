@@ -72,13 +72,19 @@ export function createSessionSignals(timers: Pick<ClockTimers, "setTimeout">): S
     announced = false;
   };
 
-  // A host event after discovery's failure, announced once per outage. Every
-  // conversation starts over from the ten-second poll, so reset every count
-  // before telling a listener to refresh.
-  const hostReconnected = () => {
-    if (announced) return;
+  // The host is reachable again: this outage is announced, and every
+  // conversation starts over from the ten-second poll. Both kinds of evidence
+  // make this change at once, before anyone is told.
+  const reconnected = () => {
     announced = true;
     failuresBySession.clear();
+  };
+
+  // A host event after discovery's failure, announced once per outage and told
+  // to every status control at once.
+  const hostReconnected = () => {
+    if (announced) return;
+    reconnected();
     for (const listener of [...reconnectListeners]) listener();
   };
 
@@ -91,12 +97,11 @@ export function createSessionSignals(timers: Pick<ClockTimers, "setTimeout">): S
       if (next === 0) failuresBySession.delete(key);
       else failuresBySession.set(key, next);
       if (event === "success" && previous > 0) {
-        // The read that sees the host again is a reconnect: every conversation
-        // starts over now, before the notification runs, so a failure recorded
-        // after it keeps its count. The read has already succeeded; telling the
-        // listeners inside it would let their work fail that read.
-        announced = true;
-        failuresBySession.clear();
+        // The read that sees the host again is a reconnect, made now so a
+        // failure recorded after it keeps its count. The read has already
+        // succeeded; telling the listeners inside it would let their work fail
+        // that read, so they are told on a later task.
+        reconnected();
         recovered();
       }
     },
