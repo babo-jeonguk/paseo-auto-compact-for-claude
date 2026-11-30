@@ -1,4 +1,5 @@
 import { DeadlineExceeded, Stopped } from "./deadline";
+import type { ClientDefectEntry } from "../shared/rpc";
 
 // The Paseo client's own codes for a lost connection and a request that timed
 // out waiting for one (`DaemonConnectionError` in @getpaseo/client).
@@ -10,6 +11,20 @@ export const hostUnavailable = (error: unknown) => error instanceof DeadlineExce
   (error instanceof Error && "code" in error && HOST_CONNECTION_CODES.includes(error.code)) ||
   // The Paseo client rejects with a plain Error carrying only this message.
   (error instanceof Error && error.message === "Daemon client closed");
+
+// A defect in the plugin's client, rebuilt from the report it sent: its name,
+// message, code and stack, with each cause it sent as its own ClientDefect.
+export class ClientDefect extends Error {
+  readonly code: string | null = null;
+}
+export const clientDefect = (_chain: readonly ClientDefectEntry[]): ClientDefect => {
+  throw new NotImplemented();
+};
+// The subject a client defect is logged under: the client and the work it came from.
+export const clientSubject = (_work: string): string => {
+  throw new NotImplemented();
+};
+class NotImplemented extends Error {}
 
 // Every cause of a group, recursively; anything else is its own single cause.
 // The one rule for taking a group apart, for the reporter and the worker.
