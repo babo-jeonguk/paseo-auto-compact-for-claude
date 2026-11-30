@@ -511,22 +511,23 @@ test('typed code calls no deprecated API', () => {
 // A check that passes on any error, or on one whose wording matches, passes on
 // the wrong error too.
 test('unit tests name an error by its type, fields or identity, never by its wording', () => {
+  const loose = [
+    'await assert.rejects(work);',
+    'assert.throws(() => parse(text));',
+    'await assert.rejects(work, /disk full/);',
+    "await assert.rejects(work, 'disk full');",
+    'assert.throws(() => parse(text), `bad ${name}`);',
+    "await assert['rejects'](work, /busy/);",
+    'await assert.rejects(work, guard ? Refusal : /window/);',
+    "await assert.rejects(work, guard ? 'busy' : Refusal);",
+    "await assert.rejects(work, { message: 'disk full' });",
+    "await assert.rejects(work, { name: 'Refusal', 'message': /busy/ });",
+    "assert.equal(error.constructor.name, 'Refusal');",
+    'assert.match(error.message, /busy/);',
+    'assert.doesNotMatch(failure.message, /EIO/);',
+  ];
   for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts', 'tests/support/scope.ts']) {
-    for (const code of [
-      'await assert.rejects(work);',
-      'assert.throws(() => parse(text));',
-      'await assert.rejects(work, /disk full/);',
-      "await assert.rejects(work, 'disk full');",
-      'assert.throws(() => parse(text), `bad ${name}`);',
-      "await assert['rejects'](work, /busy/);",
-      'await assert.rejects(work, guard ? Refusal : /window/);',
-      "await assert.rejects(work, guard ? 'busy' : Refusal);",
-      "await assert.rejects(work, { message: 'disk full' });",
-      "await assert.rejects(work, { name: 'Refusal', 'message': /busy/ });",
-      "assert.equal(error.constructor.name, 'Refusal');",
-      'assert.match(error.message, /busy/);',
-      'assert.doesNotMatch(failure.message, /EIO/);',
-    ]) flags(file, code, /by its type, its code or fields/);
+    for (const code of loose) flags(file, code, /by its type, its code or fields/);
     for (const code of [
       'await assert.rejects(work, Refusal);',
       "await assert.rejects(work, Refusal, 'a refusal, not a fault');",
@@ -538,21 +539,25 @@ test('unit tests name an error by its type, fields or identity, never by its wor
       "assert.equal(error.name, 'Refusal');",
     ]) passes(file, code);
   }
+  // Product code and the suites that run real processes are other rules' scope.
+  for (const file of ['server/a.ts', 'client/a.tsx', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'])
+    for (const code of loose) passes(file, code);
 });
 
 // The real clock differs on every run, so a test that reads it can pass or
 // fail by when it runs.
 test('unit tests read no real clock', () => {
+  const realClock = [
+    'const at = Date.now();',
+    'const now = Date.now;',
+    'const at = globalThis.Date.now();',
+    "const at = globalThis['Date'].now();",
+    'const stamp = new Date().toISOString();',
+    'const text = Date();',
+    'const today = new globalThis.Date();',
+  ];
   for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts', 'tests/support/scope.ts']) {
-    for (const code of [
-      'const at = Date.now();',
-      'const now = Date.now;',
-      'const at = globalThis.Date.now();',
-      "const at = globalThis['Date'].now();",
-      'const stamp = new Date().toISOString();',
-      'const text = Date();',
-      'const today = new globalThis.Date();',
-    ]) flags(file, code, /never the real clock/);
+    for (const code of realClock) flags(file, code, /never the real clock/);
     for (const code of [
       'const stamp = new Date(1_000).toISOString();',
       'const present = Date.UTC(2026, 0, 1);',
@@ -560,6 +565,10 @@ test('unit tests read no real clock', () => {
       'const at = Date.parse(text);',
     ]) passes(file, code);
   }
+  // The entry point wires the real clock in, and the simulation and E2E suites
+  // run real processes on real time.
+  for (const file of ['index.server.ts', 'client/a.tsx', 'scripts/a.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'])
+    for (const code of realClock) passes(file, code);
 });
 
 test('product timer and deadline arguments are named constants', () => {

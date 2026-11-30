@@ -1,16 +1,18 @@
 // Loaded with --import into the Paseo release watch's child process only: it
 // fakes the two things the watch reaches, the gh CLI and the npm registry, so
 // a test can make one of them fail without contacting GitHub or npm.
-// WATCH_FAULT names which: "gh" fails every gh call, "registry" answers 503.
+// WATCH_FAULT names which: "gh" fails every gh call, printing WATCH_GH_STDERR,
+// "registry" answers 503. Importing it patches the process that imports it, so
+// a test only hands its path to the child.
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 
 const fault = process.env.WATCH_FAULT;
-export const GH_STDERR = 'gh: authentication required';
+const ghStderr = process.env.WATCH_GH_STDERR ?? '';
 
 childProcess.execFile = (_file, _args, _options, callback) => {
   queueMicrotask(() => fault === 'gh'
-    ? callback(Object.assign(new Error('Command failed: gh'), { code: 4 }), '', `${GH_STDERR}\n`)
+    ? callback(Object.assign(new Error('Command failed: gh'), { code: 4 }), '', `${ghStderr}\n`)
     : callback(null, '[]', ''));
   return { stdin: { end() {} } };
 };

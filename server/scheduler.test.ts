@@ -1646,10 +1646,17 @@ test("Compact now accepts a request with one time: the reservation it ends and t
   const f = fixture(t);
   const s = f.make({ clockStep: 1 });
   await s.ready;
-  assert.equal((await s.compactNow("a", f.agents[0].revision!, "11111111-1111-4111-8111-111111111111")).status, "running");
-  const operation = f.state.operations.find(entry => entry.id === "11111111-1111-4111-8111-111111111111");
-  const job = f.state.jobs.find(entry => entry.agentId === "a");
+  // The acceptance write, before the worker moves the operation on.
+  const held = f.holdWrite();
+  const accepted = s.compactNow("a", f.agents[0].revision!, "11111111-1111-4111-8111-111111111111");
+  await held.reached;
+  const written = held.carries();
+  held.release();
+  assert.equal((await accepted).status, "running");
+  const operation = written?.operations.find(entry => entry.id === "11111111-1111-4111-8111-111111111111");
+  const job = written?.jobs.find(entry => entry.agentId === "a");
   assert.ok(operation && job);
+  assert.equal(operation.updatedAt, operation.createdAt);
   assert.equal(operation.sendBy, operation.createdAt + SEND_DEADLINE_MS.manual);
   assert.equal(job.endedAt, operation.createdAt, "the reservation the request ends is that time too");
   assert.equal(operation.reservationEndedAt, operation.createdAt);

@@ -3,11 +3,12 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import { cleanupScope } from './support/scope.ts';
-import { GH_STDERR } from './support/watch-faults.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const faults = fileURLToPath(new URL('./support/watch-faults.mjs', import.meta.url));
 const TAGS_URL = 'https://registry.npmjs.org/-/package/@getpaseo%2Fcli/dist-tags';
+// What the faked gh prints when it fails; the preload reads it from the child's environment.
+const GH_STDERR = 'gh: authentication required';
 // A dry run with both dependencies faked ends within a second or two (most of
 // it loading tsx); this bounds only a hung child.
 const WATCH_MS = 30_000;
@@ -18,7 +19,7 @@ async function failedRun(t, fault) {
   const scope = cleanupScope(t);
   const failure = await scope.run(process.execPath,
     ['--import', 'tsx', '--import', faults, 'scripts/watch-paseo-release.ts', '--dry-run'],
-    { cwd: root, timeout: WATCH_MS, env: { ...process.env, WATCH_FAULT: fault } }).then(() => null, (error) => error);
+    { cwd: root, timeout: WATCH_MS, env: { ...process.env, WATCH_FAULT: fault, WATCH_GH_STDERR: GH_STDERR } }).then(() => null, (error) => error);
   assert.equal(failure?.code, 1, 'the run fails');
   return failure.stderr;
 }
