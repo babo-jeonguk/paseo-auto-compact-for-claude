@@ -184,6 +184,45 @@ test("a control told about a boundary is not told again before it has rendered",
   assert.deepEqual(seen, [start]);
 });
 
+test("a control told about a boundary is not told again when another control renders before it does", async () => {
+  const timers = fakeTimers();
+  const clock = createSharedClock(timers);
+  const start = timers.now();
+  const seen = [];
+  let boundary = start + 1_000;
+  // Its boundary stays at the one it was told about until it renders.
+  clock.subscribe(now => seen.push(now), () => boundary);
+  clock.subscribe(() => {}, now => now + 60_000);
+  await timers.tick(1_000);
+  assert.deepEqual(seen, [start + 1_000]);
+  // Another control renders and reschedules first.
+  clock.reschedule();
+  assert.deepEqual(timers.dueTimes, [start + 61_000], "the boundary it was told about is not armed again");
+  // Once it renders, its next boundary is armed.
+  boundary = start + 2_000;
+  clock.reschedule();
+  assert.deepEqual(timers.dueTimes, [start + 2_000]);
+  await timers.jump(1_000);
+  assert.deepEqual(seen, [start + 1_000, start + 2_000]);
+});
+
+test("a later boundary that passed before the control was told is still delivered", async () => {
+  const timers = fakeTimers();
+  const clock = createSharedClock(timers);
+  const start = timers.now();
+  const seen = [];
+  let boundary = start + 1_000;
+  clock.subscribe(now => seen.push(now), () => boundary);
+  await timers.tick(1_000);
+  // Its render chose a boundary that a busy event loop let pass before it rescheduled.
+  boundary = start + 1_500;
+  const ticking = timers.tick(1_000);
+  clock.reschedule();
+  await ticking;
+  await timers.tick(0);
+  assert.deepEqual(seen, [start + 1_000, start + 2_000]);
+});
+
 test("the clock reads the current time from its timers", async () => {
   const timers = fakeTimers();
   const clock = createSharedClock(timers);

@@ -172,6 +172,20 @@ test("a status read that recovers after failures says the host is reachable agai
   assert.deepEqual(recovered, ["recovered"], "a listener that left before the recovery was told is not called");
 });
 
+test("a listener added while the signals are told waits for the next one", async () => {
+  const timers = fakeTimers();
+  const { hostReconnected, onHostReconnected, onSessionRecovered, sessionFailures } = createSessionSignals(timers);
+  const told = [];
+  onSessionRecovered(() => { told.push("recovered"); onSessionRecovered(() => told.push("added on recovery")); });
+  onHostReconnected(() => { told.push("reconnected"); onHostReconnected(() => told.push("added on reconnect")); });
+  const read = statusRead(sessionFailures("host:conversation-added"));
+  await read("failure");
+  await read("success");
+  await timers.tick(0);
+  hostReconnected();
+  assert.deepEqual(told, ["recovered", "reconnected"]);
+});
+
 test("a recovery listener that throws does not change the read that recorded the recovery", async () => {
   const timers = fakeTimers();
   const { onSessionRecovered, sessionFailures } = createSessionSignals(timers);
