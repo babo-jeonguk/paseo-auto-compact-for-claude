@@ -1,4 +1,4 @@
-import type { ClockTimers } from "./clock";
+import { systemClockTimers, type ClockTimers } from "./clock";
 
 export const SESSION_POLL_MS = 10_000; // safety poll while the surface is active
 export const SESSION_BACKOFF_MS = 30_000; // after SESSION_BACKOFF_FAILURES consecutive failures
@@ -23,54 +23,61 @@ export interface SessionSignals {
   sessionFailures(key: string): { count(): number; record(event: PollEvent): void };
 }
 
-export function createSessionSignals(_timers: Pick<ClockTimers, "setTimeout">): SessionSignals {
-  throw new Error("not implemented");
+export function createSessionSignals(timers: Pick<ClockTimers, "setTimeout">): SessionSignals {
+  const failuresBySession = new Map<string, number>();
+  const recoveryListeners = new Set<() => void>();
+  const reconnectListeners = new Set<() => void>();
+
+  // Recovery is told on a later task, after the read that recorded it has
+  // resolved, as TanStack Query defers its own notifications. Only the
+  // listeners still registered when that task runs are told.
+  const deliver = () => {
+    for (const listener of recoveryListeners) listener();
+  };
+
+  // A status poll that recovers after failures is a reconnect signal for discovery.
+  const onSessionRecovered = (listener: () => void) => {
+    recoveryListeners.add(listener);
+    return () => { recoveryListeners.delete(listener); };
+  };
+
+  // A detected reconnect refreshes every mounted status control.
+  const onHostReconnected = (listener: () => void) => {
+    reconnectListeners.add(listener);
+    return () => { reconnectListeners.delete(listener); };
+  };
+
+  // Every conversation starts over from the ten-second poll after a reconnect:
+  // reset every count before telling a listener to refresh.
+  const hostReconnected = () => {
+    failuresBySession.clear();
+    for (const listener of reconnectListeners) listener();
+  };
+
+  // Every control of one conversation shares its backoff, however many are mounted.
+  const sessionFailures = (key: string) => ({
+    count: () => failuresBySession.get(key) ?? 0,
+    record(event: PollEvent) {
+      const previous = failuresBySession.get(key) ?? 0;
+      const next = pollFailures(previous, event);
+      if (next === 0) failuresBySession.delete(key);
+      else failuresBySession.set(key, next);
+      // The read that sees the host again has already succeeded; telling the
+      // listeners inside it would let their work fail that read.
+      if (event === "success" && previous > 0) timers.setTimeout(deliver, 0);
+    },
+  });
+
+  return { onSessionRecovered, onHostReconnected, hostReconnected, sessionFailures };
 }
 
 export function pollFailures(previous: number, event: PollEvent): number {
   return event === "failure" ? previous + 1 : 0;
 }
 
-const failuresBySession = new Map<string, number>();
-const recoveryListeners = new Set<() => void>();
-const reconnectListeners = new Set<() => void>();
-
-// A status poll that recovers after failures is a reconnect signal for discovery.
-export function onSessionRecovered(listener: () => void): () => void {
-  recoveryListeners.add(listener);
-  return () => { recoveryListeners.delete(listener); };
-}
-
-// A detected reconnect refreshes every mounted status control.
-export function onHostReconnected(listener: () => void): () => void {
-  reconnectListeners.add(listener);
-  return () => { reconnectListeners.delete(listener); };
-}
-
-// Every conversation starts over from the ten-second poll after a reconnect.
-export function hostReconnected(): void {
-  failuresBySession.clear();
-  for (const listener of reconnectListeners) {
-    try { listener(); } catch { /* one broken listener must not stop the rest */ }
-  }
-}
-
-// Every control of one conversation shares its backoff, however many are mounted.
-export function sessionFailures(key: string): { count(): number; record(event: PollEvent): void } {
-  return {
-    count: () => failuresBySession.get(key) ?? 0,
-    record(event) {
-      const previous = failuresBySession.get(key) ?? 0;
-      const next = pollFailures(previous, event);
-      if (next === 0) failuresBySession.delete(key);
-      else failuresBySession.set(key, next);
-      if (event === "success" && previous > 0)
-        for (const listener of recoveryListeners) {
-          try { listener(); } catch { /* one broken listener must not stop the rest */ }
-        }
-    },
-  };
-}
+// The client shares one set of signals on the real timers.
+export const { onSessionRecovered, onHostReconnected, hostReconnected, sessionFailures } =
+  createSessionSignals(systemClockTimers);
 
 export function sessionPollDelay(input: { active: boolean; failures: number }): number | false {
   if (!input.active) return false;
