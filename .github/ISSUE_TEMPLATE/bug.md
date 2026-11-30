@@ -21,4 +21,4 @@ labels: bug, needs-triage
 
 ## Logs
 
-<!-- Lines with the [auto-compact-for-claude] prefix from the Paseo daemon log, and the conversation's status or result shown by the plugin. -->
+<!-- The plugin's log in Paseo, or the Paseo daemon log: each line with the [auto-compact-for-claude] prefix together with the lines that follow it, which hold its stack and causes. Also the conversation's status or result shown by the plugin. -->
