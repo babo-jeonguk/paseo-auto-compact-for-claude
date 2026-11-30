@@ -565,7 +565,9 @@ test("live observation lasts its budget in elapsed time from the send, whatever 
 test("unchanged evidence is saved again only once its interval has passed in elapsed time, whatever the wall clock does", async (t) => {
   const scope = cleanupScope(t);
   let skew = 0, wall = () => START;
-  // How often the attempt polls its evidence here; each poll may save.
+  // The attempt's evidence poll here: this short so the test runs several
+  // polls, each of which may save, well before the unchanged evidence's
+  // checkpoint interval is due.
   const POLL_MS = 1;
   const host = fixture(scope, [], undefined, false, [], { timeoutMs: 120_000, pollMs: POLL_MS, now: () => wall() + skew });
   wall = host.clock.now;
