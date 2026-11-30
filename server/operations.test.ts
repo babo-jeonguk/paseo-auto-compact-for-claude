@@ -196,6 +196,56 @@ test("a retry decision saves one time for its wake-up and its update, the backof
   assert.equal((nextAttemptAt ?? 0) - updatedAt, retryDelay("operation-a", 1));
 });
 
+test("a retry whose save is held wakes at the time it was saved for, not a backoff after the save", async (t) => {
+  const f = fixture(t), worker = f.make(async () => null);
+  cleanupScope(t).defer(() => worker.stop());
+  const held = f.holdCommit(retrying);
+  const run = worker.reconcile();
+  await held.reached;
+  const delay = retryDelay("operation-a", 1), slow = 400;
+  f.advance(slow);
+  await f.timers.tick(slow);
+  held.release();
+  await run;
+  assert.equal(f.operation.nextAttemptAt, 1000 + delay, "saved for the decision's time plus the backoff");
+  assert.equal(f.timers.pendingWithin(delay - slow), 1, "the wake-up is armed for what is left of it");
+});
+
+test("a dispatch marker that reaches the worker after the send deadline is refused, and the request expires unsent", async (t) => {
+  const f = fixture(t);
+  let refused: unknown;
+  f.gateway.compact = async (_id, _expected, execution) => {
+    f.advance(180_000);
+    try {
+      await execution.checkpoint({ dispatchStartedAt: f.time });
+    } catch (error) {
+      refused = error;
+      throw error;
+    }
+    f.record("a:sent");
+    return { status: "completed", detail: "matching evidence" };
+  };
+  await f.make().reconcile();
+  assertSame(refused, anInstanceOf(OwnershipExpired, { operationId: "operation-a" }));
+  assert.equal(f.operation.evidence?.dispatchStartedAt, undefined, "the marker was never written");
+  assert.equal(f.operation.state, "expired");
+  assert.equal(f.events.includes("a:sent"), false, "nothing was sent");
+  f.reporter.assertReports([ofOperationA(refused)]);
+});
+
+test("the worker decides whether an attempt is current on the time its gate hands it", async (t) => {
+  const f = fixture(t);
+  let answers: boolean[] = [];
+  f.gateway.compact = async (_id, _expected, execution) => {
+    answers = [execution.current(f.time), execution.current(execution.sendBy)];
+    await execution.checkpoint({ dispatchStartedAt: f.time });
+    return { status: "completed", detail: "matching evidence" };
+  };
+  await f.make().reconcile();
+  assert.deepEqual(answers, [true, false], "current before the send deadline, not at it, whatever the worker's clock reads");
+  assert.equal(f.operation.state, "succeeded");
+});
+
 test("a request stored without a send deadline expires unsent", async (t) => {
   const f = fixture(t);
   delete f.operation.sendBy;
@@ -350,9 +400,9 @@ const NATIVE = { id: "operation-a", launchId: "launch", generation: "gen-1", ses
 // send deadline ends with Stopped before the dispatch marker and stops at it
 // after, and "a:sent" is recorded only when the send itself happens.
 async function send(f: Fixture, execution: ExecutionContext, native = false) {
-  if (!execution.current()) throw new Stopped();
+  if (!execution.current(f.time)) throw new Stopped();
   await execution.checkpoint({ dispatchStartedAt: f.time, ...native ? { native: NATIVE } : {} });
-  if (!execution.current()) return { status: "unknown" as const, detail: "Worker stopped at dispatch boundary" };
+  if (!execution.current(f.time)) return { status: "unknown" as const, detail: "Worker stopped at dispatch boundary" };
   f.record("a:sent");
   return { status: "completed" as const, detail: "matching evidence" };
 }

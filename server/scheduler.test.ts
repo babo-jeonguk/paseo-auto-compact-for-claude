@@ -7,7 +7,7 @@ import {
 } from "../shared/settings";
 import { createScheduler, FULL_SCAN_INTERVAL_MS, TICK_INTERVAL_MS } from "./scheduler";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "./deadline";
-import { DELIVERY_WINDOW_MS } from "./policy";
+import { DELIVERY_WINDOW_MS, dueAt } from "./policy";
 import { causesOf as everyCause, SubjectFailure } from "./report";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, type OperationReceipts } from "./retention";
 import { changes } from "../tests/support/changes";
@@ -2582,7 +2582,7 @@ async function retired(f: ReturnType<typeof fixture>) {
       target: { sessionId: "native-a", activityKey: null }, kind: "manual", state: "succeeded",
       createdAt: f.time - HISTORY_RETENTION_MS, updatedAt: f.time - HISTORY_RETENTION_MS, inputFingerprint: null,
       result: { code: "completed", message: "done" } });
-  f.advance(HISTORY_SWEEP_INTERVAL_MS);
+  await elapse(f, HISTORY_SWEEP_INTERVAL_MS);
   return s;
 }
 // Each await of a pass, held: what the scheduler reaches while the test holds it.
@@ -3109,6 +3109,42 @@ test("the settings list's one deadline is elapsed time, so a wall clock stepping
   assert.equal(ended, true, "the list ends five elapsed seconds after it started");
   assertSame(failuresOf(await outcome), [["conversation a", anInstanceOf(DeadlineExceeded)], ["conversation b", anInstanceOf(DeadlineExceeded)]],
     "both conversations handed over before the deadline end at that one deadline");
+});
+
+test("the hourly history sweep keeps its pace in elapsed time, whatever the wall clock does", async (t) => {
+  const f = fixture(t);
+  const s = f.make({ receipts: true });
+  await s.ready;
+  const sweeps = () => f.receiptCalls.filter(call => call === "sweep").length;
+  assert.equal(sweeps(), 1, "recovery sweeps at startup");
+  f.advance(2 * HISTORY_SWEEP_INTERVAL_MS);
+  await f.timers.tick(HISTORY_SWEEP_INTERVAL_MS - 1);
+  await s.tick();
+  assert.equal(sweeps(), 1, "a wall clock stepping forward sweeps no sooner");
+  await f.timers.tick(1);
+  await s.tick();
+  assert.equal(sweeps(), 2, "an elapsed hour brings the next sweep");
+  f.advance(-3 * HISTORY_SWEEP_INTERVAL_MS);
+  await f.timers.tick(HISTORY_SWEEP_INTERVAL_MS);
+  await s.tick();
+  assert.equal(sweeps(), 3, "and a wall clock stepping back delays none");
+});
+
+test("recovery expires reservations against the one time it read", async (t) => {
+  const f = fixture(t);
+  const endedAt = f.time;
+  await f.store.write({ version: 1, disabled: [], operations: [], jobs: [{ agentId: "a", revision: revisionOf(f.agents[0]),
+    endedAt, status: "scheduled", detail: "due", activityKey: "k", sessionId: "native-a" }] });
+  const held = gate();
+  f.holdSettings(0, held.pass);
+  const s = f.make({ clockStep: 1 });
+  await held.reached;
+  // Recovery reads the clock a moment before the reservation is due; a second
+  // read would be at its due time.
+  f.advance(dueAt(endedAt, DEFAULT_SETTINGS) - 1 - f.time);
+  held.release();
+  await s.ready;
+  assert.equal(f.state.jobs[0].status, "scheduled", "not yet due at the time recovery read");
 });
 
 test("launch pruning keeps its hourly pace in elapsed time when the wall clock steps back", async (t) => {

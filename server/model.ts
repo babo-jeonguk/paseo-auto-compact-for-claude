@@ -65,7 +65,9 @@ export interface ExecutionContext {
   // The dispatch marker must be written by this time (see deadline.ts).
   sendBy: number;
   checkpoint(evidence: OperationEvidence): Promise<void>;
-  current(): boolean;
+  // Whether the worker that started the attempt still holds it at `at`, the
+  // time of the gate that asks, so one gate decides on one time.
+  current(at: number): boolean;
   // The owners of the attempt's late and cleanup faults: the worker run that
   // started the attempt. `fault` takes a fault the attempt's work meets after
   // a wait on it ended, which can explain why the attempt failed;

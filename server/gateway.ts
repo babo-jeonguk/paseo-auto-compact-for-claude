@@ -37,7 +37,7 @@ function pinnedCommand(entries: ReadonlyArray<{ turnId?: string | null; item: Ti
 const LOST_VIEW = new Set(["subscription_restored", "replacement", "error"]);
 const RECOVERED = "Recovered matching native completion and command boundary";
 // Unchanged evidence is still checkpointed this often, as a sign of progress.
-const CHECKPOINT_INTERVAL_MS = 5_000;
+export const CHECKPOINT_INTERVAL_MS = 5_000;
 // After a lost live view, history is read at most this often while completion
 // is awaited: a 200-entry page on every 50 ms poll would load the host for
 // nothing, and a second is small next to the two-minute live observation.
@@ -199,7 +199,7 @@ export function createGateway(options: {
     let deadline = sendBy;
     const wait = <T>(work: Promise<T>) => bounded(work, deadline - now(), timers, execution.fault, stopping.signal);
     const read = <T>(work: Promise<T>) => readWithin(work, deadline, now(), timers, execution.fault, stopping.signal);
-    const currentWorker = () => !stopped && execution.current() && now() < deadline;
+    const currentWorker = () => !stopped && execution.current(now()) && now() < deadline;
     // The attempt's last fault from a report it could not read. It proves nothing
     // about the outcome, but the attempt's owner hears it once at the end. A
     // wait's own deadline or stop is that wait's end, not a fault.
@@ -302,7 +302,7 @@ export function createGateway(options: {
       // deadline; before then, a worker that is no longer current has stopped.
       const at = now();
       if (at > startBy || at >= deadline) throw new SendWindowPassed(id);
-      if (stopped || !execution.current()) throw new Stopped();
+      if (stopped || !execution.current(now())) throw new Stopped();
       const beforeSend = "Reservation cancelled or session changed before send";
       if (!current) throw new Refusal(beforeSend, "session_unavailable");
       if (!current.idle) throw new Refusal(beforeSend, "session_busy");
