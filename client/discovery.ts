@@ -1,5 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import type { SessionSignals } from "./cadence";
+import { claudeProvider } from "../shared/providers";
+import { createQueue } from "../shared/queue";
+import { directoryRefreshDelay, type DirectoryTrigger, type SessionSignals } from "./cadence";
 import type { ClockTimers } from "./clock";
 import type { ClientReport } from "./report";
 
@@ -17,7 +19,174 @@ export interface DiscoveryOptions {
   report: ClientReport;
 }
 
-// Finds the conversations that get controls, and keeps them current; returns its stop.
-export function installDiscovery(_options: DiscoveryOptions): () => void {
-  throw new Error("not implemented");
+// Finds the conversations that get controls and keeps them current; returns its
+// stop. It refreshes on mount, reconnect (a failed refresh or a recovered status
+// poll), visibility and directory events, with a five-minute safety refresh.
+export function installDiscovery(options: DiscoveryOptions): () => void {
+  const registrations = new Map<string, { workspaceId: string; registration: { remove(): void } }>();
+  const observed = new Map<string, { agent: DiscoveredAgent; version: number }>();
+  const queue = createQueue();
+  let providers: Record<string, unknown> | null = null;
+  let version = 0;
+  let stopped = false;
+  let waiting = false; // an immediate refresh is queued and has not started
+  let timer: unknown = null; // the safety refresh, armed by whichever run is starting
+  let active = options.surface.active;
+  // The host failure the last refresh ended with: the next host event means the
+  // host is reachable again.
+  let hostFailure: { error: unknown } | null = null;
+  let announced = false; // this outage already refreshed mounted status controls
+
+  // The host not answering is state, not a defect: it is not reported, and the
+  // next host event retries discovery without destroying an already open
+  // control.
+  const hostFailed = (error: unknown) => {
+    hostFailure = { error };
+    announced = false;
+  };
+
+  const clearTimer = () => {
+    if (timer === null) return;
+    options.timers.clearTimeout(timer);
+    timer = null;
+  };
+
+  // A run arms the next safety refresh before it reads, so a defect in the read
+  // cannot leave discovery without one.
+  const armSafetyRefresh = () => {
+    clearTimer();
+    const delay = directoryRefreshDelay({ trigger: "interval", active });
+    if (delay === false) return;
+    timer = options.timers.setTimeout(() => {
+      timer = null;
+      start();
+    }, delay);
+  };
+
+  function reconcile(agent: DiscoveredAgent) {
+    if (stopped || !providers) return;
+    const workspaceId = agent.workspaceId ?? "";
+    const eligible =
+      claudeProvider(providers, agent.provider) &&
+      workspaceId !== "" &&
+      !agent.archivedAt &&
+      !agent.internal &&
+      agent.background !== true &&
+      !agent.providerUnavailable &&
+      !agent.labels["paseo.parent-agent-id"] &&
+      agent.status !== "closed";
+    const old = registrations.get(agent.id);
+    if (!eligible || (old && old.workspaceId !== workspaceId)) {
+      old?.registration.remove();
+      registrations.delete(agent.id);
+    }
+    if (!eligible || registrations.has(agent.id)) return;
+
+    const registration = options.register(agent, workspaceId);
+    registrations.set(agent.id, { workspaceId, registration });
+  }
+
+  async function refreshDirectory() {
+    if (stopped) return;
+    const started = version;
+    let answer: Awaited<ReturnType<DiscoveryOptions["paseo"]["config"]["get"]>>;
+    try {
+      answer = await options.paseo.config.get();
+    } catch (error) {
+      hostFailed(error);
+      return;
+    }
+    if (stopped) return;
+    providers = answer.config.providers;
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const request = {
+        filter: { includeBackground: true },
+        page: { limit: 200, ...(cursor ? { cursor } : {}) },
+      };
+      let page: Awaited<ReturnType<DiscoveryOptions["paseo"]["agents"]["list"]>>;
+      try {
+        page = await options.paseo.agents.list(request);
+      } catch (error) {
+        hostFailed(error);
+        return;
+      }
+      if (stopped) return;
+      for (const { agent } of page.entries) {
+        seen.add(agent.id);
+        if ((observed.get(agent.id)?.version ?? -1) <= started)
+          observed.set(agent.id, { agent, version: started });
+      }
+      cursor = page.pageInfo.hasMore
+        ? page.pageInfo.nextCursor ?? undefined
+        : undefined;
+    } while (cursor);
+    // Our own work, after the host answered: a defect here rejects the run.
+    for (const [id, entry] of observed) {
+      if (!seen.has(id) && entry.version <= started) {
+        registrations.get(id)?.registration.remove();
+        registrations.delete(id);
+        observed.delete(id);
+      } else reconcile(entry.agent);
+    }
+    hostFailure = null;
+  }
+
+  // At most one refresh waits in the queue: a trigger while one runs queues
+  // exactly one more, and further triggers share it.
+  function start() {
+    if (stopped || waiting) return;
+    waiting = true;
+    queue.run(async () => {
+      waiting = false;
+      if (stopped) return;
+      armSafetyRefresh();
+      await refreshDirectory();
+    }).catch(error => options.report("discovery", error));
+  }
+
+  function schedule(trigger: DirectoryTrigger) {
+    if (stopped) return;
+    const delay = directoryRefreshDelay({ trigger, active });
+    if (delay === false) return;
+    start();
+  }
+
+  // Upserts arrive repeatedly during a turn, so broadcast once per outage.
+  function reconnected(force = false) {
+    schedule("reconnect");
+    if (announced && !force) return;
+    announced = true;
+    options.signals.hostReconnected();
+  }
+
+  const unsubscribe = options.paseo.agents.subscribe((update) => {
+    if (update.kind !== "upsert") {
+      schedule("agents-changed");
+      return;
+    }
+    const { agent } = update;
+    observed.set(agent.id, { agent, version: ++version });
+    reconcile(agent);
+    if (hostFailure) reconnected();
+  });
+  schedule("mount");
+  const stopRecovered = options.signals.onSessionRecovered(() => reconnected(true));
+  const stopSurface = options.surface.onChange(next => {
+    const was = active;
+    active = next;
+    if (next && !was) schedule("visible");
+    else if (!next) clearTimer();
+  });
+  return () => {
+    stopped = true;
+    clearTimer();
+    stopRecovered();
+    stopSurface();
+    unsubscribe();
+    for (const { registration } of registrations.values()) registration.remove();
+    registrations.clear();
+    observed.clear();
+  };
 }

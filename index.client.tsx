@@ -1,15 +1,22 @@
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { installConversationControls } from "./client/conversations";
+import { createClientReporter, ReporterContext } from "./client/report";
 import { CompactSettingsScreen } from "./client/settings";
+import { clientDefectRpc } from "./shared/rpc";
 
 export default function contribute(client: PluginClientContext) {
+  const report = createClientReporter(input => client.rpc(clientDefectRpc, input));
   const stopSettings = client.addSettingsScreen({
     id: "automation",
     title: "Settings",
     icon: "Minimize2",
-    Component: CompactSettingsScreen,
+    Component: (props: PluginSurfaceProps) => (
+      <ReporterContext.Provider value={report}>
+        <CompactSettingsScreen {...props} />
+      </ReporterContext.Provider>
+    ),
   });
-  const stopConversations = installConversationControls(client);
+  const stopConversations = installConversationControls(client, report);
   return async () => {
     stopConversations();
     await stopSettings();
