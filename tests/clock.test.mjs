@@ -250,3 +250,25 @@ test("a boundary that passed before its timer ran is still delivered after anoth
   await timers.jump(60_000);
   assert.deepEqual(stale, [start + 25_001], "and not again after it was delivered");
 });
+
+test("a wall clock stepped back still arms the next boundary ahead, and keeps it armed once it is due", async () => {
+  const timers = fakeTimers();
+  const clock = createSharedClock(timers);
+  const seen = [];
+  // A countdown that renders on every whole second.
+  clock.subscribe(now => seen.push(now), now => Math.floor(now / 1_000) * 1_000 + 1_000);
+  await timers.jump(1_000);
+  assert.deepEqual(seen, [1_000]);
+  // A clock correction moves the wall time back; the control renders and reschedules.
+  timers.stepClock(-500);
+  clock.reschedule();
+  // The time reaches that boundary again, and another control reschedules
+  // before the timer has had its turn.
+  const ticking = timers.tick(500);
+  clock.reschedule();
+  await ticking;
+  await timers.tick(0);
+  assert.deepEqual(seen, [1_000, 1_000], "the boundary the corrected clock reaches again is delivered once");
+  await timers.jump(1_000);
+  assert.deepEqual(seen, [1_000, 1_000, 2_000], "and the countdown goes on");
+});

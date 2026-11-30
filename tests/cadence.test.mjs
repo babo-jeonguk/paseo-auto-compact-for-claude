@@ -186,6 +186,45 @@ test("a listener added while the signals are told waits for the next one", async
   assert.deepEqual(told, ["recovered", "reconnected"]);
 });
 
+test("recoveries recorded before the signal is told share one delivery, which every listener registered by then hears", async () => {
+  const timers = fakeTimers();
+  const { onSessionRecovered, sessionFailures } = createSessionSignals(timers);
+  const told = [];
+  onSessionRecovered(() => told.push("first"));
+  const a = statusRead(sessionFailures("host:conversation-a")), b = statusRead(sessionFailures("host:conversation-b"));
+  await a("failure");
+  await b("failure");
+  await a("success");
+  await b("success");
+  onSessionRecovered(() => told.push("added before delivery"));
+  await timers.tick(0);
+  await timers.tick(0);
+  assert.deepEqual(told, ["first", "added before delivery"], "two conversations recovering together restart the reads once");
+  await a("failure");
+  await a("success");
+  await timers.tick(0);
+  assert.deepEqual(told, ["first", "added before delivery", "first", "added before delivery"], "a later recovery is told again");
+});
+
+test("a recovery after a delivery whose listener threw is still told", async () => {
+  const timers = fakeTimers();
+  const { onSessionRecovered, sessionFailures } = createSessionSignals(timers);
+  const broken = new Error("broken listener");
+  let calls = 0;
+  onSessionRecovered(() => {
+    calls++;
+    if (calls === 1) throw broken;
+  });
+  const read = statusRead(sessionFailures("host:conversation-again"));
+  await read("failure");
+  await read("success");
+  await assert.rejects(timers.tick(0), error => error === broken);
+  await read("failure");
+  await read("success");
+  await timers.tick(0);
+  assert.equal(calls, 2);
+});
+
 test("a recovery listener that throws does not change the read that recorded the recovery", async () => {
   const timers = fakeTimers();
   const { onSessionRecovered, sessionFailures } = createSessionSignals(timers);

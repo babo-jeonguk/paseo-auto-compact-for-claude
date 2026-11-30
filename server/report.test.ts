@@ -67,6 +67,16 @@ test("a cause that recurs for one subject is logged once in each repeat window",
     "once the window since it was last logged has passed, the cause is logged again, and a new window starts from that entry");
 });
 
+test("a thrown value that is not an error is judged by its own text, null and undefined included", () => {
+  const { reporter: r, lines } = reporter();
+  r.report("settings", undefined);
+  r.report("settings", null);
+  r.report("settings", "");
+  r.report("settings", undefined);
+  assertSame(lines, [{ subject: "settings", error: undefined }, { subject: "settings", error: null },
+    { subject: "settings", error: "" }], "each is its own cause, and the same one again is not logged again");
+});
+
 test("the repeat window is an hour", () => {
   assert.equal(REPORT_REPEAT_MS, 60 * 60_000);
 });

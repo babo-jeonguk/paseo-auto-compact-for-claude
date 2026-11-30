@@ -72,6 +72,8 @@ test("an oversized or malformed client report, its subject included, is refused 
     { ...defect, chain: [{ ...entry, stack: "s".repeat(CLIENT_DEFECT_LIMITS.stack + 1) }] },
     { ...defect, chain: [{ kind: "value", description: "d".repeat(CLIENT_DEFECT_LIMITS.message + 1) }] },
     { ...defect, chain: [{ kind: "other", message: "?" }] },
+    // A value that is not an error ends the chain: nothing can follow it.
+    { ...defect, chain: [{ kind: "value", description: "undefined" }, entry] },
     { subject: "discovery" },
   ];
   for (const input of refused) await assert.rejects(report(input), sameAs(anInstanceOf(z.ZodError)));

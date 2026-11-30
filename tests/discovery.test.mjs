@@ -21,6 +21,7 @@ function discovery(scope, options = {}) {
   const signal = changes();
   const timers = fakeTimers();
   const listeners = new Set();
+  const surfaceListeners = new Set();
   const state = { lists: 0, listFailure: options.listFailure ?? null, registerFailure: options.registerFailure ?? null,
     listing: options.listing ?? null, registered: [], reports: [], reconnects: 0 };
   const paseo = {
@@ -51,7 +52,10 @@ function discovery(scope, options = {}) {
       signal.changed();
       return { remove: () => {} };
     },
-    surface: { active: true, onChange: () => () => {} },
+    surface: { active: true, onChange: listener => {
+      surfaceListeners.add(listener);
+      return () => { surfaceListeners.delete(listener); };
+    } },
     signals: {
       hostReconnected: () => { state.reconnects++; signal.changed(); },
       onSessionRecovered: () => () => {},
@@ -59,7 +63,9 @@ function discovery(scope, options = {}) {
     timers,
     report: (subject, error) => { state.reports.push({ subject, error }); signal.changed(); },
   }));
-  return { state, signal, timers, emit: update => { for (const listener of listeners) listener(update); } };
+  return { state, signal, timers, emit: update => { for (const listener of listeners) listener(update); },
+    // The app being shown or hidden, as Paseo's app state reports it.
+    surface: active => { for (const listener of surfaceListeners) listener(active); } };
 }
 
 test("a host listing failure is no defect: nothing is reported, and the next host event retries after a reconnect", async (t) => {
@@ -109,5 +115,40 @@ test("triggers heard during a refresh share one more refresh after it", async (t
   await drained();
   assert.equal(state.lists, 2, "three triggers, one more refresh");
   assert.deepEqual(state.registered, [["a", "w"]]);
+  assertSame(state.reports, []);
+});
+
+test("a refresh waiting behind a running one does not read the host once the app is hidden", async (t) => {
+  const scope = cleanupScope(t);
+  const drained = drainer();
+  const listing = gate();
+  const fixture = discovery(scope, { listing });
+  const { state, signal } = fixture;
+  await listing.reached;
+  fixture.emit({ kind: "remove", agentId: "gone" });
+  fixture.surface(false);
+  listing.release();
+  await signal.until(() => state.registered.length === 1);
+  await drained();
+  assert.equal(state.lists, 1, "a hidden app does not refresh");
+  fixture.surface(true);
+  await signal.until(() => state.lists === 2);
+  assertSame(state.reports, []);
+});
+
+test("the safety refresh that comes due during a slow refresh runs once after it", async (t) => {
+  const scope = cleanupScope(t);
+  const drained = drainer();
+  const listing = gate();
+  const fixture = discovery(scope, { listing });
+  const { state, signal, timers } = fixture;
+  await listing.reached;
+  await timers.jump(DIRECTORY_REFRESH_MS);
+  listing.release();
+  await signal.until(() => state.lists === 2);
+  await drained();
+  assert.equal(state.lists, 2);
+  await timers.jump(DIRECTORY_REFRESH_MS);
+  await signal.until(() => state.lists === 3);
   assertSame(state.reports, []);
 });

@@ -7,6 +7,9 @@ export function fakeTimers(onArm: () => void = () => {}, start = 0) {
   type Timer = { at: number; callback: () => void };
   const pending = new Map<object, Timer>();
   let time = start;
+  // How far `stepClock` has moved the wall clock `now()` reads from the time
+  // the timers run on.
+  let offset = 0;
   // A callback runs on a later turn than the code that armed it or ran before
   // it, as with real timers: that code finishes first, and the microtasks one
   // callback queued run before the next, so a promise chain it started can
@@ -19,7 +22,11 @@ export function fakeTimers(onArm: () => void = () => {}, start = 0) {
     return first;
   };
   return {
-    now: () => time,
+    now: () => time + offset,
+    // Steps the wall clock `now()` reads by `ms` (back when negative), as a
+    // clock correction does, without moving the timers: a pending timer still
+    // runs once the delay it was armed with has passed.
+    stepClock(ms: number) { offset += ms; },
     setTimeout(callback: () => void, ms: number): unknown {
       const handle = {};
       pending.set(handle, { at: time + Math.max(0, ms), callback });
@@ -30,7 +37,7 @@ export function fakeTimers(onArm: () => void = () => {}, start = 0) {
       if (typeof handle === "object" && handle) pending.delete(handle);
     },
     get pending() { return pending.size; },
-    // When each pending timer comes due, earliest first.
+    // When each pending timer comes due on the timers' own time, earliest first.
     get dueTimes() { return [...pending.values()].map(timer => timer.at).sort((a, b) => a - b); },
     // How many pending timers `tick(ms)` would run.
     pendingWithin(ms: number) { return [...pending.values()].filter(timer => timer.at <= time + ms).length; },
