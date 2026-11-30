@@ -151,7 +151,8 @@ export const pause = (milliseconds: number, timers: Timers, stop?: AbortSignal) 
     limit(milliseconds, timers, stop, resolve, () => reject(new Stopped()));
   });
 
-// A pre-send read: at most INSPECT_TIMEOUT_MS, and never past `deadline`.
-export const readWithin = <T>(work: Promise<T>, deadline: number, now: number, timers: Timers,
+// A read: at most INSPECT_TIMEOUT_MS, and never past what is left of its
+// deadline. `remaining` is the time left as a duration, subtracted on one clock.
+export const readWithin = <T>(work: Promise<T>, remaining: number, timers: Timers,
   late: (error: unknown) => void, stop?: AbortSignal) =>
-  bounded(work, Math.min(INSPECT_TIMEOUT_MS, deadline - now), timers, late, stop);
+  bounded(work, Math.min(INSPECT_TIMEOUT_MS, remaining), timers, late, stop);

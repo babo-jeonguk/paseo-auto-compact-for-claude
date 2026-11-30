@@ -112,6 +112,13 @@ const MAX_FILE_BYTES = 32_768;
 // A running observer refreshes its ledger every few seconds, so a launch left
 // idle this long belongs to an ended process.
 const LAUNCH_IDLE_MS = 24 * 60 * 60_000;
+// A running observer rewrites its ledger every five seconds, so one not written
+// for a minute belongs to a launch that has ended.
+const LEDGER_STALE_MS = 60_000;
+// Sending stops this long before the cache deadline so the compaction can still
+// read the cache; the observer source applies the same margin when it admits
+// /compact.
+export const CACHE_DEADLINE_MARGIN_MS = 30_000;
 // The input-counting, command-guard, cancellation, clock-step and restart-refusal
 // fixes keep the same ledger and reservation contract, as do comment-only edits.
 // The per-preparation check keeps that contract too: its new checkedPreparation
@@ -312,7 +319,7 @@ export function createObserver(options: { home?: string; now: () => number; writ
     const ledger = ledgerFile.value;
     const at = now();
     if (ledger.launchId !== manifest.value.launchId || ledger.closed ||
-        at < ledger.updatedAt - CLOCK_STEP_TOLERANCE_MS || at - ledger.updatedAt > 60_000)
+        at < ledger.updatedAt - CLOCK_STEP_TOLERANCE_MS || at - ledger.updatedAt > LEDGER_STALE_MS)
       return { kind: 'none' };
     const cache = await cacheWindow(ledger.cacheRequest, ledger.transcriptPath,
       ledger.sessionId ?? '', ledger.ordinaryEndedAt, at);
@@ -347,14 +354,14 @@ export function createObserver(options: { home?: string; now: () => number; writ
     if (ledger.kind === 'value' && ledger.value.closed) return { due: true, failures };
     return { due: ledger.kind === 'absent' ? await folderIdle() : idle(ledger.modifiedAt), failures };
   }
-  function reason(ledger: Ledger | undefined, agent: Observation, dueAt?: number): Blocked | null {
+  function reason(ledger: Ledger | undefined, agent: Observation, at: number, dueAt?: number): Blocked | null {
     if (!ledger || ledger.sessionId !== agent.sessionId)
       return { reason: 'observer_missing', detail: 'Claude observer unavailable; start a new conversation session' };
     if (claudeWorking(ledger)) return { reason: 'claude_working', detail: 'Claude is still working' };
     if (ledger.cacheDeadline === null) return { reason: 'waiting_for_reply', detail: 'Waiting for an ordinary reply' };
-    const at = now();
-    if (at >= ledger.cacheDeadline - 30_000) return { reason: 'cache_window_passed', detail: 'Cache window passed' };
-    if ((dueAt ?? at) >= ledger.cacheDeadline - 30_000) return { reason: 'idle_delay_exceeds_cache',
+    const cutoff = ledger.cacheDeadline - CACHE_DEADLINE_MARGIN_MS;
+    if (at >= cutoff) return { reason: 'cache_window_passed', detail: 'Cache window passed' };
+    if ((dueAt ?? at) >= cutoff) return { reason: 'idle_delay_exceeds_cache',
       detail: `Idle delay exceeds the ${ledger.cache?.ttlMinutes}-minute cache window (${ledger.cache?.source})` };
     return null;
   }
@@ -566,7 +573,7 @@ export function createObserver(options: { home?: string; now: () => number; writ
       if (current?.kind === 'torn')
         return { reason: 'observer_unreadable', detail: 'Claude observer status unavailable; retrying' };
       if (current?.kind === 'placeholder') return placeholderReason(current.preparedAt, agent);
-      return reason(current?.kind === 'ledger' ? current.ledger : undefined, agent, dueAt);
+      return reason(current?.kind === 'ledger' ? current.ledger : undefined, agent, now(), dueAt);
     },
     // Preparing a conversation's native request: `ready` is its outcome, and
     // `retire(sent)` retires exactly this preparation once its file work has
@@ -596,9 +603,10 @@ export function createObserver(options: { home?: string; now: () => number; writ
           throw new Refusal('Claude observer unavailable', 'observer_other_session');
         const { ledger, directory } = current;
         if (claudeWorking(ledger)) throw new Refusal('Claude is still working', 'claude_working');
-        if (requireCache) { const blocked = reason(ledger, agent); if (blocked) throw new Refusal(blocked.detail, blocked.reason); }
+        const at = now();
+        if (requireCache) { const blocked = reason(ledger, agent, at); if (blocked) throw new Refusal(blocked.detail, blocked.reason); }
         const request = { id, preparation, launchId: ledger.launchId, generation: ledger.generation,
-          sessionId: ledger.sessionId, revision: ledger.revision, preparedAt: now(), expiresAt,
+          sessionId: ledger.sessionId, revision: ledger.revision, preparedAt: at, expiresAt,
           requireCache, cacheDeadline: ledger.cacheDeadline, clockEpoch: ledger.clockEpoch, status: 'prepared' };
         const receipts = join(key, 'receipts');
         const path = join(directory, 'request.json');

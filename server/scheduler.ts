@@ -170,6 +170,8 @@ export function createScheduler(options: {
     sweep: (retained, cutoff) => wait(begin(() => receiptFiles.sweep(retained, cutoff)), Infinity, reportAs("cleanup")),
   };
   const queue = createQueue();
+  // The history sweep's next run, in elapsed time: a wall-clock step moves it
+  // neither way.
   let nextCleanupAt = -Infinity;
   // Launch pruning has its own hourly clock in elapsed time: it runs outside
   // the state queue, and a failure is reported without bringing the next
@@ -397,9 +399,10 @@ export function createScheduler(options: {
         config = null;
       }
     }
-    recoverOperations(state, now());
+    const at = now();
+    recoverOperations(state, at);
     for (const job of state.jobs) {
-      if (config && !terminal(job) && job.status !== "running" && now() >= due(job, config)) {
+      if (config && !terminal(job) && job.status !== "running" && at >= due(job, config)) {
         job.status = "expired";
         job.detail =
           "Reservation elapsed while plugin was stopped; waiting for new conversation activity";
@@ -413,8 +416,10 @@ export function createScheduler(options: {
   }
   async function cleanup() {
     if (!receipts) return;
+    const sweepAt = elapsed();
+    if (sweepAt < nextCleanupAt) return;
+    // Retention is measured on the wall clock, which the stored times use.
     const at = now();
-    if (at < nextCleanupAt && nextCleanupAt <= at + HISTORY_SWEEP_INTERVAL_MS) return;
     const failures: unknown[] = [];
     try {
       const state = await store.read();
@@ -424,7 +429,7 @@ export function createScheduler(options: {
       if (result.changed) await store.write(state);
       // Only sweep orphans after the authoritative state commit succeeds.
       await receipts.sweep(state.operations, at - HISTORY_RETENTION_MS);
-      nextCleanupAt = result.backlog ? -Infinity : at + HISTORY_SWEEP_INTERVAL_MS;
+      nextCleanupAt = result.backlog ? -Infinity : sweepAt + HISTORY_SWEEP_INTERVAL_MS;
     } catch (error) { failures.push(error); }
     // One pass's failures are one report; a thrown failure above leaves the
     // next pass due, so the removals it could not save are retried.

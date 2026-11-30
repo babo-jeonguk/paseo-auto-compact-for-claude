@@ -193,13 +193,19 @@ export function createGateway(options: {
     if (busy.has(agentId)) throw new Refusal("Compaction already running for this conversation", "compaction_running");
     // `timeoutMs` is the live-observation budget only. Until the dispatch marker
     // the send deadline applies; after it a fresh observation budget, so a late
-    // send is still observed in full.
+    // send is still observed in full. Until the marker the time left is wall
+    // time (sendBy is stored); after it, elapsed time, so a wall step moves
+    // neither the budget nor the polls.
     const live = options.timeoutMs ?? LIVE_OBSERVATION_MS;
     const sendBy = execution.sendBy;
-    let deadline = sendBy;
-    const wait = <T>(work: Promise<T>) => bounded(work, deadline - now(), timers, execution.fault, stopping.signal);
-    const read = <T>(work: Promise<T>) => readWithin(work, deadline, now(), timers, execution.fault, stopping.signal);
-    const currentWorker = () => !stopped && execution.current(now()) && now() < deadline;
+    let liveUntil: number | null = null;
+    const remaining = () => liveUntil === null ? sendBy - now() : liveUntil - timers.now();
+    const wait = <T>(work: Promise<T>) => bounded(work, remaining(), timers, execution.fault, stopping.signal);
+    const read = <T>(work: Promise<T>) => readWithin(work, remaining(), timers, execution.fault, stopping.signal);
+    const currentWorker = () => {
+      const at = now();
+      return !stopped && execution.current(at) && remaining() > 0;
+    };
     // The attempt's last fault from a report it could not read. It proves nothing
     // about the outcome, but the attempt's owner hears it once at the end. A
     // wait's own deadline or stop is that wait's end, not a fault.
@@ -241,16 +247,16 @@ export function createGateway(options: {
     const entry = { turnId: null as string | null };
     let subscription: ReturnType<typeof ref.timeline.subscribe> | undefined;
     const endings = new Map<string, End>();
-    let saved = "", lastCheckpoint = 0;
+    let saved = "", lastCheckpoint = -Infinity;
     async function checkpoint(force = false) {
       const { turnId, boundary } = proof();
       // A lost live view is not a change: the evidence stays valid, so
       // reconciliation keeps checking it until the observation deadline.
       const value = { ...evidence, ...(turnId ? { turnId } : {}), boundary, invalidated: ownershipLost };
       const serialized = JSON.stringify(value);
-      if (!force && serialized === saved && now() - lastCheckpoint < CHECKPOINT_INTERVAL_MS) return;
+      if (!force && serialized === saved && timers.now() - lastCheckpoint < CHECKPOINT_INTERVAL_MS) return;
       await wait(execution.checkpoint(value));
-      saved = serialized; lastCheckpoint = now();
+      saved = serialized; lastCheckpoint = timers.now();
     }
     try {
       if (observer) {
@@ -295,14 +301,14 @@ export function createGateway(options: {
       // The Paseo client rejects readiness it never reached once the
       // subscription is released, which only this attempt's cleanup does: a
       // rejection then is that release's result, not a fault of the read.
-      await readWithin(answered(subscription.ready), deadline, now(), timers,
+      await readWithin(answered(subscription.ready), remaining(), timers,
         error => { if (!releasing) execution.fault(error); }, stopping.signal);
       const current = await read(gateway.refresh(agentId).then(readable));
       // Running out of time is a fault the worker retries until the send
       // deadline; before then, a worker that is no longer current has stopped.
       const at = now();
-      if (at > startBy || at >= deadline) throw new SendWindowPassed(id);
-      if (stopped || !execution.current(now())) throw new Stopped();
+      if (at > startBy || at >= sendBy) throw new SendWindowPassed(id);
+      if (stopped || !execution.current(at)) throw new Stopped();
       const beforeSend = "Reservation cancelled or session changed before send";
       if (!current) throw new Refusal(beforeSend, "session_unavailable");
       if (!current.idle) throw new Refusal(beforeSend, "session_busy");
@@ -314,7 +320,7 @@ export function createGateway(options: {
       // resends once this marker exists, even if a crash preceded ref.send.
       evidence.dispatchStartedAt = now();
       await checkpoint(true);
-      deadline = now() + live;
+      liveUntil = timers.now() + live;
       if (!currentWorker())
         return { status: "unknown", detail: "Worker stopped at dispatch boundary; no automatic retry" };
       // The host may have reopened the session while the marker was written.
@@ -334,7 +340,7 @@ export function createGateway(options: {
       // A rejection/timeout may still mean delivery. Inspect evidence until the
       // original deadline; a rejection after the send's own wait ended goes to
       // the attempt's owner through bounded().
-      await bounded(send, Math.min(options.dispatchTimeoutMs ?? SEND_TIMEOUT_MS, deadline - now()), timers, execution.fault,
+      await bounded(send, Math.min(options.dispatchTimeoutMs ?? SEND_TIMEOUT_MS, remaining()), timers, execution.fault,
         stopping.signal)
         .catch(keep);
       while (currentWorker()) {
@@ -344,7 +350,7 @@ export function createGateway(options: {
         if (native && native.status !== "completed") return native;
         // With an observer, history is only worth reading once Claude reports
         // completion; without one, the command turn's end is the other half.
-        const refetchAt = now();
+        const refetchAt = timers.now();
         if (losses && (!operation || native?.status === "completed") &&
             refetchAt - lastRefetch >= HISTORY_REFETCH_INTERVAL_MS) {
           lastRefetch = refetchAt;
@@ -379,7 +385,7 @@ export function createGateway(options: {
           if (losses === at) return { status: "completed", detail: "Compaction completed in the same Claude session" };
         }
         // The next check, or the deadline if it comes first; the loop then ends.
-        await pause(Math.min(options.pollMs ?? EVIDENCE_POLL_MS, deadline - now()), timers, stopping.signal);
+        await pause(Math.min(options.pollMs ?? EVIDENCE_POLL_MS, remaining()), timers, stopping.signal);
       }
       return { status: "unknown", detail: "Compaction completion unconfirmed; no automatic retry" };
     } catch (error) {

@@ -235,14 +235,17 @@ export function createOperationWorker(options: {
   // One owner of this worker's retry wake-ups. A retry saved by a worker that
   // has stopped since schedules nothing, and a newer wake-up replaces the old
   // one so a conversation's retry is neither doubled nor delayed by another.
-  function armRetry(id: string, delay: number) {
+  function armRetry(id: string, nextAttemptAt: number) {
     if (!live()) return;
     const previous = retries.get(id);
     if (previous !== undefined) timers.clearTimeout(previous);
+    // The delay is what is left of the saved time, so a save that took long
+    // does not push the retry back.
+    const remaining = Math.max(0, nextAttemptAt - now());
     const timer = timers.setTimeout(() => {
       retries.delete(id);
       reconcile(lastConnected).catch(reportShared);
-    }, delay);
+    }, remaining);
     retries.set(id, timer);
   }
   // Every reconcile scans all pending work: conversations run independently and
@@ -334,7 +337,7 @@ export function createOperationWorker(options: {
       const sendBy = sendByOf(operation);
       const at = now();
       if (expiredUnsent(operation, at)) return await finishRun(operation.id, "expired");
-      const read = <T>(work: () => Promise<T>) => readWithin(begin(work), sendBy, now(), timers, late, lifetime.signal);
+      const read = <T>(work: () => Promise<T>) => readWithin(begin(work), sendBy - now(), timers, late, lifetime.signal);
       // Reading nothing is not evidence of change: an unreadable host, observer
       // or setting is thrown as a fault and retried; only a reading that shows a
       // change ends the attempt.
@@ -364,15 +367,18 @@ export function createOperationWorker(options: {
       const execution = {
         id: operation.id, sendBy: sendBy,
         // The gateway asks this right before sending and again at the dispatch
-        // marker, so a stopped worker sends nothing.
-        current: () => live() && now() < (observeUntil ?? sendBy),
+        // marker, so a stopped worker sends nothing. It reads no clock itself:
+        // the gate's own time decides.
+        current: (at: number) => live() && at < (observeUntil ?? sendBy),
         fault: late,
         cleanupFault: reportError,
         checkpoint: async (evidence: NonNullable<StoredOperation["evidence"]>) => {
           await update(state => {
             const current = state.operations.find(entry => entry.id === operation.id);
             const at = now();
-            if (!held(current) || at >= deadlineOf({ ...current, evidence: { ...current.evidence, ...evidence } }))
+            // The deadline of the phase the stored operation is in now, not of
+            // the merging evidence: the first marker must land before sendBy.
+            if (!held(current) || at >= deadlineOf(current))
               throw new OwnershipExpired(operation.id);
             current.evidence = { ...current.evidence, ...evidence,
               invalidated: !!current.evidence?.invalidated || !!evidence.invalidated };
@@ -427,13 +433,15 @@ export function createOperationWorker(options: {
           if (refusal) return refusal;
           const at = now();
           if (expiredUnsent(current, at)) return "expired" as const;
-          // Never wait past the send deadline: the expiry is reported on time.
+          // Never wait past the send deadline. The expiry is reported on time
+          // because the wake-up is armed for the saved time, however long the
+          // save took.
           const delay = Math.min(retryDelay(current.id, current.attempt ?? 1), sendByOf(current) - at);
           current.state = "requested";
           current.nextAttemptAt = at + delay;
           delete current.owner;
           current.updatedAt = at;
-          return delay;
+          return current.nextAttemptAt;
         }, late);
       } catch (writeError) {
         // The classification was not saved, so nothing carries the run's cause on.
