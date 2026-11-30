@@ -1,6 +1,8 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useEffect, useRef, useState } from "react";
 import { AccessibilityInfo, Animated, Easing, Platform, Pressable, View } from "react-native";
+import { playWhileMounted, watchReducedMotion, type ReduceMotionPort } from "./motion";
+import { useReport } from "./report";
 
 // Same geometry and timing as Paseo's own settings switch, so the row reads as native to the app.
 const TRACK_WIDTH = 34;
@@ -18,13 +20,17 @@ function isDark(color: string): boolean {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5;
 }
 
+// React Native's reduce-motion signal as `watchReducedMotion` reads it. On the
+// web, subscribing returns nothing when the browser has no media queries.
+const reduceMotionPort: ReduceMotionPort = {
+  isReduceMotionEnabled: () => AccessibilityInfo.isReduceMotionEnabled(),
+  addEventListener: (event, handler) => AccessibilityInfo.addEventListener(event, handler),
+};
+
 function useReducedMotion(): boolean {
   const [reduced, setReduced] = useState(false);
-  useEffect(() => {
-    void AccessibilityInfo.isReduceMotionEnabled().then(setReduced, () => undefined);
-    const subscription = AccessibilityInfo.addEventListener("reduceMotionChanged", setReduced);
-    return () => subscription.remove();
-  }, []);
+  const report = useReport();
+  useEffect(() => watchReducedMotion(reduceMotionPort, setReduced, report), [report]);
   return reduced;
 }
 
@@ -39,14 +45,14 @@ export function Toggle(props: {
   const progress = useRef(new Animated.Value(value ? 1 : 0)).current;
   const reducedMotion = useReducedMotion();
 
-  useEffect(() => {
+  useEffect(() => playWhileMounted(
     Animated.timing(progress, {
       toValue: value ? 1 : 0,
       duration: reducedMotion ? 0 : DURATION_MS,
       easing: Easing.inOut(Easing.ease),
       useNativeDriver: Platform.OS !== "web",
-    }).start();
-  }, [progress, reducedMotion, value]);
+    })
+  ), [progress, reducedMotion, value]);
 
   const translateX = progress.interpolate({ inputRange: [0, 1], outputRange: [0, TRAVEL] });
   // Paseo's thumb is light when off in both themes and takes the accent's text color when on.
