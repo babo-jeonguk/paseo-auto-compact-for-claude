@@ -257,19 +257,20 @@ test("a dispatch marker that reaches the worker after the send deadline is refus
   f.reporter.assertReports([ofOperationA(refused)]);
 });
 
-test("the dispatch marker and its save carry the one time the worker admitted it at, which the gateway gets back", async (t) => {
+test("the dispatch marker and its save carry the one time the worker admitted it at", async (t) => {
   const f = fixture(t, { clockStep: 1 });
-  let admitted: number | undefined, saved: StoredOperation | undefined;
+  let before = 0, saved: StoredOperation | undefined;
   f.hook("a", async execution => {
-    admitted = await execution.dispatch({ turnId: "turn-a" }, unabandoned);
+    before = f.time;
+    await execution.dispatch({ turnId: "turn-a" }, unabandoned);
     saved = structuredClone(f.operation);
     return { status: "completed", detail: "matching evidence" };
   });
   await f.make().reconcile();
   assert.equal(saved?.state, "observing");
-  assert.equal(saved.evidence?.dispatchStartedAt, admitted, "the marker's time is the one the gateway got back");
+  assert.ok((saved.evidence?.dispatchStartedAt ?? 0) >= before, "stamped when the worker admitted it");
   assert.equal(saved.evidence?.turnId, "turn-a", "the evidence is saved with it");
-  assert.equal(saved.updatedAt, admitted, "the save is stamped with the same time");
+  assert.equal(saved.updatedAt, saved.evidence?.dispatchStartedAt, "the save is stamped with the same time");
 });
 
 test("a dispatch marker abandoned while its admission waits in the queue is refused as a wait its caller ended", async (t) => {
@@ -300,7 +301,8 @@ test("a second dispatch marker for an attempt already marked is refused and keep
   const f = fixture(t);
   let first: number | undefined, refused: unknown;
   f.hook("a", async execution => {
-    first = await execution.dispatch({}, unabandoned);
+    await execution.dispatch({}, unabandoned);
+    first = f.operation.evidence?.dispatchStartedAt;
     f.advance(1000);
     refused = await execution.dispatch({ turnId: "turn-a" }, unabandoned).then(() => null, (error: unknown) => error);
     return { status: "completed", detail: "matching evidence" };

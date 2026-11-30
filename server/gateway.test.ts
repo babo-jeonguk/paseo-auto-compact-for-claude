@@ -33,7 +33,7 @@ const START = 1_000_000;
 
 // The worker's admission of the dispatch marker, for an attempt whose test does
 // not look at it: admitted at once.
-const admit = async () => 0;
+const admit = async () => {};
 function testClock(pollMs: number) {
   let time = START;
   const signal = changes();
@@ -521,7 +521,7 @@ test("the send gate hands the time it checked the send window with to the worker
   let marked = false;
   const result = await host.gateway.compact("a", undefined, {
     id: "one-gate-time", sendBy, fault: host.fault, cleanupFault: host.cleanupFault,
-    dispatch: async () => { marked = true; return sendBy - 1; }, checkpoint: async () => {},
+    dispatch: async () => { marked = true; }, checkpoint: async () => {},
     // The worker's own rule: before the marker, current until the send deadline.
     current: at => marked || at < sendBy,
   });
@@ -671,7 +671,7 @@ test('observer ownership is rechecked at the dispatch boundary, in memory, and e
   const saved: OperationEvidence[] = [];
   const result = await host.gateway.compact('a', (await host.gateway.refresh('a'))!, {
     id: 'ownership-race', sendBy: host.clock.now() + 30_000,
-    dispatch: async evidence => { saved.push(evidence); markerPersisted = true; return host.clock.now(); },
+    dispatch: async evidence => { saved.push(evidence); markerPersisted = true; },
     checkpoint: async evidence => { saved.push(evidence); },
     current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
   });
@@ -1057,7 +1057,7 @@ test("stable identity and durable send marker precede provider dispatch", async 
   };
   const result = await host.gateway.compact("a", undefined, {
     id: "caller-request", sendBy: host.clock.now() + 1000,
-    dispatch: async evidence => { checkpoints.push(evidence); marked = true; return host.clock.now(); },
+    dispatch: async evidence => { checkpoints.push(evidence); marked = true; },
     checkpoint: async evidence => { checkpoints.push(evidence); }, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
   });
   assert.equal(result.status, "completed");
@@ -1075,7 +1075,7 @@ test("a marker save that outlasts the send deadline but not its own bound is sti
   let admittedAt: number | null = null;
   const attempt = host.gateway.compact("a", undefined, {
     id: "slow-marker", sendBy, fault: host.fault, cleanupFault: host.cleanupFault,
-    dispatch: async () => { const at = host.clock.now(); await saving.pass(); admittedAt = at; return at; },
+    dispatch: async () => { const at = host.clock.now(); await saving.pass(); admittedAt = at; },
     checkpoint: async () => {},
     // The worker's own rule: until the send deadline, then for the observation after the marker.
     current: at => at < (admittedAt === null ? sendBy : admittedAt + OBSERVATION_MS),

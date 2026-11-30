@@ -68,11 +68,11 @@ export interface ExecutionContext {
   // The dispatch marker must be admitted by this time (see deadline.ts).
   sendBy: number;
   // Admits the dispatch marker and stamps its time in one state transaction,
-  // saving `evidence` with it, and resolves with that time. Refused when the
+  // saving `evidence` with it. Refused when the
   // worker no longer holds the request, the request is already marked, its
   // send deadline has passed, or `abandoned` was aborted before the
   // transaction ran.
-  dispatch(evidence: AttemptEvidence, abandoned: AbortSignal): Promise<number>;
+  dispatch(evidence: AttemptEvidence, abandoned: AbortSignal): Promise<void>;
   checkpoint(evidence: AttemptEvidence): Promise<void>;
   // Whether the worker that started the attempt still holds it at `at`, the
   // time of the gate that asks, so one gate decides on one time.

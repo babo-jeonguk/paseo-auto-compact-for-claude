@@ -392,7 +392,6 @@ export function createOperationWorker(options: {
         dispatch: async (evidence: AttemptEvidence) => {
           const at = now();
           await checkpoint({ ...evidence, dispatchStartedAt: at });
-          return at;
         },
       };
       // Before the dispatch marker the gateway throws instead; see below.

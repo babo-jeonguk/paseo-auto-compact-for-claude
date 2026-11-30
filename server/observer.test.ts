@@ -89,7 +89,7 @@ async function fixture(scope: CleanupScope, files?: DurableFiles) {
 
 // The worker's admission of the dispatch marker, for an attempt whose test does
 // not look at it: admitted at once.
-const admitted = async () => 0;
+const admitted = async () => {};
 
 test('observer session preparation preserves provider environment and ignores history/non-Claude sessions', async (t) => {
   const f = await fixture(cleanupScope(t));
