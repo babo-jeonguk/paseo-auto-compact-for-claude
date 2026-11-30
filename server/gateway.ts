@@ -1,9 +1,9 @@
 import type { PluginHandlerContext, PluginHookEvents } from "@getpaseo/plugin/server";
-import { Refusal, readable, targetOf, unchanged, type Gateway, type Observation, type DispatchGuard, type ExecutionContext,
-  type LeftoverDecision, type OperationEvidence, type StoredOperation } from "./model";
+import { Refusal, readable, targetOf, unchanged, type AttemptEvidence, type Gateway, type Observation, type DispatchGuard,
+  type ExecutionContext, type LeftoverDecision, type OperationEvidence, type StoredOperation } from "./model";
 import { claudeWorking, type createObserver, type ObserverReading } from "./observer";
-import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVATION_MS, observationEndBy, pause, readWithin,
-  SEND_TIMEOUT_MS, Stopped, systemTimers, type Timers } from "./deadline";
+import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVATION_MS, MARKER_SAVE_TIMEOUT_MS, observationEndBy,
+  pause, readWithin, SEND_TIMEOUT_MS, Stopped, systemTimers, type Timers } from "./deadline";
 import { claudeProvider } from "../shared/providers";
 import { SESSION_RESUME_REQUIRED } from "../shared/rpc";
 import { createKeyedQueue } from "./queue";
@@ -243,20 +243,28 @@ export function createGateway(options: {
     let pinned: { turnId: string; boundary: boolean } | null = null;
     const proof = () => losses ? { turnId: pinned?.turnId ?? null, boundary: !!pinned?.boundary }
       : { turnId: entry.turnId, boundary };
-    const evidence: OperationEvidence = {};
+    const evidence: AttemptEvidence = {};
     const entry = { turnId: null as string | null };
     let subscription: ReturnType<typeof ref.timeline.subscribe> | undefined;
     const endings = new Map<string, End>();
     let saved = "", lastCheckpoint = -Infinity;
-    async function checkpoint(force = false) {
+    // The evidence both saves carry: what this attempt has found so far, with
+    // any invalidation. A lost live view is not a change: the evidence stays
+    // valid, so reconciliation keeps checking it until the observation deadline.
+    const attemptEvidence = (): AttemptEvidence => {
       const { turnId, boundary } = proof();
-      // A lost live view is not a change: the evidence stays valid, so
-      // reconciliation keeps checking it until the observation deadline.
-      const value = { ...evidence, ...(turnId ? { turnId } : {}), boundary, invalidated: ownershipLost };
-      const serialized = JSON.stringify(value);
-      if (!force && serialized === saved && timers.now() - lastCheckpoint < CHECKPOINT_INTERVAL_MS) return;
+      return { ...evidence, ...(turnId ? { turnId } : {}), boundary, invalidated: ownershipLost };
+    };
+    // One record of what a save carried, on the elapsed clock the interval
+    // uses, whichever save it was.
+    const recordSaved = (value: AttemptEvidence) => {
+      saved = JSON.stringify(value); lastCheckpoint = timers.now();
+    };
+    async function checkpoint(force = false) {
+      const value = attemptEvidence();
+      if (!force && JSON.stringify(value) === saved && timers.now() - lastCheckpoint < CHECKPOINT_INTERVAL_MS) return;
       await wait(execution.checkpoint(value));
-      saved = serialized; lastCheckpoint = timers.now();
+      recordSaved(value);
     }
     try {
       if (observer) {
@@ -316,10 +324,19 @@ export function createGateway(options: {
         throw new Refusal(beforeSend, "session_changed");
       if (guard && !await read(guard.allowed())) throw new Refusal(beforeSend, "reservation_cancelled");
       if (current.resumeRequired) throw new Refusal(SESSION_RESUME_REQUIRED, "resume_required");
-      // Durable marker must precede the external side effect. Recovery never
-      // resends once this marker exists, even if a crash preceded ref.send.
-      evidence.dispatchStartedAt = now();
-      await checkpoint(true);
+      // The worker admits the durable marker, stamped in its own state
+      // transaction, before the external side effect. Recovery never resends
+      // once it exists. The save is waited on up to its own bound, not the send
+      // deadline: one that outlasts the bound is abandoned with nothing sent.
+      const value = attemptEvidence();
+      const admission = new AbortController();
+      try {
+        await bounded(execution.dispatch(value, admission.signal), MARKER_SAVE_TIMEOUT_MS, timers,
+          execution.fault, stopping.signal);
+      } finally {
+        admission.abort();
+      }
+      recordSaved(value);
       liveUntil = timers.now() + live;
       if (!currentWorker())
         return { status: "unknown", detail: "Worker stopped at dispatch boundary; no automatic retry" };

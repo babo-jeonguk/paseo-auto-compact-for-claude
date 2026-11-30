@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { finishedState, operationRowStatus, operationPending, type CompactOperation, type CompactTarget,
   type ResultCode } from "../shared/rpc";
 import { Refusal, readable, samePreparation, unchanged, type AttemptEvidence, type CompactOutcome, type ExecutionContext, type Gateway,
-  type LeftoverRequest, type Observation, type State, type StateStore, type StoredOperation } from "./model";
+  type LeftoverRequest, type Observation, type OperationEvidence, type State, type StateStore, type StoredOperation } from "./model";
 import type { Settings } from "../shared/settings";
 import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, OBSERVATION_MS, readWithin, sendByOf, Stopped, systemTimers,
   type Timers } from "./deadline";
@@ -364,34 +364,53 @@ export function createOperationWorker(options: {
         return await finishRun(operation.id,
           { status: "failed", detail: "Session, activity or policy changed before dispatch" });
       let observeUntil: number | null = null;
-      const checkpoint = async (evidence: NonNullable<StoredOperation["evidence"]>) => {
+      // What both saves write: the stored evidence, then what this attempt
+      // found, with invalidation either already holds. The dispatch marker's
+      // time is never what an attempt brings: a save keeps the stored one, or
+      // its absence, and only dispatch's own transaction ever sets it.
+      const merge = (stored: StoredOperation["evidence"], incoming: AttemptEvidence): OperationEvidence => {
+        const merged: OperationEvidence = { ...stored, ...incoming,
+          invalidated: !!stored?.invalidated || !!incoming.invalidated };
+        if (stored?.dispatchStartedAt === undefined) delete merged.dispatchStartedAt;
+        else merged.dispatchStartedAt = stored.dispatchStartedAt;
+        return merged;
+      };
+      const checkpoint = async (evidence: AttemptEvidence) => {
           await update(state => {
             const current = state.operations.find(entry => entry.id === operation.id);
             const at = now();
-            // The deadline of the phase the stored operation is in now, not of
-            // the merging evidence: the first marker must land before sendBy.
+            // The deadline of the phase the stored operation is in now: its
+            // send deadline before the marker, its observation deadline after.
             if (!held(current) || at >= deadlineOf(current))
               throw new OwnershipExpired(operation.id);
-            current.evidence = { ...current.evidence, ...evidence,
-              invalidated: !!current.evidence?.invalidated || !!evidence.invalidated };
-            if (current.evidence.dispatchStartedAt !== undefined) current.state = "observing";
+            current.evidence = merge(current.evidence, evidence);
             current.updatedAt = at;
           }, late);
-          if (evidence.dispatchStartedAt !== undefined) observeUntil = evidence.dispatchStartedAt + OBSERVATION_MS;
       };
       const execution = {
         id: operation.id, sendBy: sendBy,
-        // The gateway asks this right before sending and again at the dispatch
-        // marker, so a stopped worker sends nothing. It reads no clock itself:
-        // the gate's own time decides.
+        // The gateway asks this right before sending and again after the
+        // dispatch marker, so a stopped worker sends nothing. It reads no clock
+        // itself: the gate's own time decides.
         current: (at: number) => live() && at < (observeUntil ?? sendBy),
         fault: late,
         cleanupFault: reportError,
         checkpoint,
-        // Not implemented yet: stamps a time read outside the transaction.
-        dispatch: async (evidence: AttemptEvidence) => {
-          const at = now();
-          await checkpoint({ ...evidence, dispatchStartedAt: at });
+        // The dispatch marker's one owner: admitted and stamped in one
+        // transaction, from the one time that transaction reads.
+        dispatch: async (evidence: AttemptEvidence, abandoned: AbortSignal) => {
+          const at = await update(state => {
+            if (abandoned.aborted) throw new Stopped();
+            const current = state.operations.find(entry => entry.id === operation.id);
+            const at = now();
+            if (!held(current) || current.evidence?.dispatchStartedAt !== undefined || at >= deadlineOf(current))
+              throw new OwnershipExpired(operation.id);
+            current.evidence = { ...merge(current.evidence, evidence), dispatchStartedAt: at };
+            current.state = "observing";
+            current.updatedAt = at;
+            return at;
+          }, late);
+          observeUntil = at + OBSERVATION_MS;
         },
       };
       // Before the dispatch marker the gateway throws instead; see below.
