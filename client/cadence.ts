@@ -1,3 +1,5 @@
+import type { ClockTimers } from "./clock";
+
 export const SESSION_POLL_MS = 10_000; // safety poll while the surface is active
 export const SESSION_BACKOFF_MS = 30_000; // after SESSION_BACKOFF_FAILURES consecutive failures
 export const SESSION_BACKOFF_FAILURES = 3;
@@ -11,6 +13,19 @@ export const POLL_JITTER_MS = 5_000;
 export const STATUS_FRESH_MS = 2 * SESSION_POLL_MS + POLL_JITTER_MS;
 
 export type PollEvent = "success" | "failure" | "focus" | "reconnect";
+
+export interface SessionSignals {
+  /** A status read that succeeds after failures says the host is reachable again. */
+  onSessionRecovered(listener: () => void): () => void;
+  /** A detected reconnect refreshes every mounted status control. */
+  onHostReconnected(listener: () => void): () => void;
+  hostReconnected(): void;
+  sessionFailures(key: string): { count(): number; record(event: PollEvent): void };
+}
+
+export function createSessionSignals(_timers: Pick<ClockTimers, "setTimeout">): SessionSignals {
+  throw new Error("not implemented");
+}
 
 export function pollFailures(previous: number, event: PollEvent): number {
   return event === "failure" ? previous + 1 : 0;
