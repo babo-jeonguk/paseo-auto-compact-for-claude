@@ -89,8 +89,8 @@ test("a state write not yet published when the plugin stops is never published",
   assert.deepEqual((await stored(path)).disabled, ["new"]);
 });
 
-for (const phase of ["issued", "unpublished"] as const) {
-  test(`a worker checkpoint ${phase === "issued" ? "already issued" : "not yet published"} when the plugin stops cannot replace the next instance's state`, async (t) => {
+for (const save of ["checkpoint", "marker"] as const) for (const phase of ["issued", "unpublished"] as const) {
+  test(`a worker ${save === "marker" ? "dispatch marker" : "checkpoint"} ${phase === "issued" ? "already issued" : "not yet published"} when the plugin stops cannot replace the next instance's state`, async (t) => {
     const scope = cleanupScope(t);
     const path = join(await scope.folder("compact-shutdown-"), "state.json");
     const { files, holdRename, holdWrite } = heldFiles();
@@ -101,7 +101,9 @@ for (const phase of ["issued", "unpublished"] as const) {
       compact: async (_agentId, _expected, execution) => {
         held = phase === "issued" ? holdRename(path) : holdWrite(path);
         void held.reached.then(reach);
-        await execution.checkpoint({ native: { ...native, id: execution.id } }).catch(() => {});
+        const evidence = { native: { ...native, id: execution.id } };
+        await (save === "marker" ? execution.dispatch(evidence, new AbortController().signal) : execution.checkpoint(evidence))
+          .catch(() => {});
         return { status: "unknown", detail: "stopped" };
       },
     });
@@ -112,14 +114,22 @@ for (const phase of ["issued", "unpublished"] as const) {
     const stopping = old.stop();
     held!.release();
     await stopping;
-    const next = instance(scope, path);
+    // The next instance never sends work its predecessor may have sent.
+    let sends = 0;
+    const next = instance(scope, path, undefined, { compact: async () => { sends++; return { status: "completed", detail: "done" }; } });
     await next.scheduler.ready;
     await next.scheduler.toggle("new", false);
     const state = await stored(path);
     assert.deepEqual(state.disabled, ["new"], "the next instance's change is kept");
     const operation = state.operations.find(entry => entry.id === "op")!;
-    if (phase === "issued") assert.equal(operation.evidence?.native?.id, "op", "the issued checkpoint landed before the handoff");
-    else assert.equal(operation.evidence?.native, undefined, "the fenced checkpoint was never published");
+    if (phase === "issued") assert.equal(operation.evidence?.native?.id, "op", "the issued save landed before the handoff");
+    else assert.equal(operation.evidence?.native, undefined, "the fenced save was never published");
+    if (save === "marker" && phase === "issued") {
+      assert.equal(operation.evidence?.dispatchStartedAt, 1_000_000, "the marker landed with the time the worker admitted it at");
+      assert.equal(operation.state, "observing");
+      await next.scheduler.tick();
+      assert.equal(sends, 0, "a request whose marker landed is observed, never resent");
+    }
   });
 }
 

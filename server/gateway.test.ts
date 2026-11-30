@@ -4,7 +4,8 @@ import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped } from "./deadline";
-import { ObserverFileFault, Refusal, type ExecutionContext, type OperationEvidence, type StoredOperation } from "./model";
+import { ObserverFileFault, Refusal, targetOf, type ExecutionContext, type OperationEvidence, type State,
+  type StoredOperation } from "./model";
 import { CHECKPOINT_INTERVAL_MS, createGateway, EVIDENCE_POLL_MS, HostNotAttached, SendWindowPassed } from "./gateway";
 import { createObserver, QUERY_RESTARTED_REFUSAL } from "./observer";
 import { createOperationWorker } from "./operations";
@@ -591,14 +592,19 @@ test("unchanged evidence is saved again only once its interval has passed in ela
   await host.clock.tick(lastSaveAt + CHECKPOINT_INTERVAL_MS - host.clock.now());
   await host.clock.until(() => saves > before);
   assert.equal(saves, before + 1, "saved again once the interval has passed");
-  // The command's boundary arrives: changed evidence, saved at the next poll
-  // however recent the last save, before the attempt completes on it.
+  // The live view is lost: the command's turn is no longer proven, so the
+  // evidence changes without ending the attempt. It is saved at the next poll,
+  // however recent the last save.
+  let settled = false;
+  const ended = attempt.finally(() => { settled = true; });
   const unchanged = saves, changedAt = host.clock.now();
-  emit({ agentId: "a", event: { type: "timeline", provider: "claude", turnId: "compact-1",
-    item: { type: "compaction", status: "completed", trigger: "manual" } } });
-  assert.equal((await host.clock.settle(attempt)).status, "completed");
+  emit({ agentId: "a", event: { type: "subscription_restored" } });
+  await host.clock.pollUntil(() => saves > unchanged);
   assert.equal(saves, unchanged + 1, "changed evidence is saved once");
   assert.ok(host.clock.now() - changedAt < CHECKPOINT_INTERVAL_MS, "within the interval of the last save");
+  assert.equal(settled, false, "the attempt is still observed");
+  host.stop();
+  assert.equal((await ended).status, "unknown");
 });
 
 test('a send that starts just before its deadline is still observed in full', async (t) => {
@@ -1086,6 +1092,78 @@ test("a marker save that outlasts the send deadline but not its own bound is sti
   assert.equal((await host.clock.settle(attempt)).status, "completed", "an admitted marker is followed by the send");
   assert.equal(host.sendCount(), 1);
 });
+
+// The real worker behind the gateway, with its marker admission given up on:
+// while it waits in the state queue, or once its save is applied and held.
+for (const phase of ["queued", "applied"] as const) {
+  test(`a marker admission given up on while ${phase === "queued" ? "it waits in the queue is refused, and the request is retried" : "its save is held still lands, and the request is observed, never resent"}`, async (t) => {
+    const scope = cleanupScope(t);
+    const host = fixture(scope, [{ type: "compaction", status: "completed", trigger: "manual" }]);
+    const time = host.clock.now();
+    const agent = await host.gateway.refresh("a");
+    assert.ok(agent);
+    // Its send window outlasts the wait, as an automatic reservation's can, so
+    // only the wait's end decides what happens.
+    let state: State = { version: 1, disabled: [], jobs: [], operations: [{
+      id: "given-up", agentId: "a", revision: agent.revision ?? "", target: targetOf(agent), kind: "manual", state: "requested",
+      createdAt: time, updatedAt: time, result: null, inputFingerprint: "given-up", sendBy: time + MARKER_SAVE_TIMEOUT_MS * 2, attempt: 0 }] };
+    const queue = createQueue(), held = gate();
+    // Queued: a transaction ahead of the admission holds the queue from the
+    // read just before sending. Applied: the save that writes the marker is
+    // held once it has landed.
+    let marking: (() => void) | null = null;
+    const asked = new Promise<void>(resolve => { marking = resolve; });
+    if (phase === "queued") {
+      const subscribe = host.ref.timeline.subscribe;
+      host.ref.timeline.subscribe = listener => { void queue.run(() => held.pass()); return subscribe(listener); };
+    }
+    const update = <T>(change: (state: State) => T) => {
+      if (phase === "queued" && state.operations[0].state === "dispatching") marking?.();
+      return queue.run(async () => {
+        const next = structuredClone(state);
+        const value = change(next);
+        const marked = next.operations[0].evidence?.dispatchStartedAt !== undefined &&
+          state.operations[0].evidence?.dispatchStartedAt === undefined;
+        state = next;
+        if (phase === "applied" && marked) { marking?.(); await held.pass(); }
+        return value;
+      });
+    };
+    const reporter = testReporter(scope);
+    const worker = createOperationWorker({
+      store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
+      update, gateway: host.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: host.clock.now,
+      timers: host.clock.timers, reporter,
+    });
+    scope.defer(() => worker.stop());
+    const run = worker.reconcile();
+    // The gateway's wait on the admission is armed once it has asked for it.
+    await asked;
+    await host.clock.tick(MARKER_SAVE_TIMEOUT_MS);
+    held.release();
+    await host.clock.settle(run);
+    assert.equal(host.sendCount(), 0, "nothing is sent once the gateway gave up on the admission");
+    const operation = state.operations[0];
+    const gaveUp = anInstanceOf(DeadlineExceeded);
+    if (phase === "queued") {
+      assert.equal(operation.evidence?.dispatchStartedAt, undefined, "the abandoned admission was refused");
+      assert.equal(operation.state, "requested", "an attempt that sent nothing is retried");
+      reporter.assertReports([], "the refusal is a wait's end, and a retried fault is not reported");
+      worker.stop();
+      reporter.assertReports([{ subject: "operation given-up", error: gaveUp }],
+        "the deadline that ended the wait is the request's cause");
+    } else {
+      assert.equal(operation.state, "observing", "the marker landed, so the request may have been sent");
+      assert.ok(operation.evidence?.dispatchStartedAt !== undefined);
+      reporter.assertReports([{ subject: "operation given-up", error: gaveUp }],
+        "a marked request carries no cause on, so the deadline is reported as the run ends");
+      await host.clock.tick(OBSERVATION_MS);
+      await host.clock.settle(worker.reconcile());
+      assert.equal(state.operations[0].state, "unknown", "observed until its deadline, never resent");
+      assert.equal(host.sendCount(), 0);
+    }
+  });
+}
 
 test("a marker save that outlasts its bound is abandoned, and the attempt ends at that deadline with nothing sent", async (t) => {
   const scope = cleanupScope(t);

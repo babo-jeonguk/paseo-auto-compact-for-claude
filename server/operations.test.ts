@@ -258,19 +258,22 @@ test("a dispatch marker that reaches the worker after the send deadline is refus
 });
 
 test("the dispatch marker and its save carry the one time the worker admitted it at", async (t) => {
+  // Each read moves the clock on, and the admission's read is the last moment
+  // of the send window: a second read would be at the send deadline itself.
   const f = fixture(t, { clockStep: 1 });
-  let before = 0, saved: StoredOperation | undefined;
+  let saved: StoredOperation | undefined;
+  const sendBy = f.operation.sendBy ?? 0;
   f.hook("a", async execution => {
-    before = f.time;
+    f.advance(sendBy - 1 - f.time);
     await execution.dispatch({ turnId: "turn-a" }, unabandoned);
     saved = structuredClone(f.operation);
     return { status: "completed", detail: "matching evidence" };
   });
   await f.make().reconcile();
   assert.equal(saved?.state, "observing");
-  assert.ok((saved.evidence?.dispatchStartedAt ?? 0) >= before, "stamped when the worker admitted it");
+  assert.equal(saved.evidence?.dispatchStartedAt, sendBy - 1, "stamped with the time the admission read");
   assert.equal(saved.evidence?.turnId, "turn-a", "the evidence is saved with it");
-  assert.equal(saved.updatedAt, saved.evidence?.dispatchStartedAt, "the save is stamped with the same time");
+  assert.equal(saved.updatedAt, sendBy - 1, "the save is stamped with the same time");
 });
 
 test("a dispatch marker abandoned while its admission waits in the queue is refused as a wait its caller ended", async (t) => {
