@@ -141,16 +141,47 @@ test("notify wakes every subscriber now, for example when the app returns to the
   assert.deepEqual(timers.dueTimes, [start + 13_000]);
 });
 
-test("one failing listener does not stop the others or the next boundary", async () => {
+test("a listener that throws leaves the clock armed, and the controls after it render at their next boundary", async () => {
   const timers = fakeTimers();
   const clock = createSharedClock(timers);
   const start = timers.now();
   const seen = [];
-  clock.subscribe(() => { throw new Error("render failed"); }, now => now + 1_000);
+  const broken = new Error("render failed");
+  let failing = true;
+  clock.subscribe(() => { if (failing) throw broken; }, now => now + 1_000);
   clock.subscribe(now => seen.push(now), now => now + 1_000);
+  // The throw reaches the platform's error handling, as an uncaught timer callback's does.
+  await assert.rejects(timers.tick(1_000), error => error === broken);
+  assert.deepEqual(timers.dueTimes, [start + 2_000], "the next boundary was armed before anyone was told");
+  assert.deepEqual(seen, [], "the control after the broken one waits for its next boundary");
+  failing = false;
   await timers.jump(1_000);
-  assert.deepEqual(seen, [start + 1_000]);
-  assert.deepEqual(timers.dueTimes, [start + 2_000]);
+  assert.deepEqual(seen, [start + 2_000]);
+});
+
+test("a listener that throws on notify leaves the clock armed", async () => {
+  const timers = fakeTimers();
+  const clock = createSharedClock(timers);
+  const start = timers.now();
+  const broken = new Error("render failed");
+  clock.subscribe(() => { throw broken; }, now => now + 5_000);
+  assert.throws(() => clock.notify(), error => error === broken);
+  assert.deepEqual(timers.dueTimes, [start + 5_000]);
+});
+
+test("a control told about a boundary is not told again before it has rendered", async () => {
+  const timers = fakeTimers();
+  const clock = createSharedClock(timers);
+  const start = timers.now();
+  const seen = [];
+  // Its boundary stays in the past until it renders, as a control's does
+  // between the clock telling it and React rendering it.
+  clock.subscribe(now => seen.push(now), () => start - 5);
+  await timers.tick(0);
+  assert.deepEqual(seen, [start], "a first subscription whose boundary already passed is told once");
+  assert.deepEqual(timers.dueTimes, [], "a delivered boundary at or before now arms no timer again");
+  await timers.tick(0);
+  assert.deepEqual(seen, [start]);
 });
 
 test("the clock reads the current time from its timers", async () => {
