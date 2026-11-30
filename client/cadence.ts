@@ -30,9 +30,18 @@ export function createSessionSignals(timers: Pick<ClockTimers, "setTimeout">): S
 
   // Recovery is told on a later task, after the read that recorded it has
   // resolved, as TanStack Query defers its own notifications. Only the
-  // listeners still registered when that task runs are told.
+  // listeners still registered when that task runs are told. Recoveries
+  // recorded before it runs share it; one recorded once it has begun gets a
+  // task of its own.
+  let delivering = false;
   const deliver = () => {
+    delivering = false;
     for (const listener of [...recoveryListeners]) listener();
+  };
+  const recovered = () => {
+    if (delivering) return;
+    delivering = true;
+    timers.setTimeout(deliver, 0);
   };
 
   // A status poll that recovers after failures is a reconnect signal for discovery.
@@ -64,7 +73,7 @@ export function createSessionSignals(timers: Pick<ClockTimers, "setTimeout">): S
       else failuresBySession.set(key, next);
       // The read that sees the host again has already succeeded; telling the
       // listeners inside it would let their work fail that read.
-      if (event === "success" && previous > 0) timers.setTimeout(deliver, 0);
+      if (event === "success" && previous > 0) recovered();
     },
   });
 
