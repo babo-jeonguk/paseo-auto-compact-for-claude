@@ -3,10 +3,7 @@ import { DeadlineExceeded, Stopped } from "./deadline";
 import { CLIENT_DEFECT_LIMITS, type ClientDefectEntry } from "../shared/rpc";
 import { causeChain } from "../shared/causes";
 import { describe } from "../shared/describe";
-
-// The Paseo client's own codes for a lost connection and a request that timed
-// out waiting for one (`DaemonConnectionError` in @getpaseo/client).
-const HOST_CONNECTION_CODES: readonly unknown[] = ["DAEMON_CONNECTION_LOST", "DAEMON_REQUEST_TIMEOUT"];
+import { hostDisconnected } from "../shared/host";
 
 // How deep a logged error and its causes are printed: deep enough for every
 // cause a client report carries.
@@ -64,10 +61,7 @@ export const hostUnavailable = (error: unknown) =>
   // message is a client defect being reported, not this server's host
   // connection, so it is logged at once and opens no outage.
   error instanceof ClientDefect ? false :
-  error instanceof DeadlineExceeded ||
-  (error instanceof Error && "code" in error && HOST_CONNECTION_CODES.includes(error.code)) ||
-  // The Paseo client rejects with a plain Error carrying only this message.
-  (error instanceof Error && error.message === "Daemon client closed");
+  error instanceof DeadlineExceeded || hostDisconnected(error);
 
 // Every cause of a group, recursively; anything else is its own single cause.
 // The one rule for taking a group apart, for the reporter and the worker.

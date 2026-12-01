@@ -2,6 +2,7 @@ import { createContext, useContext } from "react";
 import { CLIENT_DEFECT_LIMITS, type ClientDefectEntry, type ClientDefectReport } from "../shared/rpc";
 import { causeChain } from "../shared/causes";
 import { describe } from "../shared/describe";
+import { hostDisconnected } from "../shared/host";
 
 // Reports a defect in the client's own background work, naming the work it
 // came from, to the plugin server's one log.
@@ -43,10 +44,12 @@ export function createClientReporter(send: (input: ClientDefectReport) => Promis
       chain: chainOf(error),
     };
     // A report the host does not answer is the expected host condition the
-    // server's reporter also stays quiet about: it is not retried, rejected,
-    // shown or printed. This is the client's one place where a host failure
-    // ends with no owner.
-    (async () => send(input))().catch(() => undefined);
+    // server's reporter also stays quiet about, so it is not retried, shown or
+    // printed. Any other failure of the send is a defect with no owner in the
+    // plugin and reaches the platform as an unhandled rejection.
+    (async () => send(input))().catch((error: unknown) => {
+      if (!hostDisconnected(error)) throw error;
+    });
   };
 }
 
