@@ -2,6 +2,8 @@ import js from "@eslint/js";
 import { defineConfig, globalIgnores } from "eslint/config";
 import globals from "globals";
 import tseslint from "typescript-eslint";
+import { PROCESS_SUITES as processSuites, TEST_SUPPORT as testSupport, UNIT_TEST_FILES as unitTestFiles }
+  from "./tests/support/unit-files.mjs";
 
 // TypeScript files get type information from tsconfig.json. Other formats
 // (.mjs and the .mts fixture generator) are linted without it.
@@ -10,11 +12,9 @@ const typed = ["**/*.ts", "**/*.tsx"];
 // Unit tests run in one process with fakes, wherever their file lives; the
 // simulation and E2E suites drive real processes and keep real time. Test
 // support modules and the fixture generator are held to the unit-test rules
-// too. The test command finds the same files (tests/support/unit-files.mjs).
-const unitTestFiles = ["**/*.test.ts", "**/*.test.tsx", "**/*.test.mjs"];
-const processSuites = ["tests/simulation/**", "tests/e2e/**"];
-const unitTests = [...unitTestFiles, "tests/support/**", "tests/fixtures/*.generate.mts"];
-const testSupport = ["tests/support/**"];
+// too. What a unit test file is comes from the test command's own discovery
+// (tests/support/unit-files.mjs), so the two cannot drift.
+const unitTests = [...unitTestFiles, ...testSupport, "tests/fixtures/*.generate.mts"];
 const tests = [...unitTestFiles, "tests/**"];
 const product = ["index.server.ts", "index.client.tsx", "client/**", "server/**", "shared/**", "scripts/**"];
 // Code the unit tests run with fakes. The plugin's entry point, the client and
