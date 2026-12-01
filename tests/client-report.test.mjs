@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { createClientReporter } from "../client/report.ts";
 import { CLIENT_DEFECT_LIMITS, clientDefectRpc } from "../shared/rpc.ts";
 import { drainer } from "./support/drained.ts";
+import { cleanupScope } from "./support/scope.ts";
 
 // A send that records each report the client hands the plugin server.
 const recording = () => {
@@ -72,13 +73,50 @@ test("a cause chain that loops is sent once around", async () => {
 test("a report the host does not answer goes nowhere: it is not retried and does not reject", async () => {
   const drained = drainer();
   let calls = 0;
-  const unreachable = new Error("Daemon client closed");
-  const rejecting = createClientReporter(async () => { calls++; throw unreachable; });
-  // A send that throws before it returns a promise ends the same way.
-  const throwing = createClientReporter(() => { calls++; throw unreachable; });
-  assert.equal(rejecting("discovery", new Error("reconcile failed")), undefined);
-  assert.equal(throwing("discovery", new Error("reconcile failed")), undefined);
+  // What the Paseo client rejects with when the host is gone: its connection
+  // codes on DaemonConnectionError, or a plain error once it has closed.
+  const unreachable = [
+    Object.assign(new Error("connection lost"), { code: "DAEMON_CONNECTION_LOST" }),
+    Object.assign(new Error("request timed out"), { code: "DAEMON_REQUEST_TIMEOUT" }),
+    new Error("Daemon client closed"),
+  ];
+  for (const failure of unreachable) {
+    const rejecting = createClientReporter(async () => { calls++; throw failure; });
+    // A send that throws before it returns a promise ends the same way.
+    const throwing = createClientReporter(() => { calls++; throw failure; });
+    assert.equal(rejecting("discovery", new Error("reconcile failed")), undefined);
+    assert.equal(throwing("discovery", new Error("reconcile failed")), undefined);
+  }
   // An unhandled rejection would fail this test file.
   await drained();
-  assert.equal(calls, 2, "each report is sent once");
+  assert.equal(calls, 2 * unreachable.length, "each report is sent once");
+});
+
+// How long the child below may take: far more than starting Node with the
+// TypeScript loader takes on a slow CI runner.
+const CHILD_MS = 15_000;
+
+test("any other failure of a report's send reaches the platform as an unhandled rejection", async (t) => {
+  const scope = cleanupScope(t);
+  const module = new URL("../client/report.ts", import.meta.url).href;
+  const loader = new URL("./support/loader.mjs", import.meta.url).href;
+  // Each failure is told apart by identity in the child: a report Paseo
+  // refuses with its own code, a response that fails the contract's
+  // validation, and a defect in the send, rejected or thrown.
+  const program = `import { createClientReporter } from ${JSON.stringify(module)};\n` +
+    `class ZodError extends Error {}\n` +
+    `const failures = { refused: Object.assign(new Error("refused"), { code: "PLUGIN_RPC_ERROR" }),\n` +
+    `  invalid: new ZodError("invalid response"), defect: new TypeError("send failed"), thrown: new RangeError("thrown") };\n` +
+    `const seen = [];\n` +
+    `process.on("unhandledRejection", reason => {\n` +
+    `  seen.push(Object.keys(failures).find(name => failures[name] === reason) ?? "other");\n` +
+    `});\n` +
+    `process.on("exit", () => { console.log(JSON.stringify(seen)); });\n` +
+    `for (const name of ["refused", "invalid", "defect"])\n` +
+    `  createClientReporter(async () => { throw failures[name]; })("discovery", new Error("reconcile failed"));\n` +
+    `createClientReporter(() => { throw failures.thrown; })("discovery", new Error("reconcile failed"));\n`;
+  const { stdout } = await scope.run(process.execPath, ["--import", loader, "--input-type=module", "--eval", program],
+    { timeout: CHILD_MS });
+  assert.deepEqual(JSON.parse(stdout).sort(), ["defect", "invalid", "refused", "thrown"],
+    "each failure reaches the platform once, as itself");
 });
