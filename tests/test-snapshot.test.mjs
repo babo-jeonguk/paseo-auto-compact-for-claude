@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { realpathSync } from 'node:fs';
 import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { cleanupScope } from './support/scope.ts';
@@ -12,9 +13,11 @@ const WRAPPER_MS = 40_000;
 
 // A repository with the snapshot wrapper and a check that waits for the
 // test's go-ahead, committed once. Its optional simulation dependencies
-// folder is absent.
+// folder is absent. Node runs the wrapper from its real path, as
+// `realpathSync` gives it, so the paths the wrapper reaches are under the
+// real temp folder (on macOS, /var is a link to /private/var).
 async function repository(scope) {
-  const root = await scope.folder('compact-snapshot-test-');
+  const root = realpathSync(await scope.folder('compact-snapshot-test-'));
   const repo = join(root, 'repo');
   await mkdir(join(repo, 'scripts'), { recursive: true });
   await mkdir(join(repo, 'tests/simulation'), { recursive: true });
