@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import * as fs from "node:fs/promises";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import type { PluginHookEvents, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
@@ -10,7 +11,8 @@ import { testReporter } from "../tests/support/report";
 import { changes } from "../tests/support/changes";
 import { anInstanceOf, sameAs } from "../tests/support/same";
 import { DEFAULT_SETTINGS } from "../shared/settings";
-import { sessionRpc } from "../shared/rpc";
+import { operationRpc, sessionRpc, toggleRpc } from "../shared/rpc";
+import type { DurableFiles } from "./durable";
 
 type Before = (input: { request: PluginSessionOpenRequest }, context: unknown) => Promise<PluginSessionOpenRequest>;
 
@@ -102,14 +104,72 @@ test("the plugin registers every hook through addHook under its current name and
   assert.deepEqual([...hooks.values()].map(hook => hook.stops), HOOKS.map(() => 1));
 });
 
-test("a hook the host refuses to register fails the plugin's start", async (t) => {
+// A file seam for the plugin's durable writes that records every file a write
+// starts, on the real file system.
+function recordingFiles() {
+  const written: string[] = [];
+  const files: DurableFiles = {
+    writeFile: (async (path: string, ...rest: unknown[]) => {
+      written.push(path);
+      return (fs.writeFile as (...args: unknown[]) => Promise<void>)(path, ...rest);
+    }) as DurableFiles["writeFile"],
+    rename: fs.rename,
+    rm: fs.rm,
+  };
+  return { files, written };
+}
+
+type Toggle = (input: { agentId: string; enabled: boolean }, context: { paseo: unknown }) => Promise<unknown>;
+
+test("a hook the host refuses after accepting others fails the start with the refusal and releases every hook accepted before it", async (t) => {
   const scope = cleanupScope(t);
   await paseoHome(scope, "compact-hook-refused-");
   const logged = testReporter(scope);
-  const { server } = pluginHost();
   const refused = new Error("host rejected registration");
-  server.addHook = () => { throw refused; };
+  const refusedAt = HOOKS.indexOf("agent.create.after");
+  const { server, hooks, settingsListeners } = pluginHost(undefined, { refuse: { name: HOOKS[refusedAt], error: refused } });
   assert.throws(() => contribute(server, { log: logged.log }), error => error === refused);
+  // Every release is called before the failure leaves the start.
+  assert.deepEqual([...hooks].map(([name, hook]) => [name, hook.stops]),
+    HOOKS.slice(0, refusedAt).map(name => [name, 1]), "each accepted hook is released once, and none after the refused one was added");
+  assert.equal(settingsListeners, 0, "the settings listener, registered after the hooks, was never added");
+});
+
+test("a handler the host refuses fails the start, releases every hook and the settings listener, and no state write starts after it", async (t) => {
+  const scope = cleanupScope(t);
+  const home = await paseoHome(scope, "compact-handler-refused-");
+  const logged = testReporter(scope);
+  const refused = new Error("host rejected the handler");
+  // Refused after the toggle handler was accepted, so the test can call it.
+  const host = pluginHost(DEFAULT_SETTINGS, { refuse: { name: operationRpc.name, error: refused } });
+  const { files, written } = recordingFiles();
+  assert.throws(() => contribute(host.server, { files, log: logged.log }), error => error === refused);
+  assert.deepEqual([...host.hooks.values()].map(hook => hook.stops), HOOKS.map(() => 1), "every hook is released once");
+  assert.equal(host.listenerReleases, 1, "the settings listener is released");
+  // A change the plugin was asked for after its start failed saves nothing:
+  // its write would have reached the file seam before the call settled.
+  const paseo = { config: { get: async () => ({ config: { providers: {} } }) },
+    agents: { ref: () => ({ refresh: async () => hostAgent(home) }) } };
+  await assert.rejects(host.handler<Toggle>(toggleRpc.name)({ agentId: "a", enabled: false }, { paseo }),
+    sameAs(anInstanceOf(RequestFailed, { request: toggleRpc.name })));
+  assert.deepEqual(written, [], "no durable write started after the start failed");
+});
+
+test("a release that fails while a failed start releases what it acquired is logged, and the releases after it still run", async (t) => {
+  const scope = cleanupScope(t);
+  await paseoHome(scope, "compact-release-failed-");
+  const signal = changes();
+  const logged = testReporter(scope, signal.changed);
+  const refused = new Error("host rejected the handler");
+  const releaseFailure = new Error("hook cleanup failed");
+  const host = pluginHost(undefined, { refuse: { name: sessionRpc.name, error: refused },
+    failRelease: { name: "agent.turn.before", error: releaseFailure } });
+  assert.throws(() => contribute(host.server, { log: logged.log }), error => error === refused);
+  assert.deepEqual([...host.hooks.values()].map(hook => hook.stops), HOOKS.map(() => 1),
+    "the hooks after the failed release are released too");
+  assert.equal(host.listenerReleases, 1);
+  await signal.until(() => logged.reports.length > 0);
+  logged.assertReports([{ subject: "shutdown", error: releaseFailure }]);
 });
 
 type Session = (input: { agentId: string }, context: { paseo: unknown }) => Promise<{ row: { blockedReason?: string } | null }>;
