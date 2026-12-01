@@ -15,20 +15,25 @@ import { anInstanceOf, sameAs } from './support/same.ts';
 // that fails before calling `end()` still leaves no folder or process. A test
 // whose end fails on purpose names that failure as `expected`: the real
 // test's release lets it pass, by identity, and rethrows any other.
-function context(t, expected) {
+function context(t, options = {}) {
+  const expecting = 'expected' in options;
   const hooks = [];
   const notes = [];
   let ending;
   const c = {
     after: hook => { hooks.push(hook); },
-    // Printed under the real test too, where its cleanup failures show,
-    // unless the test expects one: it checks the notes itself, and the real
-    // test's release reports any other failure.
-    diagnostic: note => { notes.push(note); if (expected === undefined) t?.diagnostic(note); },
+    // Printed under the real test too, where its cleanup failures show. A
+    // test that expects a failure checks the notes itself, so they are
+    // printed only when its end fails otherwise.
+    diagnostic: note => { notes.push(note); if (!expecting) t?.diagnostic(note); },
     hooks, notes,
     end() { return ending ??= (async () => { for (const hook of hooks) await hook(); })(); },
   };
-  if (t) cleanupScope(t).defer(() => c.end().catch(error => { if (error !== expected) throw error; }));
+  if (t) cleanupScope(t).defer(() => c.end().catch(error => {
+    if (expecting && error === options.expected) return;
+    if (expecting) for (const note of notes) t.diagnostic(note);
+    throw error;
+  }));
   return c;
 }
 
@@ -252,7 +257,7 @@ test('a child that cannot start rejects spawn() with the spawn error, and its fo
 test('an error a child emits after it started is rethrown by its release', async (t) => {
   // As Node emits one when a signal or a message cannot be sent to the child.
   const failure = new Error('kill EPERM');
-  const c = context(t, failure);
+  const c = context(t, { expected: failure });
   const scope = cleanupScope(c);
   const child = await scope.spawn(process.execPath, [program, 'exit', '0'], { timeout: CHILD_MS });
   const [code] = await once(child, 'close');
@@ -264,26 +269,30 @@ test('an error a child emits after it started is rethrown by its release', async
 });
 
 test('a tree the time limit cannot end fails run() at once, and its release reports that failure once', async (t) => {
-  const probe = cleanupScope(t);
   const failure = new Error('the process tree could not be ended');
-  const c = context(t, failure);
+  const c = context(t, { expected: failure });
   const scope = cleanupScope(c);
-  let left;
-  t.mock.method(tree, 'end', child => { left = child; throw failure; });
-  // The child the failed tree end left running is the test's to end.
-  probe.defer(async () => {
-    if (!left || left.exitCode !== null || left.signalCode !== null) return;
-    const exited = once(left, 'exit');
-    left.kill('SIGKILL');
-    await exited;
-  });
+  // The tree end ends the tree, then reports that it could not: the scope sees
+  // a failed end, and the child it started is still ended, by that one call.
+  const end = tree.end;
+  let ended;
+  t.mock.method(tree, 'end', child => { ended = child; end(child); throw failure; });
   const failed = await scope.run(process.execPath, [program, 'stay'], { timeout: HUNG_CHILD_MS })
     .then(() => assert.fail('the run must fail at its limit'), error => error);
+  // Released before the child's own release and its folder, so the child the
+  // tree end ended has exited before its folder goes. A tree end that never
+  // ran left nothing: the child had already closed.
+  scope.defer(async () => {
+    if (!ended || ended.exitCode !== null || ended.signalCode !== null) return;
+    await once(ended, 'exit');
+  });
   assert.equal(failed.timedOut, true);
   assert.equal(failed.cause, failure, 'the run fails with the tree end\'s failure as its cause');
   assert.match(failed.stdout, /^child \d+$/m, 'and keeps what the child printed');
   await assert.rejects(c.end(), error => error === failure);
   assert.equal(c.notes.length, 1, 'reported once');
+  assert.equal(ended.exitCode !== null || ended.signalCode !== null, true, 'the child has exited');
+  await gone(ended.temp);
 });
 
 test('a child that cannot start fails the call and leaves no folder', async (t) => {
