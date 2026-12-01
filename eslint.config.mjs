@@ -7,12 +7,15 @@ import tseslint from "typescript-eslint";
 // (.mjs and the .mts fixture generator) are linted without it.
 const typed = ["**/*.ts", "**/*.tsx"];
 
-// Unit tests run in one process with fakes; the simulation and E2E suites
-// drive real processes and keep real time. Test support modules are held to
-// the unit-test rule too.
-const unitTests = ["server/*.test.ts", "scripts/*.test.ts", "tests/*.test.mjs", "tests/support/**"];
+// Unit tests run in one process with fakes, wherever their file lives; the
+// simulation and E2E suites drive real processes and keep real time. Test
+// support modules and the fixture generator are held to the unit-test rules
+// too. The test command finds the same files (tests/support/unit-files.mjs).
+const unitTestFiles = ["**/*.test.ts", "**/*.test.tsx", "**/*.test.mjs"];
+const processSuites = ["tests/simulation/**", "tests/e2e/**"];
+const unitTests = [...unitTestFiles, "tests/support/**", "tests/fixtures/*.generate.mts"];
 const testSupport = ["tests/support/**"];
-const tests = ["**/*.test.ts", "**/*.test.mjs", "tests/**"];
+const tests = [...unitTestFiles, "tests/**"];
 const product = ["index.server.ts", "index.client.tsx", "client/**", "server/**", "shared/**", "scripts/**"];
 // Code the unit tests run with fakes. The plugin's entry point, the client and
 // the scripts run on real time.
@@ -54,10 +57,15 @@ const turnWait = 'A unit test does not wait for a bare event-loop turn: work can
 const serverRealTime = 'Server code waits on time only through the injected timers (Timers), whose one real ' +
   'implementation is systemTimers in server/deadline.ts, so a unit test drives every wait and can tell when ' +
   'processing has ended (CODING_STANDARDS.md "Decisions apart from effects").';
-const combinedWait = 'Server code waits on several works through waitAll in server/group.ts, which waits for ' +
-  'every work and delivers every failure. A fail-fast combinator consumes the rejection of a work that fails after ' +
-  'another already has, and race or any leaves the other works running unowned (CODING_STANDARDS.md ' +
-  '"One rule, one place").';
+const combinedWait = 'Server code and unit tests wait on several works through waitAll in server/group.ts, ' +
+  'which waits for every work and delivers every failure. A fail-fast combinator consumes the rejection of a work ' +
+  'that fails after another already has, and race or any leaves the other works running unowned; a test that ' +
+  'waits for whichever of two things happens first waits on observable state (CODING_STANDARDS.md ' +
+  '"One rule, one place", "Tests").';
+const droppedError = 'This drops an error: a catch with no binding, a rejection or error handler that takes no ' +
+  'error (or only an underscored one), or a discarded allSettled turns every failure into nothing, whatever ' +
+  'comment stands beside it. Take the error, handle the conditions it is classified as by type or code, and ' +
+  'rethrow or report the rest (CODING_STANDARDS.md "Errors are classified").';
 const plainError = 'A plain Error can be told apart only by its wording: give each condition it throws for its own ' +
   'type or code, with what the failure concerns (a path, an ID) as a field, so an owner, a test and the reporter ' +
   'classify it by type (CODING_STANDARDS.md "Errors are classified").';
@@ -154,9 +162,19 @@ const unitTestRules = [
           // A counted loop that awaits and also stops on a condition: a wait
           // for state that gives up after a number of turns. A fixed number of
           // steps (advancing a clock N times) checks no condition and passes.
-          // A while loop with its own counter is left to review.
           selector: "ForStatement:has(AwaitExpression):matches([test.type='LogicalExpression'], " +
             ":has(BreakStatement), :has(ReturnStatement))",
+          message: countedWait,
+        },
+        {
+          // A while or do-while loop that awaits and counts its own turns: an
+          // increment, a decrement, or adding or subtracting a number. A loop
+          // that waits on state alone passes, and so does one that adds up
+          // what it reads (`received += chunk.length`).
+          selector: ":matches(WhileStatement, DoWhileStatement):has(AwaitExpression):has(:matches(UpdateExpression, " +
+            "AssignmentExpression[operator=/^[-+]=$/][right.type='Literal'], " +
+            "AssignmentExpression[operator='='][right.type='BinaryExpression'][right.operator=/^[-+]$/]" +
+            "[right.right.type='Literal']))",
           message: countedWait,
         },
         {
@@ -312,10 +330,43 @@ const ambientRules = [{
 }];
 
 // A built-in promise combinator, by name or with a written key, called or
-// taken as a value. One reached through another name is left to review.
+// taken as a value, or destructured from Promise (also through the global
+// object with a written key). One reached through another name is left to
+// review.
+const combinators = "/^(all|allSettled|race|any)$/";
+const promiseAt = (path) => `:matches([${path}name='Promise'], ` +
+  `[${path}object.name=/^global(This)?$/]${writtenKey("Promise", path)})`;
 const combinatorRules = [{
-  selector: `MemberExpression[object.name='Promise']${writtenKeyMatching("/^(all|allSettled|race|any)$/")}`,
+  selector: `MemberExpression[object.name='Promise']${writtenKeyMatching(combinators)}, ` +
+    `:matches(VariableDeclarator${promiseAt("init.")} > ObjectPattern.id, ` +
+    `AssignmentExpression${promiseAt("right.")} > ObjectPattern.left) > Property${writtenAt("key", combinators)}`,
   message: combinedWait,
+}];
+
+// A handler that takes no error: a catch with no binding, a function given as
+// a rejection handler (`.catch`'s first argument, `.then`'s second) or as an
+// 'error' listener with no parameter or an underscored one. A named function
+// passed instead (`.catch(report)`) is the owner and passes.
+const noError = ":matches([params.length=0], [params.0.type='Identifier'][params.0.name=/^_/])";
+const listeners = "/^(on|once|addListener|prependListener|prependOnceListener|addEventListener)$/";
+const droppedErrorRules = [{
+  selector: [
+    "CatchClause[param=null]",
+    `CallExpression${writtenKey("catch", "callee.")} > :function:nth-child(1)${noError}`,
+    `CallExpression${writtenKey("then", "callee.")} > :function:nth-child(2)${noError}`,
+    `CallExpression${writtenKeyMatching(listeners, "callee.")}${written("arguments.0.", "'error'")} > ` +
+      `:function:nth-child(2)${noError}`,
+  ].join(", "),
+  message: droppedError,
+}];
+// An allSettled whose outcomes nobody reads: a statement of its own, awaited
+// or not, or behind void. Where the combinators themselves are rejected, that
+// rule covers it.
+const allSettled = `CallExpression[callee.object.name='Promise']${writtenKey("allSettled", "callee.")}`;
+const discardedOutcomeRules = [{
+  selector: `ExpressionStatement > ${allSettled}, ExpressionStatement > AwaitExpression > ${allSettled}, ` +
+    `ExpressionStatement > UnaryExpression[operator='void'] > ${allSettled}`,
+  message: droppedError,
 }];
 
 // A TypeScript directive, read with TypeScript's own grammar (singleLinePragmaRegEx
@@ -364,9 +415,11 @@ const directives = {
 
 // The selectors of each group of files, listed once so a boundary below takes
 // the same list less the one rule it is the boundary for.
-const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules];
+const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules, ...droppedErrorRules, ...combinatorRules];
 const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
   ...definiteRules, ...ambientRules];
+const scriptSyntax = [...namedTimingRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
+  ...discardedOutcomeRules];
 const without = (rules, boundary) => rules.filter(rule => rule !== boundary);
 
 // A later entry's no-restricted-syntax replaces an earlier one's for the same
@@ -390,8 +443,9 @@ export const projectRules = [
   },
   {
     files: unitTests,
-    ignores: testSupport,
-    rules: { "no-restricted-syntax": ["error", ...unitTestRules, ...mockTimersRules, ...ownTimerFakeRules, ...turnWaitRules, ...scopeRules] },
+    ignores: [...testSupport, ...processSuites],
+    rules: { "no-restricted-syntax": ["error", ...unitTestRules, ...mockTimersRules, ...ownTimerFakeRules, ...turnWaitRules,
+      ...scopeRules, ...droppedErrorRules, ...combinatorRules] },
   },
   {
     files: testSupport,
@@ -407,23 +461,34 @@ export const projectRules = [
     // The client's own plain errors go with the sub-issue that rewrites them.
     files: product,
     ignores: [...tests, ...server],
-    rules: { "no-restricted-syntax": ["error", ...namedTimingRules] },
+    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...droppedErrorRules, ...discardedOutcomeRules] },
   },
   {
     files: ["scripts/**"],
     ignores: tests,
-    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...plainErrorRules, ...definiteRules] },
+    rules: { "no-restricted-syntax": ["error", ...scriptSyntax] },
+  },
+  {
+    // The unit-test command is a script: it starts the test runner.
+    files: ["tests/unit.mjs"],
+    rules: { "no-restricted-syntax": ["error", ...scriptSyntax] },
   },
   {
     // The plugin's server entry point runs on real time, but it combines
     // server work and throws as server code does.
     files: ["index.server.ts"],
     rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...combinatorRules, ...plainErrorRules,
-      ...definiteRules] },
+      ...definiteRules, ...droppedErrorRules] },
   },
   {
     files: server,
     ignores: tests,
+    rules: { "no-restricted-syntax": ["error", ...serverSyntax, ...droppedErrorRules] },
+  },
+  {
+    // The observer runs inside Claude's Mod sandbox; its dropped errors go
+    // with the sub-issue that rewrites it, so it keeps the server rules only.
+    files: ["server/observer-source.mjs"],
     rules: { "no-restricted-syntax": ["error", ...serverSyntax] },
   },
   {
@@ -437,7 +502,7 @@ export const projectRules = [
     // systemTimers, the one real implementation of the injected Timers
     // (CODING_STANDARDS.md "Decisions apart from effects").
     files: ["server/deadline.ts"],
-    rules: { "no-restricted-syntax": ["error", ...without(serverSyntax, globalTimeout)] },
+    rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], globalTimeout)] },
   },
 ];
 
@@ -445,7 +510,7 @@ export const projectRules = [
 // ends with.
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
   sharedMockTimersRules, namedTimingRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
-  ambientRules, globalTimeout, delayedTimeout, droppedErrorRules: [], discardedOutcomeRules: [] };
+  ambientRules, globalTimeout, delayedTimeout, droppedErrorRules, discardedOutcomeRules };
 
 // Rules that read types, so they apply where type information is: every
 // TypeScript file.
@@ -525,7 +590,7 @@ export default defineConfig([
   },
   {
     // A generator that returns without yielding fakes a stream with no events.
-    files: ["**/*.test.ts", "**/*.test.mjs"],
+    files: unitTestFiles,
     rules: { "require-yield": "off" },
   },
   {

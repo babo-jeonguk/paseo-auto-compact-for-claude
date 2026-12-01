@@ -222,7 +222,7 @@ test('unit tests register cleanup that waits with their scope, not in finally', 
     for (const code of [
       'try { await run(); } finally { release(); }',
       'scope.defer(async () => { await rm(dir, { recursive: true, force: true }); });',
-      'try { await run(); } catch { await report(); }',
+      'try { await run(); } catch (error) { await report(error); }',
     ]) passes(file, code);
   }
   for (const file of ['server/a.ts', 'tests/simulation/run.mjs', 'tests/e2e/run.mjs'])
