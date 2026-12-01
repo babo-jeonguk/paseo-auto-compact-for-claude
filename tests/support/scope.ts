@@ -189,6 +189,12 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
   return scope;
 }
 
+// How the scope ends a child's process tree. A test makes it fail through this
+// object (boundary fault injection): mocking process.kill reaches only the
+// POSIX path, and Windows ends the tree through spawnSync, a built-in's ESM
+// binding that the test context's restore would not put back.
+export const tree = { end: endTree };
+
 // Ends a child's process tree, and says whether that reached every process in
 // it. On POSIX the child leads its own process group, which outlives the
 // child while any descendant is alive, so signalling the group reaches them

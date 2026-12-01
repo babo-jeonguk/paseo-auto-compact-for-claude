@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { cleanupScope, IpcChannelRefused } from './support/scope.ts';
+import { cleanupScope, IpcChannelRefused, tree } from './support/scope.ts';
 import { anInstanceOf, sameAs } from './support/same.ts';
 
 // A test context as the scope sees it: `end()` runs the hooks it registered
@@ -229,6 +229,59 @@ test('run() returns what the child printed, and rejects with its exit code as ex
   });
   await c.end();
   await gone(ran.temp);
+});
+
+test('a child that cannot start rejects spawn() with the spawn error, and its folder goes', async (t) => {
+  const c = context(t);
+  const scope = cleanupScope(c);
+  let temp;
+  await assert.rejects(scope.spawn(join(tmpdir(), 'compact-missing-program'), [], { timeout: CHILD_MS }), error => {
+    assert.equal(error.code, 'ENOENT');
+    temp = error.temp;
+    return true;
+  });
+  await c.end();
+  assert.deepEqual(c.notes, []);
+  await gone(temp);
+});
+
+test('an error a child emits after it started is rethrown by its release', async () => {
+  // Not tied to the real test: its end fails on purpose.
+  const c = context();
+  const scope = cleanupScope(c);
+  const child = await scope.spawn(process.execPath, [program, 'exit', '0'], { timeout: CHILD_MS });
+  const [code] = await once(child, 'close');
+  assert.equal(code, 0);
+  // As Node emits one when a signal or a message cannot be sent to the child.
+  const failure = new Error('kill EPERM');
+  child.emit('error', failure);
+  await assert.rejects(c.end(), error => error === failure);
+  assert.equal(c.notes.length, 1, 'reported once');
+  await gone(child.temp);
+});
+
+test('a tree the time limit cannot end fails run() at once, and its release reports that failure once', async (t) => {
+  const probe = cleanupScope(t);
+  // Not tied to the real test: its end fails on purpose.
+  const c = context();
+  const scope = cleanupScope(c);
+  const failure = new Error('the process tree could not be ended');
+  let left;
+  t.mock.method(tree, 'end', child => { left = child; throw failure; });
+  // The child the failed tree end left running is the test's to end.
+  probe.defer(async () => {
+    if (!left || left.exitCode !== null || left.signalCode !== null) return;
+    const exited = once(left, 'exit');
+    left.kill('SIGKILL');
+    await exited;
+  });
+  const failed = await scope.run(process.execPath, [program, 'stay'], { timeout: HUNG_CHILD_MS })
+    .then(() => assert.fail('the run must fail at its limit'), error => error);
+  assert.equal(failed.timedOut, true);
+  assert.equal(failed.cause, failure, 'the run fails with the tree end\'s failure as its cause');
+  assert.match(failed.stdout, /^child \d+$/m, 'and keeps what the child printed');
+  await assert.rejects(c.end(), error => error === failure);
+  assert.equal(c.notes.length, 1, 'reported once');
 });
 
 test('a child that cannot start fails the call and leaves no folder', async (t) => {
