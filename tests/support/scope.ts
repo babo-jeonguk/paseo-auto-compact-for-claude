@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { failureOf } from "../../server/group";
+import { causesOf } from "../../server/report";
 import { changes } from "./changes";
 
 // What the scope needs from a test context; the runner's TestContext has both.
@@ -18,9 +19,10 @@ export interface CleanupScope {
   // in the same call, so no step between the two can leak it.
   folder(prefix: string): Promise<string>;
   // Starts a child process the test owns: its temp directory (TMPDIR, TMP and
-  // TEMP) is a folder of the test's, given as `temp`, so whatever the child
-  // and its descendants create there goes when the test ends, and its whole
-  // process tree ends then too. `timeout` bounds a hung child: when it passes
+  // TEMP) is a folder of the test's, given as `temp`. When the test ends, its
+  // whole process tree ends, and then the folder goes with whatever the child
+  // and its descendants created there; a tree that could not be ended keeps
+  // its folder, and the release reports why. `timeout` bounds a hung child: when it passes
   // before every process holding the child's output has exited, the tree ends
   // and `timedOut` is set. Options are spawn()'s. Resolves once the child has
   // started, and rejects with the spawn error, given `temp`, when it could
@@ -96,8 +98,9 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
     }
     if (failures.length === 0) return;
     // The runner reports only the test's own error when the test failed too,
-    // so each cleanup failure is also printed under the test.
-    for (const failure of failures)
+    // so each cleanup failure is also printed under the test, each cause of a
+    // release that failed in several ways on its own.
+    for (const failure of failures.flatMap(causesOf))
       t.diagnostic(`cleanup failed: ${failure instanceof Error ? failure.stack : String(failure)}`);
     throw failures.length === 1 ? failures[0] : new AggregateError(failures, `${failures.length} cleanup steps failed`);
   });
@@ -105,20 +108,40 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
     if (ended) throw new Error("The test has ended: release what it acquired now instead of deferring it");
     releases.push(release);
   };
+  // Creates a folder under the system temp directory and gives its removal,
+  // which the caller registers before it next awaits.
+  const acquireFolder = async (prefix: string) => {
+    const path = await mkdtemp(join(tmpdir(), prefix));
+    // Retries give a Windows handle that closes late time to go.
+    const remove = () => rm(path, { recursive: true, force: true, maxRetries: REMOVE_RETRIES, retryDelay: REMOVE_RETRY_DELAY_MS });
+    // A folder whose test ended while it was being created goes at once.
+    if (ended) { await remove(); throw new Error("The test ended while its folder was being created"); }
+    return { path, remove };
+  };
   // Starts a child as spawn() describes, and gives run() what the scope sees of it.
   const launch = async (command: string, args: readonly string[],
     { timeout, env = process.env, ...options }: ChildOptions): Promise<{ child: Child; state: Seen }> => {
     // An IPC channel is not a pipe the scope can close when it cannot reach
     // a process holding it, and no test needs one.
     if ([options.stdio].flat().includes("ipc")) throw new IpcChannelRefused("stdio");
-    // Acquired first, so it goes only once the tree has ended.
-    const temp = await scope.folder("compact-child-");
-    const child = Object.assign(start(command, args, {
-      windowsHide: true, ...options,
-      // Its own process group on POSIX, so the group can be signalled.
-      detached: process.platform !== "win32",
-      env: { ...env, TMPDIR: temp, TMP: temp, TEMP: temp },
-    }), { temp, timedOut: false });
+    // The child's folder is part of the child's release below, which removes
+    // it only once the tree has ended. Nothing awaits between acquiring it and
+    // registering that release, so the test cannot end in between.
+    const { path: temp, remove } = await acquireFolder("compact-child-");
+    let launched: ChildProcess;
+    try {
+      launched = start(command, args, {
+        windowsHide: true, ...options,
+        // Its own process group on POSIX, so the group can be signalled.
+        detached: process.platform !== "win32",
+        env: { ...env, TMPDIR: temp, TMP: temp, TEMP: temp },
+      });
+    } catch (error) {
+      // No child to wait for: the folder goes when the test ends, as any other.
+      defer(remove);
+      throw error;
+    }
+    const child = Object.assign(launched, { temp, timedOut: false });
     const state: Seen = { closed: null, treeFailure: null, signal: changes() };
     // Node emits 'spawn' once the child has started, or 'error' when it
     // could not start, and a child that never started has no process to
@@ -175,11 +198,18 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
       child.stdout?.resume();
       child.stderr?.resume();
       const failures: unknown[] = [];
+      let treeEnded = false;
       try {
         await end();
         await state.signal.until(() => state.closed !== null);
+        treeEnded = true;
       } catch (error) { failures.push(error); }
       failures.push(...errors);
+      // A tree that could not be ended keeps its folder, which a process in
+      // it may still use; the tree's failure is reported instead.
+      if (treeEnded) {
+        try { await remove(); } catch (error) { failures.push(error); }
+      }
       if (failures.length) throw failureOf(failures);
     });
     await started;
@@ -207,13 +237,9 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
     },
 
     async folder(prefix) {
-      const folder = await mkdtemp(join(tmpdir(), prefix));
-      // Retries give a Windows handle that closes late time to go.
-      const remove = () => rm(folder, { recursive: true, force: true, maxRetries: REMOVE_RETRIES, retryDelay: REMOVE_RETRY_DELAY_MS });
-      // A folder whose test ended while it was being created goes at once.
-      if (ended) { await remove(); throw new Error("The test ended while its folder was being created"); }
+      const { path, remove } = await acquireFolder(prefix);
       defer(remove);
-      return folder;
+      return path;
     },
   };
   scopes.set(t, scope);
