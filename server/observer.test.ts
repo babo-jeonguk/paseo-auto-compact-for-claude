@@ -11,12 +11,12 @@ import type { ExecutionContext, Observation, StoredOperation } from './model';
 import { cleanupScope, type CleanupScope } from '../tests/support/scope';
 import { createDurableWrites, type DurableFiles } from './durable';
 import { createGateway } from './gateway';
+import { waitAll } from './group';
 import { ObserverFileFault, Refusal } from './model';
 import { Stopped } from './deadline';
 import { heldFiles } from '../tests/support/files';
 import { fakeTimers } from '../tests/support/timers';
 import { drainer } from '../tests/support/drained';
-import { defects } from '../tests/support/defects';
 import { failuresOf } from '../tests/support/failures';
 import { anInstanceOf, assertSame, sameAs } from '../tests/support/same';
 import type { PluginHandlerContext } from '@getpaseo/plugin/server';
@@ -820,7 +820,7 @@ test('once durable writes close, no launch, preparation or retirement is written
   assert.equal((await requestFile(f.directory)).preparation, prepared.preparation);
   assert.equal((await requestFile(f.directory)).status, 'prepared');
   await f.writes.drain();
-  assert.deepEqual(defects(f.torndown), []);
+  assertSame(f.torndown, [], "a call refused at close was never in flight");
 });
 
 test('after a reload the gateway sends nothing to the launch the previous instance started, until a fresh launch opens', async (t) => {
@@ -1010,7 +1010,7 @@ test('a conversation whose retirement is held does not hold another conversation
   const heldSecond = holdRename(join(second, 'request.json'));
   const recovering = next.recoverPrepared(() => ({ sent: false }));
   // Both reach their own write while neither has landed.
-  await Promise.all([heldFirst.reached, heldSecond.reached]);
+  await waitAll([heldFirst.reached, heldSecond.reached]);
   heldSecond.release();
   await heldSecond.landed;
   assert.equal((await requestFile(second)).status, 'settled');
@@ -1027,7 +1027,7 @@ test('across a reload, a retirement the stopped instance had issued lands before
   const first = await f.observer.prepare(f.agent, false, 1_030_000, 'operation').ready;
   // A late retirement, issued and held at the file system.
   const held = holdRename(join(f.directory, 'request.json'));
-  void f.observer.cancel(first, true).catch(() => {});
+  const cancelling = f.observer.cancel(first, true);
   await held.reached;
   // The host stops the plugin (its writes close, then drain) and starts the
   // next instance only once that stop has ended.
@@ -1038,7 +1038,8 @@ test('across a reload, a retirement the stopped instance had issued lands before
   assert.equal(stopped, false, 'the stop waits for the issued retirement');
   held.release();
   await stopping;
-  assert.deepEqual(defects(f.torndown), [], 'the issued retirement landed');
+  assert.equal(await cancelling, undefined, 'the issued retirement landed');
+  assertSame(f.torndown, [], 'and handed its owner nothing');
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
   await next.recoverPrepared(() => assert.fail('the stopped instance already retired its request'));
   const second = await next.prepare(f.agent, false, 1_030_000, 'operation').ready;
@@ -1053,7 +1054,7 @@ test('across a reload, a launch publication the stopped instance had issued land
   const drained = drainer();
   const manifestPath = join(f.parent, 'current.json');
   const held = holdRename(manifestPath);
-  void f.observer.prepareSession(f.request, true).catch(() => {});
+  const opening = f.observer.prepareSession(f.request, true);
   await held.reached;
   f.close();
   let stopped = false;
@@ -1062,7 +1063,10 @@ test('across a reload, a launch publication the stopped instance had issued land
   assert.equal(stopped, false, 'the stop waits for the issued publication');
   held.release();
   await stopping;
-  assert.deepEqual(defects(f.torndown), [], 'the issued publication landed');
+  const opened = (await opening).env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter);
+  assert.equal(basename(dirname(opened[opened.length - 1])), JSON.parse(await readFile(manifestPath, 'utf8')).launchId,
+    'the issued publication landed, and the session opened with the launch it published');
+  assertSame(f.torndown, [], 'and handed its owner nothing');
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
   const reopened = await next.prepareSession(f.request, true);
   const launchId = reopened.env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter).at(-1)!.split(/[\\/]/).at(-2)!;

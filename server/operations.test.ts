@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { createOperationWorker, leftoverRetirement, OwnershipExpired, recoverOperations, retryDelay, SettingsUnavailable } from "./operations";
 import { createQueue } from "../shared/queue";
 import { TICK_INTERVAL_MS } from "./scheduler";
+import { waitAll } from "./group";
 import { dueAt } from "./policy";
 import { changes } from "../tests/support/changes";
 import { fakeTimers } from "../tests/support/timers";
@@ -994,7 +995,7 @@ test("concurrent reconciles start each operation only once", async (t) => {
   await f.until(() => f.operation.state === "observing");
   assert.equal(f.calls.filter(id => id === "a").length, 1);
   release();
-  await Promise.all([first, second]);
+  await waitAll([first, second]);
   assert.equal(f.operation.state, "succeeded");
   assert.equal(f.calls.filter(id => id === "a").length, 1);
 });

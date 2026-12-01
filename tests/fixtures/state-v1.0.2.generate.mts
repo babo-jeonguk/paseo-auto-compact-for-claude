@@ -3,6 +3,7 @@
 //   git worktree add --detach /tmp/v1.0.2 v1.0.2 && ln -s "$PWD/node_modules" /tmp/v1.0.2/
 //   node --import tsx tests/fixtures/state-v1.0.2.generate.mts /tmp/v1.0.2 tests/fixtures/state-v1.0.2.json
 import { writeFileSync, readFileSync } from "node:fs";
+import { gate } from "../support/gate";
 const root = process.argv[2], out = process.argv[3];
 const { createScheduler } = await import(`${root}/server/scheduler.ts`);
 const { createStore } = await import(`${root}/server/store.ts`);
@@ -15,8 +16,15 @@ const agent = (id: string, n: number) => ({ agentId: id, title: id, workspace: "
   sessionId: `native-${id}`, activityKey: `launch-${id}:generation-1:${n}` });
 const agents = new Map<string, ReturnType<typeof agent>>();
 const outcomes = new Map<string, { status: "completed" | "failed" | "unknown"; detail: string }>();
-const run = async (id: string) => { if (id === "interrupted") return new Promise<never>(() => {});
-  return outcomes.get(id) ?? { status: "completed", detail: "Compaction completed in the same Claude session" }; };
+// The interrupted request's compaction waits here until its state is copied.
+const interruption = gate();
+const run = async (id: string) => {
+  if (id === "interrupted") {
+    await interruption.pass();
+    return { status: "unknown" as const, detail: "Compaction result unknown; no automatic retry" };
+  }
+  return outcomes.get(id) ?? { status: "completed", detail: "Compaction completed in the same Claude session" };
+};
 const gateway = { list: async () => [...agents.values()], refresh: async (id: string) => agents.get(id) ?? null,
   compact: (id: string) => run(id), automatic: (a: { agentId: string }) => run(a.agentId), readiness: async () => null };
 const s = createScheduler({ store: createStore(path), gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: () => time });
@@ -35,8 +43,13 @@ time += DEFAULT_SETTINGS.idleMinutes * 60_000;
 await s.tick(true);
 // A reservation that is still in the future.
 agents.set("reserved", agent("reserved", 1)); await s.observedTurn(agents.get("reserved")!, time - 1000);
-// Leave one manual request running, as a crash would.
-agents.set("interrupted", agent("interrupted", 7));
-void s.compactNow("interrupted", agents.get("interrupted")!.revision);
-await new Promise(r => setTimeout(r, 200));
+// Leave one manual request running, as a crash would: the released scheduler
+// saves it as running before it compacts, so once its compaction is reached the
+// state is copied. Released afterwards, the request ends on the scratch file.
+const interrupted = agent("interrupted", 7);
+agents.set("interrupted", interrupted);
+const leftRunning = s.compactNow("interrupted", interrupted.revision);
+await interruption.reached;
 writeFileSync(out, readFileSync(path, "utf8"));
+interruption.release();
+console.log("interrupted", (await leftRunning).status);

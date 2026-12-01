@@ -1,30 +1,37 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { once } from 'node:events';
-import { access, mkdir, readdir, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { cleanupScope, IpcChannelRefused } from './support/scope.ts';
+import { cleanupScope, IpcChannelRefused, tree } from './support/scope.ts';
 import { anInstanceOf, sameAs } from './support/same.ts';
 
 // A test context as the scope sees it: `end()` runs the hooks it registered
 // the way the runner does when the test ends, one after another, once. Given
 // the real test's context `t`, it also ends when that test does, so a check
-// that fails before calling `end()` still leaves no folder or process.
-function context(t) {
+// that fails before calling `end()` still leaves no folder or process. A test
+// whose end fails on purpose names that failure as `expected`: the real
+// test's release lets it pass, by identity, and rethrows any other, which the
+// real test's scope reports with each of its causes. The notes stay here, for
+// the test to check.
+function context(t, options = {}) {
+  const expecting = 'expected' in options;
   const hooks = [];
   const notes = [];
   let ending;
   const c = {
     after: hook => { hooks.push(hook); },
-    // Printed under the real test too, where its cleanup failures show.
-    diagnostic: note => { notes.push(note); t?.diagnostic(note); },
+    diagnostic: note => { notes.push(note); },
     hooks, notes,
     end() { return ending ??= (async () => { for (const hook of hooks) await hook(); })(); },
   };
-  if (t) cleanupScope(t).defer(() => c.end());
+  if (t) cleanupScope(t).defer(() => c.end().catch(error => {
+    if (expecting && error === options.expected) return;
+    throw error;
+  }));
   return c;
 }
 
@@ -42,6 +49,8 @@ const RUNNER_BOUND_MS = 4_000;
 // shorter than the suite's 60 s bound on this test.
 const RUNNER_RUN_MS = 40_000;
 
+// Whether a child the test started has not exited yet, as Node last saw it.
+const stillRunning = child => child.exitCode === null && child.signalCode === null;
 const gone = path => assert.rejects(access(path), { code: 'ENOENT' }, `${path} is left behind`);
 
 test('releases run once the test ends, in reverse order of acquisition', async () => {
@@ -229,6 +238,64 @@ test('run() returns what the child printed, and rejects with its exit code as ex
   });
   await c.end();
   await gone(ran.temp);
+});
+
+test('a child that cannot start rejects spawn() with the spawn error, and its folder goes', async (t) => {
+  const c = context(t);
+  const scope = cleanupScope(c);
+  let temp;
+  await assert.rejects(scope.spawn(join(tmpdir(), 'compact-missing-program'), [], { timeout: CHILD_MS }), error => {
+    assert.equal(error.code, 'ENOENT');
+    temp = error.temp;
+    return true;
+  });
+  await c.end();
+  assert.deepEqual(c.notes, []);
+  await gone(temp);
+});
+
+test('an error a child emits after it started is rethrown by its release', async (t) => {
+  // As Node emits one when a signal or a message cannot be sent to the child.
+  const failure = new Error('kill EPERM');
+  const c = context(t, { expected: failure });
+  const scope = cleanupScope(c);
+  const child = await scope.spawn(process.execPath, [program, 'exit', '0'], { timeout: CHILD_MS });
+  const [code] = await once(child, 'close');
+  assert.equal(code, 0);
+  child.emit('error', failure);
+  await assert.rejects(c.end(), error => error === failure);
+  assert.equal(c.notes.length, 1, 'reported once');
+  await gone(child.temp);
+});
+
+test('a tree the time limit cannot end fails run() at once, keeps its folder, and its release reports that failure once', async (t) => {
+  // What the failed tree end leaves, the child and its folder, is this test's
+  // to end. Registered before the scope under test, so it is released after
+  // that scope however the test ends, with the real tree end.
+  const end = tree.end;
+  let handed;
+  cleanupScope(t).defer(async () => {
+    if (!handed) return;
+    end(handed);
+    if (stillRunning(handed)) await once(handed, 'exit');
+    // No retries: the one process that could hold the folder has exited, and
+    // Windows closes a process's handles before its exit is signalled.
+    await rm(handed.temp, { recursive: true, force: true });
+  });
+  const failure = new Error('the process tree could not be ended');
+  const c = context(t, { expected: failure });
+  const scope = cleanupScope(c);
+  t.mock.method(tree, 'end', child => { handed = child; throw failure; });
+  const failed = await scope.run(process.execPath, [program, 'stay'], { timeout: HUNG_CHILD_MS })
+    .then(() => assert.fail('the run must fail at its limit'), error => error);
+  assert.equal(stillRunning(handed), true, 'the run fails at once, while the child still runs');
+  assert.equal(failed.timedOut, true);
+  assert.equal(failed.cause, failure, 'the run fails with the tree end\'s failure as its cause');
+  assert.match(failed.stdout, /^child \d+$/m, 'and keeps what the child printed');
+  await assert.rejects(c.end(), error => error === failure);
+  assert.equal(c.notes.length, 1, 'reported once');
+  assert.equal(stillRunning(handed), true, 'the scope could not end the child');
+  await assert.doesNotReject(access(handed.temp), 'the folder a running child may still use is kept');
 });
 
 test('a child that cannot start fails the call and leaves no folder', async (t) => {

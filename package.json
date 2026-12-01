@@ -15,7 +15,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "lint": "eslint --max-warnings 0 . && echo ESLint found no problems",
-    "test": "node --import ./tests/support/loader.mjs --test --test-isolation=none --test-timeout=60000 server/*.test.ts scripts/*.test.ts tests/*.test.mjs",
+    "test": "node tests/unit.mjs",
     "check": "npm run check:observer && npm run typecheck && npm test && npm run lint",
     "prepack": "npm run build:observer && npm run check",
     "build:observer": "node scripts/build-observer.mjs",
@@ -64,6 +64,8 @@
     "docs",
     "THIRD_PARTY_NOTICES.md",
     "!**/*.test.ts",
+    "!**/*.test.tsx",
+    "!**/*.test.mjs",
     "!scripts/*paseo-release.ts",
     "!tests"
   ]

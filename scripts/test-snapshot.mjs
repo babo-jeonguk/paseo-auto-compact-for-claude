@@ -61,7 +61,13 @@ try {
   added = true;
   for (const path of ['node_modules', 'tests/simulation/node_modules']) {
     const source = join(root, path);
-    try { await access(source); } catch { continue; }
+    // A folder that is absent is not linked; any other failure to reach it
+    // ends the run, so the snapshot never runs without dependencies it has.
+    const present = await access(source).then(() => true, error => {
+      if (error.code === 'ENOENT') return false;
+      throw error;
+    });
+    if (!present) continue;
     await symlink(source, join(checkout, path), process.platform === 'win32' ? 'junction' : 'dir');
     linked.push(path);
   }

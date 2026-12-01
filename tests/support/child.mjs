@@ -8,6 +8,7 @@
 //                and exits 0, leaving the grandchild holding the output open
 //                where the platform lets it outlive its parent
 //   exit <code>  prints `ran` and exits with that code
+//   stay         prints its PID and runs until it is killed, with no child
 import { spawn } from 'node:child_process';
 import { mkdtemp } from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -36,6 +37,9 @@ if (mode === 'exit') {
     console.log(`child ${process.pid}`);
     process.exit(0);
   });
+} else if (mode === 'stay') {
+  console.log(`child ${process.pid}`);
+  stay();
 } else if (mode === 'leaf') {
   console.log(`grandchild ${process.pid}`);
   process.send?.('ready');

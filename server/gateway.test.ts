@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { DeadlineExceeded, INSPECT_TIMEOUT_MS, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped } from "./deadline";
+import { DeadlineExceeded, INSPECT_TIMEOUT_MS, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "./deadline";
 import { ObserverFileFault, Refusal, targetOf, type AttemptEvidence, type ExecutionContext, type OperationEvidence, type State,
   type StoredOperation } from "./model";
 import { CHECKPOINT_INTERVAL_MS, createGateway, EVIDENCE_POLL_MS, HostNotAttached, SendWindowPassed } from "./gateway";
@@ -18,7 +18,8 @@ import { fakeTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
-import { gate } from "../tests/support/gate";
+import { gate, held } from "../tests/support/gate";
+import { waitAll } from "./group";
 import type {
   PluginHandlerContext,
   PluginHookEvents,
@@ -52,12 +53,16 @@ function testClock(pollMs: number) {
     }
   }
   async function settle<T>(work: Promise<T>): Promise<T> {
-    let ended = false;
-    const result = work.finally(() => { ended = true; signal.changed(); });
-    // Returned below, where the test observes how it ended.
-    result.catch(() => {});
-    await pollUntil(() => ended);
-    return result;
+    // The work's outcome is kept as it arrives, so a rejection while the
+    // polls run is held for the caller, not left unhandled.
+    const kept: { outcome: { value: T } | { error: unknown } | null } = { outcome: null };
+    const ended = work.then(value => { kept.outcome = { value }; }, (error: unknown) => { kept.outcome = { error }; })
+      .finally(() => signal.changed());
+    await pollUntil(() => kept.outcome !== null);
+    await ended;
+    const { outcome } = kept;
+    if (outcome === null || "error" in outcome) throw outcome?.error;
+    return outcome.value;
   }
   return { now: () => time, timers, tick, pollUntil, settle,
     // Resolves once `done` holds when a timer is armed, or at once.
@@ -72,7 +77,8 @@ function fixture(
   outcome: unknown = { kind: "completed" },
   changeSession = false,
   liveItems = items,
-  options: Omit<Parameters<typeof createGateway>[0], "answered" | "now"> & { now?: () => number } = {}
+  // The fixture supplies its clock and timers; a test may give its own.
+  options: Omit<Parameters<typeof createGateway>[0], "answered" | "now" | "timers"> & { now?: () => number; timers?: Timers } = {}
 ) {
   const pollMs = options.pollMs ?? 1;
   const clock = testClock(pollMs);
@@ -243,9 +249,10 @@ test("a reservation whose agent later becomes hidden background is skipped inste
     gateway: host.gateway,
     settings: async () => ({ ...DEFAULT_SETTINGS }),
     now: () => time,
+    // Nothing here waits on time, so its timers never move.
+    timers: fakeTimers(),
     reporter: testReporter(scope),
   });
-  // It runs on real timers, so it stops however the test ends.
   scope.defer(() => scheduler.stop());
   await scheduler.ready;
   await scheduler.observedTurn((await host.gateway.refresh("a"))!);
@@ -699,7 +706,13 @@ test('observer ownership is rechecked at the dispatch boundary, in memory, and e
 
 test('an absent or unreadable observer is not misreported as a session awaiting reload, and reading it never throws', async (t) => {
   const scope = cleanupScope(t);
-  for (const read of [async () => ({ kind: 'none' as const }), async () => { throw new Error('Claude observer could not be read'); }]) {
+  const unreadable = new Error('Claude observer could not be read');
+  // An absent observer reaches its preparation, which refuses it; an
+  // unreadable one is refused with its own fault before preparation.
+  for (const [read, refused] of [
+    [async () => ({ kind: 'none' as const }), sameAs(anInstanceOf(Refusal, { code: 'observer_unavailable' }))],
+    [async () => { throw unreadable; }, (error: unknown) => error === unreadable],
+  ] as const) {
     const native = observer(null);
     native.read = read;
     native.startedHere = () => false;
@@ -707,8 +720,7 @@ test('an absent or unreadable observer is not misreported as a session awaiting 
     const host = fixture(scope, [], undefined, false, [], { observer: native });
       const agent = (await host.gateway.refresh('a'))!;
     assert.equal(agent.resumeRequired, undefined);
-    await assert.rejects(host.gateway.compact('a', agent),
-      (error: unknown) => !/resume.*message/i.test(String(error)));
+    await assert.rejects(host.gateway.compact('a', agent), refused);
     assert.equal(host.sendCount(), 0);
   }
 });
@@ -1296,7 +1308,8 @@ test('native activity identity survives compaction without restoring its schedul
 
 // A host directory of many agents, paged like Paseo's agent list, with an
 // observer that records which agents' native ledgers were read. A `slow`
-// agent's ledger read does not end; reading a `broken` agent's observer throws.
+// agent's ledger read waits until the test calls `releaseSlow()`; reading a
+// `broken` agent's observer throws.
 // `holdRead` and `holdPage` may delay or fail one ledger read or listing page.
 function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], broken = [] as string[],
   holdRead = (_id: string): Promise<void> | void => {},
@@ -1318,6 +1331,7 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
     { ...base, id: "codex", provider: "codex" },
   ].map(agent => ({ ...agent, persistence: { sessionId: `native-${agent.id}` } }));
   const reads: string[] = [];
+  const slowReads = held<void>();
   // Host conversation reads (`host <id>`) and the listed observations a
   // scheduler was given (`observed <id>`, see directoryScheduler), in order.
   const calls: string[] = [];
@@ -1334,14 +1348,14 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
   };
   native.read = async (id: string) => {
     reads.push(id);
-    if (slow.includes(id)) await new Promise(() => {});
+    if (slow.includes(id)) await slowReads.promise;
     await holdRead(id);
     const current = await read(id);
     return current.kind === 'ledger' ? { ...current, ledger: { ...current.ledger, sessionId: `native-${id}` } } : current;
   };
-  // It runs on real timers; it lists and reads conversations only, so its
-  // clock never needs to move.
-  const host = createGateway({ observer: native, now: () => START, answered: () => {} });
+  // It lists and reads conversations only, so its clock and timers never
+  // need to move.
+  const host = createGateway({ observer: native, now: () => START, timers: fakeTimers(), answered: () => {} });
   scope.defer(() => host.stop());
   host.attach({
     config: { get: async () => ({ config: { providers: {} } }) },
@@ -1365,7 +1379,7 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
       },
     },
   } as unknown as PluginHandlerContext["paseo"]);
-  return { host, reads, calls, get listCalls() { return listCalls; },
+  return { host, reads, calls, get listCalls() { return listCalls; }, releaseSlow: () => slowReads.resolve(),
     brokenFailure(id: string): Error {
       const failure = brokenFailures.get(id);
       assert.ok(failure, `no observer failure for ${id}`);
@@ -1383,7 +1397,7 @@ test("the full list still observes every agent, but reads native ledgers only fo
   await host.gateway.list((_agentId, observation) => {
     listed.push(observation.then(agent => ({ agent }), (error: unknown) => ({ error })));
   });
-  const outcomes = await Promise.all(listed);
+  const outcomes = await waitAll(listed);
   assert.deepEqual(outcomes.flatMap(outcome => "error" in outcome ? [outcome.error] : []), [], "no observation fails");
   const observations = outcomes.flatMap(outcome => "agent" in outcome ? [outcome.agent] : []);
   assert.deepEqual(observations.map(agent => agent.agentId),
@@ -1414,12 +1428,15 @@ test("each listed agent's observation settles on its own, so a slow or failing o
   });
   assert.equal(dir.listCalls, Math.ceil((3 + INELIGIBLE.length) / 2), "every page is listed without waiting for b");
   assert.equal(listed.length, 3 + INELIGIBLE.length, "b is still listed");
-  // Everything but b settles although b's read never ends.
-  const results = await Promise.all(listed.filter((_, index) => index !== 1));
+  // Everything but b settles while b's read is still held.
+  const results = await waitAll(listed.filter((_, index) => index !== 1));
   assert.deepEqual(results.flatMap(result => "agent" in result ? [result.agent] : []), ["a", ...INELIGIBLE],
     "every other observation is returned");
   assert.deepEqual(results.flatMap(result => "error" in result ? [result.error] : []),
     [["c", dir.brokenFailure("c")]], "c's failure is returned with them, handed over under c");
+  // b's own observation still settles once its read ends.
+  dir.releaseSlow();
+  assert.deepEqual(await listed[1], { agent: "b" });
   host.stop();
 });
 
@@ -1834,13 +1851,19 @@ test("live observation reports a confirmed query-restart refusal promptly for bo
       observer: obs.native, now: () => time, timeoutMs: 120_000, pollMs: 1,
     });
     const send = host.ref.send;
-    let sawGenerationChange!: () => void;
-    const generationChanged = new Promise<void>(resolve => { sawGenerationChange = resolve; });
+    // What the restart step waits for: live observation polling across the
+    // generation change, or the attempt ending before it did.
+    const seen = changes();
+    let polledNewGeneration = false;
+    let attemptEnded = false;
     const originalResult = obs.native.result;
     let pollsOnNewGeneration = 0;
     obs.native.result = async (agentId, op) => {
       const res = await originalResult(agentId, op);
-      if (obs.ledger.generation === "gen-2" && ++pollsOnNewGeneration === 2) sawGenerationChange();
+      if (obs.ledger.generation === "gen-2" && ++pollsOnNewGeneration === 2) {
+        polledNewGeneration = true;
+        seen.changed();
+      }
       return res;
     };
     host.ref.send = async (text, options) => {
@@ -1850,29 +1873,35 @@ test("live observation reports a confirmed query-restart refusal promptly for bo
       obs.ledger.revision = 0;
       obs.ledger.compact = null;
       await obs.saveLedger();
-      // Wait until live observation has polled across the generation change without cancelling request.json.
-      void generationChanged.then(async () => {
-        const req = await obs.readRequest();
-        assert.equal(req.status, "prepared", `${kind}: live observation must not cancel request.json on generation change alone`);
-        const prepared = { launchId: req.launchId, generation: req.generation, sessionId: req.sessionId, revision: req.revision };
-        const record = {
-          id: req.id, launchId: obs.launchId, generation: "gen-2", sessionId: "native-a", revision: 0,
-          status: "failed", reason: "Claude query restarted before compaction ran", observedAt: time + 50,
-          refusal: QUERY_RESTARTED_REFUSAL, prepared,
-        };
-        await obs.writeReceipt(req.id, record);
-        obs.ledger.compact = {
-          id: req.id, revision: 0, status: "failed", reason: record.reason,
-          refusal: QUERY_RESTARTED_REFUSAL, prepared,
-        };
-        await obs.saveLedger();
-      });
     };
     const agent = (await host.gateway.refresh("a"))!;
     const execution = { id: `op-${kind}`, sendBy: time + 30_000, dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault };
-    const outcome = await host.clock.settle(kind === "automatic"
+    // Once live observation has polled across the generation change without
+    // cancelling request.json, the restarted query refuses the request. That
+    // check is awaited with the attempt; a failure in it stops the host, so
+    // the attempt ends then rather than at its deadline. An attempt that ends
+    // first ends the step too, so its own outcome is checked below at once.
+    const restarted = seen.until(() => polledNewGeneration || attemptEnded).then(async () => {
+      if (!polledNewGeneration) return;
+      const req = await obs.readRequest();
+      assert.equal(req.status, "prepared", `${kind}: live observation must not cancel request.json on generation change alone`);
+      const prepared = { launchId: req.launchId, generation: req.generation, sessionId: req.sessionId, revision: req.revision };
+      const record = {
+        id: req.id, launchId: obs.launchId, generation: "gen-2", sessionId: "native-a", revision: 0,
+        status: "failed", reason: "Claude query restarted before compaction ran", observedAt: time + 50,
+        refusal: QUERY_RESTARTED_REFUSAL, prepared,
+      };
+      await obs.writeReceipt(req.id, record);
+      obs.ledger.compact = {
+        id: req.id, revision: 0, status: "failed", reason: record.reason,
+        refusal: QUERY_RESTARTED_REFUSAL, prepared,
+      };
+      await obs.saveLedger();
+    }).catch((error: unknown) => { host.stop(); throw error; });
+    const attempt = (kind === "automatic"
       ? host.gateway.automatic!(agent, { expiresAt: time + 30_000, allowed: async () => true }, execution)
-      : host.gateway.compact("a", agent, execution));
+      : host.gateway.compact("a", agent, execution)).finally(() => { attemptEnded = true; seen.changed(); });
+    const [outcome] = await host.clock.settle(waitAll([attempt, restarted]));
     assert.equal(outcome.status, "failed", kind);
     assert.match(outcome.detail, /query restarted/i, kind);
     assert.equal(host.sendCount(), 1, kind);
@@ -1888,12 +1917,6 @@ test("a generation change without a matching refusal stays pending until the obs
   const obs = await realObserverFixture(scope, () => wall());
   const host = fixture(scope, [], undefined, false, [], { observer: obs.native, timeoutMs: 120_000, pollMs: 1 });
   wall = host.clock.now;
-  let attempt: Promise<import("./model").CompactOutcome> | undefined;
-  // Runs even if the test stops early, at a failed assertion or at the test
-  // runner's bound: the host's stop then ends the attempt.
-  scope.defer(() => {
-    void attempt?.catch(() => {});
-  });
   const send = host.ref.send;
   const originalResult = obs.native.result;
   // Whether a poll has read the request's result since the generation changed.
@@ -1911,11 +1934,14 @@ test("a generation change without a matching refusal stays pending until the obs
     await obs.saveLedger();
   };
   const agent = (await host.gateway.refresh("a"))!;
+  // Whether the attempt has ended, read while the test moves time on.
   let settled = false;
-  attempt = host.gateway.compact("a", agent, {
+  const attempt = host.gateway.compact("a", agent, {
     id: "gen-only", sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
-  });
-  void attempt.finally(() => { settled = true; });
+  }).finally(() => { settled = true; });
+  // A test that stops early, at a failed assertion or at the runner's bound,
+  // still ends the attempt by stopping the host, and reports how it ended.
+  scope.defer(async () => { host.stop(); await attempt; });
   // Resolves once a poll has read the new generation's result and armed the
   // check after it.
   const pollNewGeneration = () => { polledNewGeneration = false; return host.clock.pollUntil(() => polledNewGeneration); };

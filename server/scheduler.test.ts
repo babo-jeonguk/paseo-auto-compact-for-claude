@@ -6,6 +6,7 @@ import {
   type Settings,
 } from "../shared/settings";
 import { createScheduler, FULL_SCAN_INTERVAL_MS, TICK_INTERVAL_MS } from "./scheduler";
+import { waitAll } from "./group";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "./deadline";
 import { DELIVERY_WINDOW_MS, dueAt } from "./policy";
 import { causesOf as everyCause, SubjectFailure } from "./report";
@@ -722,9 +723,11 @@ test("ambiguous in-flight restart and failed compact never retry automatically",
     return new Promise(() => {});
   };
   f.advance(55 * 60_000);
-  void s.tick();
+  const sending = s.tick();
   await f.until(() => f.state.operations[0]?.evidence?.dispatchStartedAt !== undefined);
   s.stop();
+  // The worker ends its own run at the stop; the tick that started it ends then too.
+  assert.equal(await sending, undefined);
   s = f.make();
   await s.ready;
   assert.equal(f.state.operations[0].state, "observing");
@@ -942,7 +945,7 @@ test("a slow host read for one conversation does not hold up other conversations
   await s.ready;
   const pending = s.compactNow("a", f.agents[0].revision!);
   await start;
-  const work = Promise.all([
+  const work = waitAll([
     s.session("b"),
     s.toggle("b", false),
     s.operation("missing"),
@@ -1891,7 +1894,7 @@ test("overlapping observations never run duplicate scans, and a turn end during 
   await f.drained();
   assert.equal(f.counts.lists, 1, "the later requests wait while the listing runs");
   release();
-  await Promise.all(scans);
+  await waitAll(scans);
   assert.equal(f.peakLists, 1, "one listing at a time");
   assert.ok(f.counts.lists + f.counts.refreshes.length <= 3,
     `queued requests were merged: ${JSON.stringify(f.counts)}`);
@@ -2374,7 +2377,7 @@ test("a slow host read in a tick does not hold up other conversations' state cha
   f.advance(55 * 60_000);
   const tick = s.tick();
   await start;
-  const work = Promise.all([s.toggle("b", false), s.operation("missing")]);
+  const work = waitAll([s.toggle("b", false), s.operation("missing")]);
   // Resolves while a's host read is held.
   const [changed, missing] = await work;
   release();
@@ -2559,7 +2562,9 @@ type Scheduler = ReturnType<ReturnType<typeof fixture>["make"]>;
 // `lands` is the state a held write carries: started before the stop, it
 // still lands once released, and nothing after it does.
 type Stopping = { s: Scheduler; run: Promise<unknown>; held: { reached: Promise<void>; release(): void };
-  lands?: () => State | undefined };
+  lands?: () => State | undefined;
+  // A call queued behind the held step, which the stop ends with Stopped.
+  queued?: Promise<unknown> };
 // A scheduler holding a reservation for "a", not yet due.
 // Its readiness checks are counted, so a late one shows.
 async function scheduled(f: ReturnType<typeof fixture>) {
@@ -2609,15 +2614,14 @@ const schedulerStopPoints: Record<string, (f: ReturnType<typeof fixture>) => Pro
   "a tick queued behind another transaction's read": async f => {
     const s = await retired(f);
     const held = f.holdRead();
-    // Its own outcome is not this test's; it ends with the stop too.
-    void s.toggle("a", false).catch(() => {});
-    return { s, run: s.tick(), held };
+    const queued = s.toggle("a", false);
+    return { s, run: s.tick(), held, queued };
   },
   "a tick queued behind another transaction's write": async f => {
     const s = await retired(f);
     const held = f.holdWrite();
-    void s.toggle("a", false).catch(() => {});
-    return { s, run: s.tick(), held, lands: held.carries };
+    const queued = s.toggle("a", false);
+    return { s, run: s.tick(), held, lands: held.carries, queued };
   },
   "the history cleanup's state read": async f => {
     const s = await retired(f);
@@ -2754,10 +2758,12 @@ for (const [at, stopAt] of Object.entries(schedulerStopPoints)) {
   test(`a scheduler stopped at ${at} ends the call at once, and reads, writes, submits, removes and reports nothing`, async (t) => {
     const scope = cleanupScope(t);
     const f = fixture(t);
-    const { s, run, held, lands } = await stopAt(f);
+    const { s, run, held, lands, queued } = await stopAt(f);
     scope.defer(() => s.stop());
     // Its outcome is checked once it settles; a rejection is not left unhandled meanwhile.
     const settled = run.then(() => null, (error: unknown) => error);
+    // A queued call is checked the same way: it ends with the stop.
+    const queuedStopped = queued && assert.rejects(queued, Stopped, `${at}: the queued call ends with the stop`);
     await held.reached;
     // Taken before stop(), so what stop() itself did counts too.
     const before = (state: State = f.state) => JSON.stringify({ state, reads: f.counts.reads,
@@ -2769,7 +2775,7 @@ for (const [at, stopAt] of Object.entries(schedulerStopPoints)) {
     assert.equal(f.timers.pending, 0, `${at}: stopping ends every wait and clears its timer`);
     // The call ends while its step is still held; one still waiting fails
     // here, at the runner's bound.
-    const outcome = await settled;
+    const [outcome] = await waitAll([settled, queuedStopped]);
     // A call whose combined reads all stopped ends with each read's stop.
     assert.ok(outcome === null || everyCause(outcome).every(cause => cause instanceof Stopped),
       `${at}: the call ends by stopping, not ${String(outcome)}`);

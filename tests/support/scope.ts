@@ -2,6 +2,9 @@ import { spawn as start, spawnSync, type ChildProcess, type SpawnOptions } from 
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { failureOf } from "../../server/group";
+import { causesOf } from "../../server/report";
+import { changes } from "./changes";
 
 // What the scope needs from a test context; the runner's TestContext has both.
 export interface ScopeContext {
@@ -16,11 +19,17 @@ export interface CleanupScope {
   // in the same call, so no step between the two can leak it.
   folder(prefix: string): Promise<string>;
   // Starts a child process the test owns: its temp directory (TMPDIR, TMP and
-  // TEMP) is a folder of the test's, given as `temp`, so whatever the child
-  // and its descendants create there goes when the test ends, and its whole
-  // process tree ends then too. `timeout` bounds a hung child: when it passes
+  // TEMP) is a folder of the test's, given as `temp`. When the test ends, its
+  // whole process tree ends, and then the folder goes with whatever the child
+  // and its descendants created there; a tree whose end fails keeps its
+  // folder, and the release reports why. On Windows, the descendants of a
+  // child that has already exited are not reached (endTree), and the folder
+  // goes without them. `timeout` bounds a hung child: when it passes
   // before every process holding the child's output has exited, the tree ends
-  // and `timedOut` is set. Options are spawn()'s.
+  // and `timedOut` is set. Options are spawn()'s. Resolves once the child has
+  // started, and rejects with the spawn error, given `temp`, when it could
+  // not start. The scope keeps every error the child emits after it started,
+  // and the child's release rethrows them, so a caller listens for none.
   spawn(command: string, args: readonly string[], options: ChildOptions): Promise<Child>;
   // Runs a child as spawn() does and collects its output, like execFile:
   // resolves on exit code 0 within the time limit, and otherwise rejects with
@@ -54,8 +63,14 @@ const REMOVE_RETRY_DELAY_MS = 20;
 // second, so this bounds only a taskkill that hangs.
 const TASKKILL_MS = 10_000;
 
-// A tree end that failed at a child's time limit, for run() to fail with.
-const limitFailures = new WeakMap<ChildProcess, Promise<never>>();
+// What the scope has seen of a child, which run() waits on: its close (with
+// how it ended), and a tree end that failed at its time limit. `signal`
+// wakes a wait whenever either is recorded.
+type Seen = {
+  closed: { code: number | null; signal: NodeJS.Signals | null } | null;
+  treeFailure: { error: unknown } | null;
+  signal: ReturnType<typeof changes>;
+};
 
 const scopes = new WeakMap<ScopeContext, CleanupScope>();
 
@@ -85,8 +100,9 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
     }
     if (failures.length === 0) return;
     // The runner reports only the test's own error when the test failed too,
-    // so each cleanup failure is also printed under the test.
-    for (const failure of failures)
+    // so each cleanup failure is also printed under the test, each cause of a
+    // release that failed in several ways on its own.
+    for (const failure of failures.flatMap(causesOf))
       t.diagnostic(`cleanup failed: ${failure instanceof Error ? failure.stack : String(failure)}`);
     throw failures.length === 1 ? failures[0] : new AggregateError(failures, `${failures.length} cleanup steps failed`);
   });
@@ -94,100 +110,149 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
     if (ended) throw new Error("The test has ended: release what it acquired now instead of deferring it");
     releases.push(release);
   };
-  const scope: CleanupScope = {
-    defer,
-    async spawn(command, args, { timeout, env = process.env, ...options }) {
-      // An IPC channel is not a pipe the scope can close when it cannot reach
-      // a process holding it, and no test needs one.
-      if ([options.stdio].flat().includes("ipc")) throw new IpcChannelRefused("stdio");
-      // Acquired first, so it goes only once the tree has ended.
-      const temp = await scope.folder("compact-child-");
-      const child = Object.assign(start(command, args, {
+  // Creates a folder under the system temp directory and gives its removal,
+  // which the caller registers before it next awaits.
+  const acquireFolder = async (prefix: string) => {
+    const path = await mkdtemp(join(tmpdir(), prefix));
+    // Retries give a Windows handle that closes late time to go.
+    const remove = () => rm(path, { recursive: true, force: true, maxRetries: REMOVE_RETRIES, retryDelay: REMOVE_RETRY_DELAY_MS });
+    // A folder whose test ended while it was being created goes at once.
+    if (ended) { await remove(); throw new Error("The test ended while its folder was being created"); }
+    return { path, remove };
+  };
+  // Starts a child as spawn() describes, and gives run() what the scope sees of it.
+  const launch = async (command: string, args: readonly string[],
+    { timeout, env = process.env, ...options }: ChildOptions): Promise<{ child: Child; state: Seen }> => {
+    // An IPC channel is not a pipe the scope can close when it cannot reach
+    // a process holding it, and no test needs one.
+    if ([options.stdio].flat().includes("ipc")) throw new IpcChannelRefused("stdio");
+    // The child's folder is part of the child's release below, which removes
+    // it only once the tree has ended. Nothing awaits between acquiring it and
+    // registering that release, so the test cannot end in between.
+    const { path: temp, remove } = await acquireFolder("compact-child-");
+    let launched: ChildProcess;
+    try {
+      launched = start(command, args, {
         windowsHide: true, ...options,
         // Its own process group on POSIX, so the group can be signalled.
         detached: process.platform !== "win32",
         env: { ...env, TMPDIR: temp, TMP: temp, TEMP: temp },
-      }), { temp, timedOut: false });
-      // A child that never started has no process to wait for.
-      const exited = new Promise<void>(resolve => {
-        child.once("exit", () => resolve());
-        child.once("error", () => { if (child.pid === undefined) resolve(); });
       });
-      // Every stream closes once each process holding it has exited, or once
-      // it is destroyed here.
-      const closed = new Promise<void>(resolve => {
-        child.once("close", () => resolve());
-        child.once("error", () => { if (child.pid === undefined) resolve(); });
+    } catch (error) {
+      // No child to wait for: the folder goes when the test ends, as any other.
+      defer(remove);
+      throw error;
+    }
+    const child = Object.assign(launched, { temp, timedOut: false });
+    const state: Seen = { closed: null, treeFailure: null, signal: changes() };
+    // Node emits 'spawn' once the child has started, or 'error' when it
+    // could not start, and a child that never started has no process to
+    // wait for. An 'error' after it started (a signal or message it could
+    // not be sent) is the scope's to keep: the release rethrows it.
+    let spawned = false, exited = false;
+    const errors: unknown[] = [];
+    const started = new Promise<void>((resolve, reject) => {
+      child.once("spawn", () => { spawned = true; resolve(); });
+      child.on("error", (error: Error) => {
+        if (spawned) { errors.push(error); return; }
+        if (child.pid === undefined) {
+          exited = true;
+          state.closed = { code: null, signal: null };
+          state.signal.changed();
+        }
+        reject(Object.assign(error, { temp }));
       });
-      // Ends the tree once, at the limit or when the test ends, whichever
-      // comes first. A descendant the tree end could not reach would hold the
-      // child's pipes open, so the scope closes its ends instead of waiting.
-      let ending: Promise<void> | undefined;
-      const close = () => { for (const pipe of child.stdio) pipe?.destroy(); };
-      const end = () => ending ??= (async () => {
-        let reached;
-        // A tree that cannot be ended still leaves the scope's own pipe ends
-        // to close, so they do not keep the test's process running.
-        try { reached = endTree(child); } catch (error) { close(); throw error; }
-        await exited;
-        if (!reached) close();
-      })();
-      // The limit holds until the output closes, not only until the child
-      // exits: a descendant left holding it is the hang it bounds. A tree it
-      // cannot end fails run() at once and is reported again by the release.
-      let failAtLimit!: (error: unknown) => void;
-      const limitFailure = new Promise<never>((_, reject) => { failAtLimit = reject; });
-      limitFailure.catch(() => {}); // a spawn() caller learns of it from the release
-      limitFailures.set(child, limitFailure);
-      // The scope keeps the time limit itself rather than passing spawn's
-      // `timeout`, which would end only the direct child.
-      const limit = setTimeout(() => { child.timedOut = true; end().catch(failAtLimit); }, timeout);
-      void closed.then(() => clearTimeout(limit));
-      defer(async () => {
-        clearTimeout(limit);
-        // Output nobody reads any more is dropped, so the streams can end.
-        child.stdout?.resume();
-        child.stderr?.resume();
+    });
+    child.once("exit", () => { exited = true; state.signal.changed(); });
+    // Every stream closes once each process holding it has exited, or once
+    // it is destroyed here.
+    child.once("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      clearTimeout(limit);
+      state.closed = { code, signal };
+      state.signal.changed();
+    });
+    // Ends the tree once, at the limit or when the test ends, whichever
+    // comes first. A descendant the tree end could not reach would hold the
+    // child's pipes open, so the scope closes its ends instead of waiting.
+    let ending: Promise<void> | undefined;
+    const close = () => { for (const pipe of child.stdio) pipe?.destroy(); };
+    const end = () => ending ??= (async () => {
+      let reached;
+      // A tree that cannot be ended still leaves the scope's own pipe ends
+      // to close, so they do not keep the test's process running.
+      try { reached = tree.end(child); } catch (error) { close(); throw error; }
+      await state.signal.until(() => exited);
+      if (!reached) close();
+    })();
+    // The limit holds until the output closes, not only until the child
+    // exits: a descendant left holding it is the hang it bounds. A tree it
+    // cannot end is recorded for run(), which fails at once, and the
+    // release reports it again.
+    // The scope keeps the time limit itself rather than passing spawn's
+    // `timeout`, which would end only the direct child.
+    const limit = setTimeout(() => {
+      child.timedOut = true;
+      end().catch((error: unknown) => { state.treeFailure = { error }; state.signal.changed(); });
+    }, timeout);
+    defer(async () => {
+      clearTimeout(limit);
+      // Output nobody reads any more is dropped, so the streams can end.
+      child.stdout?.resume();
+      child.stderr?.resume();
+      const failures: unknown[] = [];
+      let treeEnded = false;
+      try {
         await end();
-        await closed;
-      });
-      return child;
-    },
+        await state.signal.until(() => state.closed !== null);
+        treeEnded = true;
+      } catch (error) { failures.push(error); }
+      failures.push(...errors);
+      // A tree whose end failed keeps its folder, which a process in
+      // it may still use; the tree's failure is reported instead.
+      if (treeEnded) {
+        try { await remove(); } catch (error) { failures.push(error); }
+      }
+      if (failures.length) throw failureOf(failures);
+    });
+    await started;
+    return { child, state };
+  };
+  const scope: CleanupScope = {
+    defer,
+    spawn: async (command, args, options) => (await launch(command, args, options)).child,
     async run(command, args, options) {
-      const child = await scope.spawn(command, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
+      const { child, state } = await launch(command, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
       let stdout = "", stderr = "";
       child.stdout!.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
       child.stderr!.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
       // Ends when the output closes, or at once when the time limit could not
       // end the tree, which leaves the output open.
-      const ended = await Promise.race([
-        new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
-          child.once("error", error => reject(Object.assign(error, { temp: child.temp })));
-          child.once("close", (code: number | null, signal: NodeJS.Signals | null) => resolve({ code, signal }));
-        }),
-        limitFailures.get(child)!.catch((cause: unknown) => ({ code: child.exitCode, signal: child.signalCode, cause })),
-      ]);
-      const { code, signal } = ended;
+      await state.signal.until(() => state.closed !== null || state.treeFailure !== null);
+      const { code, signal } = state.closed ?? { code: child.exitCode, signal: child.signalCode };
+      const { treeFailure } = state;
       if (code === 0 && !child.timedOut) return { stdout, stderr, temp: child.temp };
       const failure = !child.timedOut ? "failed"
-        : `timed out after ${options.timeout} ms${"cause" in ended ? " and its process tree could not be ended" : ""}`;
+        : `timed out after ${options.timeout} ms${treeFailure ? " and its process tree could not be ended" : ""}`;
       throw Object.assign(new Error(`Command ${failure}: ${[command, ...args].join(" ")}\n${stderr}`,
-        "cause" in ended ? { cause: ended.cause } : undefined),
+        treeFailure ? { cause: treeFailure.error } : undefined),
         { code, signal, timedOut: child.timedOut, stdout, stderr, temp: child.temp });
     },
+
     async folder(prefix) {
-      const folder = await mkdtemp(join(tmpdir(), prefix));
-      // Retries give a Windows handle that closes late time to go.
-      const remove = () => rm(folder, { recursive: true, force: true, maxRetries: REMOVE_RETRIES, retryDelay: REMOVE_RETRY_DELAY_MS });
-      // A folder whose test ended while it was being created goes at once.
-      if (ended) { await remove(); throw new Error("The test ended while its folder was being created"); }
+      const { path, remove } = await acquireFolder(prefix);
       defer(remove);
-      return folder;
+      return path;
     },
   };
   scopes.set(t, scope);
   return scope;
 }
+
+// How the scope ends a child's process tree. A test makes it fail through this
+// object (boundary fault injection): mocking process.kill reaches only the
+// POSIX path, and Windows ends the tree through spawnSync, a built-in's ESM
+// binding that the test context's restore would not put back.
+export const tree = { end: endTree };
 
 // Ends a child's process tree, and says whether that reached every process in
 // it. On POSIX the child leads its own process group, which outlives the

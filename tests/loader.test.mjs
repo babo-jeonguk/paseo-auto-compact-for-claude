@@ -3,6 +3,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { cleanupScope } from './support/scope.ts';
+import { unitRunArgs } from './support/unit-files.mjs';
 
 // The child's time limit, at which the scope ends it: the unit bound, since the
 // child compiles every file it loads before it runs its one short test.
@@ -11,7 +12,11 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const { scripts } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 
 test('the full unit run uses the focused run\'s command, so both load TypeScript the same way', () => {
-  assert.ok(scripts.test.startsWith(`${scripts['test:focused']} `), scripts.test);
+  assert.equal(scripts.test, 'node tests/unit.mjs');
+  const [, ...flags] = scripts['test:focused'].split(' ');
+  const args = unitRunArgs(root);
+  assert.deepEqual(args.slice(0, flags.length), flags);
+  assert.ok(args.length > flags.length, 'the full run names the unit test files after the flags');
 });
 
 test('a unit test that checks nothing is pending passes on a cold loader cache', async (t) => {

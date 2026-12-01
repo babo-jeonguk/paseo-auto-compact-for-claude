@@ -7,11 +7,10 @@ import { createDurableWrites, type DurableFiles } from "./durable";
 import { createReporter } from "./report";
 import { Stopped } from "./deadline";
 import { cleanupScope } from "../tests/support/scope";
-import { assertSame } from "../tests/support/same";
+import { anInstanceOf, assertSame } from "../tests/support/same";
 import { drainer } from "../tests/support/drained";
 import { heldFiles } from "../tests/support/files";
 import { gate } from "../tests/support/gate";
-import { defects } from "../tests/support/defects";
 
 // The owner the writes are given as they close; `handed` is what it received.
 function teardown() {
@@ -69,7 +68,7 @@ test("a replacement whose rename was not issued when writes close is never publi
   assert.ok(await replacing instanceof Stopped, "the fenced replacement fails");
   assert.equal(await readFile(path, "utf8"), "before", "its rename was never issued");
   assert.deepEqual(await readdir(root), ["file.json"], "its temporary file is removed");
-  assert.deepEqual(defects(shutdown.handed), [], "only the fence's own stop reaches the owner");
+  assertSame(shutdown.handed, [anInstanceOf(Stopped)], "the fence's own stop is handed to the owner, and nothing else");
 });
 
 test("a rename already issued when writes close is drained until it lands, whoever stopped waiting on it", async (t) => {
@@ -79,9 +78,9 @@ test("a rename already issued when writes close is drained until it lands, whoev
   const drained = drainer();
   await writeFile(path, "before");
   const held = holdRename(path);
-  // The caller's own wait ends at once, as a stopped component's does; the
-  // rename it issued is still accounted for.
-  void writes.replace(path, "after").catch(() => {});
+  // The rename the caller issued is accounted for by the drain, and the
+  // caller's own promise settles once it has landed.
+  const replacing = writes.replace(path, "after");
   await held.reached;
   const shutdown = teardown();
   writes.close(shutdown.owner);
@@ -93,7 +92,8 @@ test("a rename already issued when writes close is drained until it lands, whoev
   await draining;
   await held.landed;
   assert.equal(await readFile(path, "utf8"), "after", "an issued rename completes before the drain ends");
-  assert.deepEqual(shutdown.handed, []);
+  assert.equal(await replacing, undefined, "the issued replacement succeeds");
+  assertSame(shutdown.handed, []);
 });
 
 test("a drain covers every write in flight, and work run through the writes is drained with them", async (t) => {

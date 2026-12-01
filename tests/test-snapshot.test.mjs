@@ -1,15 +1,23 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { once } from 'node:events';
+import { realpathSync } from 'node:fs';
 import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { cleanupScope } from './support/scope.ts';
+import { changes } from './support/changes.ts';
 
 const STARTED = 'snapshot check started';
+// How long git and the wrapper may take: far more than they take on a slow CI runner.
+const GIT_MS = 15_000;
+const WRAPPER_MS = 40_000;
 
-test('snapshot keeps testing its recorded commit while the source advances, propagates failure and removes its worktree', async (t) => {
-  const scope = cleanupScope(t);
-  const root = await scope.folder('compact-snapshot-test-');
+// A repository with the snapshot wrapper and a check that waits for the
+// test's go-ahead, committed once. Its optional simulation dependencies
+// folder is absent. Node runs the wrapper from its real path, as
+// `realpathSync` gives it, so the paths the wrapper reaches are under the
+// real temp folder (on macOS, /var is a link to /private/var).
+async function repository(scope) {
+  const root = realpathSync(await scope.folder('compact-snapshot-test-'));
   const repo = join(root, 'repo');
   await mkdir(join(repo, 'scripts'), { recursive: true });
   await mkdir(join(repo, 'tests/simulation'), { recursive: true });
@@ -22,47 +30,75 @@ test('snapshot keeps testing its recorded commit while the source advances, prop
     await writeFile(join(repo, path), '{}\n');
   await writeFile(join(repo, 'value'), 'before');
   await copyFile(new URL('./support/snapshot-check.mjs', import.meta.url), join(repo, 'check.mjs'));
-  const git = (...args) => scope.run('git', ['-C', repo, ...args], { timeout: 15_000 });
+  const git = (...args) => scope.run('git', ['-C', repo, ...args], { timeout: GIT_MS });
   await git('init');
   await git('add', '.');
   await git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'initial');
   const revision = (await git('rev-parse', 'HEAD')).stdout.trim();
+  // The one report the wrapper wrote.
+  const report = async () => {
+    const reports = join(repo, 'test-results/snapshots');
+    const [directory, ...others] = await readdir(reports);
+    assert.deepEqual(others, [], 'the wrapper wrote one report');
+    return JSON.parse(await readFile(join(reports, directory, 'snapshot.json'), 'utf8'));
+  };
+  const worktrees = async () => (await git('worktree', 'list', '--porcelain')).stdout.match(/^worktree /gm).length;
+  return { repo, git, revision, report, worktrees };
+}
+
+test('snapshot keeps testing its recorded commit while the source advances, propagates failure and removes its worktree', async (t) => {
+  const scope = cleanupScope(t);
+  const { repo, git, revision, report, worktrees } = await repository(scope);
   // The wrapper makes its worktree in its temp directory, which the scope
   // removes once the wrapper and the check it started have ended.
   const child = await scope.spawn(process.execPath, ['scripts/test-snapshot.mjs'], {
     // The check inherits the wrapper's input through npm and waits on it.
-    cwd: repo, timeout: 40_000, stdio: ['pipe', 'pipe', 'pipe'],
+    cwd: repo, timeout: WRAPPER_MS, stdio: ['pipe', 'pipe', 'pipe'],
   });
-  // Rejects on a spawn error as well as resolving on exit.
-  const running = once(child, 'exit');
-  running.catch(() => {}); // awaited below
-  // The check prints its start through the runner, which inherits its output.
+  // What the wrapper printed and how it exited, as each arrives.
+  const signal = changes();
   let output = '';
-  const printed = new Promise(resolve => {
-    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => {
-      output += chunk;
-      if (output.includes(STARTED)) resolve();
-    });
-  });
-  await Promise.race([printed, running.then(([code]) => {
-    throw new Error(`the snapshot exited ${code} before its check started:\n${output}`);
-  })]);
+  let exit;
+  child.once('exit', code => { exit = { code }; signal.changed(); });
+  // The check prints its start through the runner, which inherits its output.
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk; signal.changed(); });
+  await signal.until(() => output.includes(STARTED) || exit !== undefined);
+  assert.equal(exit, undefined, `the snapshot exited before its check started:\n${output}`);
   await writeFile(join(repo, 'value'), 'after');
   await git('add', 'value');
   await git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'advance original');
   child.stdin.end('continue\n');
-  const [code] = await running;
-  assert.equal(code, 1, `the wrapper must fail when a snapshot check fails:\n${output}`);
-  const reports = join(repo, 'test-results/snapshots');
-  const [directory] = await readdir(reports);
-  const report = JSON.parse(await readFile(join(reports, directory, 'snapshot.json'), 'utf8'));
-  assert.equal(report.revision, revision);
-  assert.equal(report.result, 'failed');
+  await signal.until(() => exit !== undefined);
+  assert.equal(exit.code, 1, `the wrapper must fail when a snapshot check fails:\n${output}`);
+  const written = await report();
+  assert.equal(written.revision, revision);
+  assert.equal(written.result, 'failed');
   // The report keeps the failed run's own type and its exit fields: the check
   // read the original value, then deliberately exited 7.
-  assert.ok(report.error.startsWith('TestRunFailed: '), report.error);
-  assert.ok(report.error.includes('code: 7,') && report.error.includes('signal: null'), report.error);
-  assert.equal(report.cleanupError, undefined);
-  assert.equal((await git('worktree', 'list', '--porcelain')).stdout.match(/^worktree /gm).length, 1);
+  assert.ok(written.error.startsWith('TestRunFailed: '), written.error);
+  assert.ok(written.error.includes('code: 7,') && written.error.includes('signal: null'), written.error);
+  assert.equal(written.cleanupError, undefined);
+  assert.equal(await worktrees(), 1);
   assert.equal(await readFile(join(repo, 'node_modules/keep'), 'utf8'), 'shared dependencies');
+});
+
+test('snapshot fails, and runs no check, when a dependency folder exists but cannot be read', async (t) => {
+  const scope = cleanupScope(t);
+  const { repo, report, worktrees } = await repository(scope);
+  const folder = join(repo, 'tests/simulation/node_modules');
+  // The fault is injected into the wrapper's own process: its check of the
+  // optional folder fails as it would on a folder it may not read.
+  const failed = await scope.run(process.execPath,
+    ['--import', new URL('./support/access-fault.mjs', import.meta.url).href, 'scripts/test-snapshot.mjs'],
+    { cwd: repo, timeout: WRAPPER_MS, env: { ...process.env, COMPACT_ACCESS_FAULT: folder } })
+    .then(() => assert.fail('the wrapper must fail'), error => error);
+  assert.equal(failed.code, 1, failed.stdout);
+  assert.equal(failed.stdout.includes(STARTED), false, 'no check ran');
+  const written = await report();
+  assert.equal(written.result, 'failed');
+  // The report holds the error as inspected text, the one channel out of the
+  // wrapper's process: the injected error, with its code and path.
+  assert.ok(written.error.includes("code: 'EACCES'") && written.error.includes(folder), written.error);
+  assert.equal(written.cleanupError, undefined);
+  assert.equal(await worktrees(), 1);
 });
