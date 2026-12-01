@@ -141,16 +141,86 @@ test("notify wakes every subscriber now, for example when the app returns to the
   assert.deepEqual(timers.dueTimes, [start + 13_000]);
 });
 
-test("one failing listener does not stop the others or the next boundary", async () => {
+test("a listener that throws leaves the clock armed, and the controls after it render at their next boundary", async () => {
   const timers = fakeTimers();
   const clock = createSharedClock(timers);
   const start = timers.now();
   const seen = [];
-  clock.subscribe(() => { throw new Error("render failed"); }, now => now + 1_000);
+  const broken = new Error("render failed");
+  let failing = true;
+  clock.subscribe(() => { if (failing) throw broken; }, now => now + 1_000);
   clock.subscribe(now => seen.push(now), now => now + 1_000);
+  // The throw reaches the platform's error handling, as an uncaught timer callback's does.
+  await assert.rejects(timers.tick(1_000), error => error === broken);
+  assert.deepEqual(timers.dueTimes, [start + 2_000], "the next boundary was armed before anyone was told");
+  assert.deepEqual(seen, [], "the control after the broken one waits for its next boundary");
+  failing = false;
   await timers.jump(1_000);
+  assert.deepEqual(seen, [start + 2_000]);
+});
+
+test("a listener that throws on notify leaves the clock armed", async () => {
+  const timers = fakeTimers();
+  const clock = createSharedClock(timers);
+  const start = timers.now();
+  const broken = new Error("render failed");
+  clock.subscribe(() => { throw broken; }, now => now + 5_000);
+  assert.throws(() => clock.notify(), error => error === broken);
+  assert.deepEqual(timers.dueTimes, [start + 5_000]);
+});
+
+test("a control told about a boundary is not told again before it has rendered", async () => {
+  const timers = fakeTimers();
+  const clock = createSharedClock(timers);
+  const start = timers.now();
+  const seen = [];
+  // Its boundary stays in the past until it renders, as a control's does
+  // between the clock telling it and React rendering it.
+  clock.subscribe(now => seen.push(now), () => start - 5);
+  await timers.tick(0);
+  assert.deepEqual(seen, [start], "a first subscription whose boundary already passed is told once");
+  assert.deepEqual(timers.dueTimes, [], "a delivered boundary at or before now arms no timer again");
+  await timers.tick(0);
+  assert.deepEqual(seen, [start]);
+});
+
+test("a control told about a boundary is not told again when another control renders before it does", async () => {
+  const timers = fakeTimers();
+  const clock = createSharedClock(timers);
+  const start = timers.now();
+  const seen = [];
+  let boundary = start + 1_000;
+  // Its boundary stays at the one it was told about until it renders.
+  clock.subscribe(now => seen.push(now), () => boundary);
+  clock.subscribe(() => {}, now => now + 60_000);
+  await timers.tick(1_000);
   assert.deepEqual(seen, [start + 1_000]);
+  // Another control renders and reschedules first.
+  clock.reschedule();
+  assert.deepEqual(timers.dueTimes, [start + 61_000], "the boundary it was told about is not armed again");
+  // Once it renders, its next boundary is armed.
+  boundary = start + 2_000;
+  clock.reschedule();
   assert.deepEqual(timers.dueTimes, [start + 2_000]);
+  await timers.jump(1_000);
+  assert.deepEqual(seen, [start + 1_000, start + 2_000]);
+});
+
+test("a later boundary that passed before the control was told is still delivered", async () => {
+  const timers = fakeTimers();
+  const clock = createSharedClock(timers);
+  const start = timers.now();
+  const seen = [];
+  let boundary = start + 1_000;
+  clock.subscribe(now => seen.push(now), () => boundary);
+  await timers.tick(1_000);
+  // Its render chose a boundary that a busy event loop let pass before it rescheduled.
+  boundary = start + 1_500;
+  const ticking = timers.tick(1_000);
+  clock.reschedule();
+  await ticking;
+  await timers.tick(0);
+  assert.deepEqual(seen, [start + 1_000, start + 2_000]);
 });
 
 test("the clock reads the current time from its timers", async () => {
@@ -179,4 +249,26 @@ test("a boundary that passed before its timer ran is still delivered after anoth
   assert.deepEqual(stale, [start + 25_001], "the overdue control is told once");
   await timers.jump(60_000);
   assert.deepEqual(stale, [start + 25_001], "and not again after it was delivered");
+});
+
+test("a wall clock stepped back still arms the next boundary ahead, and keeps it armed once it is due", async () => {
+  const timers = fakeTimers();
+  const clock = createSharedClock(timers);
+  const seen = [];
+  // A countdown that renders on every whole second.
+  clock.subscribe(now => seen.push(now), now => Math.floor(now / 1_000) * 1_000 + 1_000);
+  await timers.jump(1_000);
+  assert.deepEqual(seen, [1_000]);
+  // A clock correction moves the wall time back; the control renders and reschedules.
+  timers.stepClock(-500);
+  clock.reschedule();
+  // The time reaches that boundary again, and another control reschedules
+  // before the timer has had its turn.
+  const ticking = timers.tick(500);
+  clock.reschedule();
+  await ticking;
+  await timers.tick(0);
+  assert.deepEqual(seen, [1_000, 1_000], "the boundary the corrected clock reaches again is delivered once");
+  await timers.jump(1_000);
+  assert.deepEqual(seen, [1_000, 1_000, 2_000], "and the countdown goes on");
 });

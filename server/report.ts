@@ -1,12 +1,70 @@
+import { formatWithOptions } from "node:util";
 import { DeadlineExceeded, Stopped } from "./deadline";
+import { CLIENT_DEFECT_LIMITS, type ClientDefectEntry } from "../shared/rpc";
+import { causeChain } from "../shared/causes";
+import { describe } from "../shared/describe";
 
 // The Paseo client's own codes for a lost connection and a request that timed
 // out waiting for one (`DaemonConnectionError` in @getpaseo/client).
 const HOST_CONNECTION_CODES: readonly unknown[] = ["DAEMON_CONNECTION_LOST", "DAEMON_REQUEST_TIMEOUT"];
+
+// How deep a logged error and its causes are printed: deep enough for every
+// cause a client report carries.
+export const LOGGED_CAUSE_DEPTH = CLIENT_DEFECT_LIMITS.causes;
+// The one line a failure is logged as: the error object itself, printed deep
+// enough that a client defect keeps every cause it sent whole.
+export function logLine(subject: string, error: unknown): string {
+  return formatWithOptions({ depth: LOGGED_CAUSE_DEPTH }, "[auto-compact-for-claude]", subject, error);
+}
+// A defect in the plugin's client, rebuilt from the report it sent: its name,
+// message, code and stack, with each cause it sent as its own ClientDefect.
+export class ClientDefect extends Error {
+  readonly code: string | null;
+  constructor(entry: ClientDefectEntry, cause?: ClientDefect) {
+    super(entry.kind === "error" ? entry.message : entry.description,
+      cause === undefined ? undefined : { cause });
+    // The name is the client error's own, so the log line and the reporter's
+    // deduplication (name, message, code over the cause chain) read as the
+    // client's error; the type marks it as a client defect.
+    if (entry.kind === "error") {
+      this.name = entry.name;
+      this.code = entry.code ?? null;
+      // V8 and Hermes start a stack with the "name: message" line that
+      // Error.prototype.toString builds; JavaScriptCore and SpiderMonkey list
+      // frames only, so the line is put back at this read boundary.
+      const header = Error.prototype.toString.call(this);
+      const stack = entry.stack;
+      if (stack === undefined) this.stack = header;
+      else if (stack === header || stack.startsWith(`${header}\n`)) this.stack = stack;
+      else if (header === "") this.stack = stack;
+      else this.stack = `${header}\n${stack}`;
+    } else {
+      this.name = "ClientDefect";
+      this.code = null;
+      this.stack = `ClientDefect: ${entry.description}`;
+    }
+  }
+}
+// The client's defect, rebuilt innermost first: each cause is built before the
+// entry it belongs to, as the cause of the one before it. The contract sends at
+// least the defect itself.
+export const clientDefect = (chain: readonly ClientDefectEntry[]): ClientDefect => {
+  let built = new ClientDefect(chain[chain.length - 1]);
+  for (let index = chain.length - 2; index >= 0; index--) built = new ClientDefect(chain[index], built);
+  return built;
+};
+// The subject a client defect is logged under: the client and the work it came from.
+export const clientSubject = (work: string): string => `client ${work}`;
+
 // The host not answering: a read that timed out, the Paseo client losing its
 // connection, or the client closing. Work that meets it is retried from
 // durable state, so it is a condition.
-export const hostUnavailable = (error: unknown) => error instanceof DeadlineExceeded ||
+export const hostUnavailable = (error: unknown) =>
+  // A client error that carries a host connection code or the closed-client
+  // message is a client defect being reported, not this server's host
+  // connection, so it is logged at once and opens no outage.
+  error instanceof ClientDefect ? false :
+  error instanceof DeadlineExceeded ||
   (error instanceof Error && "code" in error && HOST_CONNECTION_CODES.includes(error.code)) ||
   // The Paseo client rejects with a plain Error carrying only this message.
   (error instanceof Error && error.message === "Daemon client closed");
@@ -61,43 +119,19 @@ export interface Reporter {
   hostAnswered(): void;
 }
 
-// A cause's text for its signature. A value that is not an error is
-// represented without relying on Object's default stringification.
-function text(value: unknown): string {
-  switch (typeof value) {
-    case "string": return value;
-    case "number":
-    case "boolean":
-    case "bigint":
-    case "undefined": return String(value);
-    case "symbol": return value.toString();
-    case "function": return value.name;
-    case "object": return value === null ? "null" : Object.prototype.toString.call(value);
-  }
-}
-
 // A field a failure carries beside its message, such as a file system error's
 // `code` or the `path` of the file it concerns.
-const fieldOf = (error: Error, field: "code" | "path"): string => field in error ? text(Reflect.get(error, field)) : "";
+const fieldOf = (error: Error, field: "code" | "path"): string => field in error ? describe(Reflect.get(error, field)) : "";
 
 // One cause is judged by what it says, including its cause chain: its name,
-// message, code and the path it concerns. A new object for the same trouble
-// with the same file is not logged again for the same subject, and the same
-// trouble with another file is another cause.
+// message, code and the path it concerns, with a value that is not an error
+// judged by its own text. A new object for the same trouble with the same file
+// is not logged again for the same subject, and the same trouble with another
+// file is another cause.
 function signature(cause: unknown): string {
-  const parts: string[] = [];
-  const seen = new Set<unknown>();
-  let current: unknown = cause;
-  while (current !== null && current !== undefined && !seen.has(current)) {
-    seen.add(current);
-    if (!(current instanceof Error)) {
-      parts.push(text(current));
-      break;
-    }
-    parts.push([current.name, current.message, fieldOf(current, "code"), fieldOf(current, "path")].join("\u0000"));
-    current = current.cause;
-  }
-  return parts.join("\u0001");
+  return causeChain(cause).map(current => current instanceof Error
+    ? [current.name, current.message, fieldOf(current, "code"), fieldOf(current, "path")].join("\u0000")
+    : describe(current)).join("\u0001");
 }
 
 export function createReporter(log: (subject: string, error: unknown) => void,

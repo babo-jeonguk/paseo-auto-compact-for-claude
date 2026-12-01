@@ -12,7 +12,7 @@ import { createCacheReader } from './cache';
 import { CLOCK_STEP_TOLERANCE_MS, Stopped } from './deadline';
 import { createDurableWrites, type DurableWrites } from './durable';
 import type { LeftoverDecision } from './model';
-import { createKeyedQueue } from './queue';
+import { createKeyedQueue } from '../shared/queue';
 import { failureOf, waitAll } from './group';
 import { SubjectFailure } from './report';
 

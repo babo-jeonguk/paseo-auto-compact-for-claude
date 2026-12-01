@@ -190,3 +190,35 @@ export const stateChangedSubscription = defineSubscription({
   input: z.object({ agentId: z.string().min(1).optional() }),
   event: z.object({ agentId: z.string().min(1).nullable(), revision: z.number().int().nonnegative() }),
 });
+
+// The size of a client defect's report, so a malformed or huge report cannot
+// flood the plugin's log: each text in characters, and how many causes follow
+// the defect itself. The client cuts its report to these before sending.
+export const CLIENT_DEFECT_LIMITS = { subject: 200, name: 200, message: 2_000, code: 200, stack: 8_000, causes: 5 } as const;
+const ClientDefectEntrySchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("error"),
+    name: z.string().max(CLIENT_DEFECT_LIMITS.name),
+    message: z.string().max(CLIENT_DEFECT_LIMITS.message),
+    code: z.string().max(CLIENT_DEFECT_LIMITS.code).optional(),
+    stack: z.string().max(CLIENT_DEFECT_LIMITS.stack).optional(),
+  }),
+  // A thrown value that is not an error, as its description.
+  z.object({ kind: z.literal("value"), description: z.string().max(CLIENT_DEFECT_LIMITS.message) }),
+]);
+export type ClientDefectEntry = z.infer<typeof ClientDefectEntrySchema>;
+// A defect in the client's own background work, sent to the plugin server's
+// one log. `subject` names the work it came from; `chain` is the defect, then
+// its causes in order.
+export const clientDefectRpc = defineRpc({
+  name: "auto-compact.client-defect",
+  input: z.object({
+    subject: z.string().min(1).max(CLIENT_DEFECT_LIMITS.subject),
+    // A value that is not an error ends the chain, so only the last entry may be one.
+    chain: z.array(ClientDefectEntrySchema).min(1).max(CLIENT_DEFECT_LIMITS.causes + 1)
+      .refine(chain => chain.every((entry, index) => entry.kind === "error" || index === chain.length - 1),
+        { error: "Only the last entry of a client defect's chain may be a value" }),
+  }),
+  output: z.object({}),
+});
+export type ClientDefectReport = z.infer<typeof clientDefectRpc.input>;

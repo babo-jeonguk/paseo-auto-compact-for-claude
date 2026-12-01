@@ -968,4 +968,49 @@ export const scenarios = [
       assert.deepEqual((config.agents?.providers ?? config.providers).claude.command, [f.binary]);
     },
   },
+  {
+    name: 'a client defect report reaches the plugin log through Paseo, and a malformed one is refused',
+    async run({ fixture: f }) {
+      // Plugin output and the RPC's reply travel apart, so each report carries
+      // its own marker and is waited for in the plugin's log.
+      const marker = () => `simulation-defect-${randomUUID()}`;
+      const lines = async () => (await f.client.getPluginLogs('auto-compact-for-claude'))
+        .filter(entry => entry.stream === 'stderr').map(entry => entry.message);
+      const logged = (text, label) => waitFor(async () => (await lines()).some(line => line.includes(text)), label);
+      const report = (subject, entry) => f.rpc('client-defect', { subject, chain: [entry] });
+
+      const defect = marker();
+      assert.deepEqual(await report('simulation', { kind: 'error', name: 'TypeError', message: defect,
+        stack: `TypeError: ${defect}\n    at simulation (client/simulation.ts:1:1)` }), {});
+      await logged(defect, 'client defect in the plugin log');
+      assert((await lines()).some(line => line.includes('client simulation') && line.includes(defect)),
+        'logged under the client and the work it came from');
+      // A client error that reads like the host going away is still a defect, logged at once.
+      const lost = marker();
+      await report('simulation', { kind: 'error', name: 'DaemonConnectionError', message: lost, code: 'DAEMON_CONNECTION_LOST' });
+      await logged(lost, 'client defect with a host connection code logged at once');
+      // The deepest cause a report carries, and a message whose stack lists only frames, as some engines send it.
+      const causes = Array.from({ length: 6 }, () => marker());
+      await f.rpc('client-defect', { subject: 'simulation',
+        chain: causes.map(message => ({ kind: 'error', name: 'Error', message })) });
+      await logged(causes.at(-1), 'the deepest cause of a client defect in the plugin log');
+      const framesOnly = marker();
+      await report('simulation', { kind: 'error', name: 'TypeError', message: framesOnly,
+        stack: 'reconcile@http://localhost/client.js:10:5' });
+      await logged(framesOnly, 'the message of a client defect whose stack lists only frames');
+
+      // Paseo refuses a report its input contract rejects before the plugin's handler runs.
+      const refusedByContract = error => error.requestType === 'plugin.rpc.invoke.request' && error.code === 'handler_error';
+      const oversized = marker(), misordered = marker();
+      await assert.rejects(report('x'.repeat(201), { kind: 'error', name: 'Error', message: oversized }), refusedByContract);
+      await assert.rejects(f.rpc('client-defect', { subject: 'simulation', chain: [
+        { kind: 'value', description: misordered }, { kind: 'error', name: 'Error', message: misordered }] }), refusedByContract);
+      // A report sent after the refused ones is in the log only once they would be too.
+      const after = marker();
+      await report('simulation', { kind: 'error', name: 'Error', message: after });
+      await logged(after, 'report sent after the refused ones');
+      const all = await lines();
+      assert(!all.some(line => line.includes(oversized) || line.includes(misordered)), 'refused reports are not logged');
+    },
+  },
 ];

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { ZodType } from "zod";
 import type { CleanupScope } from "./scope";
 import type { Settings } from "../../shared/settings";
 
@@ -20,7 +21,8 @@ export async function paseoHome(scope: CleanupScope, prefix: string) {
 }
 
 // A plugin host with only the current registration API. It records each hook,
-// RPC and subscription handler the plugin adds, how often each hook's cleanup
+// RPC and subscription handler the plugin adds (each handler is called with its
+// input parsed as Paseo parses it), how often each hook's cleanup
 // ran, and the plugin's settings listeners, which `settingsChanged()` calls as
 // the host does when the settings change. With `settings`, the plugin's
 // settings read as ready with those values; without, they are still loading.
@@ -42,9 +44,14 @@ export function pluginHost(settings?: Settings) {
       hooks.set(name, hook);
       return () => { hook.stops++; };
     },
-    handle: (contract: { name: string }, handler: Handler) => {
+    // Paseo's plugin process parses the input with the contract's schema
+    // before the handler runs and refuses it when that fails: a request's
+    // asynchronously, a subscription's (a contract with an event) at once.
+    handle: (contract: { name: string; input: ZodType; event?: ZodType }, handler: Handler) => {
       assert(!handlers.has(contract.name), `${contract.name} is handled once`);
-      handlers.set(contract.name, handler);
+      handlers.set(contract.name, contract.event
+        ? (payload: unknown, context: never) => handler(contract.input.parse(payload) as never, context)
+        : async (payload: unknown, context: never) => handler(await contract.input.parseAsync(payload) as never, context));
     },
   } as unknown as PluginServerContext;
   return {
@@ -52,6 +59,6 @@ export function pluginHost(settings?: Settings) {
     hooks,
     hook: <T>(name: string) => hooks.get(name)!.handler as unknown as T,
     handler: <T>(name: string) => handlers.get(name)! as unknown as T,
-    settingsChanged() { for (const listener of settingsListeners) void listener(); },
+    settingsChanged() { for (const listener of settingsListeners) listener(); },
   };
 }

@@ -5,10 +5,11 @@ import { createCachedStore, createStore } from "./server/store";
 import { createStateChanges } from "./server/state-changes";
 import { createObserver } from "./server/observer";
 import { createDurableWrites, type DurableFiles } from "./server/durable";
-import { createReporter, conversationSubject } from "./server/report";
+import { createReporter, clientDefect, clientSubject, conversationSubject, logLine } from "./server/report";
 import { elapsedNow } from "./server/deadline";
 import { claudeProvider } from "./shared/providers";
 import {
+  clientDefectRpc,
   compactRpc,
   listRpc,
   operationRpc,
@@ -20,8 +21,8 @@ import {
 } from "./shared/rpc";
 import { compactSettings } from "./shared/settings";
 
-// The plugin's one log sink: the error object itself, so its stack and cause are logged.
-const consoleLog = (subject: string, error: unknown) => console.error("[auto-compact-for-claude]", subject, error);
+// The plugin's one log sink: the error object itself, printed with its stack and causes.
+const consoleLog = (subject: string, error: unknown) => console.error(logLine(subject, error));
 
 // Paseo forwards only an RPC error's message to the screen that called it and
 // logs nothing, so every request and subscription fails through the boundary
@@ -178,6 +179,12 @@ export default function contribute(server: PluginServerContext,
     guarded(compactRpc.name, agentId, context, () => scheduler.compactNow(agentId, revision, operationId, target)));
   server.handle(operationRpc, ({ operationId }, context) => guarded(operationRpc.name, undefined, context,
     async () => ({ operation: await scheduler.operation(operationId) })));
+  // The client has no log of its own, so its defect report is logged here.
+  server.handle(clientDefectRpc, ({ subject, chain }, context) => guarded(clientDefectRpc.name, undefined, context,
+    async () => {
+      reporter.report(clientSubject(subject), clientDefect(chain));
+      return {};
+    }));
   server.handle(stateChangedSubscription, (input, context) =>
     guarded(stateChangedSubscription.name, input.agentId, context,
       () => changes.subscribe(input, { push: context.push, signal: context.signal })));
@@ -202,7 +209,7 @@ export default function contribute(server: PluginServerContext,
     host.stop();
     // A settings subscription may end asynchronously, after the reporter is
     // disposed; a defect in it is still logged.
-    for (const stop of stops) void Promise.resolve(stop()).catch(reporter.teardown);
+    for (const stop of stops) Promise.resolve(stop()).catch(reporter.teardown);
     await writes.drain();
   };
 }

@@ -127,6 +127,22 @@ test('a jump past no timer still ends on a later turn, at the time it moved to',
   assert.equal(timers.now(), 50);
 });
 
+test('a wall clock stepped back moves what now() reads, not when a pending timer runs', async () => {
+  const timers = fakeTimers();
+  const ran = [];
+  timers.setTimeout(() => ran.push(timers.now()), 1_000);
+  await timers.tick(400);
+  timers.stepClock(-300);
+  assert.equal(timers.now(), 100);
+  await timers.tick(599);
+  assert.deepEqual(ran, [], 'the timer keeps the delay it was armed with');
+  await timers.tick(1);
+  assert.deepEqual(ran, [700], 'and runs then, reading the stepped clock');
+  timers.setTimeout(() => ran.push(timers.now()), 50);
+  await timers.jump(50);
+  assert.deepEqual(ran, [700, 750], 'a jump moves both on together');
+});
+
 test('the handle fakes keep the forms bounded() must clear by: no handle, and a reused number', () => {
   const none = undefinedHandleTimers();
   assert.equal(none.setTimeout(() => {}, 10), undefined);
