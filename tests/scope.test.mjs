@@ -14,7 +14,9 @@ import { anInstanceOf, sameAs } from './support/same.ts';
 // the real test's context `t`, it also ends when that test does, so a check
 // that fails before calling `end()` still leaves no folder or process. A test
 // whose end fails on purpose names that failure as `expected`: the real
-// test's release lets it pass, by identity, and rethrows any other.
+// test's release lets it pass, by identity, and rethrows any other, which the
+// real test's scope reports with each of its causes. The notes stay here, for
+// the test to check.
 function context(t, options = {}) {
   const expecting = 'expected' in options;
   const hooks = [];
@@ -22,16 +24,12 @@ function context(t, options = {}) {
   let ending;
   const c = {
     after: hook => { hooks.push(hook); },
-    // Printed under the real test too, where its cleanup failures show. A
-    // test that expects a failure checks the notes itself, so they are
-    // printed only when its end fails otherwise.
-    diagnostic: note => { notes.push(note); if (!expecting) t?.diagnostic(note); },
+    diagnostic: note => { notes.push(note); },
     hooks, notes,
     end() { return ending ??= (async () => { for (const hook of hooks) await hook(); })(); },
   };
   if (t) cleanupScope(t).defer(() => c.end().catch(error => {
     if (expecting && error === options.expected) return;
-    if (expecting) for (const note of notes) t.diagnostic(note);
     throw error;
   }));
   return c;

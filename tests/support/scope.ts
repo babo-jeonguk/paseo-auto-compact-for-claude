@@ -21,8 +21,8 @@ export interface CleanupScope {
   // Starts a child process the test owns: its temp directory (TMPDIR, TMP and
   // TEMP) is a folder of the test's, given as `temp`. When the test ends, its
   // whole process tree ends, and then the folder goes with whatever the child
-  // and its descendants created there; a tree that could not be ended keeps
-  // its folder, and the release reports why. `timeout` bounds a hung child: when it passes
+  // and its descendants created there; a tree whose end fails keeps its
+  // folder, and the release reports why. `timeout` bounds a hung child: when it passes
   // before every process holding the child's output has exited, the tree ends
   // and `timedOut` is set. Options are spawn()'s. Resolves once the child has
   // started, and rejects with the spawn error, given `temp`, when it could
@@ -205,7 +205,7 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
         treeEnded = true;
       } catch (error) { failures.push(error); }
       failures.push(...errors);
-      // A tree that could not be ended keeps its folder, which a process in
+      // A tree whose end failed keeps its folder, which a process in
       // it may still use; the tree's failure is reported instead.
       if (treeEnded) {
         try { await remove(); } catch (error) { failures.push(error); }
