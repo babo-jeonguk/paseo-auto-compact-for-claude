@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Linter } from 'eslint';
 import tseslint from 'typescript-eslint';
 import ts from 'typescript';
-import { projectRules, typedRules } from '../eslint.config.mjs';
+import { ESLint, Linter } from 'eslint';
+import { projectRules, ruleGroups, typedRules } from '../eslint.config.mjs';
 
 // The project rules are syntax selectors, so they are checked without type
 // information against the files they are scoped to.
@@ -61,7 +61,8 @@ function typedSamples(samples) {
 // The test runner bounds every unit test, so no test starts a real timer of
 // its own, not even to bound a wait.
 test('unit tests start no real timer with a delay', () => {
-  for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts']) {
+  for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts',
+    'server/nested/a.test.ts', 'client/nested/a.test.tsx', 'tests/nested/a.test.mjs', 'tests/fixtures/a.generate.mts']) {
     for (const code of [
       'await new Promise(resolve => setTimeout(resolve, 50));',
       'const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));',
@@ -128,20 +129,28 @@ test('unit tests outside tests/support do not wait for a bare event-loop turn', 
 // A loop that waits for a condition but gives up after a number of turns
 // fails on a slower machine and duplicates the runner's bound.
 test('unit tests do not wait for a condition by counting turns', () => {
-  for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts']) {
+  for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts',
+    'client/nested/a.test.tsx', 'server/nested/a.test.ts', 'tests/nested/a.test.mjs', 'tests/fixtures/a.generate.mts']) {
     for (const code of [
       'for (let i = 0; i < 100 && !done(); i++) await settle();',
       'for (let i = 0; i < 100 && (await read()) !== "done"; i++) await settle();',
       'async function wait() { for (let i = 0; i < 100; i++) { if (done()) return; await settle(); } }',
+      'while (!done() && turns < 100) { await settle(); turns++; }',
+      'while (!done()) { await settle(); turns += 1; }',
+      'while (!done()) { await settle(); turns = turns + 1; }',
+      'do { await settle(); --left; } while (left > 0 && !done());',
     ]) flags(file, code, /CODING_STANDARDS\.md "Tests"/);
     for (const code of [
       'for (let i = 0; i < 19; i++) await f.tick();',
       'while (!done()) await changed();',
+      'do { await changed(); } while (!done());',
+      'while (!done()) { received += chunk.length; await changed(); }',
       'for (const page of pages) { if (!page) break; await read(page); }',
       'for (let i = 0; i < 5; i++) assert.equal(await read(), 1);',
     ]) passes(file, code);
   }
   passes('server/a.ts', 'for (let i = 0; i < 100 && !done(); i++) await settle();');
+  passes('tests/simulation/a.mjs', 'while (!done()) { await settle(); turns++; }');
 });
 
 // A mock on the shared tracker outlives a test stopped at the runner's bound,
@@ -348,10 +357,13 @@ test('server code waits on time only through injected timers', () => {
 });
 
 // A fail-fast built-in combinator consumes the rejection of a sibling that
-// fails after it already failed, so server code waits on several works only
-// through waitAll in server/group.ts.
-test('server code combines waits only through waitAll', () => {
-  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'index.server.ts', 'server/deadline.ts']) {
+// fails after it already failed, and a race leaves the rest running unowned,
+// so server code, the server entry point and the unit tests wait on several
+// works only through waitAll in server/group.ts.
+test('server code and unit tests combine waits only through waitAll', () => {
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'index.server.ts', 'server/deadline.ts',
+    'server/a.test.ts', 'tests/a.test.mjs', 'client/nested/a.test.tsx', 'tests/support/a.ts', 'tests/support/scope.ts',
+    'tests/fixtures/a.generate.mts']) {
     for (const code of [
       'await Promise.all([read(), write()]);',
       'await Promise.allSettled(works);',
@@ -360,16 +372,70 @@ test('server code combines waits only through waitAll', () => {
       "await Promise['all'](works);",
       'await Promise[`race`](works);',
       'const all = Promise.all;',
+      'const { all } = Promise;',
+      'const { race: first } = globalThis.Promise;',
+      "const { any } = global['Promise'];",
+      '({ allSettled } = Promise);',
     ]) flags(file, code, /waitAll in server\/group\.ts/);
     for (const code of [
       'await waitAll([read(), write()]);',
       'await Promise.resolve(value);',
       'await Promise.reject(error);',
       'group.all(works);',
+      'const { resolve } = Promise;',
+      'const { all } = group;',
     ]) passes(file, code);
   }
-  for (const file of ['client/a.tsx', 'scripts/a.ts', 'server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts', 'tests/simulation/a.mjs'])
-    passes(file, 'await Promise.all([read(), write()]);');
+  for (const file of ['client/a.tsx', 'scripts/a.ts', 'tests/unit.mjs', 'tests/simulation/a.mjs'])
+    passes(file, 'const values = await Promise.all([read(), write()]);');
+});
+
+// A handler that takes no error cannot classify one, so it drops every
+// failure that reaches it, whatever comment stands beside it.
+test('product code and unit tests drop no error', () => {
+  const dropped = /drops an error[^]*CODING_STANDARDS\.md "Errors are classified"/;
+  const shapes = [
+    'try { await run(); } catch { await report(); }',
+    'try { run(); } catch { /* nothing to do */ }',
+    'work.catch(() => {});',
+    'work.catch(() => undefined);',
+    'work.catch(_error => null);',
+    'work.catch(function () { return null; });',
+    "work['catch'](() => {});",
+    'work.then(use, () => {});',
+    'work.then(use, (_) => null);',
+    "child.on('error', () => {});",
+    "child.once('error', _error => { failed = true; });",
+    "socket.addEventListener('error', () => retry());",
+    "emitter.prependListener('error', () => {});",
+  ];
+  const files = ['client/a.ts', 'client/nested/a.tsx', 'index.client.tsx', 'server/a.ts', 'shared/a.ts', 'scripts/a.mjs',
+    'index.server.ts', 'server/deadline.ts', 'server/a.test.ts', 'server/nested/a.test.ts', 'scripts/a.test.ts',
+    'tests/a.test.mjs', 'tests/nested/a.test.mjs', 'client/nested/a.test.tsx', 'tests/support/a.ts',
+    'tests/support/scope.ts', 'tests/fixtures/a.generate.mts', 'tests/unit.mjs'];
+  for (const file of files) {
+    for (const code of shapes) flags(file, code, dropped);
+    for (const code of [
+      'try { await run(); } catch (error) { if (!(error instanceof Stopped)) throw error; }',
+      'work.catch((error) => report(error));',
+      'work.catch(report);',
+      'work.then(use, (error) => { failures.push(error); });',
+      'work.then(use);',
+      "child.on('error', error => { errors.push(error); });",
+      "child.on('exit', () => done());",
+      'work.finally(() => done());',
+    ]) passes(file, code);
+  }
+  // Where the combinators are allowed, a discarded allSettled is its own
+  // finding: it keeps every outcome and then drops them all.
+  for (const file of ['client/a.ts', 'index.client.tsx', 'scripts/a.mjs', 'tests/unit.mjs']) {
+    for (const code of ['await Promise.allSettled(works);', 'Promise.allSettled(works);', 'void Promise.allSettled(works);'])
+      flags(file, code, dropped);
+    passes(file, 'const outcomes = await Promise.allSettled(works);');
+  }
+  // The observer source runs inside Claude; its sub-issue turns these on.
+  for (const code of shapes) passes('server/observer-source.mjs', code);
+  for (const code of shapes) passes('tests/simulation/a.mjs', code);
 });
 
 // An error told apart only by its wording can be classified, tested and
@@ -713,5 +779,49 @@ test('ordinary comments are not directives', () => {
       '/* @ts-nocheck is read only from a line comment */\nconst a = 1;',
       '#!/@ts-ignore-tools/bin/run\nconst a = 1;',
     ]) passes(file, code);
+  }
+});
+
+// A later entry's selector list replaces an earlier one's for the same file,
+// so each group of files is pinned to the whole list it ends with in the real
+// configuration, recommended configs included: a group that loses a rule an
+// earlier entry gave it, or gains one, fails here.
+test('each group of files ends with every selector it is meant to have', async () => {
+  const g = ruleGroups;
+  const unitTest = [...g.unitTestRules, ...g.mockTimersRules, ...g.ownTimerFakeRules, ...g.turnWaitRules, ...g.scopeRules,
+    ...g.droppedErrorRules, ...g.combinatorRules];
+  const testSupport = [...g.unitTestRules, ...g.sharedMockTimersRules, ...g.droppedErrorRules, ...g.combinatorRules];
+  const server = [...g.namedTimingRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules,
+    ...g.definiteRules, ...g.ambientRules];
+  const expected = {
+    'server/a.ts': [...server, ...g.droppedErrorRules],
+    'shared/a.ts': [...server, ...g.droppedErrorRules],
+    'server/deadline.ts': [...server, ...g.droppedErrorRules].filter(rule => rule !== g.globalTimeout),
+    'server/observer-source.mjs': server,
+    'index.server.ts': [...g.namedTimingRules, ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
+      ...g.droppedErrorRules],
+    'client/a.tsx': [...g.namedTimingRules, ...g.droppedErrorRules, ...g.discardedOutcomeRules],
+    'index.client.tsx': [...g.namedTimingRules, ...g.droppedErrorRules, ...g.discardedOutcomeRules],
+    'scripts/a.mjs': [...g.namedTimingRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
+      ...g.discardedOutcomeRules],
+    'tests/unit.mjs': [...g.namedTimingRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
+      ...g.discardedOutcomeRules],
+    'server/a.test.ts': unitTest,
+    'server/nested/a.test.ts': unitTest,
+    'scripts/a.test.ts': unitTest,
+    'tests/a.test.mjs': unitTest,
+    'tests/nested/a.test.mjs': unitTest,
+    'client/nested/a.test.tsx': unitTest,
+    'tests/fixtures/state-v1.0.2.generate.mts': unitTest,
+    'tests/support/a.ts': testSupport,
+    'tests/support/scope.ts': testSupport.filter(rule => rule !== g.delayedTimeout),
+    'tests/simulation/a.mjs': [],
+    'tests/e2e/a.mjs': [],
+  };
+  const eslint = new ESLint({ cwd: root });
+  for (const [file, rules] of Object.entries(expected)) {
+    const config = await eslint.calculateConfigForFile(join(root, file));
+    const [, ...entries] = config.rules['no-restricted-syntax'] ?? [0];
+    assert.deepEqual(entries.map(entry => entry.selector).sort(), rules.map(rule => rule.selector).sort(), file);
   }
 });

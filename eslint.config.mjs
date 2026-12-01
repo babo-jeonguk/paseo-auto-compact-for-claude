@@ -441,6 +441,12 @@ export const projectRules = [
   },
 ];
 
+// Each group's selectors, for the test that pins what every group of files
+// ends with.
+export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
+  sharedMockTimersRules, namedTimingRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
+  ambientRules, globalTimeout, delayedTimeout, droppedErrorRules: [], discardedOutcomeRules: [] };
+
 // Rules that read types, so they apply where type information is: every
 // TypeScript file.
 export const typedRules = [
