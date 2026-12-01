@@ -59,7 +59,7 @@ test("a failed history save still delivers the removal failures the pass already
     } },
     gateway: { list: async () => {}, refresh: async () => null, compact: async () => ({ status: "completed", detail: "" }) },
     receipts: { remove: async (_agent, id) => { if (id === "blocked") throw denied; }, sweep: async () => {} },
-    settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }), now: () => now, reporter,
+    settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }), now: () => now, timers: fakeTimers(), reporter,
   });
   scope.defer(() => scheduler.stop());
   await scheduler.ready;

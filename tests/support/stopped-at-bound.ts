@@ -14,6 +14,7 @@ import { createStore } from "../../server/store";
 import { DEFAULT_SETTINGS } from "../../shared/settings";
 import { cleanupScope } from "./scope";
 import { testReporter } from "./report";
+import { fakeTimers } from "./timers";
 
 // Longer than the runner's bound, so the bound, not the child's own limit,
 // is what stops the test; shorter than the run the cleanup-scope test gives
@@ -31,7 +32,7 @@ test("holds what a unit test acquires until the runner's bound stops it", async 
   }, true);
   const store = createStore(join(await scope.folder("compact-bound-store-"), "state.json"));
   const scheduler = createScheduler({
-    store, now, settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }),
+    store, now, timers: fakeTimers(), settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }),
     gateway: { list: async () => {}, refresh: async () => null, compact: async () => ({ status: "completed", detail: "" }) },
     reporter: testReporter(scope),
   });

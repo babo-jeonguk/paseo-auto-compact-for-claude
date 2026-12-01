@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { DeadlineExceeded, INSPECT_TIMEOUT_MS, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped } from "./deadline";
+import { DeadlineExceeded, INSPECT_TIMEOUT_MS, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "./deadline";
 import { ObserverFileFault, Refusal, targetOf, type AttemptEvidence, type ExecutionContext, type OperationEvidence, type State,
   type StoredOperation } from "./model";
 import { CHECKPOINT_INTERVAL_MS, createGateway, EVIDENCE_POLL_MS, HostNotAttached, SendWindowPassed } from "./gateway";
@@ -72,7 +72,8 @@ function fixture(
   outcome: unknown = { kind: "completed" },
   changeSession = false,
   liveItems = items,
-  options: Omit<Parameters<typeof createGateway>[0], "answered" | "now"> & { now?: () => number } = {}
+  // The fixture supplies its clock and timers; a test may give its own.
+  options: Omit<Parameters<typeof createGateway>[0], "answered" | "now" | "timers"> & { now?: () => number; timers?: Timers } = {}
 ) {
   const pollMs = options.pollMs ?? 1;
   const clock = testClock(pollMs);
@@ -243,9 +244,10 @@ test("a reservation whose agent later becomes hidden background is skipped inste
     gateway: host.gateway,
     settings: async () => ({ ...DEFAULT_SETTINGS }),
     now: () => time,
+    // Nothing here waits on time, so its timers never move.
+    timers: fakeTimers(),
     reporter: testReporter(scope),
   });
-  // It runs on real timers, so it stops however the test ends.
   scope.defer(() => scheduler.stop());
   await scheduler.ready;
   await scheduler.observedTurn((await host.gateway.refresh("a"))!);
@@ -1339,9 +1341,9 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
     const current = await read(id);
     return current.kind === 'ledger' ? { ...current, ledger: { ...current.ledger, sessionId: `native-${id}` } } : current;
   };
-  // It runs on real timers; it lists and reads conversations only, so its
-  // clock never needs to move.
-  const host = createGateway({ observer: native, now: () => START, answered: () => {} });
+  // It lists and reads conversations only, so its clock and timers never
+  // need to move.
+  const host = createGateway({ observer: native, now: () => START, timers: fakeTimers(), answered: () => {} });
   scope.defer(() => host.stop());
   host.attach({
     config: { get: async () => ({ config: { providers: {} } }) },
