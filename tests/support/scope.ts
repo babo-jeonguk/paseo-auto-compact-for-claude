@@ -22,7 +22,9 @@ export interface CleanupScope {
   // TEMP) is a folder of the test's, given as `temp`. When the test ends, its
   // whole process tree ends, and then the folder goes with whatever the child
   // and its descendants created there; a tree whose end fails keeps its
-  // folder, and the release reports why. `timeout` bounds a hung child: when it passes
+  // folder, and the release reports why. On Windows, the descendants of a
+  // child that has already exited are not reached (endTree), and the folder
+  // goes without them. `timeout` bounds a hung child: when it passes
   // before every process holding the child's output has exited, the tree ends
   // and `timedOut` is set. Options are spawn()'s. Resolves once the child has
   // started, and rejects with the spawn error, given `temp`, when it could
