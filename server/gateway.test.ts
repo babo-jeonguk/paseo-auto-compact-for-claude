@@ -1851,13 +1851,19 @@ test("live observation reports a confirmed query-restart refusal promptly for bo
       observer: obs.native, now: () => time, timeoutMs: 120_000, pollMs: 1,
     });
     const send = host.ref.send;
-    let sawGenerationChange!: () => void;
-    const generationChanged = new Promise<void>(resolve => { sawGenerationChange = resolve; });
+    // What the restart step waits for: live observation polling across the
+    // generation change, or the attempt ending before it did.
+    const seen = changes();
+    let polledNewGeneration = false;
+    let attemptEnded = false;
     const originalResult = obs.native.result;
     let pollsOnNewGeneration = 0;
     obs.native.result = async (agentId, op) => {
       const res = await originalResult(agentId, op);
-      if (obs.ledger.generation === "gen-2" && ++pollsOnNewGeneration === 2) sawGenerationChange();
+      if (obs.ledger.generation === "gen-2" && ++pollsOnNewGeneration === 2) {
+        polledNewGeneration = true;
+        seen.changed();
+      }
       return res;
     };
     host.ref.send = async (text, options) => {
@@ -1873,8 +1879,10 @@ test("live observation reports a confirmed query-restart refusal promptly for bo
     // Once live observation has polled across the generation change without
     // cancelling request.json, the restarted query refuses the request. That
     // check is awaited with the attempt; a failure in it stops the host, so
-    // the attempt ends then rather than at its deadline.
-    const restarted = generationChanged.then(async () => {
+    // the attempt ends then rather than at its deadline. An attempt that ends
+    // first ends the step too, so its own outcome is checked below at once.
+    const restarted = seen.until(() => polledNewGeneration || attemptEnded).then(async () => {
+      if (!polledNewGeneration) return;
       const req = await obs.readRequest();
       assert.equal(req.status, "prepared", `${kind}: live observation must not cancel request.json on generation change alone`);
       const prepared = { launchId: req.launchId, generation: req.generation, sessionId: req.sessionId, revision: req.revision };
@@ -1890,9 +1898,9 @@ test("live observation reports a confirmed query-restart refusal promptly for bo
       };
       await obs.saveLedger();
     }).catch((error: unknown) => { host.stop(); throw error; });
-    const attempt = kind === "automatic"
+    const attempt = (kind === "automatic"
       ? host.gateway.automatic!(agent, { expiresAt: time + 30_000, allowed: async () => true }, execution)
-      : host.gateway.compact("a", agent, execution);
+      : host.gateway.compact("a", agent, execution)).finally(() => { attemptEnded = true; seen.changed(); });
     const [outcome] = await host.clock.settle(waitAll([attempt, restarted]));
     assert.equal(outcome.status, "failed", kind);
     assert.match(outcome.detail, /query restarted/i, kind);

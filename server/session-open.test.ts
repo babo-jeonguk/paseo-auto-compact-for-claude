@@ -127,12 +127,14 @@ test("a hook the host refuses after accepting others fails the start with the re
   const logged = testReporter(scope);
   const refused = new Error("host rejected registration");
   const refusedAt = HOOKS.indexOf("agent.create.after");
-  const { server, hooks, settingsListeners } = pluginHost(undefined, { refuse: { name: HOOKS[refusedAt], error: refused } });
-  assert.throws(() => contribute(server, { log: logged.log }), error => error === refused);
+  const host = pluginHost(undefined, { refuse: { name: HOOKS[refusedAt], error: refused } });
+  assert.throws(() => contribute(host.server, { log: logged.log }), error => error === refused);
   // Every release is called before the failure leaves the start.
-  assert.deepEqual([...hooks].map(([name, hook]) => [name, hook.stops]),
+  assert.deepEqual([...host.hooks].map(([name, hook]) => [name, hook.stops]),
     HOOKS.slice(0, refusedAt).map(name => [name, 1]), "each accepted hook is released once, and none after the refused one was added");
-  assert.equal(settingsListeners, 0, "the settings listener, registered after the hooks, was never added");
+  // Read after the failed start: none registered and none released means the
+  // listener, registered after the hooks, was never added.
+  assert.deepEqual([host.settingsListeners, host.listenerReleases], [0, 0], "the settings listener was never added");
 });
 
 test("a handler the host refuses fails the start, releases every hook and the settings listener, and no state write starts after it", async (t) => {

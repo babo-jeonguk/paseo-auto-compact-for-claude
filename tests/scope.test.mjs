@@ -12,19 +12,23 @@ import { anInstanceOf, sameAs } from './support/same.ts';
 // A test context as the scope sees it: `end()` runs the hooks it registered
 // the way the runner does when the test ends, one after another, once. Given
 // the real test's context `t`, it also ends when that test does, so a check
-// that fails before calling `end()` still leaves no folder or process.
-function context(t) {
+// that fails before calling `end()` still leaves no folder or process. A test
+// whose end fails on purpose names that failure as `expected`: the real
+// test's release lets it pass, by identity, and rethrows any other.
+function context(t, expected) {
   const hooks = [];
   const notes = [];
   let ending;
   const c = {
     after: hook => { hooks.push(hook); },
-    // Printed under the real test too, where its cleanup failures show.
-    diagnostic: note => { notes.push(note); t?.diagnostic(note); },
+    // Printed under the real test too, where its cleanup failures show,
+    // unless the test expects one: it checks the notes itself, and the real
+    // test's release reports any other failure.
+    diagnostic: note => { notes.push(note); if (expected === undefined) t?.diagnostic(note); },
     hooks, notes,
     end() { return ending ??= (async () => { for (const hook of hooks) await hook(); })(); },
   };
-  if (t) cleanupScope(t).defer(() => c.end());
+  if (t) cleanupScope(t).defer(() => c.end().catch(error => { if (error !== expected) throw error; }));
   return c;
 }
 
@@ -245,15 +249,14 @@ test('a child that cannot start rejects spawn() with the spawn error, and its fo
   await gone(temp);
 });
 
-test('an error a child emits after it started is rethrown by its release', async () => {
-  // Not tied to the real test: its end fails on purpose.
-  const c = context();
+test('an error a child emits after it started is rethrown by its release', async (t) => {
+  // As Node emits one when a signal or a message cannot be sent to the child.
+  const failure = new Error('kill EPERM');
+  const c = context(t, failure);
   const scope = cleanupScope(c);
   const child = await scope.spawn(process.execPath, [program, 'exit', '0'], { timeout: CHILD_MS });
   const [code] = await once(child, 'close');
   assert.equal(code, 0);
-  // As Node emits one when a signal or a message cannot be sent to the child.
-  const failure = new Error('kill EPERM');
   child.emit('error', failure);
   await assert.rejects(c.end(), error => error === failure);
   assert.equal(c.notes.length, 1, 'reported once');
@@ -262,10 +265,9 @@ test('an error a child emits after it started is rethrown by its release', async
 
 test('a tree the time limit cannot end fails run() at once, and its release reports that failure once', async (t) => {
   const probe = cleanupScope(t);
-  // Not tied to the real test: its end fails on purpose.
-  const c = context();
-  const scope = cleanupScope(c);
   const failure = new Error('the process tree could not be ended');
+  const c = context(t, failure);
+  const scope = cleanupScope(c);
   let left;
   t.mock.method(tree, 'end', child => { left = child; throw failure; });
   // The child the failed tree end left running is the test's to end.
