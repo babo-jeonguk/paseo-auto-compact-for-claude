@@ -54,17 +54,20 @@ test("a state write already issued when the plugin stops lands before the next i
   const scope = cleanupScope(t);
   const path = join(await scope.folder("compact-shutdown-"), "state.json");
   const { files, holdRename } = heldFiles();
+  const drained = drainer();
   const old = instance(scope, path, files);
   await old.scheduler.ready;
   const held = holdRename(path);
-  void old.scheduler.toggle("old", false).catch(() => {});
+  // The stop ends the caller's wait, though the rename it issued still lands.
+  const toggling = assert.rejects(old.scheduler.toggle("old", false), Stopped);
   await held.reached;
   let stopped = false;
   const stopping = old.stop().then(() => { stopped = true; });
-  await drainer()();
+  await drained();
   assert.equal(stopped, false, "stopping waits for the issued rename");
   held.release();
   await stopping;
+  await toggling;
   const next = instance(scope, path);
   await next.scheduler.ready;
   await next.scheduler.toggle("new", false);
@@ -78,11 +81,12 @@ test("a state write not yet published when the plugin stops is never published",
   const old = instance(scope, path, files);
   await old.scheduler.ready;
   const held = holdWrite(path);
-  void old.scheduler.toggle("old", false).catch(() => {});
+  const toggling = assert.rejects(old.scheduler.toggle("old", false), Stopped);
   await held.reached;
   const stopping = old.stop();
   held.release();
   await stopping;
+  await toggling;
   assert.deepEqual((await stored(path)).disabled, [], "the fenced write left the file as it was");
   const next = instance(scope, path);
   await next.scheduler.ready;

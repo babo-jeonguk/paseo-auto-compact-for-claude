@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { changedQueries, refetchChanged } from "../client/state-events.ts";
+import { waitAll } from '../server/group.ts';
 import { cleanupScope } from "./support/scope.ts";
 import { listKey } from "../client/format.ts";
 import { operationKey, sessionKey } from "../client/session-state.ts";
@@ -77,7 +78,7 @@ test("several changes heard during one read lead to one more read after it, not 
   // The plugin's request cannot be stopped once sent, so the reads must not overlap.
   for (const agentId of ["a", "b", null]) refreshes.push(refetchChanged(client, changedQueries(event(agentId), view)));
   releaseSecond();
-  await Promise.all(refreshes);
+  await waitAll(refreshes);
   assert.equal(reads, 3);
   assert.equal(client.getQueryData(listKey("h")), "read 3");
 });

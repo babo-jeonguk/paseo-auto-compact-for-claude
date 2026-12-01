@@ -64,13 +64,14 @@ test('a timer cleared after its tick started but before it ran does not run', as
 test('microtasks a due callback queued run before the next due callback', async () => {
   const timers = fakeTimers();
   const ran = [];
-  let second;
+  let second, clearing;
   timers.setTimeout(() => {
     ran.push('first');
-    void chain(20).then(() => timers.clearTimeout(second));
+    clearing = chain(20).then(() => timers.clearTimeout(second));
   }, 10);
   second = timers.setTimeout(() => ran.push('second'), 10);
   await timers.tick(10);
+  await clearing;
   assert.deepEqual(ran, ['first']);
   assert.equal(timers.pending, 0);
 });
@@ -105,15 +106,16 @@ test('a jump runs each timer at its own due time, including those armed on the w
 test('a jump runs each callback on a later turn, so one can still clear the next', async () => {
   const timers = fakeTimers();
   const ran = [];
-  let second;
+  let second, clearing;
   timers.setTimeout(() => {
     ran.push('first');
-    void chain(20).then(() => timers.clearTimeout(second));
+    clearing = chain(20).then(() => timers.clearTimeout(second));
   }, 10);
   second = timers.setTimeout(() => ran.push('second'), 20);
   const jumping = timers.jump(30);
   assert.deepEqual(ran, [], 'nothing runs within the turn that started the jump');
   await jumping;
+  await clearing;
   assert.deepEqual(ran, ['first']);
 });
 

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
 import { createScheduler } from "./scheduler";
 import { createStore } from "./store";
+import { createDurableWrites } from "./durable";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import type { Gateway, Observation, State, StoredOperation } from "./model";
 import { changes } from "../tests/support/changes";
@@ -69,17 +70,19 @@ test("a failed history save still delivers the removal failures the pass already
 
 async function fixture(scope: CleanupScope) {
   const home = await scope.folder("compact-retention-");
-  // A write already started when the test ends (this setup's, or one a
-  // scheduler started before it stopped) still lands; it ends before the
-  // folder goes, so it cannot recreate it.
-  const writing = new Set<Promise<unknown>>();
-  scope.defer(() => Promise.allSettled(writing));
-  const file = createStore(join(home, "state.json"));
-  const disk = { read: file.read, write: async (next: State) => {
-    const write = file.write(next);
-    writing.add(write);
-    try { await write; } finally { writing.delete(write); }
-  } };
+  // What the scheduler reports; a test fails on a report it never read.
+  const reporter = testReporter(scope);
+  // The state file's writes, closed and drained as the plugin's stop does: a
+  // write already started when the test ends (this setup's, or one a
+  // scheduler started before it stopped) still lands before the folder goes,
+  // so it cannot recreate it, and a failure it meets once closed is reported.
+  // Registered before any scheduler, so it runs after each has stopped.
+  const writes = createDurableWrites();
+  scope.defer(() => {
+    writes.close(error => reporter.report("shutdown", error));
+    return writes.drain();
+  });
+  const disk = createStore(join(home, "state.json"), writes);
   const old = operation("old");
   const state = stateWith(old);
   state.jobs.push({ agentId: "a", revision: old.revision, endedAt: 500, status: "completed", detail: "old outcome",
@@ -88,8 +91,6 @@ async function fixture(scope: CleanupScope) {
   let time = now, failCommit = false, failRemoval = false, sends = 0, sweeps = 0;
   const commitFailure = new Error("disk full"), removalFailure = new Error("receipt busy");
   const removed: string[] = [];
-  // What the scheduler reports; a test fails on a report it never read.
-  const reporter = testReporter(scope);
   const agent: Observation = { agentId: "a", title: null, workspace: "/work", provider: "claude", revision: old.revision,
     tokens: 500_000, idle: true, eligible: true, sessionId: "native-a", activityKey: "generation:1" };
   const gateway: Gateway = { list: async (observe) => { observe(agent.agentId, Promise.resolve(agent)); }, refresh: async () => agent,
