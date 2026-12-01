@@ -6,7 +6,7 @@ import { createStateChanges } from "./server/state-changes";
 import { createObserver } from "./server/observer";
 import { createDurableWrites, type DurableFiles } from "./server/durable";
 import { createReporter, clientDefect, clientSubject, conversationSubject, logLine } from "./server/report";
-import { elapsedNow } from "./server/deadline";
+import { elapsedNow, systemTimers } from "./server/deadline";
 import { claudeProvider } from "./shared/providers";
 import {
   clientDefectRpc,
@@ -76,7 +76,9 @@ export default function contribute(server: PluginServerContext,
     // components compare them with the wall clock; how long something lasted is
     // measured on the elapsed clock.
     const observer = createObserver({ writes, now: Date.now });
-    const host = createGateway({ observer, now: Date.now, answered: () => reporter.hostAnswered() });
+    // The entry point wires in the one real implementation of the injected
+    // timers; every unit test passes its own.
+    const host = createGateway({ observer, now: Date.now, timers: systemTimers, answered: () => reporter.hostAnswered() });
     releases.push(() => host.stop());
     // The one path every state save takes also feeds this, so screens hear about
     // changes no matter which part of the plugin saved them.
@@ -85,6 +87,7 @@ export default function contribute(server: PluginServerContext,
     const scheduler = createScheduler({
       store: createCachedStore(createStore(undefined, writes), changes.saved),
       now: Date.now,
+      timers: systemTimers,
       gateway: host.gateway,
       receipts: { remove: observer.removeReceipt, sweep: observer.sweepReceipts },
       pruneLaunches: observer.pruneLaunches,

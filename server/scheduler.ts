@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { createLifetime, DeadlineExceeded, INSPECT_TIMEOUT_MS, SEND_DEADLINE_MS, Stopped, systemTimers,
+import { createLifetime, DeadlineExceeded, INSPECT_TIMEOUT_MS, SEND_DEADLINE_MS, Stopped,
   type Timers } from "./deadline";
 import type { Settings } from "../shared/settings";
 import { knownBlockedReason, operationPending, operationRowStatus, SESSION_RESUME_REQUIRED, type Blocked, type BlockedReason,
@@ -111,10 +111,9 @@ export function createScheduler(options: {
   receipts?: OperationReceipts;
   // Removes launch folders that are no longer needed (the observer's pruneLaunches).
   pruneLaunches?: () => Promise<void>;
-  timers?: Timers;
+  timers: Timers;
 }) {
-  const { gateway } = options;
-  const timers = options.timers ?? systemTimers;
+  const { gateway, timers } = options;
   // Bounds and intervals the scheduler computes ahead run on elapsed time.
   const elapsed = () => timers.now();
   // The scheduler's one lifetime, which stop() ends; the worker has its own,

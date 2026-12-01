@@ -4,7 +4,7 @@ import { finishedState, operationRowStatus, operationPending, type CompactOperat
 import { Refusal, readable, samePreparation, unchanged, type AttemptEvidence, type CompactOutcome, type ExecutionContext, type Gateway,
   type LeftoverRequest, type Observation, type OperationEvidence, type State, type StateStore, type StoredOperation } from "./model";
 import type { Settings } from "../shared/settings";
-import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, readWithin, sendByOf, Stopped, systemTimers,
+import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, readWithin, sendByOf, Stopped,
   type Timers } from "./deadline";
 import { waitAll } from "./group";
 import { automaticBlock } from "./policy";
@@ -132,11 +132,10 @@ export function createOperationWorker(options: {
   gateway: Gateway;
   settings(): Promise<Settings | null>;
   now(): number;
-  timers?: Timers;
+  timers: Timers;
   reporter: Reporter;
 }) {
-  const { store, gateway, settings, now } = options;
-  const timers = options.timers ?? systemTimers;
+  const { store, gateway, settings, now, timers } = options;
   const owner = randomUUID();
   // A failure about one request names that operation; one about this worker's
   // shared work (its lifetime, a retry pass, the scan of pending work) names

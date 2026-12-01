@@ -3,7 +3,7 @@ import { Refusal, readable, targetOf, unchanged, type AttemptEvidence, type Gate
   type ExecutionContext, type LeftoverDecision, type OperationEvidence, type StoredOperation } from "./model";
 import { claudeWorking, type createObserver, type ObserverReading } from "./observer";
 import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVATION_MS, MARKER_SAVE_TIMEOUT_MS, observationEndBy,
-  pause, readWithin, SEND_TIMEOUT_MS, Stopped, systemTimers, type Timers } from "./deadline";
+  pause, readWithin, SEND_TIMEOUT_MS, Stopped, type Timers } from "./deadline";
 import { claudeProvider } from "../shared/providers";
 import { SESSION_RESUME_REQUIRED } from "../shared/rpc";
 import { createKeyedQueue } from "../shared/queue";
@@ -62,15 +62,14 @@ export class SendWindowPassed extends Error {
   }
 }
 export function createGateway(options: {
-  observer?: Observer; now: () => number; timers?: Timers; timeoutMs?: number; pollMs?: number; dispatchTimeoutMs?: number;
+  observer?: Observer; now: () => number; timers: Timers; timeoutMs?: number; pollMs?: number; dispatchTimeoutMs?: number;
   cleanupTimeoutMs?: number;
   // Called whenever a host call answers, so the reporter can measure how long
   // the host has been unavailable.
   answered: () => void;
 }) {
-  const { observer } = options;
+  const { observer, timers } = options;
   const now = options.now;
-  const timers = options.timers ?? systemTimers;
   const pending = new Map<string, { turnId: string | null }>();
   const busy = new Set<string>();
   // One writer of a conversation's native request at a time: a turn ends with
