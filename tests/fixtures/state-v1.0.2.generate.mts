@@ -8,6 +8,7 @@
 import { writeFileSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { gate } from "../support/gate";
+import { present } from "../support/present";
 import { cleanupScope } from "../support/scope";
 
 test("writes the state v1.0.2 saved", async (t) => {
@@ -35,21 +36,28 @@ test("writes the state v1.0.2 saved", async (t) => {
   const gateway = { list: async () => [...agents.values()], refresh: async (id: string) => agents.get(id) ?? null,
     compact: (id: string) => run(id), automatic: (a: { agentId: string }) => run(a.agentId), readiness: async () => null };
   const s = createScheduler({ store: createStore(path), gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: () => time });
+  // Makes conversation `id` known to the scheduler, its last turn ended a second ago.
+  const observe = async (id: string, n: number) => {
+    const observed = agent(id, n);
+    agents.set(id, observed);
+    await s.observedTurn(observed, time - 1000);
+  };
+  const revision = (id: string) => present(agents.get(id), `conversation ${id}`).revision;
   await s.ready;
   for (const [id, n] of [["off", 2], ["manual", 3], ["automatic", 4], ["skipped", 5], ["failed", 6], ["interrupted", 7]] as const) {
-    agents.set(id, agent(id, n)); await s.observedTurn(agents.get(id)!, time - 1000);
+    await observe(id, n);
   }
   await s.toggle("off", false);
-  await s.skip("skipped", agents.get("skipped")!.revision);
+  await s.skip("skipped", revision("skipped"));
   outcomes.set("failed", { status: "failed", detail: "Compact turn failed or was cancelled; no automatic retry" });
-  console.log("manual", (await s.compactNow("manual", agents.get("manual")!.revision)).status);
-  console.log("failed", (await s.compactNow("failed", agents.get("failed")!.revision)).status);
+  console.log("manual", (await s.compactNow("manual", revision("manual"))).status);
+  console.log("failed", (await s.compactNow("failed", revision("failed"))).status);
   // The automatic reservation is due after the idle delay; keep the others in the future.
   agents.delete("interrupted");
   time += DEFAULT_SETTINGS.idleMinutes * 60_000;
   await s.tick(true);
   // A reservation that is still in the future.
-  agents.set("reserved", agent("reserved", 1)); await s.observedTurn(agents.get("reserved")!, time - 1000);
+  await observe("reserved", 1);
   // Leave one manual request running, as a crash would: the released scheduler
   // saves it as running before it compacts, so once its compaction is reached the
   // state is copied. Released afterwards, the request ends on the scratch file.
