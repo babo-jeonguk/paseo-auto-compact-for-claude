@@ -6,7 +6,6 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { waitAll } from '../server/group.ts';
 import { ChildCleanupFailed, cleanupScope, IpcChannelRefused, removeFolder, tree } from './support/scope.ts';
 import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
 import { tether } from './support/tether.ts';
@@ -341,9 +340,15 @@ test('a child with no output pipes has no output left to end when its tree end f
 
 test('a running child whose output has already ended has no output left to end when its tree end fails', async (t) => {
   const { c, failure } = unendable(t);
-  const child = await cleanupScope(c).spawn(process.execPath, [program, 'mute'], { timeout: CHILD_MS });
+  // Its one output pipe is fd 3, the one it can close on every platform.
+  const child = await cleanupScope(c).spawn(process.execPath, [program, 'mute'], {
+    timeout: CHILD_MS, stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
+  });
+  const output = child.stdio[3];
   // Read through to the end the child gave its output by closing it.
-  await waitAll([child.stdout, child.stderr].map(output => { const ended = once(output, 'end'); output.resume(); return ended; }));
+  const ended = once(output, 'end');
+  output.resume();
+  await ended;
   await assert.rejects(c.end(), sameAs(anInstanceOf(ChildCleanupFailed, {
     reason: 'treeEndFailed', cause: failure, pid: child.pid, temp: child.temp, signalled: false, exited: false, outputEnded: true,
   })));

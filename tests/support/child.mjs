@@ -9,7 +9,9 @@
 //                where the platform lets it outlive its parent
 //   exit <code>  prints `ran` and exits with that code
 //   stay         prints its PID and runs until it is killed, with no child
-//   mute         closes its output and runs until it is killed, with no child
+//   mute         closes the output pipe it was given as fd 3 and runs until it
+//                is killed, with no child. Not fds 1 and 2: on Windows, libuv's
+//                close leaves fds 0 to 2 open, so their pipes never end
 //   held <port>  connects to a test's tether (tests/support/tether.ts) on that
 //                port, prints its PID, and runs until the connection closes
 //   abandon <port>
@@ -64,8 +66,7 @@ if (mode === 'exit') {
   console.log(`child ${process.pid}`);
   stay();
 } else if (mode === 'mute') {
-  closeSync(1);
-  closeSync(2);
+  closeSync(3);
   stay();
 } else if (mode === 'held') {
   const line = connect(Number(value), '127.0.0.1', () => {
