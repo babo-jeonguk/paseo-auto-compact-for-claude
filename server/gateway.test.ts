@@ -2090,13 +2090,21 @@ test("a send the host rejects is handed to the attempt's owner once, and the out
 
 test("a send that only outlasts its own wait is no fault of the attempt", async (t) => {
   const scope = cleanupScope(t);
-  const host = fixture(scope, [], undefined, false, [], { dispatchTimeoutMs: 10 });
+  // When, from the start, observation read Claude's receipt.
+  const reads: number[] = [];
+  const native = observer({ status: "completed", detail: "Native PostCompact" });
+  const receipt = native.receipt;
+  native.receipt = async (...args) => { reads.push(host.clock.now() - start); return receipt(...args); };
+  const host = fixture(scope, [], undefined, false, [], { dispatchTimeoutMs: 10, observer: native });
   host.ref.send = () => new Promise<never>(() => {});
+  const start = host.clock.now();
   const attempt = host.gateway.compact("a");
   await host.clock.armed(10);
   await host.clock.tick(10);
-  // Observation polls on until the live budget ends.
   assert.equal((await host.clock.settle(attempt)).status, "unknown");
+  // Observation starts once the send's own wait has ended and polls until the
+  // live budget (40 ms from the start) ends, neither before nor after it.
+  assert.deepEqual([reads[0], reads.at(-1)], [10, 39], "observed from the send's wait to the end of the live budget");
   assert.deepEqual(host.faults, [], "the send's own deadline is expected");
 });
 
