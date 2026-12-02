@@ -210,6 +210,8 @@ test('the end of a test rejects a step nothing awaits without an unhandled rejec
   assert.deepEqual(await unhandledIn(scope, 'rejected'),
     { step: 'the test\'s own rejection', unhandled: ['the test\'s own rejection'] },
     'a rejection the test made and nothing awaited is unhandled, as before, and the end leaves it');
+  assert.deepEqual(await unhandledIn(scope, 'passed'), { step: 'the end of the test', unhandled: [] },
+    'a gate\'s step that nothing awaits ends with the end of the test, which is handled');
 });
 
 const program = fileURLToPath(new URL('./support/child.mjs', import.meta.url));
