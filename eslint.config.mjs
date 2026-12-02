@@ -131,8 +131,8 @@ const literal = (call, position) =>
   `${call} > :nth-child(${position}):not(:function):matches(${number}, :has(${number}))`;
 
 // A real timer with any delay but 0 (the next turn), whatever the callback
-// does. setTimeout is its own rule: the cleanup scope's process time limit is
-// the one boundary for it.
+// does. setTimeout is its own rule: the cleanup scope's process time limits
+// are the one boundary for it.
 const delayed = (names) => `${globalCall(names)}[arguments.length>1]:not([arguments.1.value=0])`;
 const delayedTimeout = { selector: delayed("/^setTimeout$/"), message: realTime };
 // An assert call by its method name, written as a name or a key.
@@ -452,8 +452,8 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...testSupportSyntax] },
   },
   {
-    // The cleanup scope's process time limit ends a real process's whole tree,
-    // so it keeps real time (CODING_STANDARDS.md "Tests").
+    // The cleanup scope's process time limits end a real process's whole tree
+    // and bound its cleanup, so they keep real time (CODING_STANDARDS.md "Tests").
     files: ["tests/support/scope.ts"],
     rules: { "no-restricted-syntax": ["error", ...without(testSupportSyntax, delayedTimeout)] },
   },

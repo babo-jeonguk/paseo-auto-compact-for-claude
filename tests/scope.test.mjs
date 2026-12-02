@@ -284,6 +284,10 @@ function unendable(t) {
   const handed = {};
   cleanupScope(t).defer(async () => {
     if (!handed.child) return;
+    // The scope let go of the child, so its process no longer counts as
+    // work; this test takes it back while it waits for it, or the runner
+    // would see nothing left to wait for and keep itself alive instead.
+    handed.child.ref();
     end(handed.child);
     if (stillRunning(handed.child)) await once(handed.child, 'exit');
     // No retries: the one process that could hold the folder has exited, and
