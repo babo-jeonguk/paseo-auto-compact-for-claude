@@ -32,8 +32,8 @@ export interface CleanupScope {
   // output pipes are watched, not output it inherits; read them with
   // listeners or readline, since a pipe the test destroys is output the
   // scope cannot see end. `timeout` bounds a hung child: when it passes
-  // before every process holding the child's output has exited, `timedOut`
-  // is set and the same cleanup runs. Options are spawn()'s. Resolves once
+  // before the child has exited and its output has ended, `timedOut` is set
+  // and the same cleanup runs. Options are spawn()'s. Resolves once
   // the child has started, and rejects with the spawn error, given `temp`,
   // when it could not start. The scope keeps every error the child emits
   // after it started, and the child's release rethrows them, so a caller

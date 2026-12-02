@@ -33,7 +33,13 @@ test("a run whose tree cannot be ended at its limit", async (t) => {
 });
 
 test("a test whose child's tree cannot be ended when it ends", async (t) => {
-  t.mock.method(tree, "end", refused("E_REFUSED_AT_END"));
+  // The release, not the child's time limit, must start the cleanup: a tree
+  // end the limit started fails this check instead, so the run does not
+  // report the refusal's code.
+  t.mock.method(tree, "end", () => {
+    assert.equal(child.timedOut, false, "the release, not the time limit, ends the tree");
+    return refused("E_REFUSED_AT_END")();
+  });
   const child = await cleanupScope(t).spawn(process.execPath, [program, "held", port], { timeout: CHILD_MS });
   const { stdout } = child;
   if (stdout === null) assert.fail("the child's output is a pipe, by default");
