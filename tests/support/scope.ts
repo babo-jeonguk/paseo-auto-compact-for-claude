@@ -49,6 +49,31 @@ export class IpcChannelRefused extends Error {
   }
 }
 
+// The scope could not confirm a child's cleanup, for one of two reasons:
+// `treeEndFailed`, its tree end threw (that failure is the `cause`), or
+// `incomplete`, within CLEANUP_MS of the cleanup starting the child did not
+// exit or its output did not close. Either way its folder `temp` is kept. The
+// other fields are what the scope saw when it gave up: whether the tree end
+// delivered a signal, whether the direct child had exited, and whether its
+// output had closed on its own.
+export class ChildCleanupFailed extends Error {
+  override readonly name = "ChildCleanupFailed";
+  readonly reason: "treeEndFailed" | "incomplete";
+  readonly pid: number | undefined;
+  readonly temp: string;
+  readonly signalled: boolean;
+  readonly exited: boolean;
+  readonly outputClosed: boolean;
+  constructor(seen: { pid: number | undefined; temp: string; signalled: boolean; exited: boolean; outputClosed: boolean },
+    failure?: { cause: unknown }) {
+    const what = failure ? "its process tree could not be ended"
+      : `it did not ${seen.exited ? "close its output" : "exit"} within ${CLEANUP_MS} ms of its cleanup starting`;
+    super(`Child process ${seen.pid ?? "(never started)"} was not cleaned up: ${what}; its folder is kept: ${seen.temp}`, failure);
+    this.reason = failure ? "treeEndFailed" : "incomplete";
+    ({ pid: this.pid, temp: this.temp, signalled: this.signalled, exited: this.exited, outputClosed: this.outputClosed } = seen);
+  }
+}
+
 export type ChildOptions = Omit<SpawnOptions, "timeout" | "detached"> & { timeout: number };
 export type Child = ChildProcess & { temp: string; timedOut: boolean };
 // What run() collected from a child that exited 0, and the child's temp folder.
@@ -59,6 +84,12 @@ export interface Output { stdout: string; stderr: string; temp: string }
 // process takes to close its handles.
 const REMOVE_RETRIES = 10;
 const REMOVE_RETRY_DELAY_MS = 20;
+// How long a child's cleanup may take, from its start to the child having
+// exited and its output having closed: a killed process is gone and its pipes
+// drained within milliseconds, and taskkill, which runs inside this limit,
+// normally returns within a second, so this bounds only a cleanup that cannot
+// finish, such as output a descendant the tree end did not reach holds open.
+const CLEANUP_MS = 5_000;
 // How long taskkill may take to end a tree: it normally returns within a
 // second, so this bounds only a taskkill that hangs.
 const TASKKILL_MS = 10_000;

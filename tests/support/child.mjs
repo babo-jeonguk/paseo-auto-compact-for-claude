@@ -9,9 +9,19 @@
 //                where the platform lets it outlive its parent
 //   exit <code>  prints `ran` and exits with that code
 //   stay         prints its PID and runs until it is killed, with no child
+//   held <port>  connects to a test's tether (tests/support/tether.ts) on that
+//                port, prints its PID, and runs until the connection closes
+//   abandon <port>
+//                starts a `held` grandchild that shares its output but is
+//                detached, so it is outside the child's process group on
+//                POSIX and outside the child's job object on Windows, prints
+//                both PIDs and exits 0, leaving the grandchild holding the
+//                output open where no tree end reaches it
+//   escape <port>
+//                does as `abandon`, but keeps running until it is killed
 import { spawn } from 'node:child_process';
 import { mkdtemp } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +31,17 @@ import { fileURLToPath } from 'node:url';
 const stay = () => createServer().listen(0, '127.0.0.1');
 
 const [mode, value] = process.argv.slice(2);
+// Starts a detached `held` grandchild on the tether at `value` that shares
+// this process's output, and prints this PID once the grandchild is held.
+const detach = () => new Promise(resolve => {
+  const held = spawn(process.execPath, [fileURLToPath(import.meta.url), 'held', value],
+    { stdio: ['ignore', 'inherit', 'inherit', 'ipc'], detached: true, windowsHide: true });
+  held.once('message', () => {
+    console.log(`child ${process.pid}`);
+    held.disconnect();
+    resolve();
+  });
+});
 if (mode === 'exit') {
   console.log('ran');
   process.exit(Number(value));
@@ -39,6 +60,21 @@ if (mode === 'exit') {
   });
 } else if (mode === 'stay') {
   console.log(`child ${process.pid}`);
+  stay();
+} else if (mode === 'held') {
+  const line = connect(Number(value), '127.0.0.1', () => {
+    console.log(`held ${process.pid}`);
+    process.send?.('ready');
+  });
+  line.once('close', () => { process.exit(0); });
+  // The test cutting the line may reset it; the close that follows ends this
+  // process. Anything else fails it.
+  line.on('error', error => { if (error.code !== 'ECONNRESET') throw error; });
+} else if (mode === 'abandon') {
+  await detach();
+  process.exit(0);
+} else if (mode === 'escape') {
+  await detach();
   stay();
 } else if (mode === 'leaf') {
   console.log(`grandchild ${process.pid}`);
