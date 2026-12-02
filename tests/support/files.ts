@@ -20,9 +20,9 @@ export function heldFiles(scope: CleanupScope) {
   const signal = changes();
   const files: DurableFiles = {
     writeFile: (async (path: string, ...rest: unknown[]) => {
-      const target = [...writes.keys()].find(target => path.startsWith(target + "."));
-      if (target !== undefined) {
-        const held = writes.get(target)!;
+      const write = [...writes].find(([target]) => path.startsWith(target + "."));
+      if (write !== undefined) {
+        const [target, held] = write;
         writes.delete(target);
         await held.pass();
       }

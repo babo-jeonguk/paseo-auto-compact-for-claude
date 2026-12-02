@@ -3,6 +3,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { ZodType } from "zod";
 import type { CleanupScope } from "./scope";
 import type { Settings } from "../../shared/settings";
+import { present } from "./present";
 
 type Handler = (payload: never, context: never) => unknown;
 
@@ -71,8 +72,8 @@ export function pluginHost(settings?: Settings, { refuse, failRelease }: { refus
   return {
     server,
     hooks,
-    hook: <T>(name: string) => hooks.get(name)!.handler as unknown as T,
-    handler: <T>(name: string) => handlers.get(name)! as unknown as T,
+    hook: <T>(name: string) => present(hooks.get(name), `the ${name} hook`).handler as unknown as T,
+    handler: <T>(name: string) => present(handlers.get(name), `the ${name} handler`) as unknown as T,
     settingsChanged() { for (const listener of settingsListeners) listener(); },
     // Settings listeners still registered, and cleanups of one that ran.
     get settingsListeners() { return settingsListeners.size; },

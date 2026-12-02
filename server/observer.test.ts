@@ -19,6 +19,7 @@ import { fakeTimers } from '../tests/support/timers';
 import { drainer } from '../tests/support/drained';
 import { failuresOf } from '../tests/support/failures';
 import { changes } from '../tests/support/changes';
+import { present } from '../tests/support/present';
 import { anInstanceOf, assertSame, sameAs } from '../tests/support/same';
 import type { PluginHandlerContext } from '@getpaseo/plugin/server';
 
@@ -791,6 +792,15 @@ test('a retirement and a newer preparation of the same request land in the order
   assert.equal(request.preparation, second.preparation);
 });
 
+// The plugin directory a prepared session hands Claude: the last one listed.
+function pluginDirectory(env: Record<string, string>) {
+  return present(env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter).at(-1), "the session's plugin directory");
+}
+// The launch whose directory holds that plugin directory.
+function launchOf(env: Record<string, string>) {
+  return present(pluginDirectory(env).split(/[\\/]/).at(-2), "the plugin directory's launch");
+}
+
 test('a delayed publication of an earlier launch cannot replace a newer active launch', async (t) => {
   const scope = cleanupScope(t);
   const { files, holdRename } = heldFiles(scope);
@@ -807,9 +817,9 @@ test('a delayed publication of an earlier launch cannot replace a newer active l
   held.release();
   await earlier;
   const newest = await later;
-  const launch = newest.env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter).at(-1)!.split(/[\\/]/).at(-2);
+  const launch = launchOf(newest.env);
   assert.equal(JSON.parse(await readFile(manifestPath, 'utf8')).launchId, launch);
-  assert.equal(f.observer.startedHere('a', launch!), true);
+  assert.equal(f.observer.startedHere('a', launch), true);
 });
 
 test('once durable writes close, no launch, preparation or retirement is written', async (t) => {
@@ -846,14 +856,14 @@ test('after a reload the gateway sends nothing to the launch the previous instan
   const faults: unknown[] = [];
   const execution = (id: string): ExecutionContext => ({ id, sendBy: f.now() + 10_000, dispatch: admitted, checkpoint: async () => {},
     current: () => true, fault: error => { faults.push(error); }, cleanupFault: error => { faults.push(error); } });
-  assert.equal((await host.gateway.refresh('a'))!.resumeRequired, true);
+  assert.equal(present(await host.gateway.refresh('a'), "a's observation").resumeRequired, true);
   await assert.rejects(host.gateway.compact('a', undefined, execution('stale')),
     sameAs(anInstanceOf(Refusal, { code: 'resume_required' })));
   // An ordinary message reopens the session, which prepares a fresh launch.
   const reopened = await next.prepareSession(f.request, true);
-  const launchId = reopened.env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter).at(-1)!.split(/[\\/]/).at(-2)!;
+  const launchId = launchOf(reopened.env);
   await writeFile(join(f.parent, launchId, 'ledger.json'), JSON.stringify({ ...f.ledger, launchId }));
-  assert.equal((await host.gateway.refresh('a'))!.resumeRequired, undefined);
+  assert.equal(present(await host.gateway.refresh('a'), "a's observation").resumeRequired, undefined);
   assert.equal(sends, 0);
   // The next request then goes to the fresh launch.
   const compacting = host.gateway.compact('a', undefined, execution('fresh'));
@@ -975,7 +985,7 @@ test('a request that does not validate is never rewritten by a retirement or rec
 // A leftover prepared request in conversation `agentId`'s active launch.
 async function leftover(f: Awaited<ReturnType<typeof fixture>>, agentId: string) {
   const opened = await f.observer.prepareSession({ ...f.request, agentId }, true);
-  const directory = opened.env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter).at(-1)!.split(/[\\/]mod$/)[0];
+  const directory = pluginDirectory(opened.env).split(/[\\/]mod$/)[0];
   await writeFile(join(directory, 'request.json'), JSON.stringify({ id: `${agentId}-operation`,
     preparation: `${agentId}-preparation`, status: 'prepared' }));
   return directory;
@@ -1075,7 +1085,7 @@ test('across a reload, a launch publication the stopped instance had issued land
   assertSame(f.torndown, [], 'and handed its owner nothing');
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
   const reopened = await next.prepareSession(f.request, true);
-  const launchId = reopened.env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter).at(-1)!.split(/[\\/]/).at(-2)!;
+  const launchId = launchOf(reopened.env);
   assert.equal(JSON.parse(await readFile(manifestPath, 'utf8')).launchId, launchId,
     'the earlier publication cannot replace the next instance\'s launch');
 });

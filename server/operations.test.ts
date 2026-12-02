@@ -473,7 +473,7 @@ test("the worker wakes itself for a retry instead of waiting for the next tick",
   f.gateway.compact = async () => { throw new Error("observer preparation timed out"); };
   await worker.reconcile();
   assert.equal(f.operation.state, "requested");
-  const wait = f.operation.nextAttemptAt! - f.time;
+  const wait = present(f.operation.nextAttemptAt, "the retry's time") - f.time;
   assert.ok(wait > 0 && wait < TICK_INTERVAL_MS, "the retry comes before the next scheduler tick");
   assert.equal(f.timers.pendingWithin(wait), 1, "the failed attempt set its own wake-up");
   f.gateway.compact = compact;
@@ -703,7 +703,7 @@ test("a stale read cannot skip a faulted operation's retry wait", async (t) => {
   await worker.reconcile();
   assert.equal(f.operation.state, "requested");
   const attempt = f.operation.attempt;
-  assert.ok(f.operation.nextAttemptAt! > 1000, "the fault scheduled a retry");
+  assert.ok(present(f.operation.nextAttemptAt, "the retry's time") > 1000, "the fault scheduled a retry");
   const calls = f.calls.length;
   f.gateway.compact = compact;
   // This reconcile's snapshot predates the fault, so only the claim can see the wait.
@@ -715,7 +715,7 @@ test("a stale read cannot skip a faulted operation's retry wait", async (t) => {
   f.advance(2000);
   await worker.reconcile();
   assert.equal(f.operation.state, "succeeded");
-  assert.equal(f.operation.attempt, attempt! + 1);
+  assert.equal(f.operation.attempt, present(attempt, "the faulted attempt") + 1);
   worker.stop();
 });
 
@@ -925,7 +925,7 @@ test("a fault in one conversation is retried without delaying another conversati
   await worker.reconcile();
   assert.equal(f.operationById("operation-b").state, "succeeded");
   assert.equal(f.operationById("operation-a").state, "requested");
-  assert.ok(f.operationById("operation-a").nextAttemptAt! > 1000, "A's retry is scheduled in the future");
+  assert.ok(present(f.operationById("operation-a").nextAttemptAt, "A's retry time") > 1000, "A's retry is scheduled in the future");
   assert.equal(f.operationById("operation-a").evidence?.dispatchStartedAt, undefined, "A sent nothing before its marker");
   assert.equal(f.sends, 1, "only B was sent");
   f.hook("a", null);

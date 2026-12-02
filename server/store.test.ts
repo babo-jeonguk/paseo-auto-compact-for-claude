@@ -10,6 +10,7 @@ import { syncJobs } from "./operations";
 import { StatusSchema } from "../shared/rpc";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { held } from "../tests/support/gate";
+import { present } from "../tests/support/present";
 import { anInstanceOf, sameAs } from "../tests/support/same";
 
 const released = new URL("../tests/fixtures/state-v1.0.2.json", import.meta.url);
@@ -64,7 +65,7 @@ test("file store retains off policies and processed revisions across instances",
     ],
   }));
   assert.deepEqual(await createStore(path).read(), await first.read());
-  assert.match((await createStore(path).read()).jobs[0].operationId!, /^legacy-[0-9a-f]{64}$/);
+  assert.match(present((await createStore(path).read()).jobs[0].operationId, "the job's operation"), /^legacy-[0-9a-f]{64}$/);
   assert.deepEqual((await createStore(path).read()).jobs[1].skip,
     { id: "skip-id", dueAt: 1000, sessionId: "native-b" });
   await writeFile(path, "{broken");
@@ -118,7 +119,7 @@ test("the state v1.0.2 really wrote migrates to legacy history and keeps every g
   assert.equal(byAgent("failed")?.state, "failed");
   assert.equal(byAgent("manual")?.state, "succeeded");
   assert.deepEqual(migrated.disabled, ["off"]);
-  const job = (id: string) => migrated.jobs.find(entry => entry.agentId === id)!;
+  const job = (id: string) => present(migrated.jobs.find(entry => entry.agentId === id), `${id}'s job`);
   assert.equal(job("reserved").status, "scheduled");
   assert.deepEqual(job("skipped").skip, legacy.jobs.find((entry: { agentId: string }) => entry.agentId === "skipped").skip);
   await store.write(syncJobs(migrated));
@@ -146,7 +147,7 @@ test("a rollback to v1.0.2 reads our state, keeps attempted activities guarded a
   await createStore(path).write(state);
   // What v1.0.2 sees: its schema accepts the file and drops what it does not know.
   const seen = V102StateSchema.parse(JSON.parse(await readFile(path, "utf8")));
-  const job = (id: string) => seen.jobs.find(entry => entry.agentId === id)!;
+  const job = (id: string) => present(seen.jobs.find(entry => entry.agentId === id), `${id}'s job`);
   assert.deepEqual([job("succeeded").status, job("succeeded").attemptedAt], ["completed", 50], "v1.0.2 will not repeat it");
   assert.deepEqual([job("expired").status, job("expired").attemptedAt], ["expired", undefined], "v1.0.2 may retry it manually");
   assert.equal(job("requested").status, "running", "v1.0.2 recovers it as unknown, never resends");
