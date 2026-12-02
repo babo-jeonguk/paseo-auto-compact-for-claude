@@ -6,6 +6,7 @@
 // cleanup scope, as in the unit tests; run as a plain file, the test runs at
 // once and the command-line arguments stay the generator's.
 import { writeFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { gate } from "../support/gate";
 import { present } from "../support/present";
@@ -17,7 +18,9 @@ test("writes the state v1.0.2 saved", async (t) => {
   const { createStore } = await import(`${root}/server/store.ts`);
   const { DEFAULT_SETTINGS } = await import(`${root}/shared/settings.ts`);
   let time = Date.parse("2026-10-01T00:00:00Z");
-  const path = `${out}.tmp.json`;
+  const scope = cleanupScope(t);
+  // The released store writes to a scratch file in a folder the test owns.
+  const path = join(await scope.folder("state-v1.0.2-"), "state.json");
   writeFileSync(path, JSON.stringify({ version: 1, disabled: [], jobs: [] }));
   const agent = (id: string, n: number) => ({ agentId: id, title: id, workspace: "/work", provider: "claude",
     revision: new Date(time - n * 1000).toISOString(), tokens: 250_000, eligible: true, idle: true,
@@ -25,7 +28,7 @@ test("writes the state v1.0.2 saved", async (t) => {
   const agents = new Map<string, ReturnType<typeof agent>>();
   const outcomes = new Map<string, { status: "completed" | "failed" | "unknown"; detail: string }>();
   // The interrupted request's compaction waits here until its state is copied.
-  const interruption = gate(cleanupScope(t));
+  const interruption = gate(scope);
   const run = async (id: string) => {
     if (id === "interrupted") {
       await interruption.pass();
