@@ -8,8 +8,9 @@ import type { DurableFiles } from "../../server/durable";
 // a test can hold. `holdWrite(target)` holds the next write of a temporary
 // file for `target` before it starts, so its publication has not been issued
 // yet; `holdRename(target)` holds the next rename onto `target` once it has
-// been called, as a rename the OS has not finished, and `landed()` resolves
-// once the real rename has (a change signal: no file operation waits on it).
+// been called, as a rename the OS has not finished, and `landed()` says whether
+// the real rename has, a state no file operation waits on: `until(done)` waits
+// for it as changes() does.
 // Each hold is used once and is held through the test's cleanup scope, which
 // settles it if the test ends first; holds on different targets are
 // independent, so a test can hold several files at the same time.
@@ -40,6 +41,7 @@ export function heldFiles(scope: CleanupScope) {
   };
   return {
     files,
+    until: signal.until,
     holdWrite(target: string) {
       const held = gate(scope);
       writes.set(target, held);
@@ -48,7 +50,7 @@ export function heldFiles(scope: CleanupScope) {
     holdRename(target: string) {
       const hold = { held: gate(scope), landed: false };
       renames.set(target, hold);
-      return { ...hold.held, landed: () => signal.until(() => hold.landed) };
+      return { ...hold.held, landed: () => hold.landed };
     },
   };
 }

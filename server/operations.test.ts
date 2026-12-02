@@ -11,7 +11,8 @@ import { cleanupScope, type ScopeContext } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
 import { anInstanceOf, assertSame } from "../tests/support/same";
 import { drainer } from "../tests/support/drained";
-import { gate, type Gate } from "../tests/support/gate";
+import { gate, held, type Gate } from "../tests/support/gate";
+import { present } from "../tests/support/present";
 import { DEFAULT_SETTINGS, type Settings } from "../shared/settings";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, OBSERVATION_MS, Stopped } from "./deadline";
 import { Refusal, type CompactOutcome, type ExecutionContext, type Gateway, type Observation,
@@ -84,13 +85,12 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
   const queue = createQueue();
   // A held transaction is held before it is applied (`queued`), or applied and
   // then held before it returns to the worker; `skip` transactions pass before it.
-  let holdUpdate: { skip: number; queued: boolean; reached: () => void; release: Promise<void> } | null = null;
+  let holdUpdate: { skip: number; queued: boolean; held: Gate } | null = null;
   const holding = async (queued: boolean) => {
     const hold = holdUpdate;
     if (!hold || hold.queued !== queued || hold.skip-- !== 0) return;
     holdUpdate = null;
-    hold.reached();
-    await hold.release;
+    await hold.held.pass();
   };
   // The first transaction whose change makes the state match `when` is held
   // before it is committed, or after when `after`, or fails with `error` instead.
@@ -155,10 +155,9 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
     // Holds the next transaction, or the one `skip` transactions later, after
     // it is applied, or before when `queued`; `reached` resolves then.
     holdNextUpdate(skip = 0, queued = false): Held {
-      let reached!: () => void, release!: () => void;
-      const arrived = new Promise<void>(resolve => { reached = resolve; });
-      holdUpdate = { skip, queued, reached, release: new Promise<void>(resolve => { release = resolve; }) };
-      return { reached: arrived, release };
+      const held = gate(scope);
+      holdUpdate = { skip, queued, held };
+      return held;
     },
     // Holds the next state read before it reads.
     holdRead(): Held { readHold = gate(scope); return readHold; },
@@ -512,9 +511,14 @@ const automatic = (f: Fixture) => {
 // A hold armed from inside an earlier step of the run, so it holds the first
 // such step after that one, however many came before.
 function later(hold: () => Held) {
-  let held: Held | undefined, arrive!: () => void;
-  const reached = new Promise<void>(resolve => { arrive = resolve; });
-  return { arm() { held = hold(); void held.reached.then(arrive); }, held: { reached, release: () => held?.release() } };
+  let held: Held | undefined;
+  const armed = changes();
+  // Reached once the hold is armed and its step reached.
+  const reached = (async () => {
+    await armed.until(() => held !== undefined);
+    await present(held, "the armed hold").reached;
+  })();
+  return { arm() { held = hold(); armed.changed(); }, held: { reached, release: () => held?.release() } };
 }
 // Observable steps of the first operation's record, for holding the
 // transaction that saves them.
@@ -660,14 +664,17 @@ test("a worker stopped as its claim lands starts no host or settings read", asyn
   const reads: string[] = [];
   f.gateway.refresh = async id => { reads.push(`host ${id}`); return f.agent; };
   const worker = f.make(async () => { reads.push("settings"); return { ...DEFAULT_SETTINGS }; });
+  // The stop, kept so the test awaits it.
+  let stopping: Promise<void> | undefined;
   f.onUpdate(result => {
     f.onUpdate(null);
     // Queued once the run waits on the claim, so the stop comes after the
     // claim lands and before the run goes on.
-    queueMicrotask(() => void result.then(() => worker.stop()));
+    queueMicrotask(() => { stopping = result.then(() => worker.stop()); });
   });
   await worker.reconcile();
   await worker.idle();
+  await present(stopping, "the stop queued behind the claim");
   assert.equal(f.operation.state, "dispatching", "the claim landed");
   assert.deepEqual(reads, [], "no read started after the stop");
   assert.deepEqual([f.sends, f.timers.pending], [0, 0]);
@@ -748,21 +755,21 @@ test("a new worker takes over the claim and fences the earlier one", async (t) =
 
 test("stopped workers cannot publish late results over recovered operations", async (t) => {
   const f = fixture(t), first = f.make();
-  let release!: (outcome: CompactOutcome) => void;
-  // Resolves when the send is held.
-  let reached!: () => void;
-  const reaching = new Promise<void>(resolve => { reached = resolve; });
+  // The send, held once it has started, and the outcome the test then gives it.
+  const sending = gate(f.scope), outcome = held<CompactOutcome>(f.scope);
   f.gateway.compact = async (_id, _expected, execution) => {
     await execution.dispatch({}, unabandoned);
-    return new Promise(resolve => { release = resolve; reached(); });
+    await sending.pass();
+    return outcome.promise;
   };
   const running = first.reconcile();
-  await reaching;
+  await sending.reached;
   first.stop(); f.recover();
   const second = f.make();
   f.evidence = { status: "failed", detail: "native rejection" };
   await second.reconcile();
-  release({ status: "completed", detail: "stale worker" });
+  sending.release();
+  outcome.resolve({ status: "completed", detail: "stale worker" });
   await running;
   assert.equal(f.operation.state, "failed");
 });
@@ -890,12 +897,11 @@ test("a fault after the dispatch marker never expires the work as unsent, even p
 
 test("conversations run independently: a held send does not delay another conversation", async (t) => {
   const f = fixture(t, { agents: ["a", "b"] });
-  let releaseA!: () => void;
-  const heldA = new Promise<void>(resolve => { releaseA = resolve; });
+  const heldA = held<void>(f.scope);
   f.hook("a", async execution => {
     await execution.dispatch({}, unabandoned);
     f.record("a:marker");
-    await heldA;
+    await heldA.promise;
     f.record("a:release");
     return { status: "completed", detail: "A completed" };
   });
@@ -905,7 +911,7 @@ test("conversations run independently: a held send does not delay another conver
   assert.equal(f.sends, 1, "only B has completed its send while A is held");
   assert.ok(f.events.includes("b:send"), "B is sent while A is still held");
   assert.ok(!f.events.includes("a:release"), "A has not been released yet");
-  releaseA();
+  heldA.resolve();
   await running;
   assert.equal(f.operationById("operation-a").state, "succeeded");
   assert.equal(f.sends, 2, "exactly one send per operation");
@@ -949,29 +955,27 @@ test("an ambiguous send stays observable without delaying another conversation",
 
 test("overlapping checkpoints and completions of two conversations keep both evidences and results", async (t) => {
   const f = fixture(t, { agents: ["a", "b"] });
-  let releaseA!: () => void, releaseB!: () => void;
-  const gateA = new Promise<void>(resolve => { releaseA = resolve; });
-  const gateB = new Promise<void>(resolve => { releaseB = resolve; });
+  const heldA = held<void>(f.scope), heldB = held<void>(f.scope);
   f.hook("a", async execution => {
     await execution.dispatch({ turnId: "turn-a" }, unabandoned);
     f.record("a:checkpointed");
-    await gateA;
+    await heldA.promise;
     return { status: "completed", detail: "A completed" };
   });
   f.hook("b", async execution => {
     await execution.dispatch({ boundary: true }, unabandoned);
     f.record("b:checkpointed");
-    await gateB;
+    await heldB.promise;
     return { status: "completed", detail: "B completed" };
   });
   const running = f.make().reconcile();
   await f.until(() => f.events.includes("a:checkpointed") && f.events.includes("b:checkpointed"));
   assert.equal(f.operationById("operation-a").state, "observing");
   assert.equal(f.operationById("operation-b").state, "observing");
-  releaseA();
+  heldA.resolve();
   await f.until(() => f.operationById("operation-a").state === "succeeded");
   assert.equal(f.operationById("operation-b").state, "observing", "B is still held");
-  releaseB();
+  heldB.resolve();
   await running;
   assert.equal(f.operationById("operation-a").state, "succeeded");
   assert.equal(f.operationById("operation-b").state, "succeeded");
@@ -985,11 +989,10 @@ test("overlapping checkpoints and completions of two conversations keep both evi
 
 test("concurrent reconciles start each operation only once", async (t) => {
   const f = fixture(t);
-  let release!: () => void;
-  const held = new Promise<void>(resolve => { release = resolve; });
+  const send = held<void>(f.scope);
   f.hook("a", async execution => {
     await execution.dispatch({}, unabandoned);
-    await held;
+    await send.promise;
     return { status: "completed", detail: "completed" };
   });
   const worker = f.make();
@@ -997,7 +1000,7 @@ test("concurrent reconciles start each operation only once", async (t) => {
   // Both reconciles have passed the claim point by the time the run observes.
   await f.until(() => f.operation.state === "observing");
   assert.equal(f.calls.filter(id => id === "a").length, 1);
-  release();
+  send.resolve();
   await waitAll([first, second]);
   assert.equal(f.operation.state, "succeeded");
   assert.equal(f.calls.filter(id => id === "a").length, 1);
@@ -1026,16 +1029,16 @@ test("restart recovers operations in different phases independently", async (t) 
 
 test("a stopped worker cannot publish late results for any of several operations", async (t) => {
   const f = fixture(t, { agents: ["a", "b"] });
-  let releaseA!: (outcome: CompactOutcome) => void, releaseB!: (outcome: CompactOutcome) => void;
+  const outcomeA = held<CompactOutcome>(f.scope), outcomeB = held<CompactOutcome>(f.scope);
   f.hook("a", async execution => {
     await execution.dispatch({}, unabandoned);
     f.record("a:checkpointed");
-    return new Promise(resolve => { releaseA = resolve; });
+    return outcomeA.promise;
   });
   f.hook("b", async execution => {
     await execution.dispatch({}, unabandoned);
     f.record("b:checkpointed");
-    return new Promise(resolve => { releaseB = resolve; });
+    return outcomeB.promise;
   });
   const first = f.make();
   const running = first.reconcile();
@@ -1046,8 +1049,8 @@ test("a stopped worker cannot publish late results for any of several operations
   await f.make().reconcile();
   assert.equal(f.operationById("operation-a").state, "failed");
   assert.equal(f.operationById("operation-b").state, "failed");
-  releaseA({ status: "completed", detail: "stale worker" });
-  releaseB({ status: "completed", detail: "stale worker" });
+  outcomeA.resolve({ status: "completed", detail: "stale worker" });
+  outcomeB.resolve({ status: "completed", detail: "stale worker" });
   await running;
   assert.equal(f.operationById("operation-a").state, "failed");
   assert.equal(f.operationById("operation-b").state, "failed");
@@ -1340,17 +1343,17 @@ test("a cleanup failure of a retried run is reported once, whatever a later retr
 
 test("a read already issued when the worker stops still has its failure reported", async (t) => {
   const f = fixture(t), worker = f.make();
-  let fail!: (error: Error) => void;
-  let reading!: () => void;
-  const started = new Promise<void>(resolve => { reading = resolve; });
-  f.gateway.refresh = () => { reading(); return new Promise<never>((_resolve, reject) => { fail = reject; }); };
+  // The host read, which the test fails once the worker has stopped.
+  const reading = held<never>(f.scope);
+  let started = false;
+  f.gateway.refresh = () => { started = true; f.record("a:read"); return reading.promise; };
   const running = worker.reconcile();
-  await started;
+  await f.until(() => started);
   worker.stop();
   await running;
   await worker.idle();
   const defect = new Error("EIO: host read");
-  fail(defect);
+  reading.reject(defect);
   await f.until(() => f.errors.includes(defect));
   f.reporter.assertReports([ofOperationA(defect)], "besides the stop itself, only the read's own failure is handed on");
   assert.equal(f.sends, 0);

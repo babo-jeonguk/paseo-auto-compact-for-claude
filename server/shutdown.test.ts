@@ -15,6 +15,8 @@ import { changes } from "../tests/support/changes";
 import { drainer } from "../tests/support/drained";
 import { fakeTimers } from "../tests/support/timers";
 import { heldFiles } from "../tests/support/files";
+import { gate } from "../tests/support/gate";
+import { present } from "../tests/support/present";
 import { paseoHome, pluginHost } from "../tests/support/plugin-host";
 import contribute from "../index.server";
 import { createHash } from "node:crypto";
@@ -99,13 +101,13 @@ for (const save of ["checkpoint", "marker"] as const) for (const phase of ["issu
     const scope = cleanupScope(t);
     const path = join(await scope.folder("compact-shutdown-"), "state.json");
     const { files, holdRename, holdWrite } = heldFiles(scope);
+    // The save's hold, armed as the worker reaches the save.
     let held: ReturnType<typeof holdWrite> | undefined, saveEnded: unknown = null;
-    let reach!: () => void;
-    const reached = new Promise<void>(resolve => { reach = resolve; });
+    const armed = changes();
     const old = instance(scope, path, files, {
       compact: async (_agentId, _expected, execution) => {
         held = phase === "issued" ? holdRename(path) : holdWrite(path);
-        void held.reached.then(reach);
+        armed.changed();
         const evidence = { native: { ...native, id: execution.id } };
         saveEnded = await (save === "marker" ? execution.dispatch(evidence, new AbortController().signal)
           : execution.checkpoint(evidence)).then(() => "saved", (error: unknown) => error);
@@ -115,9 +117,11 @@ for (const save of ["checkpoint", "marker"] as const) for (const phase of ["issu
     await old.scheduler.ready;
     const accepted = await old.scheduler.compactNow("a", agent.revision!, "op");
     assert.equal(accepted.status, "running");
-    await reached;
+    await armed.until(() => held !== undefined);
+    const hold = present(held, "the save's hold");
+    await hold.reached;
     const stopping = old.stop();
-    held!.release();
+    hold.release();
     await stopping;
     assert.ok(saveEnded instanceof Stopped, `the stopped worker's wait on its save ends with the stop, not ${String(saveEnded)}`);
     // The next instance never sends work its predecessor may have sent.
@@ -152,16 +156,17 @@ test("at startup, requests an earlier instance left prepared are retired against
     operation("observed", "observing", true, "p"), operation("unsent", "dispatching", false, "p"),
     operation("finished", "unknown", true, "p") ] }));
   const decisions = new Map<string, unknown>();
-  let recovered!: () => void;
-  const recovery = new Promise<void>(resolve => { recovered = resolve; });
+  const recovery = changes();
+  let recovered = false;
   const next = instance(scope, path, undefined, {
     recover: async decide => {
       for (const id of ["observed", "unsent", "finished", "missing"]) decisions.set(id, decide({ id, preparation: "p" }));
-      recovered();
+      recovered = true;
+      recovery.changed();
     },
   });
   await next.scheduler.ready;
-  await recovery;
+  await recovery.until(() => recovered);
   assert.deepEqual(Object.fromEntries(decisions), {
     observed: null, unsent: { sent: false }, finished: { sent: true }, missing: { sent: false },
   });
@@ -177,36 +182,35 @@ test("startup recovery decides against the operations left after history cleanup
     kind: "manual", state: "unknown", createdAt: 1, updatedAt: 1, inputFingerprint: null, sendBy: 2,
     result: { code: "unknown", message: "ended" },
     evidence: { native: { ...native, id: "old", preparation: "p" }, dispatchStartedAt: 1 } }] }));
-  let decided!: (decision: unknown) => void;
-  const decision = new Promise(resolve => { decided = resolve; });
-  instance(scope, path, undefined, { recover: async decide => { decided(decide({ id: "old", preparation: "p" })); } },
-    undefined, { now: () => now, receipts: { remove: async () => {}, sweep: async () => {} } });
-  assert.deepEqual(await decision, { sent: false }, "an operation no longer retained is retired as unsent");
+  const recovery = changes();
+  const decisions: unknown[] = [];
+  instance(scope, path, undefined, { recover: async decide => {
+    decisions.push(decide({ id: "old", preparation: "p" }));
+    recovery.changed();
+  } }, undefined, { now: () => now, receipts: { remove: async () => {}, sweep: async () => {} } });
+  await recovery.until(() => decisions.length > 0);
+  assert.deepEqual(decisions, [{ sent: false }], "an operation no longer retained is retired as unsent");
   assert.deepEqual((await stored(path)).operations, []);
 });
 
 test("a startup recovery held at the file system holds no state change, and its failures are reported once it ends", async (t) => {
   const scope = cleanupScope(t);
   const path = join(await scope.folder("compact-shutdown-"), "state.json");
-  let release!: () => void;
-  const held = new Promise<void>(resolve => { release = resolve; });
-  let reach!: () => void;
-  const reached = new Promise<void>(resolve => { reach = resolve; });
+  const held = gate(scope);
   const signal = changes();
   const reporter = testReporter(scope, signal.changed);
   const failure = new Error("one conversation's request could not be read");
   const next = instance(scope, path, undefined, {
     recover: async () => {
-      reach();
-      await held;
+      await held.pass();
       throw failure;
     },
   }, reporter);
-  await reached;
+  await held.reached;
   await next.scheduler.ready;
   await next.scheduler.toggle("other", false);
   assert.deepEqual((await stored(path)).disabled, ["other"], "a state change does not wait for the held recovery");
-  release();
+  held.release();
   await signal.until(() => reporter.reports.length > 0);
   reporter.assertReports([{ subject: "recovery", error: failure }]);
 });
@@ -239,9 +243,8 @@ test("the plugin's stop resolves only once a write it had already issued has lan
   const held = holdRename(f.manifest);
   const opening = f.open();
   await held.reached;
-  let landed = false;
-  void held.landed().then(() => { landed = true; });
-  const stopped = f.stop().then(() => landed);
+  // Whether the rename had landed at the moment the stop resolved.
+  const stopped = f.stop().then(() => held.landed());
   held.release();
   assert.equal(await stopped, true, "the stop waited for the issued rename");
   await opening;

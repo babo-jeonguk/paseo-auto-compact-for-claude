@@ -75,7 +75,7 @@ test("a replacement whose rename was not issued when writes close is never publi
 test("a rename already issued when writes close is drained until it lands, whoever stopped waiting on it", async (t) => {
   const scope = cleanupScope(t);
   const { path } = await folder(t);
-  const { files, holdRename } = heldFiles(scope);
+  const { files, holdRename, until } = heldFiles(scope);
   const writes = createDurableWrites(files);
   const drained = drainer();
   await writeFile(path, "before");
@@ -92,7 +92,7 @@ test("a rename already issued when writes close is drained until it lands, whoev
   assert.equal(ended, false, "the drain waits for the issued rename");
   held.release();
   await draining;
-  await held.landed();
+  await until(held.landed);
   assert.equal(await readFile(path, "utf8"), "after", "an issued rename completes before the drain ends");
   assert.equal(await replacing, undefined, "the issued replacement succeeds");
   assertSame(shutdown.handed, []);

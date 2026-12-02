@@ -1005,7 +1005,7 @@ test('recovery tries every conversation, then delivers each one it could not rea
 
 test('a conversation whose retirement is held does not hold another conversation\'s', async (t) => {
   const scope = cleanupScope(t);
-  const { files, holdRename } = heldFiles(scope);
+  const { files, holdRename, until } = heldFiles(scope);
   const f = await fixture(cleanupScope(t));
   const first = await leftover(f, 'b');
   const second = await leftover(f, 'c');
@@ -1016,7 +1016,7 @@ test('a conversation whose retirement is held does not hold another conversation
   // Both reach their own write while neither has landed.
   await waitAll([heldFirst.reached, heldSecond.reached]);
   heldSecond.release();
-  await heldSecond.landed();
+  await until(heldSecond.landed);
   assert.equal((await requestFile(second)).status, 'settled');
   assert.equal((await requestFile(first)).status, 'prepared');
   heldFirst.release();
