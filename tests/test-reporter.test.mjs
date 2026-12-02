@@ -84,6 +84,18 @@ test('a failure caused by the end of the test is not a report the test did not e
   assert.equal(reporter.reports.length, 1, 'the end\'s failures are not recorded at all');
 });
 
+// What a plugin's own reporter logs is what reached the real log, and the
+// plugin never logs its own stop there: a stop that reaches the log is a
+// defect, so the log records it as a report the test did not expect.
+test('a stop written to a plugin\'s log is a report the test did not expect', async () => {
+  const c = context();
+  const reporter = testReporter(cleanupScope(c));
+  const stop = new Stopped();
+  reporter.log('plugin', stop);
+  reporter.assertReports([{ subject: 'plugin', error: stop }]);
+  await c.end();
+});
+
 test('an assertion refuses a container it does not compare, instead of comparing it some other way', () => {
   assert.throws(() => assertSame(new Map(), new Map()), TypeError);
   assert.throws(() => assertSame([new Set()], [new Set()]), TypeError);
