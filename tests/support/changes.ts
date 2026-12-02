@@ -1,3 +1,5 @@
+import { settleable } from "./gate";
+
 // A fake calls `changed()` whenever it records something a test may wait for:
 // a stored state, a call it received. `until(done)` resolves once `done` holds,
 // checked at once and again at every change, so a test waits for the state it
@@ -16,10 +18,10 @@ export function changes() {
       }
     },
     until(done: () => boolean): Promise<void> {
-      return new Promise((resolve, reject) => {
-        if (done()) resolve();
-        else waiting.add({ done, resolve, reject });
-      });
+      const waiter = settleable<void>();
+      if (done()) waiter.resolve();
+      else waiting.add({ done, ...waiter });
+      return waiter.promise;
     },
   };
 }

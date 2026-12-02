@@ -25,26 +25,26 @@ test("idle resolves once every tracked task has settled, including ones tracked 
   const drained = drainer();
   assert.equal(group.busy(), false);
   assert.equal(await group.idle(), undefined, "an empty group is idle");
-  let fail!: (error: Error) => void;
-  const failing = group.track(new Promise<never>((_resolve, reject) => { fail = reject; }))
+  const fail = held<never>(scope);
+  const failing = group.track(fail.promise)
     .then(() => null, (error: unknown) => error);
-  const held = gate(scope);
-  const passing = group.track(held.pass());
+  const passed = gate(scope);
+  const passing = group.track(passed.pass());
   assert.equal(group.busy(), true);
   let idle = false;
   const waiting = group.idle().then(() => { idle = true; });
   const failure = new Error("one task failed");
-  fail(failure);
+  fail.reject(failure);
   assert.equal(await failing, failure);
-  await held.reached;
-  let finish!: () => void;
-  const late = group.track(new Promise<void>(resolve => { finish = resolve; }));
-  held.release();
+  await passed.reached;
+  const finish = held<void>(scope);
+  const late = group.track(finish.promise);
+  passed.release();
   await passing;
   await drained();
   assert.equal(idle, false, "work tracked while waiting holds idle too");
   assert.equal(group.busy(), true);
-  finish();
+  finish.resolve();
   await late;
   await waiting;
   assert.equal(idle, true);

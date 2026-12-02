@@ -2,14 +2,18 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { registerObserver } from '../server/observer-source.mjs';
 import { drainer } from './support/drained.ts';
+import { changes } from './support/changes.ts';
+import { gate, held } from './support/gate.ts';
+import { cleanupScope } from './support/scope.ts';
 
 function fixture(env = {}, settings = {}) {
   let time = 1_000_000, contextTokens = 100_000, usageGate = null, clockGate = null, usageFailures = 0;
   const hooks = new Map(), files = new Map();
   const timers = new Set();
-  // Context readings waiting at the gate `holdUsage` set.
+  // Context readings waiting at the gate `holdUsage` set; `reachedGate` changes
+  // as one arrives.
   const waiting = new Set();
-  let gateReached = null;
+  const reachedGate = changes();
   // Resolves once nothing is left to run but what the test holds: the readings
   // the observer started have returned, unless held, and what it saved on them
   // is written.
@@ -28,7 +32,7 @@ function fixture(env = {}, settings = {}) {
         const reading = (async () => { await gate;
           if (usageFailures > 0) { usageFailures--; throw new Error('usage unavailable'); }
           return { context: { window: 1_000_000, ...(contextTokens === undefined ? {} : { tokens: contextTokens }) } }; })();
-        if (gate) { waiting.add(reading); gateReached?.(); }
+        if (gate) { waiting.add(reading); reachedGate.changed(); }
         return reading;
       } },
     env: { get: async name => env[name] },
@@ -61,20 +65,25 @@ function fixture(env = {}, settings = {}) {
     async () => { await inner(); return {}; });
   return { event, step, ledger, request, files, compact, tick, drained,
     // Resolves once a reading waits at the gate `holdUsage` set.
-    readingHeld: () => new Promise(resolve => { if (waiting.size) resolve(); else gateReached = resolve; }),
+    readingHeld: () => reachedGate.until(() => waiting.size > 0),
     timers: () => timers.size,
     intervals: () => [...timers].map(timer => timer.ms),
     failUsage(count = 1) { usageFailures = count; },
     advance(ms) { time += ms; },
     context(tokens) { contextTokens = tokens; },
-    holdNextClock() {
-      let release, reached;
-      const held = new Promise(resolve => { release = resolve; });
-      const arrival = new Promise(resolve => { reached = resolve; });
-      clockGate = () => { reached(); return held; };
-      return { release, reached: arrival };
+    // Holds the next clock read through the test's cleanup scope.
+    holdNextClock(scope) {
+      const clock = gate(scope);
+      clockGate = clock.pass;
+      return { release: clock.release, reached: clock.reached };
     },
-    holdUsage() { let release; usageGate = new Promise(resolve => { release = () => { usageGate = null; waiting.clear(); resolve(); }; }); return release; },
+    // Holds every context reading from now through the test's cleanup scope,
+    // until the returned release.
+    holdUsage(scope) {
+      const readings = held(scope);
+      usageGate = readings.promise;
+      return () => { usageGate = null; waiting.clear(); readings.resolve(); };
+    },
     async start() { await event('session.start'); },
     // The next observer generation of the same launch, as when Paseo restarts
     // Claude's query: it registers afresh on the same files and starts.
@@ -445,7 +454,7 @@ test('with classic hooks skipped, a later model request before any reset leaves 
   assert.equal(f.ledger().compact.status, 'unknown');
 });
 
-test('with classic hooks skipped, a reading that ends after the operation was superseded records nothing', async () => {
+test('with classic hooks skipped, a reading that ends after the operation was superseded records nothing', async (t) => {
   for (const [name, supersede] of [
     ['session end', f => f.event('session.end')],
     ['model switch', f => f.event('classic.PostModelSwitch', { to_model: 'another-model' })],
@@ -457,7 +466,7 @@ test('with classic hooks skipped, a reading that ends after the operation was su
     const f = fixture(); await f.start(); await f.ordinary(); f.request();
     await f.compact();
     await f.drained(); // the reading started as the command returned has ended
-    const release = f.holdUsage();
+    const release = f.holdUsage(cleanupScope(t));
     await f.tick();
     await f.readingHeld();
     await supersede(f);
@@ -468,7 +477,7 @@ test('with classic hooks skipped, a reading that ends after the operation was su
   }
 });
 
-test('with classic hooks skipped, a reading in flight never rewrites a result already recorded', async () => {
+test('with classic hooks skipped, a reading in flight never rewrites a result already recorded', async (t) => {
   const f = fixture(); await f.start(); await f.ordinary(); f.request();
   await f.compact();
   for (let i = 0; i < 18; i++) await f.tick();
@@ -476,7 +485,7 @@ test('with classic hooks skipped, a reading in flight never rewrites a result al
   await f.event('turn.start', { text: 'steered input', turnId: 'user-2' });
   // A reading of the window is held while the steered input's model request
   // starts and records its own result, and then reports a reset.
-  const release = f.holdUsage();
+  const release = f.holdUsage(cleanupScope(t));
   await f.tick();
   await f.readingHeld();
   await f.step('user-2');
@@ -488,11 +497,11 @@ test('with classic hooks skipped, a reading in flight never rewrites a result al
   assert.equal(f.ledger().compact.status, recorded, 'a terminal result is never rewritten');
 });
 
-test('with classic hooks skipped, a reading that ends after the operation was replaced records nothing for it', async () => {
+test('with classic hooks skipped, a reading that ends after the operation was replaced records nothing for it', async (t) => {
   const f = fixture(); await f.start(); await f.ordinary(); f.request();
   await f.compact();
   await f.drained(); // the reading started as the command returned has ended
-  const release = f.holdUsage();
+  const release = f.holdUsage(cleanupScope(t));
   await f.tick();
   await f.readingHeld();
   // Claude's own automatic compaction takes the observer's current operation.
@@ -526,10 +535,10 @@ test('with classic hooks skipped, a context reading that fails is retried, and t
   assert.equal(h.ledger().compact.status, 'failed');
 });
 
-test('with classic hooks skipped, a context reading that never settles holds neither the command nor the 10-second limit', async () => {
+test('with classic hooks skipped, a context reading that never settles holds neither the command nor the 10-second limit', async (t) => {
   const f = fixture(); await f.start(); await f.ordinary(); f.request();
   let release;
-  const returned = f.compact(async () => { release = f.holdUsage(); });
+  const returned = f.compact(async () => { release = f.holdUsage(cleanupScope(t)); });
   await returned; // the command returns while the reading stays pending
   // Each tick ends although the reading it found still runs.
   for (let i = 0; i < 19; i++) await f.tick();
@@ -542,12 +551,12 @@ test('with classic hooks skipped, a context reading that never settles holds nei
   assert.equal(f.ledger().compact.status, 'failed', 'a late reading cannot change it');
 });
 
-test('with classic hooks skipped, a reading still pending at the 10-second limit does not defer the failure', async () => {
+test('with classic hooks skipped, a reading still pending at the 10-second limit does not defer the failure', async (t) => {
   const f = fixture(); await f.start(); await f.ordinary(); f.request();
   await f.compact();
   for (let i = 0; i < 18; i++) await f.tick(500, 500);
   // The reading the 9.5-second tick starts is still pending when the limit passes.
-  const release = f.holdUsage();
+  const release = f.holdUsage(cleanupScope(t));
   await f.tick(500, 500);
   assert.equal(f.ledger().compact.status, 'running');
   await f.tick(500, 500);
@@ -559,19 +568,19 @@ test('with classic hooks skipped, a reading still pending at the 10-second limit
   assert.equal(f.ledger().compact.status, 'failed');
 });
 
-test('with classic hooks skipped, a model request while the limit reads the clock keeps unknown', async () => {
+test('with classic hooks skipped, a model request while the limit reads the clock keeps unknown', async (t) => {
   const f = fixture(); await f.start(); await f.ordinary(); f.request();
   await f.compact();
   for (let i = 0; i < 19; i++) await f.tick(500, 500);
   await f.event('turn.start', { text: 'steered input', turnId: 'user-2' });
   // The confirmation's tick at the 10-second limit waits on the clock while a model request starts.
-  const { release, reached } = f.holdNextClock();
+  const { release, reached } = f.holdNextClock(cleanupScope(t));
   const limit = f.tick(500, 500);
   await reached;
-  let requested;
-  const requesting = new Promise(resolve => { requested = resolve; });
-  const stepping = f.step('user-2', requested);
-  await requesting;
+  const steps = changes();
+  let requested = false;
+  const stepping = f.step('user-2', () => { requested = true; steps.changed(); });
+  await steps.until(() => requested);
   release();
   await limit; await stepping;
   assert.equal(f.ledger().compact.status, 'unknown', 'the limit never rewrites a recorded result');

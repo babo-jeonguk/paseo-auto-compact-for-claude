@@ -8,7 +8,8 @@ import type { State, StateStore } from "./model";
 import { claudeProvider } from "./gateway";
 import { syncJobs } from "./operations";
 import { StatusSchema } from "../shared/rpc";
-import { cleanupScope } from "../tests/support/scope";
+import { cleanupScope, type CleanupScope } from "../tests/support/scope";
+import { held } from "../tests/support/gate";
 import { anInstanceOf, sameAs } from "../tests/support/same";
 
 const released = new URL("../tests/fixtures/state-v1.0.2.json", import.meta.url);
@@ -183,7 +184,7 @@ function countingStore(initial: State = { version: 1, disabled: ["a"], jobs: [],
     get saved() { return saved; },
     failRead(error: Error | null) { failRead = error; },
     failWrite(error: Error | null) { failWrite = error; },
-    hold() { let release!: () => void; gate = new Promise(resolve => { release = resolve; }); return () => { gate = null; release(); }; },
+    hold(scope: CleanupScope) { const step = held<void>(scope); gate = step.promise; return () => { gate = null; step.resolve(); }; },
   };
 }
 
@@ -254,10 +255,10 @@ test("a read error is not cached: the next read asks the file again", async () =
   assert.equal(file.counts.reads, 3);
 });
 
-test("a write that lands while the first read is in flight is not replaced by that older read", async () => {
+test("a write that lands while the first read is in flight is not replaced by that older read", async (t) => {
   const file = countingStore();
   const store = createCachedStore(file.inner);
-  const release = file.hold();
+  const release = file.hold(cleanupScope(t));
   const stale = store.read();
   await store.write({ version: 1, disabled: ["newer"], jobs: [], operations: [] });
   release();
@@ -279,29 +280,29 @@ test("the cached file store keeps today's unreadable-state failure and missing-f
   assert.deepEqual((await corrupt.read()).disabled, ["x"]);
 });
 
-test("a read error clears a snapshot that a concurrent read cached, so the next read asks the file", async () => {
+test("a read error clears a snapshot that a concurrent read cached, so the next read asks the file", async (t) => {
+  const scope = cleanupScope(t);
   const unreadable = new Error("EIO: state file");
-  const replies: Array<{ settle(): void }> = [];
+  const replies: ReturnType<typeof held<State>>[] = [];
   let reads = 0;
   const inner: StateStore = {
     read: () => {
       reads++;
-      const call = reads;
-      return new Promise<State>((resolve, reject) => replies.push({ settle: () => call === 1
-        ? resolve({ version: 1, disabled: ["cached"], jobs: [], operations: [] })
-        : reject(unreadable) }));
+      const reply = held<State>(scope);
+      replies.push(reply);
+      return reply.promise;
     },
     write: async () => {},
   };
   const store = createCachedStore(inner);
   const first = store.read(), second = store.read();
-  replies[0].settle();
+  replies[0].resolve({ version: 1, disabled: ["cached"], jobs: [], operations: [] });
   assert.deepEqual((await first).disabled, ["cached"]);
-  replies[1].settle();
+  replies[1].reject(unreadable);
   await assert.rejects(second, sameAs(unreadable));
   const third = store.read();
   assert.equal(reads, 3, "the read after an error goes to the file again");
-  replies[2].settle();
+  replies[2].reject(unreadable);
   await assert.rejects(third, sameAs(unreadable));
 });
 

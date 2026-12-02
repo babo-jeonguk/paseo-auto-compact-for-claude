@@ -10,7 +10,7 @@ import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { anInstanceOf, assertSame } from "../tests/support/same";
 import { drainer } from "../tests/support/drained";
 import { heldFiles } from "../tests/support/files";
-import { gate } from "../tests/support/gate";
+import { gate, held as heldWork } from "../tests/support/gate";
 
 // The owner the writes are given as they close; `handed` is what it received.
 function teardown() {
@@ -105,9 +105,8 @@ test("a drain covers every write in flight, and work run through the writes is d
   const writes = createDurableWrites(files);
   const drained = drainer();
   const held = holdRename(path);
-  let release!: () => void;
-  const work = new Promise<void>(resolve => { release = resolve; });
-  const running = writes.run(() => work);
+  const work = heldWork<void>(scope);
+  const running = writes.run(() => work.promise);
   const replacing = writes.replace(path, "after");
   await held.reached;
   const shutdown = teardown();
@@ -118,7 +117,7 @@ test("a drain covers every write in flight, and work run through the writes is d
   await replacing;
   await drained();
   assert.equal(ended, false, "the run still holds the drain");
-  release();
+  work.resolve();
   await running;
   await draining;
   assert.deepEqual(shutdown.handed, []);

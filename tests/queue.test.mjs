@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createKeyedQueue, createQueue } from "../shared/queue.ts";
-import { gate } from "./support/gate.ts";
+import { gate, held } from "./support/gate.ts";
 import { cleanupScope } from "./support/scope.ts";
 import { drainer } from "./support/drained.ts";
 
@@ -78,18 +78,18 @@ test("holding a key blocks it until released, and a release before the hold is r
   assert.equal(await queue.run("a", async () => "again"), "again", "a second release changes nothing");
 });
 
-test("a hold released after other work keeps the key until that work has ended", async () => {
+test("a hold released after other work keeps the key until that work has ended", async (t) => {
   const queue = createKeyedQueue();
   const drained = drainer();
   const hold = queue.hold("a");
   await hold.ready;
-  let finish;
-  hold.release(new Promise(resolve => { finish = resolve; }));
+  const work = held(cleanupScope(t));
+  hold.release(work.promise);
   let ran = false;
   const next = queue.run("a", async () => { ran = true; });
   await drained();
   assert.equal(ran, false, "the key stays held until the work it was released after ends");
-  finish();
+  work.resolve();
   await next;
   assert.equal(ran, true);
 });

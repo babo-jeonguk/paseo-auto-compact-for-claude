@@ -18,6 +18,7 @@ import { heldFiles } from '../tests/support/files';
 import { fakeTimers } from '../tests/support/timers';
 import { drainer } from '../tests/support/drained';
 import { failuresOf } from '../tests/support/failures';
+import { changes } from '../tests/support/changes';
 import { anInstanceOf, assertSame, sameAs } from '../tests/support/same';
 import type { PluginHandlerContext } from '@getpaseo/plugin/server';
 
@@ -834,12 +835,11 @@ test('after a reload the gateway sends nothing to the launch the previous instan
   const host = createGateway({ observer: next, now: f.now, timers: fakeTimers(), answered: () => {} });
   scope.defer(() => host.stop());
   let sends = 0;
-  let sentOnce!: () => void;
-  const sent = new Promise<void>(resolve => { sentOnce = resolve; });
+  const sent = changes();
   const agent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
     pendingPermissions: [], lastUserMessageAt: f.agent.revision, persistence: { sessionId: 'native-a' } };
   host.attach({ config: { get: async () => ({ config: { providers: {} } }) },
-    agents: { ref: () => ({ refresh: async () => ({ agent }), send: async () => { sends++; sentOnce(); },
+    agents: { ref: () => ({ refresh: async () => ({ agent }), send: async () => { sends++; sent.changed(); },
       timeline: { subscribe: () => ({ ready: Promise.resolve(), release() {} }) } }) },
   } as unknown as PluginHandlerContext['paseo']);
   // The worker's part in each attempt; nothing here is late, so its owner is handed nothing.
@@ -857,7 +857,7 @@ test('after a reload the gateway sends nothing to the launch the previous instan
   assert.equal(sends, 0);
   // The next request then goes to the fresh launch.
   const compacting = host.gateway.compact('a', undefined, execution('fresh'));
-  await sent;
+  await sent.until(() => sends > 0);
   assert.equal(sends, 1);
   const request = await requestFile(join(f.parent, launchId));
   assert.equal(request.status, 'prepared');
