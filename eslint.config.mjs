@@ -510,7 +510,9 @@ export const projectRules = [
 // ends with.
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
   sharedMockTimersRules, namedTimingRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
-  ambientRules, globalTimeout, delayedTimeout, droppedErrorRules, discardedOutcomeRules };
+  ambientRules, globalTimeout, delayedTimeout, droppedErrorRules, discardedOutcomeRules,
+  // Not implemented yet: the rules of the next commit.
+  capturedResolverRules: [], voidRules: [], capturedResolver: undefined };
 
 // Rules that read types, so they apply where type information is: every
 // TypeScript file.
