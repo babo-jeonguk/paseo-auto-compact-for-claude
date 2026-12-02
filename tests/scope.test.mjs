@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { once } from 'node:events';
-import { access, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { ChildCleanupFailed, cleanupScope, IpcChannelRefused, tree } from './support/scope.ts';
+import { waitAll } from '../server/group.ts';
+import { ChildCleanupFailed, cleanupScope, IpcChannelRefused, removeFolder, tree } from './support/scope.ts';
 import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
 import { tether } from './support/tether.ts';
 
@@ -290,9 +291,7 @@ function unendable(t) {
     handed.child.ref();
     end(handed.child);
     if (stillRunning(handed.child)) await once(handed.child, 'exit');
-    // No retries: the one process that could hold the folder has exited, and
-    // Windows closes a process's handles before its exit is signalled.
-    await rm(handed.child.temp, { recursive: true, force: true });
+    await removeFolder(handed.child.temp);
   });
   // The failure the scope makes of it, by type and its cause.
   const expected = error => error instanceof ChildCleanupFailed && error.cause === failure;
@@ -344,7 +343,7 @@ test('a running child whose output has already ended has no output left to end w
   const { c, failure } = unendable(t);
   const child = await cleanupScope(c).spawn(process.execPath, [program, 'mute'], { timeout: CHILD_MS });
   // Read through to the end the child gave its output by closing it.
-  await Promise.all([child.stdout, child.stderr].map(output => { const ended = once(output, 'end'); output.resume(); return ended; }));
+  await waitAll([child.stdout, child.stderr].map(output => { const ended = once(output, 'end'); output.resume(); return ended; }));
   await assert.rejects(c.end(), sameAs(anInstanceOf(ChildCleanupFailed, {
     reason: 'treeEndFailed', cause: failure, pid: child.pid, temp: child.temp, signalled: false, exited: false, outputEnded: true,
   })));
@@ -360,7 +359,7 @@ async function unreachable(t) {
   const probe = cleanupScope(t);
   const kept = [];
   probe.defer(async () => {
-    for (const folder of kept) await rm(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+    for (const folder of kept) await removeFolder(folder);
   });
   const line = await tether(probe);
   return { probe, line, keep: folder => { kept.push(folder); } };

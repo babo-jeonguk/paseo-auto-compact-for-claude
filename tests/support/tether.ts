@@ -31,10 +31,13 @@ export async function tether(scope: CleanupScope): Promise<Tether> {
     cut();
     if (server.listening)
       await new Promise<void>((resolve, reject) => server.close(error => { if (error) reject(error); else resolve(); }));
-    if (errors.length) throw new AggregateError(errors, "the tether's connections failed");
+    if (errors.length) throw new AggregateError(errors, "the tether's server or its connections failed");
   });
   const port = await new Promise<number>((resolve, reject) => {
-    server.once("error", reject);
+    // One listener for the server's whole life: an error before it listens
+    // fails the start, and one after is kept for the release, as a line's is,
+    // so no error is lost or left unhandled.
+    server.on("error", (error: Error) => { if (server.listening) errors.push(error); else reject(error); });
     server.listen(0, "127.0.0.1", () => {
       const address = server.address();
       if (address === null || typeof address === "string") reject(new Error(`the tether listens on ${String(address)}, not a port`));

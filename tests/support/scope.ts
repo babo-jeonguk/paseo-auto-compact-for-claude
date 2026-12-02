@@ -2,6 +2,7 @@ import { spawn as start, spawnSync, type ChildProcess, type SpawnOptions } from 
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { inspect } from "node:util";
 import { failureOf } from "../../server/group";
 import { causesOf } from "../../server/report";
@@ -22,18 +23,21 @@ export interface CleanupScope {
   // Starts a child process the test owns: its temp directory (TMPDIR, TMP and
   // TEMP) is a folder of the test's, given as `temp`. When the test ends, its
   // whole process tree ends, and once the child has exited and its output
-  // has closed, the folder goes with whatever the child and its descendants
+  // has ended, the folder goes with whatever the child and its descendants
   // created there. A tree whose end fails, or a child that has not exited or
-  // whose output has not closed within CLEANUP_MS (a descendant the tree end
+  // whose output has not ended within CLEANUP_MS (a descendant the tree end
   // does not reach can hold it open: endTree), fails its cleanup: the folder
   // stays, the release reports a ChildCleanupFailed, and the scope lets go of
-  // the child so the test's process can still exit. `timeout` bounds a hung
-  // child: when it passes before every process holding the child's output
-  // has exited, `timedOut` is set and the same cleanup runs. Options are
-  // spawn()'s. Resolves once the child has started, and rejects with the
-  // spawn error, given `temp`, when it could not start. The scope keeps every
-  // error the child emits after it started, and the child's release rethrows
-  // them, so a caller listens for none.
+  // the child so the test's process can still exit. Only the child's own
+  // output pipes are watched, not output it inherits; read them with
+  // listeners or readline, since a pipe the test destroys is output the
+  // scope cannot see end. `timeout` bounds a hung child: when it passes
+  // before every process holding the child's output has exited, `timedOut`
+  // is set and the same cleanup runs. Options are spawn()'s. Resolves once
+  // the child has started, and rejects with the spawn error, given `temp`,
+  // when it could not start. The scope keeps every error the child emits
+  // after it started, and the child's release rethrows them, so a caller
+  // listens for none.
   spawn(command: string, args: readonly string[], options: ChildOptions): Promise<Child>;
   // Runs a child as spawn() does and collects its output, like execFile:
   // resolves on exit code 0 within the time limit, and otherwise rejects with
@@ -57,10 +61,12 @@ export class IpcChannelRefused extends Error {
 // The scope could not confirm a child's cleanup, for one of two reasons:
 // `treeEndFailed`, its tree end threw (that failure is the `cause`), or
 // `incomplete`, within CLEANUP_MS of the cleanup starting the child did not
-// exit or its output did not close. Either way its folder `temp` is kept. The
+// exit or its output did not end. Either way its folder `temp` is kept. The
 // other fields are what the scope saw when it gave up: whether the tree end
 // delivered a signal, whether the direct child had exited, and whether its
-// output had closed on its own.
+// output had ended on its own, read through to its end. A child with no
+// output pipes has none to end; output that reached its end but was not read
+// yet when the tree end failed counts as not ended.
 export class ChildCleanupFailed extends Error {
   override readonly name = "ChildCleanupFailed";
   readonly reason: "treeEndFailed" | "incomplete";
@@ -68,14 +74,14 @@ export class ChildCleanupFailed extends Error {
   readonly temp: string;
   readonly signalled: boolean;
   readonly exited: boolean;
-  readonly outputClosed: boolean;
-  constructor(seen: { pid: number | undefined; temp: string; signalled: boolean; exited: boolean; outputClosed: boolean },
+  readonly outputEnded: boolean;
+  constructor(seen: { pid: number | undefined; temp: string; signalled: boolean; exited: boolean; outputEnded: boolean },
     failure?: { cause: unknown }) {
     const what = failure ? "its process tree could not be ended"
-      : `it did not ${seen.exited ? "close its output" : "exit"} within ${CLEANUP_MS} ms of its cleanup starting`;
+      : `it did not ${seen.exited ? "end its output" : "exit"} within ${CLEANUP_MS} ms of its cleanup starting`;
     super(`Child process ${seen.pid ?? "(never started)"} was not cleaned up: ${what}; its folder is kept: ${seen.temp}`, failure);
     this.reason = failure ? "treeEndFailed" : "incomplete";
-    ({ pid: this.pid, temp: this.temp, signalled: this.signalled, exited: this.exited, outputClosed: this.outputClosed } = seen);
+    ({ pid: this.pid, temp: this.temp, signalled: this.signalled, exited: this.exited, outputEnded: this.outputEnded } = seen);
   }
 }
 
@@ -90,7 +96,7 @@ export interface Output { stdout: string; stderr: string; temp: string }
 const REMOVE_RETRIES = 10;
 const REMOVE_RETRY_DELAY_MS = 20;
 // How long a child's cleanup may take, from its start to the child having
-// exited and its output having closed: a killed process is gone and its pipes
+// exited and its output having ended: a killed process is gone and its pipes
 // drained within milliseconds, and taskkill normally returns within a second,
 // so this bounds only a cleanup that cannot finish, such as output a
 // descendant the tree end did not reach holds open. taskkill runs inside this
@@ -98,12 +104,18 @@ const REMOVE_RETRY_DELAY_MS = 20;
 // tree end, and one that takes nearly all of it leaves the cleanup incomplete.
 const CLEANUP_MS = 5_000;
 
+// The one way a test-owned folder is removed: the retries give a Windows
+// handle that closes late time to go.
+export function removeFolder(path: string) {
+  return rm(path, { recursive: true, force: true, maxRetries: REMOVE_RETRIES, retryDelay: REMOVE_RETRY_DELAY_MS });
+}
+
 // What the scope has seen of a child, which run() and the release wait on:
-// its close (with how it ended), and its cleanup once that has settled, with
-// the failure it settled on, if any. `signal` wakes a wait whenever any of
-// them is recorded.
+// whether it has finished (exited with its output ended), and its cleanup
+// once that has settled, with the failure it settled on, if any. `signal`
+// wakes a wait whenever any of them is recorded.
 type Seen = {
-  closed: { code: number | null; signal: NodeJS.Signals | null } | null;
+  finished: boolean;
   cleaned: boolean;
   failure: ChildCleanupFailed | null;
   signal: ReturnType<typeof changes>;
@@ -151,8 +163,7 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
   // which the caller registers before it next awaits.
   const acquireFolder = async (prefix: string) => {
     const path = await mkdtemp(join(tmpdir(), prefix));
-    // Retries give a Windows handle that closes late time to go.
-    const remove = () => rm(path, { recursive: true, force: true, maxRetries: REMOVE_RETRIES, retryDelay: REMOVE_RETRY_DELAY_MS });
+    const remove = () => removeFolder(path);
     // A folder whose test ended while it was being created goes at once.
     if (ended) { await remove(); throw new Error("The test ended while its folder was being created"); }
     return { path, remove };
@@ -182,11 +193,22 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
       throw error;
     }
     const child = Object.assign(launched, { temp, timedOut: false });
-    const state: Seen = { closed: null, cleaned: false, failure: null, signal: changes() };
+    const state: Seen = { finished: false, cleaned: false, failure: null, signal: changes() };
+    // The child's output pipes: every stdio entry after stdin, which is what
+    // Node counts before it emits 'close'. Each must emit 'end', read through
+    // to its end, for its output to count as ended; a pipe destroyed locally,
+    // by the scope or the test, never emits 'end', and Node's 'close' fires
+    // for a destroyed pipe too, so it cannot stand for the output ending.
+    // Output the child inherits has no pipe here to end.
+    const outputs: Readable[] = [];
+    for (const [index, pipe] of child.stdio.entries())
+      if (index > 0 && pipe instanceof Readable) outputs.push(pipe);
+    let endedPipes = 0, outputEnded = outputs.length === 0;
     // Node emits 'spawn' once the child has started, or 'error' when it
-    // could not start, and a child that never started has no process to
-    // wait for. An 'error' after it started (a signal or message it could
-    // not be sent) is the scope's to keep: the release rethrows it.
+    // could not start, and a child that never started has no process to wait
+    // for and no output to end. An 'error' after it started (a signal or
+    // message it could not be sent) is the scope's to keep: the release
+    // rethrows it.
     let spawned = false, exited = false;
     const errors: unknown[] = [];
     const started = new Promise<void>((resolve, reject) => {
@@ -195,20 +217,19 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
         if (spawned) { errors.push(error); return; }
         if (child.pid === undefined) {
           exited = true;
-          state.closed = { code: null, signal: null };
-          state.signal.changed();
+          outputEnded = true;
+          observe();
         }
         reject(Object.assign(error, { temp }));
       });
     });
-    child.once("exit", () => { exited = true; state.signal.changed(); });
     // The child's cleanup, run once, from its time limit or the test's end,
     // whichever comes first: it ends the tree, and then the child must have
-    // exited and its output closed within CLEANUP_MS of the cleanup starting.
+    // exited and its output ended within CLEANUP_MS of the cleanup starting.
     // A tree end that fails settles it at once as a failure, whatever the
     // output does; a descendant the tree end did not reach can hold the output
     // open past the limit. A failure is recorded before anything is let go of:
-    // the scope then closes its own pipe ends and stops counting the child's
+    // the scope then destroys its own pipe ends and stops counting the child's
     // process as work, so neither keeps the test's process running, and the
     // folder stays.
     let cleaning = false;
@@ -221,36 +242,44 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
       for (const pipe of child.stdio) pipe?.destroy();
       child.unref();
     };
+    // The child has finished once it has exited and all of its output has
+    // ended. Called whenever either changes: before the cleanup it stops the
+    // execution limit from running, during the cleanup a finished child
+    // settles it at once, and it always wakes whoever waits on the state.
+    const observe = () => {
+      if (exited && outputEnded) {
+        state.finished = true;
+        if (!cleaning) clearTimeout(timer);
+      }
+      if (cleaning && state.finished && !state.cleaned) settle(null);
+      state.signal.changed();
+    };
+    for (const pipe of outputs) {
+      pipe.once("end", () => { endedPipes += 1; if (endedPipes === outputs.length) outputEnded = true; observe(); });
+      // Kept with the child's errors, which the release rethrows, so a pipe
+      // that fails is not an unhandled 'error'.
+      pipe.on("error", (error: Error) => { errors.push(error); });
+    }
+    child.once("exit", () => { exited = true; observe(); });
     const cleanup = () => {
       if (cleaning) return;
       cleaning = true;
       let signalled = false;
       const failed = (treeEnd?: { cause: unknown }) => new ChildCleanupFailed(
-        { pid: child.pid, temp, signalled, exited, outputClosed: state.closed !== null }, treeEnd);
+        { pid: child.pid, temp, signalled, exited, outputEnded }, treeEnd);
       // The limit starts with the cleanup, so it bounds the tree end as well.
       clearTimeout(timer);
       timer = setTimeout(() => { settle(failed()); }, CLEANUP_MS);
-      // Output nobody reads any more is dropped, so the pipes can end.
-      child.stdout?.resume();
-      child.stderr?.resume();
+      // Output nobody reads any more is dropped, so every pipe can end.
+      for (const pipe of outputs) pipe.resume();
       try { signalled = tree.end(child); } catch (error) { settle(failed({ cause: error })); return; }
-      if (state.closed) settle(null);
+      if (state.finished) settle(null);
     };
     // The child's time limit, kept by the scope rather than passed as spawn's
     // `timeout`, which would end only the direct child. It holds until the
-    // output closes, not only until the child exits: a descendant left
-    // holding it is the hang it bounds. The same timer then bounds the cleanup.
+    // child has finished, not only until it exits: a descendant left holding
+    // its output is the hang it bounds. The same timer then bounds the cleanup.
     let timer = setTimeout(() => { child.timedOut = true; cleanup(); }, timeout);
-    // Node emits 'close' once the child has exited and each of its output
-    // pipes has closed, which is when every process holding one has exited,
-    // or when the pipe is destroyed here. The cleanup destroys them only once
-    // it has settled, so a close it waits for is the output closing on its own.
-    child.once("close", (code: number | null, signal: NodeJS.Signals | null) => {
-      state.closed = { code, signal };
-      if (!cleaning) clearTimeout(timer);
-      else if (!state.cleaned) settle(null);
-      state.signal.changed();
-    });
     defer(async () => {
       cleanup();
       await state.signal.until(() => state.cleaned);
@@ -277,10 +306,10 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
       let stdout = "", stderr = "";
       out.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
       err.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
-      // Ends when the output closes, or when the child's cleanup fails, which
-      // leaves it open.
-      await state.signal.until(() => state.closed !== null || state.failure !== null);
-      const { code, signal } = state.closed ?? { code: child.exitCode, signal: child.signalCode };
+      // Ends when the child has finished (it exited and its output ended), or
+      // when the child's cleanup fails, which can leave it unfinished.
+      await state.signal.until(() => state.finished || state.failure !== null);
+      const code = child.exitCode, signal = child.signalCode;
       const { failure } = state;
       if (code === 0 && !child.timedOut && !failure) return { stdout, stderr, temp: child.temp };
       const what = child.timedOut ? `timed out after ${options.timeout} ms${failure ? " and was not cleaned up" : ""}`
@@ -320,7 +349,7 @@ export const tree = { end: endTree };
 // Windows, but another program's descendants (such as a command npm starts
 // through cmd.exe), or a detached one, can be left. A descendant the tree end
 // does not reach is not detected here: the cleanup sees it only as output
-// that stays open.
+// that has not ended.
 function endTree(child: ChildProcess): boolean {
   if (child.pid === undefined) return false;
   if (process.platform !== "win32") {
