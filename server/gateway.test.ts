@@ -1256,11 +1256,11 @@ test("recovery requires both the native receipt and the exact message's command 
   const scope = cleanupScope(t);
   const native = observer({ status: "completed", detail: "receipt" });
   const host = fixture(scope, [], undefined, false, [], { observer: native });
+  const evidence: NonNullable<StoredOperation["evidence"]> = { dispatchStartedAt: 1, native: { id: "caller-request",
+    launchId: "launch", generation: "gen", sessionId: "native-a", revision: 1 } };
   const operation: StoredOperation = {
     id: "caller-request", agentId: "a", revision: "rev", target: { sessionId: "native-a", activityKey: null },
-    kind: "manual", state: "observing", createdAt: 1, updatedAt: 1, result: null, inputFingerprint: null,
-    evidence: { dispatchStartedAt: 1, native: { id: "caller-request", launchId: "launch", generation: "gen",
-      sessionId: "native-a", revision: 1 } },
+    kind: "manual", state: "observing", createdAt: 1, updatedAt: 1, result: null, inputFingerprint: null, evidence,
   };
   assert.equal(await host.gateway.inspect(operation), null, "native completion alone is insufficient");
   host.ref.timeline.refetch = async () => ({ entries: [
@@ -1280,9 +1280,9 @@ test("recovery requires both the native receipt and the exact message's command 
   ] });
   assert.equal((await host.gateway.inspect(operation))?.status, "completed", "later input is not evidence");
   // A record stored as invalidated by an earlier release keeps its answer.
-  present(operation.evidence, "the operation's evidence").invalidated = true;
+  evidence.invalidated = true;
   assert.equal((await host.gateway.inspect(operation))?.status, "unknown");
-  present(operation.evidence, "the operation's evidence").invalidated = false;
+  evidence.invalidated = false;
   // Observation runs a fixed time from the marker; a receipt after that never counts.
   native.receipt = async () => ({ status: "completed", detail: "late receipt", observedAt: 1 + OBSERVATION_MS + 1 });
   assert.equal(await host.gateway.inspect(operation), null, "late completion cannot extend the observation deadline");

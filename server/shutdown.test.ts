@@ -26,8 +26,8 @@ import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 // closes its durable writes and drains them, and starts the next one only once
 // that has ended. These tests play that handoff with two instances on one
 // state file and check what the next instance finds and keeps.
-const agent: Observation = { agentId: "a", title: null, workspace: "/work", provider: "claude",
-  revision: new Date(1_000_000).toISOString(), tokens: 210_000, eligible: true, idle: true, sessionId: "native-a" };
+const agent = { agentId: "a", title: null, workspace: "/work", provider: "claude",
+  revision: new Date(1_000_000).toISOString(), tokens: 210_000, eligible: true, idle: true, sessionId: "native-a" } satisfies Observation;
 const native = { id: "op", launchId: "launch", generation: "generation", sessionId: "native-a", revision: 1 };
 
 function instance(scope: CleanupScope, path: string, files?: DurableFiles, gateway: Partial<Gateway> = {},
@@ -115,7 +115,7 @@ for (const save of ["checkpoint", "marker"] as const) for (const phase of ["issu
       },
     });
     await old.scheduler.ready;
-    const accepted = await old.scheduler.compactNow("a", present(agent.revision, "a's revision"), "op");
+    const accepted = await old.scheduler.compactNow("a", agent.revision, "op");
     assert.equal(accepted.status, "running");
     await armed.until(() => held !== undefined);
     const hold = present(held, "the save's hold");
@@ -147,7 +147,7 @@ test("at startup, requests an earlier instance left prepared are retired against
   const scope = cleanupScope(t);
   const path = join(await scope.folder("compact-shutdown-"), "state.json");
   const operation = (id: string, state: State["operations"][number]["state"], marked: boolean, preparation?: string) => ({
-    id, agentId: "a", revision: present(agent.revision, "a's revision"), target: { sessionId: "native-a", activityKey: null }, kind: "manual",
+    id, agentId: "a", revision: agent.revision, target: { sessionId: "native-a", activityKey: null }, kind: "manual",
     state, createdAt: 1, updatedAt: 1, inputFingerprint: null, sendBy: 2_000_000,
     result: ["requested", "dispatching", "observing"].includes(state) ? null : { code: "unknown", message: "ended" },
     evidence: { native: { ...native, id, ...(preparation ? { preparation } : {}) }, ...(marked ? { dispatchStartedAt: 999_000 } : {}) },
@@ -178,7 +178,7 @@ test("startup recovery decides against the operations left after history cleanup
   const now = 1_000_000 + HISTORY_RETENTION_MS + 1;
   // Finished and sent long enough ago that startup's history cleanup removes it.
   await writeFile(path, JSON.stringify({ version: 1, disabled: [], jobs: [], operations: [{
-    id: "old", agentId: "a", revision: present(agent.revision, "a's revision"), target: { sessionId: "native-a", activityKey: null },
+    id: "old", agentId: "a", revision: agent.revision, target: { sessionId: "native-a", activityKey: null },
     kind: "manual", state: "unknown", createdAt: 1, updatedAt: 1, inputFingerprint: null, sendBy: 2,
     result: { code: "unknown", message: "ended" },
     evidence: { native: { ...native, id: "old", preparation: "p" }, dispatchStartedAt: 1 } }] }));
