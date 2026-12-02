@@ -169,9 +169,13 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
   const existing = scopes.get(t);
   if (existing) return existing;
   const releases: (() => unknown)[] = [];
+  const holds: ((ended: TestEndedHolding) => void)[] = [];
   let ended = false;
   t.after(async () => {
     ended = true;
+    // Every step the test still holds is settled before any release runs.
+    const holding = new TestEndedHolding();
+    for (const end of holds) end(holding);
     const failures: unknown[] = [];
     for (const release of releases.reverse()) {
       try { await release(); } catch (error) { failures.push(error); }
@@ -327,7 +331,10 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
   };
   const scope: CleanupScope = {
     defer,
-    hold() { throw new Error("not implemented"); },
+    hold(end) {
+      if (ended) throw new TestEnded("held step");
+      holds.push(end);
+    },
     spawn: async (command, args, options) => (await launch(command, args, options)).child,
     async run(command, args, options) {
       const { child, state } = await launch(command, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });

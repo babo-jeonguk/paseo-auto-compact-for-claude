@@ -1,6 +1,7 @@
 import { Stopped } from "../../server/deadline";
 import { attributedCauses, type Reporter } from "../../server/report";
-import type { CleanupScope } from "./scope";
+import { causeChain } from "../../shared/causes";
+import { TestEndedHolding, type CleanupScope } from "./scope";
 import { assertSame } from "./same";
 
 export type Report = { subject: string; error: unknown };
@@ -22,9 +23,11 @@ export function testReporter(scope: CleanupScope, changed: () => void = () => {}
   // How many reports an assertion has covered; the rest are unexpected.
   let asserted = 0;
   let answers = 0;
+  const reported = (cause: unknown) => !(cause instanceof Stopped) &&
+    !causeChain(cause).some(link => link instanceof TestEndedHolding);
   const record = (subject: string, error: unknown) => {
     for (const [label, cause] of attributedCauses(subject, error))
-      if (!(cause instanceof Stopped)) reports.push({ subject: label, error: cause });
+      if (reported(cause)) reports.push({ subject: label, error: cause });
   };
 
   scope.defer(() => {
@@ -47,7 +50,7 @@ export function testReporter(scope: CleanupScope, changed: () => void = () => {}
   };
   return {
     ...reporter,
-    log(subject: string, error: unknown) { reports.push({ subject, error }); changed(); },
+    log(subject: string, error: unknown) { if (reported(error)) reports.push({ subject, error }); changed(); },
     // Everything reported so far, in order, with its subject.
     get reports(): Report[] { return reports.slice(); },
     // The same, errors only.
