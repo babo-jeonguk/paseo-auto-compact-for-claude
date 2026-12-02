@@ -53,7 +53,7 @@ const stored = async (path: string): Promise<State> => JSON.parse(await readFile
 test("a state write already issued when the plugin stops lands before the next instance starts", async (t) => {
   const scope = cleanupScope(t);
   const path = join(await scope.folder("compact-shutdown-"), "state.json");
-  const { files, holdRename } = heldFiles();
+  const { files, holdRename } = heldFiles(scope);
   const drained = drainer();
   const old = instance(scope, path, files);
   await old.scheduler.ready;
@@ -77,7 +77,7 @@ test("a state write already issued when the plugin stops lands before the next i
 test("a state write not yet published when the plugin stops is never published", async (t) => {
   const scope = cleanupScope(t);
   const path = join(await scope.folder("compact-shutdown-"), "state.json");
-  const { files, holdWrite } = heldFiles();
+  const { files, holdWrite } = heldFiles(scope);
   const old = instance(scope, path, files);
   await old.scheduler.ready;
   const held = holdWrite(path);
@@ -98,7 +98,7 @@ for (const save of ["checkpoint", "marker"] as const) for (const phase of ["issu
   test(`a worker ${save === "marker" ? "dispatch marker" : "checkpoint"} ${phase === "issued" ? "already issued" : "not yet published"} when the plugin stops cannot replace the next instance's state`, async (t) => {
     const scope = cleanupScope(t);
     const path = join(await scope.folder("compact-shutdown-"), "state.json");
-    const { files, holdRename, holdWrite } = heldFiles();
+    const { files, holdRename, holdWrite } = heldFiles(scope);
     let held: ReturnType<typeof holdWrite> | undefined, saveEnded: unknown = null;
     let reach!: () => void;
     const reached = new Promise<void>(resolve => { reach = resolve; });
@@ -234,13 +234,13 @@ async function plugin(scope: CleanupScope, files: DurableFiles) {
 
 test("the plugin's stop resolves only once a write it had already issued has landed", async (t) => {
   const scope = cleanupScope(t);
-  const { files, holdRename } = heldFiles();
+  const { files, holdRename } = heldFiles(scope);
   const f = await plugin(scope, files);
   const held = holdRename(f.manifest);
   const opening = f.open();
   await held.reached;
   let landed = false;
-  void held.landed.then(() => { landed = true; });
+  void held.landed().then(() => { landed = true; });
   const stopped = f.stop().then(() => landed);
   held.release();
   assert.equal(await stopped, true, "the stop waited for the issued rename");
@@ -250,7 +250,7 @@ test("the plugin's stop resolves only once a write it had already issued has lan
 
 test("the plugin's stop closes its writes first, so a publication not yet issued never lands", async (t) => {
   const scope = cleanupScope(t);
-  const { files, holdWrite } = heldFiles();
+  const { files, holdWrite } = heldFiles(scope);
   const f = await plugin(scope, files);
   const held = holdWrite(f.manifest);
   const opening = f.open();

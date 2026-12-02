@@ -6,7 +6,8 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { ChildCleanupFailed, cleanupScope, IpcChannelRefused, removeFolder, tree } from './support/scope.ts';
+import { ChildCleanupFailed, cleanupScope, IpcChannelRefused, removeFolder, TestEnded, TestEndedHolding, tree } from './support/scope.ts';
+import { gate, held } from './support/gate.ts';
 import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
 import { tether } from './support/tether.ts';
 
@@ -140,6 +141,75 @@ test('what was started on a folder stops before the folder goes, so its late wri
   scope.defer(() => writeFile(join(folder, 'state.json'), 'late'));
   await t.end();
   await gone(folder);
+});
+
+// Held steps (tests/support/gate.ts) belong to the scope: when the test ends
+// with a step still held, the scope settles it before any release runs.
+test('a step the test still holds when it ends is settled first, so a release waiting on work behind it finishes', async () => {
+  const t = context();
+  const scope = cleanupScope(t);
+  let behind, drained;
+  // Registered before the step, so in reverse order it runs after it is settled.
+  scope.defer(async () => { drained = await behind; });
+  const step = gate(scope);
+  behind = step.pass().then(() => 'released', error => error);
+  await step.reached;
+  await t.end();
+  assertSame(drained, anInstanceOf(TestEndedHolding), 'the step rejects with the end of the test');
+  assert.deepEqual(t.notes, []);
+});
+
+test('every step a test still holds at its end is rejected with the scope\'s one end error', async () => {
+  const t = context();
+  const scope = cleanupScope(t);
+  const value = held(scope), step = gate(scope);
+  const valueEnded = value.promise.then(() => 'resolved', error => error);
+  const stepEnded = step.pass().then(() => 'released', error => error);
+  await t.end();
+  const ended = await valueEnded;
+  assertSame(ended, anInstanceOf(TestEndedHolding));
+  assert.equal(await stepEnded, ended, 'one error for every step the test held');
+});
+
+test('a step the test settled is left as the test settled it when the test ends', async () => {
+  const t = context();
+  const scope = cleanupScope(t);
+  const value = held(scope), step = gate(scope), refused = held(scope);
+  const refusal = new Error('refused by the test');
+  value.resolve('value');
+  step.release();
+  refused.reject(refusal);
+  const outcome = refused.promise.then(() => 'resolved', error => error);
+  await t.end();
+  assert.equal(await value.promise, 'value');
+  assert.equal(await step.pass(), undefined);
+  assert.equal(await outcome, refusal);
+  assert.deepEqual(t.notes, []);
+});
+
+test('a step cannot be held, nor a release deferred, once the test has ended', async () => {
+  const t = context();
+  const scope = cleanupScope(t);
+  await t.end();
+  assert.throws(() => held(scope), sameAs(anInstanceOf(TestEnded, { what: 'held step' })));
+  assert.throws(() => gate(scope), sameAs(anInstanceOf(TestEnded, { what: 'held step' })));
+  assert.throws(() => scope.defer(() => {}), sameAs(anInstanceOf(TestEnded, { what: 'release' })));
+});
+
+// Whether a rejection is unhandled shows only in a process of its own, where
+// the runner does not turn it into this test's failure.
+const heldEnd = fileURLToPath(new URL('./support/held-end.ts', import.meta.url));
+const unhandledIn = async (scope, mode) => JSON.parse((await scope.run(process.execPath, ['--import', 'tsx', heldEnd, mode], {
+  cwd: fileURLToPath(new URL('..', import.meta.url)), timeout: CHILD_MS, env: { ...process.env, TSX_DISABLE_CACHE: '1' },
+})).stdout);
+
+test('the end of a test rejects a step nothing awaits without an unhandled rejection, while one the test rejected still surfaces', async (t) => {
+  const scope = cleanupScope(t);
+  assert.deepEqual(await unhandledIn(scope, 'held'), { step: 'the end of the test', unhandled: [] },
+    'the end rejects the step, and its own rejection is handled');
+  assert.deepEqual(await unhandledIn(scope, 'rejected'),
+    { step: 'the test\'s own rejection', unhandled: ['the test\'s own rejection'] },
+    'a rejection the test made and nothing awaited is unhandled, as before, and the end leaves it');
 });
 
 const program = fileURLToPath(new URL('./support/child.mjs', import.meta.url));

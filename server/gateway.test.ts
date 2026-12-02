@@ -1097,7 +1097,7 @@ test("a marker save that outlasts the send deadline but not its own bound is sti
   const scope = cleanupScope(t);
   const host = fixture(scope, [{ type: "compaction", status: "completed", trigger: "manual" }], undefined, false, undefined,
     { timeoutMs: 1_000 });
-  const sendBy = host.clock.now() + 1_000, saving = gate();
+  const sendBy = host.clock.now() + 1_000, saving = gate(scope);
   let admittedAt: number | null = null;
   const attempt = host.gateway.compact("a", undefined, {
     id: "slow-marker", sendBy, fault: host.fault, cleanupFault: host.cleanupFault,
@@ -1127,7 +1127,7 @@ for (const phase of ["queued", "applied"] as const) {
     let state: State = { version: 1, disabled: [], jobs: [], operations: [{
       id: "given-up", agentId: "a", revision: agent.revision ?? "", target: targetOf(agent), kind: "manual", state: "requested",
       createdAt: time, updatedAt: time, result: null, inputFingerprint: "given-up", sendBy: time + MARKER_SAVE_TIMEOUT_MS * 2, attempt: 0 }] };
-    const queue = createQueue(), held = gate();
+    const queue = createQueue(), held = gate(scope);
     // Queued: a transaction ahead of the admission holds the queue from the
     // read just before sending. Applied: the admission's transaction has
     // written the marker, and its publication is held.
@@ -1200,7 +1200,7 @@ test("a marker save that outlasts its bound is abandoned, and the attempt ends a
   const scope = cleanupScope(t);
   const host = fixture(scope, [{ type: "compaction", status: "completed", trigger: "manual" }]);
   // The signal the gateway hands the admission it waits on, once it has asked.
-  const admission: { signal?: AbortSignal } = {}, asked = gate();
+  const admission: { signal?: AbortSignal } = {}, asked = gate(scope);
   // The agreed bound on the marker's save: 30 seconds of elapsed time.
   const EXPECTED_MARKER_SAVE_TIMEOUT_MS = 30_000;
   const attempt = host.gateway.compact("a", undefined, {
@@ -1331,7 +1331,7 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
     { ...base, id: "codex", provider: "codex" },
   ].map(agent => ({ ...agent, persistence: { sessionId: `native-${agent.id}` } }));
   const reads: string[] = [];
-  const slowReads = held<void>();
+  const slowReads = held<void>(scope);
   // Host conversation reads (`host <id>`) and the listed observations a
   // scheduler was given (`observed <id>`, see directoryScheduler), in order.
   const calls: string[] = [];

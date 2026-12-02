@@ -68,7 +68,9 @@ function fixture(t: ScopeContext, automatic = true) {
   // The scheduler's and its worker's timers run only when a test moves them on.
   const timers = fakeTimers(signal.changed);
   // What the scheduler reports; a test fails on a report it never read.
-  const reporter = testReporter(cleanupScope(t), signal.changed);
+  // The test's cleanup scope, which holds the steps the fixture holds.
+  const scope = cleanupScope(t);
+  const reporter = testReporter(scope, signal.changed);
   const agents: Observation[] = [
     {
       agentId: "a",
@@ -205,6 +207,7 @@ function fixture(t: ScopeContext, automatic = true) {
     return agent;
   };
   return {
+    scope,
     agents,
     gateway,
     store,
@@ -221,7 +224,7 @@ function fixture(t: ScopeContext, automatic = true) {
     },
     // Holds the first state read that starts once `when` holds, before it reads.
     holdRead(when = () => true): Gate {
-      const held = gate();
+      const held = gate(scope);
       readHold = { when, held };
       return held;
     },
@@ -232,20 +235,20 @@ function fixture(t: ScopeContext, automatic = true) {
     // Holds the next state write once it has started; `carries` is the state it
     // lands once released.
     holdWrite() {
-      const hold: { held: Gate; carries?: State } = { held: gate() };
+      const hold: { held: Gate; carries?: State } = { held: gate(scope) };
       writeHold = hold;
       return { ...hold.held, carries: () => hold.carries };
     },
     // Holds the next receipt removal or sweep once it has started.
     holdReceipts(kind: "remove" | "sweep"): Gate {
-      const held = gate();
+      const held = gate(scope);
       receiptHolds.set(kind, held);
       return held;
     },
     receiptCalls,
     get launchPrunes() { return launchPrunes; },
     // Holds the next launch pruning once it has started.
-    holdLaunchPrune(): Gate { const held = gate(); launchPrune = { held }; return held; },
+    holdLaunchPrune(): Gate { const held = gate(scope); launchPrune = { held }; return held; },
     failLaunchPrune(error: Error) { launchPrune = { error }; },
     // What was reported so far; reading it is the test's check.
     get errors() { return reporter.errors; },
@@ -2606,7 +2609,7 @@ const schedulerStopPoints: Record<string, (f: ReturnType<typeof fixture>) => Pro
     return { s, run: s.ready, held, lands: held.carries };
   },
   "recovery's settings read": async f => {
-    const held = gate();
+    const held = gate(f.scope);
     f.holdSettings(0, held.pass);
     const s = f.make();
     return { s, run: s.ready, held };
@@ -2642,7 +2645,7 @@ const schedulerStopPoints: Record<string, (f: ReturnType<typeof fixture>) => Pro
   },
   "the tick's settings read": async f => {
     const s = await due(f);
-    const held = gate();
+    const held = gate(f.scope);
     f.holdSettings(0, held.pass);
     return { s, held, run: s.tick() };
   },
@@ -2654,13 +2657,13 @@ const schedulerStopPoints: Record<string, (f: ReturnType<typeof fixture>) => Pro
   },
   "a due conversation's host read": async f => {
     const s = await due(f);
-    const held = gate();
+    const held = gate(f.scope);
     f.holdRefresh("a", held.pass);
     return { s, held, run: s.tick() };
   },
   "a due conversation's second settings read": async f => {
     const s = await due(f);
-    const held = gate();
+    const held = gate(f.scope);
     f.holdSettings(1, held.pass);
     return { s, held, run: s.tick() };
   },
@@ -2681,7 +2684,7 @@ const schedulerStopPoints: Record<string, (f: ReturnType<typeof fixture>) => Pro
     f.agents.splice(0, 1, nativeAgent(f, "a"));
     const s = f.make();
     await s.ready;
-    const held = gate();
+    const held = gate(f.scope);
     f.holdListed("a", held.pass);
     return { s, held, run: s.observe({ kind: "full" }) };
   },
@@ -2700,7 +2703,7 @@ const schedulerStopPoints: Record<string, (f: ReturnType<typeof fixture>) => Pro
     await s.ready;
     await s.observe({ kind: "periodic" });
     f.advance(10_000);
-    const held = gate();
+    const held = gate(f.scope);
     f.holdRefresh("a", held.pass);
     return { s, held, run: s.observe({ kind: "periodic" }) };
   },
@@ -2720,7 +2723,7 @@ const schedulerStopPoints: Record<string, (f: ReturnType<typeof fixture>) => Pro
   "a status read's host read": async f => {
     const s = f.make();
     await s.ready;
-    const held = gate();
+    const held = gate(f.scope);
     f.holdRefresh("a", held.pass);
     return { s, held, run: s.session("a") };
   },
@@ -2733,20 +2736,20 @@ const schedulerStopPoints: Record<string, (f: ReturnType<typeof fixture>) => Pro
   "Compact now's settings read": async f => {
     const s = f.make();
     await s.ready;
-    const held = gate();
+    const held = gate(f.scope);
     f.holdSettings(0, held.pass);
     return { s, held, run: s.compactNow("a", f.agents[0].revision!, "request-a") };
   },
   "Compact now's host read": async f => {
     const s = f.make();
     await s.ready;
-    const held = gate();
+    const held = gate(f.scope);
     f.holdRefresh("a", held.pass);
     return { s, held, run: s.compactNow("a", f.agents[0].revision!, "request-a") };
   },
   "a skip's host read": async f => {
     const s = await scheduled(f);
-    const held = gate();
+    const held = gate(f.scope);
     f.holdRefresh("a", held.pass);
     return { s, held, run: s.skip("a", f.agents[0].revision!) };
   },
@@ -2889,10 +2892,11 @@ test("a listing or observation that fails after the pass stopped waiting on it r
 });
 
 test("an observation that starts and fails after its pass completed reaches the error owner", async (t) => {
+  const scope = cleanupScope(t);
   const f = fixture(t);
   const s = f.make();
   await s.ready;
-  const page = gate();
+  const page = gate(scope);
   const late = new Error("EIO: ledger read on a later page");
   f.gateway.list = async observe => { await page.pass(); observe("b", Promise.reject(late)); };
   const outcome = failureOf(s.observe({ kind: "full" }));
@@ -2923,11 +2927,12 @@ test("a full scan whose listing page fails records nothing, and still delivers t
 });
 
 test("the settings list fails with the failures of the conversations it could not read, and reports none itself", async (t) => {
+  const scope = cleanupScope(t);
   for (const later of ["ends", "fails"] as const) {
     const f = fixture(t);
     const s = f.make();
     await s.ready;
-    const page = gate();
+    const page = gate(scope);
     const observation = new Error("EIO: ledger"), listing = new Error("listing page failed");
     f.gateway.list = async observe => {
       observe("b", Promise.reject(observation));
@@ -2948,10 +2953,11 @@ test("the settings list fails with the failures of the conversations it could no
 });
 
 test("a settings list that outlasts its bound reports an observation's failure as itself, once", async (t) => {
+  const scope = cleanupScope(t);
   const f = fixture(t);
   const s = f.make();
   await s.ready;
-  const page = gate();
+  const page = gate(scope);
   const observation = new Error("EIO: ledger");
   let fail!: (error: Error) => void;
   f.gateway.list = async observe => {
@@ -2992,11 +2998,12 @@ test("an incomplete settings list fails at its state read's bound when that read
 });
 
 test("a host read already issued when the scheduler stops still has its failure reported", async (t) => {
+  const scope = cleanupScope(t);
   const f = fixture(t);
   const s = f.make();
   await s.ready;
   let fail!: (error: Error) => void;
-  const reading = gate();
+  const reading = gate(scope);
   f.gateway.refresh = async () => { await reading.pass(); return new Promise<never>((_resolve, reject) => { fail = reject; }); };
   const status = failureOf(s.session("a"));
   await reading.reached;
@@ -3011,6 +3018,7 @@ test("a host read already issued when the scheduler stops still has its failure 
 });
 
 test("a status, list, skip, undo or Compact now request delivers every read that failed, not only the first", async (t) => {
+  const scope = cleanupScope(t);
   const requests: [string, (s: ReturnType<ReturnType<typeof fixture>["make"]>, revision: string) => Promise<unknown>][] = [
     ["status", s => s.session("a")],
     ["list", s => s.list()],
@@ -3027,7 +3035,7 @@ test("a status, list, skip, undo or Compact now request delivers every read that
     // The host read fails at once; the settings read fails only after it.
     if (name === "list") f.gateway.list = async () => { throw host; };
     else f.holdRefresh("a", async () => { throw host; });
-    const held = gate();
+    const held = gate(scope);
     f.holdSettings(0, async () => { await held.pass(); throw settings; });
     const outcome = failureOf(request(s, revisionOf(f.agents[0])));
     await held.reached;
@@ -3073,10 +3081,11 @@ test("a startup settings read that fails for a reason other than the host is rep
 });
 
 test("the settings list ends at one deadline, however late a listing page hands over its conversation", async (t) => {
+  const scope = cleanupScope(t);
   const f = fixture(t);
   const s = f.make();
   await s.ready;
-  const page = gate();
+  const page = gate(scope);
   f.gateway.list = async observe => {
     observe("a", new Promise<never>(() => {}));
     await page.pass();
@@ -3095,10 +3104,11 @@ test("the settings list ends at one deadline, however late a listing page hands 
 });
 
 test("the settings list's one deadline is elapsed time, so a wall clock stepping back does not extend it", async (t) => {
+  const scope = cleanupScope(t);
   const f = fixture(t);
   const s = f.make();
   await s.ready;
-  const page = gate();
+  const page = gate(scope);
   f.gateway.list = async observe => {
     observe("a", new Promise<never>(() => {}));
     await page.pass();
@@ -3140,11 +3150,12 @@ test("the hourly history sweep keeps its pace in elapsed time, whatever the wall
 });
 
 test("recovery expires reservations against the one time it read", async (t) => {
+  const scope = cleanupScope(t);
   const f = fixture(t);
   const endedAt = f.time;
   await f.store.write({ version: 1, disabled: [], operations: [], jobs: [{ agentId: "a", revision: revisionOf(f.agents[0]),
     endedAt, status: "scheduled", detail: "due", activityKey: "k", sessionId: "native-a" }] });
-  const held = gate();
+  const held = gate(scope);
   f.holdSettings(0, held.pass);
   const s = f.make({ clockStep: 1 });
   await held.reached;
@@ -3223,8 +3234,9 @@ test("an observer fault takes precedence over an ended reservation, but not over
 });
 
 test("a session read whose observer fault arrives after the read's bound still reports it", async (t) => {
+  const scope = cleanupScope(t);
   const f = fixture(t), s = f.make(); await s.ready;
-  const held = gate();
+  const held = gate(scope);
   f.holdRefresh("a", held.pass);
   const status = failureOf(s.session("a"));
   await held.reached;
@@ -3287,8 +3299,9 @@ test("a launch pruning that fails is reported under its subject and waits for th
 });
 
 test("a status read whose settings read fails after the read's bound reports it under the settings read", async (t) => {
+  const scope = cleanupScope(t);
   const f = fixture(t), s = f.make(); await s.ready;
-  const held = gate();
+  const held = gate(scope);
   const failure = new Error("EIO: settings");
   f.holdSettings(0, async () => { await held.pass(); throw failure; });
   const status = failureOf(s.session("a"));
@@ -3302,8 +3315,9 @@ test("a status read whose settings read fails after the read's bound reports it 
 });
 
 test("a status read whose host read fails after the read's bound reports it under its conversation", async (t) => {
+  const scope = cleanupScope(t);
   const f = fixture(t), s = f.make(); await s.ready;
-  const held = gate();
+  const held = gate(scope);
   const failure = new Error("EIO: host read");
   f.holdRefresh("a", async () => { await held.pass(); throw failure; });
   const status = failureOf(s.session("a"));

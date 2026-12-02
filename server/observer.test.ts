@@ -299,7 +299,8 @@ test('a conversation whose active launch cannot be read is left alone, and its f
 });
 
 test('a launch still being opened is never pruned, even once it reads as closed', async (t) => {
-  const { files, holdRename } = heldFiles();
+  const scope = cleanupScope(t);
+  const { files, holdRename } = heldFiles(scope);
   const f = await fixture(cleanupScope(t), files);
   const held = holdRename(join(f.parent, 'current.json'));
   const opening = f.observer.prepareSession(f.request, true);
@@ -766,7 +767,8 @@ test('a request an earlier release prepared, without a preparation identity, is 
 });
 
 test('a retirement and a newer preparation of the same request land in the order they were asked for', async (t) => {
-  const { files, holdRename } = heldFiles();
+  const scope = cleanupScope(t);
+  const { files, holdRename } = heldFiles(scope);
   const f = await fixture(cleanupScope(t), files);
   const drained = drainer();
   const first = await f.observer.prepare(f.agent, false, 1_030_000, 'same-operation').ready;
@@ -789,7 +791,8 @@ test('a retirement and a newer preparation of the same request land in the order
 });
 
 test('a delayed publication of an earlier launch cannot replace a newer active launch', async (t) => {
-  const { files, holdRename } = heldFiles();
+  const scope = cleanupScope(t);
+  const { files, holdRename } = heldFiles(scope);
   const f = await fixture(cleanupScope(t), files);
   const drained = drainer();
   const manifestPath = join(f.parent, 'current.json');
@@ -1001,7 +1004,8 @@ test('recovery tries every conversation, then delivers each one it could not rea
 });
 
 test('a conversation whose retirement is held does not hold another conversation\'s', async (t) => {
-  const { files, holdRename } = heldFiles();
+  const scope = cleanupScope(t);
+  const { files, holdRename } = heldFiles(scope);
   const f = await fixture(cleanupScope(t));
   const first = await leftover(f, 'b');
   const second = await leftover(f, 'c');
@@ -1012,7 +1016,7 @@ test('a conversation whose retirement is held does not hold another conversation
   // Both reach their own write while neither has landed.
   await waitAll([heldFirst.reached, heldSecond.reached]);
   heldSecond.release();
-  await heldSecond.landed;
+  await heldSecond.landed();
   assert.equal((await requestFile(second)).status, 'settled');
   assert.equal((await requestFile(first)).status, 'prepared');
   heldFirst.release();
@@ -1021,7 +1025,8 @@ test('a conversation whose retirement is held does not hold another conversation
 });
 
 test('across a reload, a retirement the stopped instance had issued lands before the next instance prepares the same request', async (t) => {
-  const { files, holdRename } = heldFiles();
+  const scope = cleanupScope(t);
+  const { files, holdRename } = heldFiles(scope);
   const f = await fixture(cleanupScope(t), files);
   const drained = drainer();
   const first = await f.observer.prepare(f.agent, false, 1_030_000, 'operation').ready;
@@ -1049,7 +1054,8 @@ test('across a reload, a retirement the stopped instance had issued lands before
 });
 
 test('across a reload, a launch publication the stopped instance had issued lands before the next instance opens one', async (t) => {
-  const { files, holdRename } = heldFiles();
+  const scope = cleanupScope(t);
+  const { files, holdRename } = heldFiles(scope);
   const f = await fixture(cleanupScope(t), files);
   const drained = drainer();
   const manifestPath = join(f.parent, 'current.json');
@@ -1089,7 +1095,8 @@ test('a retirement leaves a request that is no longer prepared, or in a state it
 // A preparation retires its own request: whenever its file work ends, and
 // only if that work reached the file.
 test('a retirement asked for before its preparation lands runs once it has, and retires exactly that preparation', async (t) => {
-  const { files, holdRename } = heldFiles();
+  const scope = cleanupScope(t);
+  const { files, holdRename } = heldFiles(scope);
   const f = await fixture(cleanupScope(t), files);
   const drained = drainer();
   const held = holdRename(join(f.directory, 'request.json'));

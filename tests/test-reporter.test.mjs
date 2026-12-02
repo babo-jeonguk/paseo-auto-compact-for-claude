@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { cleanupScope } from './support/scope.ts';
+import { held } from './support/gate.ts';
+import { Stopped } from '../server/deadline.ts';
 import { testReporter } from './support/report.ts';
 import { anInstanceOf, assertSame } from './support/same.ts';
 import { failuresOf } from './support/failures.ts';
@@ -58,6 +60,28 @@ test('an assertion takes an error as the very object, so one that reads alike fa
     assert.AssertionError);
   reporter.assertReports([{ subject: 'cleanup', error: denied }, { subject: 'cleanup', error: 'error #2: Error: EACCES' }]);
   await c.end();
+});
+
+// A step the test still held when it ended is rejected so the code under test
+// takes its failure path; what that path reports is the end of the test, not a
+// defect, so it is not a report the test did not expect.
+test('a failure caused by the end of the test is not a report the test did not expect, and any other still is', async () => {
+  const c = context();
+  const scope = cleanupScope(c);
+  const reporter = testReporter(scope);
+  const write = held(scope), save = held(scope);
+  const lost = new Error('EIO: the disk failed');
+  // The code under test reports what its held step failed with, wrapped as
+  // its own failure, through the reporter and through a plugin's log.
+  const reported = write.promise.catch(error => { reporter.report('state write', new Error('write failed', { cause: error })); });
+  const logged = save.promise.catch(error => { reporter.log('plugin', error); });
+  reporter.report('shutdown', new Stopped());
+  reporter.report('launch pruning', lost);
+  await assert.rejects(c.end(), error => error instanceof AggregateError && error.errors.length === 1 && error.errors[0] === lost,
+    'only the failure the end did not cause is unexpected');
+  await reported;
+  await logged;
+  assert.equal(reporter.reports.length, 1, 'the end\'s failures are not recorded at all');
 });
 
 test('an assertion refuses a container it does not compare, instead of comparing it some other way', () => {

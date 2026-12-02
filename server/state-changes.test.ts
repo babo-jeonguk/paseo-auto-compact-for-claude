@@ -166,8 +166,9 @@ test("a push that fails while the subscription is open ends it with one fixed me
 });
 
 test("a push that fails after its subscriber aborted is the subscription's expected end", async (t) => {
+  const scope = cleanupScope(t);
   const f = await plugin(t, "compact-subscribe-aborted-");
-  const second = held<void>();
+  const second = held<void>(scope);
   let pushes = 0;
   const subscriber = f.subscribe({}, () => {
     pushes++;

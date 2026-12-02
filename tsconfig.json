@@ -11,6 +11,6 @@
     "esModuleInterop": true,
     "jsx": "react-jsx"
   },
-  "include": ["**/*.ts", "**/*.tsx"],
+  "include": ["**/*.ts", "**/*.tsx", "tests/fixtures/*.generate.mts"],
   "exclude": ["node_modules"]
 }

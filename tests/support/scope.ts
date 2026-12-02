@@ -15,8 +15,15 @@ export interface ScopeContext {
 }
 
 export interface CleanupScope {
-  // Registers a release to run when the test ends.
+  // Registers a release to run when the test ends. Throws TestEnded once it has.
   defer(release: () => unknown): void;
+  // Registers a step the test holds (held() and gate() in tests/support/gate.ts
+  // do, as they make one): when the test ends, before any release runs, `end`
+  // is called with the scope's one TestEndedHolding, and settles the step with
+  // it unless the test already has. Settling a step waits on nothing, while a
+  // release may wait on work behind a held step, such as draining writes, so
+  // the steps go first. Throws TestEnded once the test has ended.
+  hold(end: (ended: TestEndedHolding) => void): void;
   // Creates a folder under the system temp directory and registers its removal
   // in the same call, so no step between the two can leak it.
   folder(prefix: string): Promise<string>;
@@ -45,6 +52,28 @@ export interface CleanupScope {
   // ChildCleanupFailed as its `cause` when the child's cleanup failed. Both
   // carry the child's `temp`.
   run(command: string, args: readonly string[], options: Omit<ChildOptions, "stdio">): Promise<Output>;
+}
+
+// Something was to be acquired or held for a test that has already ended: what
+// it acquires is released at once instead, and nothing is held. `what` says which.
+export class TestEnded extends Error {
+  override readonly name = "TestEnded";
+  readonly what: "release" | "folder" | "held step";
+  constructor(what: "release" | "folder" | "held step") {
+    super(`The test has ended: a ${what} can no longer be registered with its cleanup scope`);
+    this.what = what;
+  }
+}
+
+// The one rejection a step the test still holds when it ends is settled with,
+// so the code under test waiting on it takes its failure path. The scope makes
+// one per test; a test reporter leaves it, and any failure it caused, out of
+// the reports the test did not expect.
+export class TestEndedHolding extends Error {
+  override readonly name = "TestEndedHolding";
+  constructor() {
+    super("The test ended while holding this step");
+  }
 }
 
 // The scope refuses a child an IPC channel, which it could not close for it;
@@ -156,7 +185,7 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
     throw failures.length === 1 ? failures[0] : new AggregateError(failures, `${failures.length} cleanup steps failed`);
   });
   const defer = (release: () => unknown) => {
-    if (ended) throw new Error("The test has ended: release what it acquired now instead of deferring it");
+    if (ended) throw new TestEnded("release");
     releases.push(release);
   };
   // Creates a folder under the system temp directory and gives its removal,
@@ -165,7 +194,7 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
     const path = await mkdtemp(join(tmpdir(), prefix));
     const remove = () => removeFolder(path);
     // A folder whose test ended while it was being created goes at once.
-    if (ended) { await remove(); throw new Error("The test ended while its folder was being created"); }
+    if (ended) { await remove(); throw new TestEnded("folder"); }
     return { path, remove };
   };
   // Starts a child as spawn() describes, and gives run() what the scope sees of it.
@@ -298,6 +327,7 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
   };
   const scope: CleanupScope = {
     defer,
+    hold() { throw new Error("not implemented"); },
     spawn: async (command, args, options) => (await launch(command, args, options)).child,
     async run(command, args, options) {
       const { child, state } = await launch(command, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
