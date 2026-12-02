@@ -492,8 +492,8 @@ test("undo skip preserves the original time and executes only at that time", asy
   assert.equal(skipped.undoSkip?.dueAt, original);
   assert.equal(skipped.enabled, true);
   assert.equal(await s.undoSkip("a", revisionOf(skipped), skipped.undoSkip.id), true);
-  assert.equal((await sessionOf(s, "a")).dueAt, original);
-  assert.equal((await sessionOf(s, "a")).undoSkip, null);
+  assert.equal((await s.session("a"))?.dueAt, original);
+  assert.equal((await s.session("a"))?.undoSkip, null);
   assert.equal(f.calls, 0);
   f.advance(original - f.time - 1);
   await s.tick();
@@ -515,7 +515,7 @@ test("an old undo request cannot undo a later skip of the same reservation", asy
   const second = present((await sessionOf(s, "a")).undoSkip, "the skip's undo").id;
   assert.notEqual(second, first);
   assert.equal(await s.undoSkip("a", revision, first), false);
-  assert.equal((await sessionOf(s, "a")).status, "skipped");
+  assert.equal((await s.session("a"))?.status, "skipped");
   assert.equal(await s.undoSkip("a", revision, second), true);
   assert.equal(await s.undoSkip("a", revision, second), false);
   assert.equal(f.calls, 0);
@@ -554,7 +554,7 @@ test("permission/activity invalidation permanently removes undo even without a n
   await s.skip("a", f.agents[0].revision);
   const id = present((await sessionOf(s, "a")).undoSkip, "the skip's undo").id;
   await s.invalidate("a");
-  assert.equal((await sessionOf(s, "a")).undoSkip, null);
+  assert.equal((await s.session("a"))?.undoSkip, null);
   assert.equal(await s.undoSkip("a", f.agents[0].revision, id), false);
   assert.equal(f.state.jobs[0].detail, "Activity or session state changed");
 });
@@ -569,7 +569,7 @@ test("undo persists across reload and never re-enables global, provider, or conv
   s.stop();
   s = f.make();
   await s.ready;
-  assert.equal(present((await sessionOf(s, "a")).undoSkip, "the skip's undo").id, id);
+  assert.equal((await s.session("a"))?.undoSkip?.id, id);
   await s.toggle("a", false);
   const settings = present(f.config, "the settings");
   settings.enabled = false;
@@ -578,7 +578,7 @@ test("undo persists across reload and never re-enables global, provider, or conv
   assert.deepEqual(f.state.disabled, ["a"]);
   assert.equal(settings.enabled, false);
   assert.deepEqual(settings.disabledProviders, ["claude"]);
-  assert.equal((await sessionOf(s, "a")).status, "disabled");
+  assert.equal((await s.session("a"))?.status, "disabled");
   f.advance(55 * 60_000);
   await s.tick();
   assert.equal(f.calls, 0);
@@ -589,10 +589,10 @@ test("automatic cancellation and old skips without undo metadata are not restora
   await s.ready;
   await s.observedTurn(f.agents[0]);
   await s.invalidate("a");
-  assert.equal((await sessionOf(s, "a")).undoSkip, null);
+  assert.equal((await s.session("a"))?.undoSkip, null);
   assert.equal(await s.undoSkip("a", f.agents[0].revision, "invented"), false);
   f.state.jobs[0].detail = "This reservation skipped; session policy unchanged";
-  assert.equal((await sessionOf(s, "a")).undoSkip, null);
+  assert.equal((await s.session("a"))?.undoSkip, null);
   assert.equal(await s.undoSkip("a", f.agents[0].revision, "invented"), false);
 });
 
@@ -2372,27 +2372,27 @@ test("a scan that sees a busy conversation fences an older status read's finishe
 
 test("every blocked row the scheduler builds carries its reason code; other rows carry none", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
-  const row = async () => (await sessionOf(s, "a"));
-  assert.deepEqual([(await row()).status, (await row()).blockedReason], ["blocked", "waiting_for_turn"]);
+  const row = () => s.session("a");
+  assert.deepEqual([(await row())?.status, (await row())?.blockedReason], ["blocked", "waiting_for_turn"]);
   await s.observedTurn(f.agents[0]);
-  assert.deepEqual([(await row()).status, (await row()).blockedReason], ["scheduled", undefined]);
+  assert.deepEqual([(await row())?.status, (await row())?.blockedReason], ["scheduled", undefined]);
   f.config = null;
-  assert.equal((await row()).blockedReason, "settings_unreadable");
+  assert.equal((await row())?.blockedReason, "settings_unreadable");
   f.config = { ...DEFAULT_SETTINGS };
   f.agents[0].tokens = null;
-  assert.equal((await row()).blockedReason, "context_usage_unknown");
+  assert.equal((await row())?.blockedReason, "context_usage_unknown");
   f.agents[0].tokens = 210_000;
   f.agents[0].resumeRequired = true;
-  assert.equal((await row()).blockedReason, "resume_required");
+  assert.equal((await row())?.blockedReason, "resume_required");
   delete f.agents[0].resumeRequired;
   for (const reason of ["observer_starting", "observer_missing", "observer_unreadable", "claude_working",
     "waiting_for_reply", "cache_window_passed", "idle_delay_exceeds_cache"] as const) {
     f.gateway.readiness = () => ({ reason, detail: "worded freely" });
-    assert.deepEqual([(await row()).status, (await row()).blockedReason], ["blocked", reason]);
+    assert.deepEqual([(await row())?.status, (await row())?.blockedReason], ["blocked", reason]);
   }
   f.gateway.readiness = () => null;
   f.agents[0].idle = false;
-  assert.deepEqual([(await row()).status, (await row()).blockedReason], ["busy", undefined]);
+  assert.deepEqual([(await row())?.status, (await row())?.blockedReason], ["busy", undefined]);
 
   const stock = fixture(t, false), other = stock.make(); await other.ready;
   await other.observedTurn(stock.agents[0]);
@@ -2428,8 +2428,8 @@ test("a blocked reservation stores its reason code with its detail and shows it 
   assert.deepEqual([f.state.jobs[0].status, f.state.jobs[0].blockedReason], ["blocked", "policy_changed"]);
   f.config = { ...DEFAULT_SETTINGS };
   f.gateway.readiness = () => null;
-  const row = (await sessionOf(s, "a"));
-  assert.deepEqual([row.status, row.detail, row.blockedReason],
+  const row = await s.session("a");
+  assert.deepEqual([row?.status, row?.detail, row?.blockedReason],
     ["blocked", "Automation policy or idle delay changed before dispatch", "policy_changed"]);
   // A record from before codes, or with a code a later release added, shows no code.
   for (const blockedReason of [undefined, "added_later"]) {

@@ -856,7 +856,7 @@ test('after a reload the gateway sends nothing to the launch the previous instan
   const faults: unknown[] = [];
   const execution = (id: string): ExecutionContext => ({ id, sendBy: f.now() + 10_000, dispatch: admitted, checkpoint: async () => {},
     current: () => true, fault: error => { faults.push(error); }, cleanupFault: error => { faults.push(error); } });
-  assert.equal(present(await host.gateway.refresh('a'), "a's observation").resumeRequired, true);
+  assert.equal((await host.gateway.refresh('a'))?.resumeRequired, true);
   await assert.rejects(host.gateway.compact('a', undefined, execution('stale')),
     sameAs(anInstanceOf(Refusal, { code: 'resume_required' })));
   // An ordinary message reopens the session, which prepares a fresh launch.

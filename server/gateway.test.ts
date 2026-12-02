@@ -238,7 +238,7 @@ test("hidden background agents are never compaction targets; absent or false bac
   const host = fixture(scope, [{ type: "compaction", status: "completed", trigger: "manual" }]);
   for (const background of [undefined, false]) {
     host.setAgent({ background });
-    assert.equal((await observation(host.gateway, "a")).eligible, true);
+    assert.equal((await host.gateway.refresh("a"))?.eligible, true);
     assert.equal((await host.gateway.compact("a")).status, "completed");
     assert.equal(host.sendCount(), background === false ? 2 : 1);
   }
@@ -683,7 +683,7 @@ test('a session whose observer this plugin instance did not start never receives
   const native = observer(null);
   native.startedHere = () => false;
   const host = fixture(scope, [], undefined, false, [], { observer: native });
-  assert.equal((await observation(host.gateway, "a")).resumeRequired, true);
+  assert.equal((await host.gateway.refresh("a"))?.resumeRequired, true);
   await assert.rejects(host.gateway.compact('a', (await observation(host.gateway, "a"))),
     refusedWith('resume_required'));
   assert.equal(host.sendCount(), 0);
@@ -754,11 +754,11 @@ test('idle pending input is distinguished from an active reply without allowing 
   await assert.rejects(host.gateway.automatic(stuck), Refusal);
   assert.equal(host.sendCount(), 0);
   activeTurns = ['ordinary-reply'];
-  assert.equal((await observation(host.gateway, "a")).inputIdleSince, null);
+  assert.equal((await host.gateway.refresh("a"))?.inputIdleSince, null);
   activeTurns = [];
   pendingInputs = 0;
-  assert.equal((await observation(host.gateway, "a")).idle, true);
-  assert.equal((await observation(host.gateway, "a")).inputIdleSince, null);
+  assert.equal((await host.gateway.refresh("a"))?.idle, true);
+  assert.equal((await host.gateway.refresh("a"))?.inputIdleSince, null);
   host.stop();
 });
 
