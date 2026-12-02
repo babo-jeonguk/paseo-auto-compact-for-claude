@@ -16,7 +16,7 @@ import { failuresOf } from "../tests/support/failures";
 import { anInstanceOf, assertSame, sameAs } from "../tests/support/same";
 import { fakeTimers, undefinedHandleTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
-import { gate, type Gate } from "../tests/support/gate";
+import { gate, held, type Gate } from "../tests/support/gate";
 import { cleanupScope, type ScopeContext } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
 import type { Blocked } from "../shared/rpc";
@@ -269,9 +269,9 @@ function fixture(t: ScopeContext, automatic = true) {
     drained,
     // Hold agent listings (not refreshes) until released.
     holdList() {
-      let release!: () => void;
-      listGate = new Promise<void>((resolve) => { release = resolve; });
-      return () => { listGate = null; release(); };
+      const listing = held<void>(scope);
+      listGate = listing.promise;
+      return () => { listGate = null; listing.resolve(); };
     },
     get config() {
       return config;
@@ -766,34 +766,23 @@ test("RPC acceptance or error cannot be promoted to completion by scheduler", as
 test("list and policy edits remain responsive during a compaction; another conversation compacts independently", async (t) => {
   const f = fixture(t);
   f.addAgent("b");
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => {
-    started = resolve;
-  });
+  const step = gate(f.scope);
   f.holdCompact("a", async () => {
-    started();
-    await gate;
+    await step.pass();
   });
   const s = f.make();
   await s.ready;
   const run = s.compactNow("a", f.agents[0].revision!);
-  await start;
-  try {
-    assert.equal((await s.list())[0].status, "running");
-    await s.toggle("b", false);
-    const b = await s.compactNow("b", f.agents[1].revision!);
-    assert.equal(b.code, "accepted");
-    assert.equal(b.status, "running");
-    await waitForAgentStatus(f, "b", "completed");
-    assert.deepEqual(f.sent, ["a", "b"], "b is sent while a is still held");
-    assert.equal(f.state.jobs.find((job) => job.agentId === "a")?.status, "running");
-  } finally {
-    release();
-  }
+  await step.reached;
+  assert.equal((await s.list())[0].status, "running");
+  await s.toggle("b", false);
+  const b = await s.compactNow("b", f.agents[1].revision!);
+  assert.equal(b.code, "accepted");
+  assert.equal(b.status, "running");
+  await waitForAgentStatus(f, "b", "completed");
+  assert.deepEqual(f.sent, ["a", "b"], "b is sent while a is still held");
+  assert.equal(f.state.jobs.find((job) => job.agentId === "a")?.status, "running");
+  step.release();
   await run;
   await waitForAgentStatus(f, "a", "completed");
   assert.deepEqual(f.state.disabled, ["b"]);
@@ -802,27 +791,20 @@ test("list and policy edits remain responsive during a compaction; another conve
 test("a refused compaction does not affect another conversation's Compact now", async (t) => {
   const f = fixture(t);
   f.addAgent("b");
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => { started = resolve; });
+  const step = gate(f.scope);
   f.holdCompact("a", async () => {
-    started();
-    await gate;
+    await step.pass();
     throw new Refusal("Claude is still working", "claude_working");
   });
   const s = f.make();
   await s.ready;
   const run = s.compactNow("a", f.agents[0].revision!);
-  await start;
-  try {
-    const b = await s.compactNow("b", f.agents[1].revision!);
-    assert.equal(b.code, "accepted");
-    await waitForAgentStatus(f, "b", "completed");
-    assert.deepEqual(f.sent, ["a", "b"], "b is sent while a is still held");
-  } finally {
-    release();
-  }
+  await step.reached;
+  const b = await s.compactNow("b", f.agents[1].revision!);
+  assert.equal(b.code, "accepted");
+  await waitForAgentStatus(f, "b", "completed");
+  assert.deepEqual(f.sent, ["a", "b"], "b is sent while a is still held");
+  step.release();
   await run;
   await waitForAgentStatus(f, "a", "failed");
   assert.equal(
@@ -834,49 +816,39 @@ test("a refused compaction does not affect another conversation's Compact now", 
 
 test("a second Compact now while a conversation is pending returns that operation", async (t) => {
   const f = fixture(t);
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => { started = resolve; });
-  f.holdCompact("a", async () => { started(); await gate; });
+  const step = gate(f.scope);
+  f.holdCompact("a", async () => { await step.pass(); });
   const s = f.make();
   await s.ready;
   const revision = f.agents[0].revision!;
   await s.compactNow("a", revision, "request-a");
-  await start;
-  try {
-    const second = await s.compactNow("a", revision, "request-b");
-    assert.equal(second.code, "existing");
-    assert.equal(second.operationId, "request-a");
-    assert.equal(second.status, "running");
-    assert.deepEqual(f.sent, ["a"]);
-  } finally {
-    release();
-  }
+  await step.reached;
+  const second = await s.compactNow("a", revision, "request-b");
+  assert.equal(second.code, "existing");
+  assert.equal(second.operationId, "request-a");
+  assert.equal(second.status, "running");
+  assert.deepEqual(f.sent, ["a"]);
+  step.release();
   await waitForAgentStatus(f, "a", "completed");
 });
 
 test("an earlier intake cannot use a stale read after a newer request is saved", async (t) => {
   const f = fixture(t);
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => { started = resolve; });
+  const step = gate(f.scope);
   let held = false;
   f.holdRefresh("a", async () => {
     if (held) return;
     held = true;
-    started();
-    await gate;
+    await step.pass();
   });
   const s = f.make();
   await s.ready;
   const revision = f.agents[0].revision!;
   const first = s.compactNow("a", revision, "request-a");
-  await start;
+  await step.reached;
   const secondRequest = s.compactNow("a", revision, "request-b");
   const secondResult = await secondRequest;
-  release();
+  step.release();
   const firstResult = await first;
   assert.equal(secondResult.code, "accepted");
   assert.equal(firstResult.code, "existing");
@@ -888,25 +860,21 @@ test("an earlier intake cannot use a stale read after a newer request is saved",
 
 test("concurrent duplicate submissions return one operation and send once", async (t) => {
   const f = fixture(t);
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => { started = resolve; });
+  const step = gate(f.scope);
   let held = false;
   f.holdRefresh("a", async () => {
     if (held) return;
     held = true;
-    started();
-    await gate;
+    await step.pass();
   });
   const s = f.make();
   await s.ready;
   const revision = f.agents[0].revision!;
   const first = s.compactNow("a", revision, "request-a");
-  await start;
+  await step.reached;
   const secondRequest = s.compactNow("a", revision, "request-a");
   const secondResult = await secondRequest;
-  release();
+  step.release();
   const firstResult = await first;
   assert.equal(secondResult.code, "accepted");
   assert.equal(firstResult.code, "existing");
@@ -918,17 +886,14 @@ test("concurrent duplicate submissions return one operation and send once", asyn
 
 test("a live read taken during intake decides the request, not an earlier snapshot", async (t) => {
   const f = fixture(t);
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => { started = resolve; });
-  f.holdRefresh("a", async () => { started(); await gate; });
+  const step = gate(f.scope);
+  f.holdRefresh("a", async () => { await step.pass(); });
   const s = f.make();
   await s.ready;
   const request = s.compactNow("a", f.agents[0].revision!, "request-a");
-  await start;
+  await step.reached;
   f.agents[0].revision = new Date(f.time + 1_000).toISOString();
-  release();
+  step.release();
   const result = await request;
   assert.equal(result.code, "blocked");
   assert.match(result.detail, /conversation changed/);
@@ -939,15 +904,12 @@ test("a live read taken during intake decides the request, not an earlier snapsh
 test("a slow host read for one conversation does not hold up other conversations", async (t) => {
   const f = fixture(t);
   f.addAgent("b");
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => { started = resolve; });
-  f.holdRefresh("a", async () => { started(); await gate; });
+  const step = gate(f.scope);
+  f.holdRefresh("a", async () => { await step.pass(); });
   const s = f.make();
   await s.ready;
   const pending = s.compactNow("a", f.agents[0].revision!);
-  await start;
+  await step.reached;
   const work = waitAll([
     s.session("b"),
     s.toggle("b", false),
@@ -956,7 +918,7 @@ test("a slow host read for one conversation does not hold up other conversations
   ]);
   // Resolves while a's host read is held.
   const [session, changed, missing, compact] = await work;
-  release();
+  step.release();
   assert.equal(session?.agentId, "b");
   assert.equal(changed, true);
   assert.equal(missing, null);
@@ -973,10 +935,9 @@ test("the periodic pass runs every ten seconds and the full scan once a minute",
 
 test("Compact now acknowledges a slow backend before the plugin RPC deadline", async (t) => {
   const f = fixture(t);
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const step = gate(f.scope);
   f.gateway.compact = async () => {
-    await gate;
+    await step.pass();
     return { status: "completed", detail: "Completed boundary" };
   };
   const scheduler = f.make();
@@ -984,7 +945,7 @@ test("Compact now acknowledges a slow backend before the plugin RPC deadline", a
 
   // The backend stays held until the request has answered.
   const first = await scheduler.compactNow("a", f.agents[0].revision!);
-  release();
+  step.release();
   await waitForStatus(f, "completed");
 
   assert.equal(first.status, "running");
@@ -1013,16 +974,14 @@ test("stopping the plugin while its worker reads the settings before sending lea
   const s = f.make();
   cleanupScope(t).defer(() => s.stop());
   await s.ready;
-  let reached!: () => void, release!: () => void;
-  const reading = new Promise<void>(resolve => { reached = resolve; });
-  const released = new Promise<void>(resolve => { release = resolve; });
+  const step = gate(f.scope);
   // Compact now reads the settings once before it saves the request; the worker's read is the next.
-  f.holdSettings(1, async () => { reached(); await released; });
+  f.holdSettings(1, step.pass);
   assert.equal((await s.compactNow("a", f.agents[0].revision!, "request-a")).code, "accepted");
-  await reading;
+  await step.reached;
   s.stop();
   assert.equal(f.timers.pending, 0, "the worker's read and any bound around it end with the plugin");
-  release();
+  step.release();
   await s.idle();
   assert.equal(f.calls, 0);
   assert.equal(f.timers.pending, 0);
@@ -1178,20 +1137,17 @@ test("a later native turn without a new host message earns a reservation; the sa
 test("lost acknowledgement retries return the same operation before live eligibility checks", async (t) => {
   const f = fixture(t), s = f.make();
   await s.ready;
-  let release!: () => void;
-  // Resolves when the code under test reaches the held step.
-  let reached!: () => void;
-  const reaching = new Promise<void>(resolve => { reached = resolve; });
+  const step = gate(f.scope);
   let sends = 0;
   f.gateway.compact = async () => {
     sends++;
-    await new Promise<void>(resolve => { release = resolve; reached(); });
+    await step.pass();
     return { status: "completed", detail: "Completed" };
   };
   const revision = f.agents[0].revision!;
   const target = { sessionId: "native-a", activityKey: null };
   const accepted = await s.compactNow("a", revision, "request-a", target);
-  await reaching;
+  await step.reached;
   f.agents[0].idle = false;
   f.config = null;
   f.gateway.refresh = async () => { throw new Error("duplicate must not refresh"); };
@@ -1201,7 +1157,7 @@ test("lost acknowledgement retries return the same operation before live eligibi
   assert.equal(duplicate.operation?.state, "dispatching");
   assert.equal(f.state.operations.length, 1);
   assert.equal(sends, 1);
-  release();
+  step.release();
   await waitForStatus(f, "completed");
   assert.equal((await s.compactNow("a", revision, "request-a", target)).operation?.state, "succeeded");
   assert.equal((await s.operation("request-a"))?.state, "succeeded");
@@ -1238,23 +1194,20 @@ test("new requests reject stale native identity even when host revision is uncha
 
 test("operation completion survives reservation replacement and remains queryable without the agent", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
-  let release!: () => void;
-  // Resolves when the code under test reaches the held step.
-  let reached!: () => void;
-  const reaching = new Promise<void>(resolve => { reached = resolve; });
+  const step = gate(f.scope);
   f.gateway.compact = async () => {
-    await new Promise<void>(resolve => { release = resolve; reached(); });
+    await step.pass();
     return { status: "completed", detail: "Completed" };
   };
   await s.compactNow("a", f.agents[0].revision!, "request-a");
-  await reaching;
+  await step.reached;
   f.advance(1000);
   f.agents[0].revision = new Date(f.time).toISOString();
   await s.observedTurn(f.agents[0]);
   assert.equal(f.state.jobs[0].status, "scheduled");
   assert.equal((await s.session("a"))?.activeOperation?.id, "request-a");
   assert.equal((await s.session("a"))?.status, "running");
-  release();
+  step.release();
   await f.until(() => f.state.operations.find((op) => op.id === "request-a")?.state !== "dispatching");
   assert.equal((await s.operation("request-a"))?.state, "succeeded");
   assert.equal(f.state.jobs[0].status, "scheduled");
@@ -1280,24 +1233,21 @@ test("failed acceptance persistence never sends and the same submission can be r
 
 test("restart observes a dispatched operation and an old worker cannot overwrite recovery", async (t) => {
   const f = fixture(t), first = f.make(); await first.ready;
-  let release!: () => void;
-  // Resolves when the code under test reaches the held step.
-  let reached!: () => void;
-  const reaching = new Promise<void>(resolve => { reached = resolve; });
+  const step = gate(f.scope);
   f.gateway.compact = async (_id, _agent, execution) => {
     await execution.dispatch({}, unabandoned);
-    await new Promise<void>(resolve => { release = resolve; reached(); });
+    await step.pass();
     return { status: "completed", detail: "Late completion" };
   };
   const revision = f.agents[0].revision!;
   await first.compactNow("a", revision, "request-a");
-  await reaching;
+  await step.reached;
   first.stop();
   const second = f.make(); await second.ready;
   assert.equal((await second.compactNow("a", revision, "request-a")).operation?.state, "observing");
   f.advance(180_001);
   await second.reconcile();
-  release();
+  step.release();
   // The stopped worker's run has ended, so whatever it would write is written.
   await first.idle();
   assert.equal((await second.operation("request-a"))?.state, "unknown");
@@ -1365,20 +1315,17 @@ test("automatic dispatch never repeats an activity, even one whose attempt sent 
 
 test("every write derives the jobs' attempt fields from their operations", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
-  let release!: () => void;
-  // Resolves when the code under test reaches the held step.
-  let reached!: () => void;
-  const reaching = new Promise<void>(resolve => { reached = resolve; });
+  const step = gate(f.scope);
   f.gateway.compact = async (_id, _agent, execution) => {
     await execution.dispatch({}, unabandoned);
-    await new Promise<void>(resolve => { release = resolve; reached(); });
+    await step.pass();
     return { status: "completed", detail: "Completed" };
   };
   await s.compactNow("a", f.agents[0].revision!, "request-a");
-  await reaching;
+  await step.reached;
   assert.equal(f.state.jobs[0].status, "running");
   assert.equal(f.state.jobs[0].attemptedAt, f.state.operations[0].createdAt);
-  release();
+  step.release();
   await waitForStatus(f, "completed");
   assert.equal(f.state.jobs[0].detail, "Completed");
   // An attempt that sent nothing leaves no attemptedAt, which is what lets v1.0.2 retry it.
@@ -1414,19 +1361,17 @@ test("a Compact now request arriving during a worker pass starts without waiting
   const f = fixture(t), s = f.make(); await s.ready;
   // A pass already in progress read the state just before the request was saved.
   const read = f.store.read;
-  let release!: () => void, gated = false;
-  // Resolves when the code under test reaches the held step.
-  let reached!: () => void;
-  const reaching = new Promise<void>(resolve => { reached = resolve; });
+  const step = gate(f.scope);
+  let gated = false;
   f.store.read = async () => {
     const value = await read();
-    if (!gated) { gated = true; await new Promise<void>(resolve => { release = resolve; reached(); }); }
+    if (!gated) { gated = true; await step.pass(); }
     return value;
   };
   const pass = s.reconcile();
-  await reaching;
+  await step.reached;
   assert.equal((await s.compactNow("a", f.agents[0].revision!, "request-a")).code, "accepted");
-  release();
+  step.release();
   await pass;
   await waitForStatus(f, "completed");
   assert.equal(f.calls, 1, "sent by the follow-up pass, with no tick");
@@ -1450,18 +1395,15 @@ test("unreadable settings during inspection keep an automatic reservation instea
 test("a scheduler stopped mid-request cannot put back state a newer instance replaced", async (t) => {
   const f = fixture(t), first = f.make(); await first.ready;
   const refresh = f.gateway.refresh;
-  let release!: () => void;
-  // Resolves when the code under test reaches the held step.
-  let reached!: () => void;
-  const reaching = new Promise<void>(resolve => { reached = resolve; });
-  f.gateway.refresh = async id => { await new Promise<void>(resolve => { release = resolve; reached(); }); return refresh(id); };
+  const step = gate(f.scope);
+  f.gateway.refresh = async id => { await step.pass(); return refresh(id); };
   const stale = first.compactNow("a", f.agents[0].revision!, "request-old");
-  await reaching;
+  await step.reached;
   first.stop();
   f.gateway.refresh = refresh;
   const second = f.make(); await second.ready;
   await second.compactNow("a", f.agents[0].revision!, "request-new");
-  release();
+  step.release();
   await assert.rejects(stale, Stopped);
   assert.deepEqual(f.state.operations.map(operation => operation.id), ["request-new"]);
 });
@@ -1534,12 +1476,6 @@ function nativeAgent(f: ReturnType<typeof fixture>, agentId: string, activity = 
 }
 const reserved = (f: ReturnType<typeof fixture>) =>
   f.state.jobs.filter(job => job.status === "scheduled").map(job => job.agentId).sort();
-// A host call held until `release`.
-function held() {
-  let release!: () => void;
-  const hold = new Promise<void>(resolve => { release = resolve; });
-  return { hold: () => hold, release };
-}
 const readsOf = (f: ReturnType<typeof fixture>, id: string) => f.counts.refreshes.filter(entry => entry === id);
 // The order in which `calls` first appear in the host calls after the first
 // `from`. Once every call has ended, a test checks from it that a call started
@@ -1632,23 +1568,20 @@ test("a wall clock stepping back does not hold the next pass behind a listing th
   const s = f.make();
   await s.ready;
   const release = f.holdList();
-  try {
-    const first = s.observe({ kind: "full" });
-    await readBound(f);
-    f.advance(-60 * 60_000);
-    await f.timers.tick(INSPECT_TIMEOUT_MS);
-    await assert.rejects(first, sameAs(anInstanceOf(DeadlineExceeded)));
-    const next = s.observe({ kind: "agent", agentId: "a" });
-    await f.timers.tick(FULL_SCAN_INTERVAL_MS - INSPECT_TIMEOUT_MS - 1);
-    await f.drained();
-    assert.deepEqual(f.counts.refreshes, [], "held a moment before the bound");
-    await f.timers.tick(1);
-    await f.drained();
-    assert.deepEqual(f.counts.refreshes, ["a"], "a minute of elapsed time after the scan started");
-    await next;
-  } finally {
-    release();
-  }
+  const first = s.observe({ kind: "full" });
+  await readBound(f);
+  f.advance(-60 * 60_000);
+  await f.timers.tick(INSPECT_TIMEOUT_MS);
+  await assert.rejects(first, sameAs(anInstanceOf(DeadlineExceeded)));
+  const next = s.observe({ kind: "agent", agentId: "a" });
+  await f.timers.tick(FULL_SCAN_INTERVAL_MS - INSPECT_TIMEOUT_MS - 1);
+  await f.drained();
+  assert.deepEqual(f.counts.refreshes, [], "held a moment before the bound");
+  await f.timers.tick(1);
+  await f.drained();
+  assert.deepEqual(f.counts.refreshes, ["a"], "a minute of elapsed time after the scan started");
+  await next;
+  release();
 });
 
 test("Compact now accepts a request with one time: the reservation it ends and the operation's fields", async (t) => {
@@ -1689,9 +1622,8 @@ test("the full safety scan still finds activity no event announced", async (t) =
 test("periodic observation also watches a conversation with a pending operation", async (t) => {
   const f = fixture(t);
   f.agents.splice(0, 1, nativeAgent(f, "a"), nativeAgent(f, "b"));
-  let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  f.gateway.compact = async () => { await gate; return { status: "completed", detail: "Completed boundary" }; };
+  const step = gate(f.scope);
+  f.gateway.compact = async () => { await step.pass(); return { status: "completed", detail: "Completed boundary" }; };
   const s = f.make();
   await s.ready;
   await s.observe({ kind: "periodic" });
@@ -1706,7 +1638,7 @@ test("periodic observation also watches a conversation with a pending operation"
   assert.equal(f.counts.lists, 0);
   // The worker may read b too; nothing else is read.
   assert.deepEqual([...new Set(f.counts.refreshes)], ["b"]);
-  release();
+  step.release();
   await f.until(() => f.state.operations[0]?.state === "succeeded");
   assert.equal(f.state.operations[0]?.state, "succeeded");
 });
@@ -1735,34 +1667,30 @@ test("an attention pass applies one conversation's newer reply although another'
   await s.ready;
   await s.observe({ kind: "periodic" });
   assert.deepEqual(reserved(f), ["a", "b"]);
-  const a = held();
-  f.holdRefresh("a", a.hold);
+  const a = gate(f.scope);
+  f.holdRefresh("a", a.pass);
   // b replied again while both still hold a reservation.
   f.advance(10_000);
   f.agents[1] = nativeAgent(f, "b", "2");
-  try {
-    const pass = s.observe({ kind: "periodic" });
-    await readBound(f, () => f.counts.refreshes.at(-1) === "a");
-    // Handled before the tick: the timeout rejects the pass while later due timers still run.
-    const timedOut = assert.rejects(pass, timedOutRead("a"), "a's timeout is still reported");
-    await f.timers.tick(INSPECT_TIMEOUT_MS);
-    await timedOut;
-    assert.equal(f.state.jobs.find(job => job.agentId === "b")?.activityKey, "launch:b:2",
-      "b's newer reply is applied in the same pass");
-    assert.equal(f.counts.lists, 1, "the attention pass lists nothing");
-    // a's read is not cancelled: the next pass waits for it.
-    f.advance(10_000);
-    const from = f.hostCalls.length;
-    const next = s.observe({ kind: "periodic" });
-    await f.drained();
-    assert.deepEqual(f.hostCalls.slice(from), [], "observation stays single-flight while a's read is still running");
-    a.release();
-    await next;
-    assert.deepEqual(firstAfter(f, from, "read a ended", "read b"), ["read a ended", "read b"]);
-    assert.deepEqual(readsOf(f, "b"), ["b", "b"]);
-  } finally {
-    a.release();
-  }
+  const pass = s.observe({ kind: "periodic" });
+  await readBound(f, () => f.counts.refreshes.at(-1) === "a");
+  // Handled before the tick: the timeout rejects the pass while later due timers still run.
+  const timedOut = assert.rejects(pass, timedOutRead("a"), "a's timeout is still reported");
+  await f.timers.tick(INSPECT_TIMEOUT_MS);
+  await timedOut;
+  assert.equal(f.state.jobs.find(job => job.agentId === "b")?.activityKey, "launch:b:2",
+    "b's newer reply is applied in the same pass");
+  assert.equal(f.counts.lists, 1, "the attention pass lists nothing");
+  // a's read is not cancelled: the next pass waits for it.
+  f.advance(10_000);
+  const from = f.hostCalls.length;
+  const next = s.observe({ kind: "periodic" });
+  await f.drained();
+  assert.deepEqual(f.hostCalls.slice(from), [], "observation stays single-flight while a's read is still running");
+  a.release();
+  await next;
+  assert.deepEqual(firstAfter(f, from, "read a ended", "read b"), ["read a ended", "read b"]);
+  assert.deepEqual(readsOf(f, "b"), ["b", "b"]);
 });
 
 test("an attention read that never ends stops blocking observation after a minute", async (t) => {
@@ -1795,30 +1723,26 @@ test("an attention read that never ends stops blocking observation after a minut
 test("a full scan reserves one listed conversation's finished reply although another's observation times out", async (t) => {
   const f = fixture(t);
   f.agents.splice(0, 1, nativeAgent(f, "a"), nativeAgent(f, "b"));
-  const a = held();
-  f.holdListed("a", a.hold);
+  const a = gate(f.scope);
+  f.holdListed("a", a.pass);
   const s = f.make();
   await s.ready;
-  try {
-    // Its outcome is held from the start: the timeout rejects it during the tick.
-    const scan = failureOf(s.observe({ kind: "full" }));
-    await readBound(f);
-    await f.timers.tick(INSPECT_TIMEOUT_MS);
-    assertSame(failuresOf(await scan), [["conversation a", anInstanceOf(DeadlineExceeded)]],
-      "a's timeout is still reported");
-    assert.deepEqual(reserved(f), ["b"], "b's reservation is created by the scan");
-    // a's observation is not cancelled: the next observation waits for it.
-    const from = f.hostCalls.length;
-    const next = s.observe({ kind: "agent", agentId: "b" });
-    await f.drained();
-    assert.deepEqual(f.hostCalls.slice(from), [], "observation stays single-flight while a's read is still running");
-    a.release();
-    await next;
-    assert.deepEqual(firstAfter(f, from, "listed a ended", "read b"), ["listed a ended", "read b"]);
-    assert.deepEqual(f.counts.refreshes, ["b"]);
-  } finally {
-    a.release();
-  }
+  // Its outcome is held from the start: the timeout rejects it during the tick.
+  const scan = failureOf(s.observe({ kind: "full" }));
+  await readBound(f);
+  await f.timers.tick(INSPECT_TIMEOUT_MS);
+  assertSame(failuresOf(await scan), [["conversation a", anInstanceOf(DeadlineExceeded)]],
+    "a's timeout is still reported");
+  assert.deepEqual(reserved(f), ["b"], "b's reservation is created by the scan");
+  // a's observation is not cancelled: the next observation waits for it.
+  const from = f.hostCalls.length;
+  const next = s.observe({ kind: "agent", agentId: "b" });
+  await f.drained();
+  assert.deepEqual(f.hostCalls.slice(from), [], "observation stays single-flight while a's read is still running");
+  a.release();
+  await next;
+  assert.deepEqual(firstAfter(f, from, "listed a ended", "read b"), ["listed a ended", "read b"]);
+  assert.deepEqual(f.counts.refreshes, ["b"]);
 });
 
 test("a batch of observations reads the state once and writes it once", async (t) => {
@@ -2001,22 +1925,19 @@ test("a listing that never ends stops blocking observation after a minute", asyn
   const s = f.make();
   await s.ready;
   const release = f.holdList();
-  try {
-    const first = s.observe({ kind: "full" });
-    await readBound(f);
-    await elapse(f, INSPECT_TIMEOUT_MS);
-    await assert.rejects(first, sameAs(anInstanceOf(DeadlineExceeded)));
-    // The single-flight bound counts from when the scan started.
-    const next = s.observe({ kind: "agent", agentId: "a" });
-    await elapse(f, FULL_SCAN_INTERVAL_MS - INSPECT_TIMEOUT_MS - 1);
-    await f.drained();
-    assert.deepEqual(f.counts.refreshes, [], "held a moment before the bound");
-    await elapse(f, 1);
-    await next;
-    assert.deepEqual(f.counts.refreshes, ["a"], "observation resumes a minute after the scan started");
-  } finally {
-    release();
-  }
+  const first = s.observe({ kind: "full" });
+  await readBound(f);
+  await elapse(f, INSPECT_TIMEOUT_MS);
+  await assert.rejects(first, sameAs(anInstanceOf(DeadlineExceeded)));
+  // The single-flight bound counts from when the scan started.
+  const next = s.observe({ kind: "agent", agentId: "a" });
+  await elapse(f, FULL_SCAN_INTERVAL_MS - INSPECT_TIMEOUT_MS - 1);
+  await f.drained();
+  assert.deepEqual(f.counts.refreshes, [], "held a moment before the bound");
+  await elapse(f, 1);
+  await next;
+  assert.deepEqual(f.counts.refreshes, ["a"], "observation resumes a minute after the scan started");
+  release();
 });
 
 test("a refresh that fails does not end single-flight while a sibling refresh is still running", async (t) => {
@@ -2027,13 +1948,13 @@ test("a refresh that fails does not end single-flight while a sibling refresh is
   let heldB = false;
   const refreshed: string[] = [];
   const hostFailure = new Error("host failed for a");
-  const b = held();
+  const b = gate(f.scope);
   f.gateway.refresh = async (id) => {
     refreshed.push(id);
     f.hostCalls.push(`read ${id}`);
     try {
       if (id === "a") throw hostFailure;
-      if (!heldB) { heldB = true; await b.hold(); }
+      if (!heldB) { heldB = true; await b.pass(); }
       return structuredClone(f.agents.find(agent => agent.agentId === id) ?? null);
     } finally {
       f.hostCalls.push(`read ${id} ended`);
@@ -2065,30 +1986,24 @@ test("a refresh that fails does not end single-flight while a sibling refresh is
 test("two conversations due in the same tick are both reserved and sent independently", async (t) => {
   const f = fixture(t);
   f.addAgent("b");
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => { started = resolve; });
-  f.holdCompact("a", async () => { started(); await gate; });
+  const step = gate(f.scope);
+  f.holdCompact("a", async () => { await step.pass(); });
   const s = f.make();
   await s.ready;
   await s.observedTurn(f.agents[0]);
   await s.observedTurn(f.agents[1]);
   f.advance(55 * 60_000);
   const tick = s.tick();
-  await start;
-  try {
-    await f.until(() => f.sent.includes("b"));
-    assert.deepEqual([...f.sent].sort(), ["a", "b"], "both are sent in that tick");
-    assert.equal(f.state.operations.length, 2, "both are reserved in that tick");
-    assert.deepEqual(
-      f.state.operations.map((operation) => [operation.agentId, operation.kind]).sort(),
-      [["a", "automatic"], ["b", "automatic"]]
-    );
-    assert.equal(f.state.jobs.find((job) => job.agentId === "a")?.status, "running");
-  } finally {
-    release();
-  }
+  await step.reached;
+  await f.until(() => f.sent.includes("b"));
+  assert.deepEqual([...f.sent].sort(), ["a", "b"], "both are sent in that tick");
+  assert.equal(f.state.operations.length, 2, "both are reserved in that tick");
+  assert.deepEqual(
+    f.state.operations.map((operation) => [operation.agentId, operation.kind]).sort(),
+    [["a", "automatic"], ["b", "automatic"]]
+  );
+  assert.equal(f.state.jobs.find((job) => job.agentId === "a")?.status, "running");
+  step.release();
   await tick;
   await waitForAgentStatus(f, "a", "completed");
   await waitForAgentStatus(f, "b", "completed");
@@ -2097,29 +2012,23 @@ test("two conversations due in the same tick are both reserved and sent independ
 test("a conversation compacting does not stop a later tick from reserving another conversation", async (t) => {
   const f = fixture(t);
   f.addAgent("b");
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => { started = resolve; });
-  f.holdCompact("a", async () => { started(); await gate; });
+  const step = gate(f.scope);
+  f.holdCompact("a", async () => { await step.pass(); });
   const s = f.make();
   await s.ready;
   await s.observedTurn(f.agents[0]);
   f.advance(55 * 60_000);
   const first = s.tick();
-  await start;
+  await step.reached;
   // b only becomes due after a has started compacting.
   await s.observedTurn(f.agents[1]);
   f.advance(55 * 60_000);
   const second = s.tick();
   await second; // without waiting for a
-  try {
-    assert.deepEqual(f.sent, ["a", "b"]);
-    assert.equal(f.state.jobs.find((job) => job.agentId === "b")?.status, "completed");
-    assert.equal(f.state.jobs.find((job) => job.agentId === "a")?.status, "running");
-  } finally {
-    release();
-  }
+  assert.deepEqual(f.sent, ["a", "b"]);
+  assert.equal(f.state.jobs.find((job) => job.agentId === "b")?.status, "completed");
+  assert.equal(f.state.jobs.find((job) => job.agentId === "a")?.status, "running");
+  step.release();
   await first;
   await waitForAgentStatus(f, "a", "completed");
 });
@@ -2127,16 +2036,12 @@ test("a conversation compacting does not stop a later tick from reserving anothe
 test("a slow inspection of one conversation does not delay another conversation's automatic reservation", async (t) => {
   const f = fixture(t);
   f.addAgent("b");
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => { started = resolve; });
+  const step = gate(f.scope);
   let held = false;
   f.holdRefresh("a", async () => {
     if (held) return;
     held = true;
-    started();
-    await gate;
+    await step.pass();
   });
   const s = f.make();
   await s.ready;
@@ -2144,16 +2049,13 @@ test("a slow inspection of one conversation does not delay another conversation'
   await s.observedTurn(f.agents[1]);
   f.advance(55 * 60_000);
   const tick = s.tick();
-  await start;
-  try {
-    await f.until(() => f.sent.includes("b"));
-    assert.deepEqual(f.sent, ["b"], "b is sent while a's inspection is still held");
-    await waitForAgentStatus(f, "b", "completed");
-    assert.equal(f.state.jobs.find((job) => job.agentId === "b")?.status, "completed");
-    assert.equal(f.state.jobs.find((job) => job.agentId === "a")?.status, "scheduled");
-  } finally {
-    release();
-  }
+  await step.reached;
+  await f.until(() => f.sent.includes("b"));
+  assert.deepEqual(f.sent, ["b"], "b is sent while a's inspection is still held");
+  await waitForAgentStatus(f, "b", "completed");
+  assert.equal(f.state.jobs.find((job) => job.agentId === "b")?.status, "completed");
+  assert.equal(f.state.jobs.find((job) => job.agentId === "a")?.status, "scheduled");
+  step.release();
   await tick;
   await waitForAgentStatus(f, "a", "completed");
   assert.deepEqual([...f.sent].sort(), ["a", "b"]);
@@ -2164,25 +2066,21 @@ test("a slow inspection of one conversation does not delay another conversation'
 test("a later tick skips only the conversation being inspected and reserves another", async (t) => {
   const f = fixture(t);
   f.addAgent("b");
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => { started = resolve; });
+  const step = gate(f.scope);
   let refreshes = 0;
   let held = false;
   f.holdRefresh("a", async () => {
     refreshes++;
     if (held) return;
     held = true;
-    started();
-    await gate;
+    await step.pass();
   });
   const s = f.make();
   await s.ready;
   await s.observedTurn(f.agents[0]);
   f.advance(55 * 60_000);
   const first = s.tick();
-  await start;
+  await step.reached;
   // b becomes due after the first tick has begun inspecting a, without moving
   // a past its delivery window.
   await s.observedTurn(f.agents[1]);
@@ -2190,13 +2088,10 @@ test("a later tick skips only the conversation being inspected and reserves anot
   const inspected = refreshes;
   const second = s.tick();
   await second; // while a's inspection is held
-  try {
-    assert.equal(refreshes, inspected, "the held conversation is not inspected again");
-    assert.deepEqual(f.sent, ["b"], "b is sent while a's inspection is held");
-    assert.equal(f.state.jobs.find((job) => job.agentId === "b")?.status, "completed");
-  } finally {
-    release();
-  }
+  assert.equal(refreshes, inspected, "the held conversation is not inspected again");
+  assert.deepEqual(f.sent, ["b"], "b is sent while a's inspection is held");
+  assert.equal(f.state.jobs.find((job) => job.agentId === "b")?.status, "completed");
+  step.release();
   await first;
   await waitForAgentStatus(f, "a", "completed");
   assert.deepEqual(f.sent, ["b", "a"]);
@@ -2206,78 +2101,62 @@ test("a later tick skips only the conversation being inspected and reserves anot
 
 test("Compact now returns the pending automatic operation and sends once", async (t) => {
   const f = fixture(t);
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => { started = resolve; });
-  f.holdCompact("a", async () => { started(); await gate; });
+  const step = gate(f.scope);
+  f.holdCompact("a", async () => { await step.pass(); });
   const s = f.make();
   await s.ready;
   await s.observedTurn(f.agents[0]);
   f.advance(55 * 60_000);
   const tick = s.tick();
-  await start;
-  try {
-    const existing = await s.compactNow("a", f.agents[0].revision!);
-    assert.equal(existing.code, "existing");
-    assert.equal(existing.status, "running");
-    assert.equal(existing.operation?.kind, "automatic");
-    assert.equal(f.state.operations.length, 1);
-    assert.deepEqual(f.sent, ["a"]);
-  } finally {
-    release();
-  }
+  await step.reached;
+  const existing = await s.compactNow("a", f.agents[0].revision!);
+  assert.equal(existing.code, "existing");
+  assert.equal(existing.status, "running");
+  assert.equal(existing.operation?.kind, "automatic");
+  assert.equal(f.state.operations.length, 1);
+  assert.deepEqual(f.sent, ["a"]);
+  step.release();
   await tick;
   await waitForStatus(f, "completed");
 });
 
 test("a due automatic reservation is not added while Compact now is pending", async (t) => {
   const f = fixture(t);
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => { started = resolve; });
-  f.holdCompact("a", async () => { started(); await gate; });
+  const step = gate(f.scope);
+  f.holdCompact("a", async () => { await step.pass(); });
   const s = f.make();
   await s.ready;
   await s.observedTurn(f.agents[0]);
   f.advance(55 * 60_000);
   const manual = s.compactNow("a", f.agents[0].revision!);
-  await start;
-  try {
-    await s.tick(); // without waiting for the manual send
-    assert.equal(f.state.operations.length, 1);
-    assert.equal(f.state.operations[0].kind, "manual");
-    assert.deepEqual(f.sent, ["a"]);
-  } finally {
-    release();
-  }
+  await step.reached;
+  await s.tick(); // without waiting for the manual send
+  assert.equal(f.state.operations.length, 1);
+  assert.equal(f.state.operations[0].kind, "manual");
+  assert.deepEqual(f.sent, ["a"]);
+  step.release();
   await manual;
   await waitForStatus(f, "completed");
 });
 
 test("a Compact now accepted during a tick's inspection wins over the automatic reservation", async (t) => {
   const f = fixture(t);
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => { started = resolve; });
+  const step = gate(f.scope);
   let held = false;
   f.holdRefresh("a", async () => {
     if (held) return;
     held = true;
-    started();
-    await gate;
+    await step.pass();
   });
   const s = f.make();
   await s.ready;
   await s.observedTurn(f.agents[0]);
   f.advance(55 * 60_000);
   const tick = s.tick();
-  await start;
+  await step.reached;
   const accepted = await s.compactNow("a", f.agents[0].revision!);
   assert.equal(accepted.code, "accepted");
-  release();
+  step.release();
   await tick;
   await waitForStatus(f, "completed");
   assert.equal(f.state.operations.length, 1);
@@ -2287,19 +2166,16 @@ test("a Compact now accepted during a tick's inspection wins over the automatic 
 
 test("a toggle during a tick's inspection prevents the automatic reservation", async (t) => {
   const f = fixture(t);
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => { started = resolve; });
-  f.holdRefresh("a", async () => { started(); await gate; });
+  const step = gate(f.scope);
+  f.holdRefresh("a", async () => { await step.pass(); });
   const s = f.make();
   await s.ready;
   await s.observedTurn(f.agents[0]);
   f.advance(55 * 60_000);
   const tick = s.tick();
-  await start;
+  await step.reached;
   assert.equal(await s.toggle("a", false), true);
-  release();
+  step.release();
   await tick;
   assert.equal(f.calls, 0);
   assert.equal(f.state.operations.length, 0);
@@ -2369,21 +2245,18 @@ test("one conversation's failed host read does not stop another conversation's r
 test("a slow host read in a tick does not hold up other conversations' state changes", async (t) => {
   const f = fixture(t);
   f.addAgent("b");
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  let started!: () => void;
-  const start = new Promise<void>((resolve) => { started = resolve; });
-  f.holdRefresh("a", async () => { started(); await gate; });
+  const step = gate(f.scope);
+  f.holdRefresh("a", async () => { await step.pass(); });
   const s = f.make();
   await s.ready;
   await s.observedTurn(f.agents[0]);
   f.advance(55 * 60_000);
   const tick = s.tick();
-  await start;
+  await step.reached;
   const work = waitAll([s.toggle("b", false), s.operation("missing")]);
   // Resolves while a's host read is held.
   const [changed, missing] = await work;
-  release();
+  step.release();
   await tick;
   assert.equal(changed, true);
   assert.equal(missing, null);
@@ -2417,34 +2290,30 @@ test("a refresh that hangs past the deadline does not drop another conversation'
   f.agents.splice(0, 1);
   const s = f.make();
   await s.ready;
-  const a = held();
-  f.holdRefresh("a", a.hold);
+  const a = gate(f.scope);
+  f.holdRefresh("a", a.pass);
   const release = f.holdList();
-  try {
-    // A full scan that read no conversation is still running...
-    const full = s.observe({ kind: "full" });
-    await f.listingHeld();
-    // ...when replies of a and b end; their turn-end observations merge.
-    f.agents.push(nativeAgent(f, "a"), nativeAgent(f, "b"));
-    const merged = [s.observe({ kind: "agent", agentId: "a" }), s.observe({ kind: "agent", agentId: "b" })];
-    release();
-    await full;
-    await readBound(f, () => f.counts.refreshes.includes("a"));
-    // Handled before the tick: the timeout rejects the read while later due timers still run.
-    const timedOut = assert.rejects(merged[1], timedOutRead("a"), "a's timeout is still reported to the pass b's reply joined");
-    await f.timers.tick(INSPECT_TIMEOUT_MS);
-    await timedOut;
-    assert.deepEqual(reserved(f), ["b"], "b's finished reply is reserved although a's read is still running");
-    const from = f.hostCalls.length;
-    const again = s.observe({ kind: "agent", agentId: "b" });
-    await f.drained();
-    assert.deepEqual(f.hostCalls.slice(from), [], "observation stays single-flight while a's read is still running");
-    a.release();
-    await again;
-    assert.deepEqual(firstAfter(f, from, "read a ended", "read b"), ["read a ended", "read b"]);
-  } finally {
-    a.release();
-  }
+  // A full scan that read no conversation is still running...
+  const full = s.observe({ kind: "full" });
+  await f.listingHeld();
+  // ...when replies of a and b end; their turn-end observations merge.
+  f.agents.push(nativeAgent(f, "a"), nativeAgent(f, "b"));
+  const merged = [s.observe({ kind: "agent", agentId: "a" }), s.observe({ kind: "agent", agentId: "b" })];
+  release();
+  await full;
+  await readBound(f, () => f.counts.refreshes.includes("a"));
+  // Handled before the tick: the timeout rejects the read while later due timers still run.
+  const timedOut = assert.rejects(merged[1], timedOutRead("a"), "a's timeout is still reported to the pass b's reply joined");
+  await f.timers.tick(INSPECT_TIMEOUT_MS);
+  await timedOut;
+  assert.deepEqual(reserved(f), ["b"], "b's finished reply is reserved although a's read is still running");
+  const from = f.hostCalls.length;
+  const again = s.observe({ kind: "agent", agentId: "b" });
+  await f.drained();
+  assert.deepEqual(f.hostCalls.slice(from), [], "observation stays single-flight while a's read is still running");
+  a.release();
+  await again;
+  assert.deepEqual(firstAfter(f, from, "read a ended", "read b"), ["read a ended", "read b"]);
 });
 
 const busyAgent = (f: ReturnType<typeof fixture>, agentId: string, activityKey: string): Observation =>
@@ -2474,21 +2343,19 @@ test("a scan that sees a busy conversation fences an older status read's finishe
   const s = f.make();
   await s.ready;
   const old = structuredClone(f.agents[0]);
-  let releaseRead!: () => void;
-  let reached!: () => void;
-  const reading = new Promise<void>(resolve => { reached = resolve; });
+  const step = gate(f.scope);
   f.gateway.refresh = async () => {
-    await new Promise<void>(resolve => { releaseRead = resolve; reached(); });
+    await step.pass();
     return structuredClone(old);
   };
   // A status read starts, but its host read ends late...
   const status = s.session("a");
-  await reading;
+  await step.reached;
   // ...after a newer scan saw the reopened session still working.
   f.advance(1_000);
   f.agents[0] = busyAgent(f, "a", "launch:new-generation:1");
   await s.observe({ kind: "full" });
-  releaseRead();
+  step.release();
   await status;
   assert.deepEqual(reserved(f), [], "the newer read wins: no reservation for the old reply");
 });
@@ -2871,11 +2738,10 @@ test("a listing or observation that fails after the pass stopped waiting on it r
   const f = fixture(t);
   const s = f.make();
   await s.ready;
-  let failListing!: (error: Error) => void;
-  let failRead!: (error: Error) => void;
+  const listingStep = held<never>(f.scope), readStep = held<never>(f.scope);
   f.gateway.list = observe => {
-    observe("a", new Promise<never>((_resolve, reject) => { failRead = reject; }));
-    return new Promise<never>((_resolve, reject) => { failListing = reject; });
+    observe("a", readStep.promise);
+    return listingStep.promise;
   };
   const outcome = failureOf(s.observe({ kind: "full" }));
   await readBound(f);
@@ -2884,8 +2750,8 @@ test("a listing or observation that fails after the pass stopped waiting on it r
     "both waits timed out");
   f.reporter.assertReports([]);
   const listing = new Error("EIO: listing page"), read = new Error("EIO: ledger read");
-  failListing(listing);
-  failRead(read);
+  listingStep.reject(listing);
+  readStep.reject(read);
   await f.drained();
   f.reporter.assertReports([{ subject: "observation", error: listing }, { subject: "conversation a", error: read }],
     "each late failure is handed to the owner as it arrives, the read's under its conversation");
@@ -2959,9 +2825,9 @@ test("a settings list that outlasts its bound reports an observation's failure a
   await s.ready;
   const page = gate(scope);
   const observation = new Error("EIO: ledger");
-  let fail!: (error: Error) => void;
+  const failing = held<never>(scope);
   f.gateway.list = async observe => {
-    observe("b", new Promise<never>((_resolve, reject) => { fail = reject; }));
+    observe("b", failing.promise);
     await page.pass();
   };
   const outcome = failureOf(s.list());
@@ -2970,7 +2836,7 @@ test("a settings list that outlasts its bound reports an observation's failure a
   await elapse(f, INSPECT_TIMEOUT_MS);
   assertSame(failuresOf(await outcome), [["conversation b", anInstanceOf(DeadlineExceeded)], [null, anInstanceOf(DeadlineExceeded)]],
     "the listing and the conversation's read both reach the list's deadline, so the screen offers Retry");
-  fail(observation);
+  failing.reject(observation);
   page.release();
   await f.drained();
   f.reporter.assertReports([{ subject: "conversation b", error: observation }],
@@ -3002,9 +2868,9 @@ test("a host read already issued when the scheduler stops still has its failure 
   const f = fixture(t);
   const s = f.make();
   await s.ready;
-  let fail!: (error: Error) => void;
+  const failing = held<never>(scope);
   const reading = gate(scope);
-  f.gateway.refresh = async () => { await reading.pass(); return new Promise<never>((_resolve, reject) => { fail = reject; }); };
+  f.gateway.refresh = async () => { await reading.pass(); return failing.promise; };
   const status = failureOf(s.session("a"));
   await reading.reached;
   reading.release();
@@ -3012,7 +2878,7 @@ test("a host read already issued when the scheduler stops still has its failure 
   s.stop();
   assert.ok(await status instanceof Stopped, "the call ends at the stop");
   const defect = new TypeError("host read broke");
-  fail(defect);
+  failing.reject(defect);
   await f.drained();
   f.reporter.assertReports([{ subject: "conversation a", error: defect }], "the read's own failure is still handed on");
 });
