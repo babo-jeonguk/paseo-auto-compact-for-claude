@@ -34,12 +34,13 @@ export function held<T>(scope: CleanupScope) {
 }
 
 // A step the code under test waits on, held by the test: `pass` is the step,
-// which resolves `reached` and then waits for `release`, so a test waits for the
-// code to reach the step instead of guessing when it has. The release is held
-// through the test's cleanup scope as held() is, so `pass` rejects with the end
-// of the test if the test ends first; `reached` is the test's own signal.
+// which resolves `reached` and gives back the held release, so a test waits for
+// the code to reach the step instead of guessing when it has. The release is
+// held through the test's cleanup scope as held() is, so `pass` rejects with the
+// end of the test if the test ends first, as that same handled promise, even
+// where nothing awaits it; `reached` is the test's own signal.
 export function gate(scope: CleanupScope) {
   const reach = settleable<void>(), released = held<void>(scope);
-  return { reached: reach.promise, release: () => released.resolve(), pass: async () => { reach.resolve(); await released.promise; } };
+  return { reached: reach.promise, release: () => released.resolve(), pass: () => { reach.resolve(); return released.promise; } };
 }
 export type Gate = ReturnType<typeof gate>;

@@ -7,20 +7,24 @@ import { settleable } from "./gate";
 // at the test runner's bound. The condition is read at the change itself, so a
 // state that holds only briefly is not missed.
 export function changes() {
-  const waiting = new Set<{ done: () => boolean; resolve: () => void; reject: (error: unknown) => void }>();
+  type Waiter = { done: () => boolean; resolve: () => void; reject: (error: unknown) => void };
+  const waiting = new Set<Waiter>();
+  // Reads a wait's condition, at once and at every change alike.
+  const check = (waiter: Waiter) => {
+    let done: boolean;
+    // A broken condition fails the waiting test, not the fake's caller.
+    try { done = waiter.done(); } catch (error) { waiting.delete(waiter); waiter.reject(error); return; }
+    if (done) { waiting.delete(waiter); waiter.resolve(); }
+  };
   return {
     changed() {
-      for (const waiter of waiting) {
-        let done: boolean;
-        // A broken condition fails the waiting test, not the fake's caller.
-        try { done = waiter.done(); } catch (error) { waiting.delete(waiter); waiter.reject(error); continue; }
-        if (done) { waiting.delete(waiter); waiter.resolve(); }
-      }
+      for (const waiter of waiting) check(waiter);
     },
     until(done: () => boolean): Promise<void> {
       const waiter = settleable<void>();
-      if (done()) waiter.resolve();
-      else waiting.add({ done, ...waiter });
+      const entry = { done, resolve: waiter.resolve, reject: waiter.reject };
+      waiting.add(entry);
+      check(entry);
       return waiter.promise;
     },
   };
