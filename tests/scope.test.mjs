@@ -309,7 +309,7 @@ test('a tree the time limit cannot end fails run() at once, keeps its folder, an
   assert.equal(stillRunning(child), true, 'the run fails at once, while the child still runs');
   assert.equal(failed.timedOut, true);
   assertSame(failed.cause, anInstanceOf(ChildCleanupFailed, {
-    reason: 'treeEndFailed', cause: failure, pid: child.pid, temp: child.temp, signalled: false, exited: false, outputClosed: false,
+    reason: 'treeEndFailed', cause: failure, pid: child.pid, temp: child.temp, signalled: false, exited: false, outputEnded: false,
   }), 'the run fails with the cleanup failure, which keeps the tree end\'s failure as its cause');
   assert.match(failed.stdout, /^child \d+$/m, 'and keeps what the child printed');
   await assert.rejects(c.end(), error => error === failed.cause);
@@ -323,11 +323,32 @@ test('a tree the test\'s end cannot end keeps its folder, and the release report
   const child = await cleanupScope(c).spawn(process.execPath, [program, 'stay'], { timeout: CHILD_MS });
   await printed(child, ['child']);
   await assert.rejects(c.end(), sameAs(anInstanceOf(ChildCleanupFailed, {
-    reason: 'treeEndFailed', cause: failure, pid: child.pid, temp: child.temp, signalled: false, exited: false, outputClosed: false,
+    reason: 'treeEndFailed', cause: failure, pid: child.pid, temp: child.temp, signalled: false, exited: false, outputEnded: false,
   })));
+  assert.equal(child.timedOut, false, 'the release, not the time limit, started the cleanup');
   assert.equal(c.notes.length, 1, 'reported once');
   assert.equal(stillRunning(child), true, 'the scope could not end the child');
   await assert.doesNotReject(access(child.temp), 'the folder a running child may still use is kept');
+});
+
+test('a child with no output pipes has no output left to end when its tree end fails', async (t) => {
+  const { c, failure } = unendable(t);
+  const child = await cleanupScope(c).spawn(process.execPath, [program, 'stay'], { timeout: CHILD_MS, stdio: 'ignore' });
+  await assert.rejects(c.end(), sameAs(anInstanceOf(ChildCleanupFailed, {
+    reason: 'treeEndFailed', cause: failure, pid: child.pid, temp: child.temp, signalled: false, exited: false, outputEnded: true,
+  })));
+  assert.equal(stillRunning(child), true, 'the scope could not end the child');
+});
+
+test('a running child whose output has already ended has no output left to end when its tree end fails', async (t) => {
+  const { c, failure } = unendable(t);
+  const child = await cleanupScope(c).spawn(process.execPath, [program, 'mute'], { timeout: CHILD_MS });
+  // Read through to the end the child gave its output by closing it.
+  await Promise.all([child.stdout, child.stderr].map(output => { const ended = once(output, 'end'); output.resume(); return ended; }));
+  await assert.rejects(c.end(), sameAs(anInstanceOf(ChildCleanupFailed, {
+    reason: 'treeEndFailed', cause: failure, pid: child.pid, temp: child.temp, signalled: false, exited: false, outputEnded: true,
+  })));
+  assert.equal(stillRunning(child), true, 'the scope could not end the child');
 });
 
 // A descendant no tree end reaches, holding the child's output, on a line the
@@ -366,7 +387,7 @@ test('a run whose exited child leaves a descendant holding its output fails at i
   // Windows may belong to another process by then, and on POSIX finds its
   // process group empty.
   assertSame(failed.cause, anInstanceOf(ChildCleanupFailed, {
-    reason: 'incomplete', pid: child, temp: failed.temp, signalled: false, exited: true, outputClosed: false,
+    reason: 'incomplete', pid: child, temp: failed.temp, signalled: false, exited: true, outputEnded: false,
   }), 'the run fails with the incomplete cleanup as its cause');
   await assert.rejects(c.end(), error => error === failed.cause);
   assert.equal(c.notes.length, 1, 'reported once');
@@ -383,17 +404,36 @@ test('a test whose exited child leaves a descendant holding its output fails its
   const { held, child: pid } = await printed(child, ['held', 'child']);
   await exited;
   await assert.rejects(c.end(), sameAs(anInstanceOf(ChildCleanupFailed, {
-    reason: 'incomplete', pid: Number(pid), temp: child.temp, signalled: false, exited: true, outputClosed: false,
+    reason: 'incomplete', pid: Number(pid), temp: child.temp, signalled: false, exited: true, outputEnded: false,
   })));
+  assert.equal(child.timedOut, false, 'the release, not the time limit, started the cleanup');
   assert.equal(c.notes.length, 1, 'reported once');
   await assert.doesNotReject(access(child.temp), 'the folder a running descendant may still use is kept');
   assert.equal(await running(probe, Number(held)), true, 'the descendant the scope could not reach still runs');
 });
 
+test('output the test closed on its own end, while a descendant still holds it, is no sign that it ended: the release fails with incomplete cleanup and keeps the folder', async (t) => {
+  const { probe, line, keep } = await unreachable(t);
+  const c = context(t, { expected: error => error instanceof ChildCleanupFailed });
+  const child = await cleanupScope(c).spawn(process.execPath, [program, 'abandon', String(line.port)], { timeout: CHILD_MS });
+  keep(child.temp);
+  const exited = stillRunning(child) ? once(child, 'exit') : undefined;
+  const { held, child: pid } = await printed(child, ['held', 'child']);
+  await exited;
+  child.stdout.destroy();
+  child.stderr.destroy();
+  await assert.rejects(c.end(), sameAs(anInstanceOf(ChildCleanupFailed, {
+    reason: 'incomplete', pid: Number(pid), temp: child.temp, signalled: false, exited: true, outputEnded: false,
+  })));
+  await assert.doesNotReject(access(child.temp), 'the folder a running descendant may still use is kept');
+  assert.equal(await running(probe, Number(held)), true, 'the descendant still holds the output');
+});
+
 test('a child whose output is still open when the test ends, and closes within the cleanup limit, is cleaned up and its folder goes', async (t) => {
-  const { line } = await unreachable(t);
+  const { line, keep } = await unreachable(t);
   const c = context(t);
   const child = await cleanupScope(c).spawn(process.execPath, [program, 'abandon', String(line.port)], { timeout: CHILD_MS });
+  keep(child.temp);
   let closed = false;
   child.once('close', () => { closed = true; });
   const exited = stillRunning(child) ? once(child, 'exit') : undefined;
@@ -404,7 +444,9 @@ test('a child whose output is still open when the test ends, and closes within t
   // The descendant ends, and the output closes, only once the release has begun.
   line.cut();
   await ending;
-  assert.equal(closed, true);
+  // Read through to its end, not closed by the scope: a destroyed pipe never ends.
+  assert.equal(child.stdout.readableEnded && child.stderr.readableEnded, true, 'the output ended on its own');
+  assert.equal(child.timedOut, false, 'the release, not the time limit, started the cleanup');
   assert.deepEqual(c.notes, []);
   await gone(child.temp);
 });
@@ -424,7 +466,7 @@ test('a run whose descendant left the process group holding its output fails at 
   assert.equal(failed.timedOut, true);
   assert.equal(failed.signal, 'SIGKILL', 'the tree end killed the child');
   assertSame(failed.cause, anInstanceOf(ChildCleanupFailed, {
-    reason: 'incomplete', pid: child, temp: failed.temp, signalled: true, exited: true, outputClosed: false,
+    reason: 'incomplete', pid: child, temp: failed.temp, signalled: true, exited: true, outputEnded: false,
   }), 'the run fails with the incomplete cleanup as its cause');
   await assert.rejects(c.end(), error => error === failed.cause);
   await assert.doesNotReject(access(failed.temp), 'the folder a running descendant may still use is kept');

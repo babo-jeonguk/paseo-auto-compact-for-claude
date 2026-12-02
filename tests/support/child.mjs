@@ -9,6 +9,7 @@
 //                where the platform lets it outlive its parent
 //   exit <code>  prints `ran` and exits with that code
 //   stay         prints its PID and runs until it is killed, with no child
+//   mute         closes its output and runs until it is killed, with no child
 //   held <port>  connects to a test's tether (tests/support/tether.ts) on that
 //                port, prints its PID, and runs until the connection closes
 //   abandon <port>
@@ -20,6 +21,7 @@
 //   escape <port>
 //                does as `abandon`, but keeps running until it is killed
 import { spawn } from 'node:child_process';
+import { closeSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -60,6 +62,10 @@ if (mode === 'exit') {
   });
 } else if (mode === 'stay') {
   console.log(`child ${process.pid}`);
+  stay();
+} else if (mode === 'mute') {
+  closeSync(1);
+  closeSync(2);
   stay();
 } else if (mode === 'held') {
   const line = connect(Number(value), '127.0.0.1', () => {

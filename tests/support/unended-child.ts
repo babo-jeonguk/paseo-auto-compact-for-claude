@@ -37,6 +37,9 @@ test("a test whose child's tree cannot be ended when it ends", async (t) => {
   const child = await cleanupScope(t).spawn(process.execPath, [program, "held", port], { timeout: CHILD_MS });
   const { stdout } = child;
   if (stdout === null) assert.fail("the child's output is a pipe, by default");
-  for await (const line of createInterface({ input: stdout })) if (line.startsWith("held ")) break;
+  let held = false;
+  for await (const line of createInterface({ input: stdout })) if ((held = line.startsWith("held "))) break;
+  // A child that ended first would leave the release nothing to fail to end.
+  if (!held) assert.fail("the child ended before it was held");
   console.log(`kept ${JSON.stringify({ temp: child.temp, pid: child.pid })}`);
 });
