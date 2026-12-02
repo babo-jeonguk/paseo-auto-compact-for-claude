@@ -181,8 +181,8 @@ function attempts(host: ReturnType<typeof createGateway>, now: () => number) {
   return { faults, fault, cleanups, cleanupFault, gateway: { ...host.gateway,
     compact: (id: string, expected?: Parameters<typeof compact>[1], given?: ExecutionContext) =>
       compact(id, expected, given ?? execution("manual")),
-    automatic: automatic && ((expected: Parameters<typeof automatic>[0], guard?: Parameters<typeof automatic>[1],
-      given?: ExecutionContext) => automatic(expected, guard, given ?? execution("automatic"))),
+    automatic: (expected: Parameters<typeof automatic>[0], guard?: Parameters<typeof automatic>[1],
+      given?: ExecutionContext) => automatic(expected, guard, given ?? execution("automatic")),
   } };
 }
 
@@ -323,7 +323,7 @@ test('automatic public dispatch requires both its own boundary and matching nati
   ] as const) {
     const host = fixture(scope, boundary, undefined, false, boundary, { observer: observer(receipt), timeoutMs: 1_000 });
     const agent = (await host.gateway.refresh('a'))!;
-    assert.equal((await host.clock.settle(host.gateway.automatic!(agent))).status, expected);
+    assert.equal((await host.clock.settle(host.gateway.automatic(agent))).status, expected);
     assert.equal(host.sendCount(), 1);
   }
   // Input after the command (a steered message, say) is not evidence either way.
@@ -331,7 +331,7 @@ test('automatic public dispatch requires both its own boundary and matching nati
   const host = fixture(scope, boundary, undefined, false, foreign, {
     observer: observer({ status: 'completed', detail: 'Native PostCompact' }), timeoutMs: 1_000,
   });
-  assert.equal((await host.clock.settle(host.gateway.automatic!((await host.gateway.refresh('a'))!))).status, 'completed');
+  assert.equal((await host.clock.settle(host.gateway.automatic((await host.gateway.refresh('a'))!))).status, 'completed');
   assert.equal(host.sendCount(), 1);
 });
 
@@ -416,7 +416,7 @@ async function overlap(scope: CleanupScope, { receipt = { status: 'completed', d
     if (ending) end(ending);
   };
   const saved: OperationEvidence[] = [];
-  const result = await host.clock.settle(host.gateway.automatic!((await host.gateway.refresh('a'))!, undefined, {
+  const result = await host.clock.settle(host.gateway.automatic((await host.gateway.refresh('a'))!, undefined, {
     id: 'overlap', sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async evidence => { saved.push(evidence); }, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
   }));
   assert.equal(host.sendCount(), 1, '/compact is never sent twice');
@@ -469,7 +469,7 @@ test('last-moment off policy and expired delivery prevent public send', async (t
   ]) {
     const host = fixture(scope, [], undefined, false, [], { observer: observer(null) });
     // Policy off is a reading; running out of time is not.
-    await assert.rejects(host.gateway.automatic!((await host.gateway.refresh('a'))!, guard),
+    await assert.rejects(host.gateway.automatic((await host.gateway.refresh('a'))!, guard),
       guard.expiresAt ? Refusal : sameAs(anInstanceOf(SendWindowPassed, { name: "SendWindowPassed" })));
     assert.equal(host.sendCount(), 0);
   }
@@ -504,7 +504,7 @@ test('Claude admits the compaction for as long as it can be observed, not only u
   native.prepare = (agent, cache, expiresAt, id) => { admitted = expiresAt; return prepare(agent, cache, expiresAt, id); };
   const host = fixture(scope, [], undefined, false, [], { observer: native });
   const sendBy = host.clock.now() + 1_000;
-  await host.clock.settle(host.gateway.automatic!((await host.gateway.refresh('a'))!, { expiresAt: host.clock.now() + 500, allowed: async () => true },
+  await host.clock.settle(host.gateway.automatic((await host.gateway.refresh('a'))!, { expiresAt: host.clock.now() + 500, allowed: async () => true },
     { id: 'late-admission', sendBy, dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault }));
   assert.equal(admitted, sendBy + OBSERVATION_MS);
   assert.equal(host.sendCount(), 1);
@@ -685,7 +685,7 @@ test('a session whose observer this plugin instance did not start never receives
   await assert.rejects(host.gateway.compact('a', (await host.gateway.refresh('a'))!),
     refusedWith('resume_required'));
   assert.equal(host.sendCount(), 0);
-  await assert.rejects(host.gateway.automatic!((await host.gateway.refresh('a'))!),
+  await assert.rejects(host.gateway.automatic((await host.gateway.refresh('a'))!),
     refusedWith('resume_required'));
   assert.equal(host.sendCount(), 0);
 });
@@ -749,7 +749,7 @@ test('idle pending input is distinguished from an active reply without allowing 
   assert.equal(stuck.idle, false);
   assert.equal(stuck.busyReason, 'input');
   assert.equal(stuck.inputIdleSince, 1000);
-  await assert.rejects(host.gateway.automatic!(stuck), Refusal);
+  await assert.rejects(host.gateway.automatic(stuck), Refusal);
   assert.equal(host.sendCount(), 0);
   activeTurns = ['ordinary-reply'];
   assert.equal((await host.gateway.refresh('a'))!.inputIdleSince, null);
@@ -816,7 +816,7 @@ test("stopping the gateway ends a waiting attempt at once and leaves none of its
   const reached = new Promise<void>(resolve => { reading = resolve; });
   const agent = (await before.gateway.refresh("a"))!;
   before.ref.refresh = () => { reading(); return new Promise<never>(() => {}); };
-  const unsent = before.gateway.automatic!(agent);
+  const unsent = before.gateway.automatic(agent);
   await reached;
   before.stop();
   await assert.rejects(unsent, Stopped);
@@ -837,7 +837,7 @@ test("stopping the gateway ends a waiting attempt at once and leaves none of its
   let refetching!: () => void;
   const refetched = new Promise<void>(resolve => { refetching = resolve; });
   after.ref.timeline.refetch = () => { refetching(); return new Promise<never>(() => {}); };
-  const observing = after.gateway.automatic!((await after.gateway.refresh("a"))!);
+  const observing = after.gateway.automatic((await after.gateway.refresh("a"))!);
   await refetched;
   after.stop();
   const result = await observing;
@@ -860,7 +860,7 @@ test("an attempt that gave up on its preparation still has it retired, as unsent
       async () => { reach(); await landed; return { ...native.operation, id }; },
       async (sent, prepared) => { retire(`${prepared?.id}:${sent}`); });
     const host = fixture(scope, [], undefined, false, [], { observer: native });
-    const attempt = host.gateway.automatic!((await host.gateway.refresh("a"))!, undefined, {
+    const attempt = host.gateway.automatic((await host.gateway.refresh("a"))!, undefined, {
       id: `late-${ending}`, sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
     });
     const ended = attempt.then(() => null, (error: unknown) => error);
@@ -907,7 +907,7 @@ function stalledPreparation() {
 // An attempt that gives up on its stalled preparation at the read deadline,
 // and then on its cleanup.
 async function abandonedPreparation(host: ReturnType<typeof fixture>, reached: Promise<void>, id: string) {
-  const attempt = host.gateway.automatic!((await host.gateway.refresh("a"))!, undefined, {
+  const attempt = host.gateway.automatic((await host.gateway.refresh("a"))!, undefined, {
     id, sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
   }).then(() => null, (error: unknown) => error);
   await reached;
@@ -927,12 +927,12 @@ test("a retry prepares a conversation's native request only after an earlier att
   const execution = () => ({ id: "retried", sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault });
   // While that preparation is still being written, a retry waits for it as a
   // read before sending, and gives up at the read deadline.
-  const waiting = host.gateway.automatic!(agent, undefined, execution()).then(() => null, (error: unknown) => error);
+  const waiting = host.gateway.automatic(agent, undefined, execution()).then(() => null, (error: unknown) => error);
   await host.clock.armed(INSPECT_TIMEOUT_MS);
   await host.clock.tick(INSPECT_TIMEOUT_MS);
   assert.ok(await waiting instanceof DeadlineExceeded, "the retry fails before sending, for the worker to retry");
   // The next retry prepares once the earlier preparation has landed and been retired.
-  const next = host.gateway.automatic!(agent, undefined, execution());
+  const next = host.gateway.automatic(agent, undefined, execution());
   land();
   assert.equal((await host.clock.settle(next)).status, "unknown");
   assert.deepEqual(writes, ["prepare 1", "retire 1", "prepare 2", "retire 2"]);
@@ -946,7 +946,7 @@ test("releasing a finished operation's native request waits for an attempt's lat
   await abandonedPreparation(host, reached, "finished");
   const finished = { id: "finished", agentId: "a", evidence: {
     native: { id: "finished", launchId: "launch", generation: "generation", sessionId: "native-a", revision: 1 } } };
-  const released = host.gateway.release!(finished as unknown as StoredOperation);
+  const released = host.gateway.release(finished as unknown as StoredOperation);
   land();
   await released;
   assert.deepEqual(writes, ["prepare 1", "retire 1", "release"]);
@@ -971,7 +971,7 @@ test("a preparation that fails after the attempt stopped waiting on it reaches t
   fail(failure);
   // A finished operation's release takes the conversation's turn only once
   // that preparation's file work has ended.
-  await host.gateway.release!({ id: "late-failure", agentId: "a", evidence: { native: {
+  await host.gateway.release({ id: "late-failure", agentId: "a", evidence: { native: {
     id: "late-failure", launchId: "launch", generation: "generation", sessionId: "native-a", revision: 1 } } } as StoredOperation);
   assert.deepEqual(host.faults, [failure], "the failure reaches the run that started the attempt");
 });
@@ -990,7 +990,7 @@ test("a failed retirement or subscription release goes to the attempt's owner an
     result.release = async () => { throw release; };
     return result;
   };
-  const outcome = await host.gateway.automatic!((await host.gateway.refresh("a"))!);
+  const outcome = await host.gateway.automatic((await host.gateway.refresh("a"))!);
   assert.equal(outcome.status, "completed", "the attempt's own outcome is kept");
   assert.equal(host.cleanups.length, 2, "each cleanup failure reaches its owner once");
   assert.deepEqual(new Set(host.cleanups), new Set([retirement, release]), "each cleanup failure reaches its owner");
@@ -1038,7 +1038,7 @@ test("a retirement or subscription release that fails after the cleanup wait sti
     result.release = () => new Promise<never>((_resolve, reject) => { failRelease = reject; });
     return result;
   };
-  const attempt = host.gateway.automatic!((await host.gateway.refresh("a"))!);
+  const attempt = host.gateway.automatic((await host.gateway.refresh("a"))!);
   // Both cleanup steps have started and their waits are armed once nothing else is left to run.
   await host.clock.armed(5);
   await drained();
@@ -1267,30 +1267,30 @@ test("recovery requires both the native receipt and the exact message's command 
     evidence: { dispatchStartedAt: 1, native: { id: "caller-request", launchId: "launch", generation: "gen",
       sessionId: "native-a", revision: 1 } },
   };
-  assert.equal(await host.gateway.inspect!(operation), null, "native completion alone is insufficient");
+  assert.equal(await host.gateway.inspect(operation), null, "native completion alone is insufficient");
   host.ref.timeline.refetch = async () => ({ entries: [
     { turnId: "our-turn", item: { type: "user_message", clientMessageId: operation.id } },
     { turnId: "foreign-turn", item: { type: "compaction", status: "completed", trigger: "manual" } },
   ] });
-  assert.equal(await host.gateway.inspect!(operation), null);
+  assert.equal(await host.gateway.inspect(operation), null);
   host.ref.timeline.refetch = async () => ({ entries: [
     { turnId: "our-turn", item: { type: "user_message", clientMessageId: operation.id } },
     { turnId: "our-turn", item: { type: "compaction", status: "completed", trigger: "manual" } },
   ] });
-  assert.equal((await host.gateway.inspect!(operation))?.status, "completed");
+  assert.equal((await host.gateway.inspect(operation))?.status, "completed");
   host.ref.timeline.refetch = async () => ({ entries: [
     { turnId: "our-turn", item: { type: "user_message", clientMessageId: operation.id } },
     { turnId: "next-turn", item: { type: "user_message", clientMessageId: "steered" } },
     { turnId: "our-turn", item: { type: "compaction", status: "completed", trigger: "manual" } },
   ] });
-  assert.equal((await host.gateway.inspect!(operation))?.status, "completed", "later input is not evidence");
+  assert.equal((await host.gateway.inspect(operation))?.status, "completed", "later input is not evidence");
   // A record stored as invalidated by an earlier release keeps its answer.
   operation.evidence!.invalidated = true;
-  assert.equal((await host.gateway.inspect!(operation))?.status, "unknown");
+  assert.equal((await host.gateway.inspect(operation))?.status, "unknown");
   operation.evidence!.invalidated = false;
   // Observation runs a fixed time from the marker; a receipt after that never counts.
   native.receipt = async () => ({ status: "completed", detail: "late receipt", observedAt: 1 + OBSERVATION_MS + 1 });
-  assert.equal(await host.gateway.inspect!(operation), null, "late completion cannot extend the observation deadline");
+  assert.equal(await host.gateway.inspect(operation), null, "late completion cannot extend the observation deadline");
 });
 
 test('native activity identity survives compaction without restoring its scheduling window', async (t) => {
@@ -1586,7 +1586,7 @@ test("recovery completes from stored boundary evidence when history no longer pi
     { turnId: null, item: { type: "user_message", text: "/compact" } },
     { turnId: null, item: { type: "user_message", clientMessageId: "steered" } },
   ] });
-  assert.equal((await host.gateway.inspect!(operation))?.status, "completed");
+  assert.equal((await host.gateway.inspect(operation))?.status, "completed");
 });
 
 test("a live view lost while completion is verified is proved again from history", async (t) => {
@@ -1607,7 +1607,7 @@ test("a live view lost while completion is verified is proved again from history
   };
   let reads = 0;
   host.ref.timeline.refetch = async () => { reads++; return { entries: [command("verify"), { turnId: "compact-1", item: BOUNDARY_ITEM }] }; };
-  const result = await host.clock.settle(host.gateway.automatic!((await refresh().then(() => host.gateway.refresh("a")))!, undefined, {
+  const result = await host.clock.settle(host.gateway.automatic((await refresh().then(() => host.gateway.refresh("a")))!, undefined, {
     id: "verify", sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
   }));
   assert.equal(result.status, "completed");
@@ -1647,7 +1647,7 @@ async function lostView(scope: CleanupScope, lost: typeof LOST_VIEW[number], { l
   host.ref.timeline.refetch = async () => { reads++; return { entries: history(id, lose) }; };
   const id = `lost-${lost}`;
   const saved: OperationEvidence[] = [];
-  const result = await host.clock.settle(host.gateway.automatic!((await host.gateway.refresh("a"))!, undefined, {
+  const result = await host.clock.settle(host.gateway.automatic((await host.gateway.refresh("a"))!, undefined, {
     id, sendBy: now(host.clock.now()) + 30_000, dispatch: admit, checkpoint: async evidence => { saved.push(evidence); }, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
   }));
   assert.equal(host.sendCount(), 1, "/compact is never sent twice");
@@ -1753,7 +1753,7 @@ test("after a lost live view, history is read at most once a second of elapsed t
   let reads = 0;
   // The page never shows the boundary, so the attempt keeps polling.
   host.ref.timeline.refetch = async () => { reads++; return { entries: [command("interval")] }; };
-  const attempt = host.gateway.automatic!((await host.gateway.refresh("a"))!, undefined, {
+  const attempt = host.gateway.automatic((await host.gateway.refresh("a"))!, undefined, {
     id: "interval", sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
   });
   // Resolves once the attempt has polled again and armed the check after it.
@@ -1912,7 +1912,7 @@ test("live observation reports a confirmed query-restart refusal promptly for bo
       await obs.saveLedger();
     }).catch((error: unknown) => { host.stop(); throw error; });
     const attempt = (kind === "automatic"
-      ? host.gateway.automatic!(agent, { expiresAt: time + 30_000, allowed: async () => true }, execution)
+      ? host.gateway.automatic(agent, { expiresAt: time + 30_000, allowed: async () => true }, execution)
       : host.gateway.compact("a", agent, execution)).finally(() => { attemptEnded = true; seen.changed(); });
     const [outcome] = await host.clock.settle(waitAll([attempt, restarted]));
     assert.equal(outcome.status, "failed", kind);
@@ -2012,7 +2012,7 @@ test("stopping the plugin after dispatch preserves request.json so a query-resta
     kind: "manual", state: "observing", createdAt: time, updatedAt: time, result: null, inputFingerprint: null,
     evidence: saved,
   };
-  const recovered = await restarted.gateway.inspect!(stored);
+  const recovered = await restarted.gateway.inspect(stored);
   assert.equal(recovered?.status, "failed");
   assert.match(recovered.detail, /query restarted/i);
   assert.equal(restarted.sendCount(), 0);
@@ -2035,7 +2035,7 @@ test("recovery accepts a confirmed query-restart refusal within the deadline and
     status: "failed", reason: "Claude query restarted before compaction ran", observedAt: 1_000_500,
     refusal: QUERY_RESTARTED_REFUSAL, prepared,
   });
-  const recovered = await host.gateway.inspect!(operation);
+  const recovered = await host.gateway.inspect(operation);
   assert.equal(recovered?.status, "failed");
   assert.match(recovered.detail, /query restarted/i);
 
@@ -2045,7 +2045,7 @@ test("recovery accepts a confirmed query-restart refusal within the deadline and
     status: "failed", reason: "Claude query restarted before compaction ran",
     observedAt: 1_000_000 + OBSERVATION_MS + 1, refusal: QUERY_RESTARTED_REFUSAL, prepared,
   });
-  assert.equal(await host.gateway.inspect!(operation), null);
+  assert.equal(await host.gateway.inspect(operation), null);
 
   // Foreign-generation completion never completes recovery, even with a matching timeline boundary.
   host.ref.timeline.refetch = async () => ({ entries: [
@@ -2056,14 +2056,14 @@ test("recovery accepts a confirmed query-restart refusal within the deadline and
     id: native.id, launchId: obs.launchId, generation: "gen-2", sessionId: "native-a", revision: 0,
     status: "completed", reason: null, observedAt: 1_000_500, refusal: QUERY_RESTARTED_REFUSAL, prepared,
   });
-  assert.equal(await host.gateway.inspect!(operation), null);
+  assert.equal(await host.gateway.inspect(operation), null);
 
   // Normal matching completion with matching boundary still succeeds.
   await obs.writeReceipt(native.id, {
     id: native.id, launchId: obs.launchId, generation: "gen-1", sessionId: "native-a", revision: 2,
     status: "completed", reason: null, observedAt: 1_000_500,
   });
-  assert.equal((await host.gateway.inspect!(operation))?.status, "completed");
+  assert.equal((await host.gateway.inspect(operation))?.status, "completed");
   host.stop();
 });
 
@@ -2249,7 +2249,7 @@ test("a send window that passes while the attempt reads fails with its own type,
     if (++reads === 2) await host.clock.tick(20);
     return refresh();
   };
-  const attempt = host.gateway.automatic!(agent, { expiresAt: host.clock.now() + 10, allowed: async () => true }, {
+  const attempt = host.gateway.automatic(agent, { expiresAt: host.clock.now() + 10, allowed: async () => true }, {
     id: "late", sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {}, current: () => true,
     fault: host.fault, cleanupFault: host.cleanupFault });
   await assert.rejects(attempt, sameAs(anInstanceOf(SendWindowPassed, { name: "SendWindowPassed", operationId: "late" })));
