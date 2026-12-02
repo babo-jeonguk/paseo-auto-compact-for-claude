@@ -8,10 +8,12 @@ import { ESLint, Linter } from 'eslint';
 import { projectRules, ruleGroups, typedRules } from '../eslint.config.mjs';
 
 // The project rules are syntax selectors, so they are checked without type
-// information against the files they are scoped to. The fixture generator's
-// .mts is TypeScript too.
+// information against the files they are scoped to, each parsed with the
+// TypeScript parser as eslint.config.mjs parses every file: the fixture
+// generator's .mts, and the .mjs tests, where a TypeScript-only form still
+// reaches the rules.
 const linter = new Linter({ configType: 'flat' });
-const config = [{ files: ['**/*.ts', '**/*.tsx', '**/*.mts'], languageOptions: { parser: tseslint.parser } },
+const config = [{ files: ['**/*.ts', '**/*.tsx', '**/*.mts', '**/*.mjs'], languageOptions: { parser: tseslint.parser } },
   ...projectRules];
 const findings = (file, code) => linter.verify(code, config, file).map(({ message, fatal }) => {
   assert(!fatal, message);
@@ -500,8 +502,8 @@ test('product code outside the client asserts no value present', () => {
 test('unit tests, their support and the fixture generator assert no value present', () => {
   const nonNull = /Forbidden non-null assertion/;
   const definite = /handle the case where it is not[^]*CODING_STANDARDS\.md "General path first"/;
-  for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'client/nested/a.test.tsx', 'tests/support/a.ts',
-    'tests/support/scope.ts', 'tests/support/gate.ts', 'tests/fixtures/a.generate.mts']) {
+  for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'client/nested/a.test.tsx',
+    'tests/support/a.ts', 'tests/support/scope.ts', 'tests/support/gate.ts', 'tests/fixtures/a.generate.mts']) {
     for (const code of [
       'const row = (await s.session("a"))!;',
       'await s.skip("a", f.agents[0].revision!);',
