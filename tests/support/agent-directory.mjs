@@ -21,7 +21,7 @@ const project = {
 };
 
 // The SDK parses the daemon's frames and owns the requests, routes and subscription lifetimes.
-export function agentDirectory(scope, { holdInitialConfig = false } = {}) {
+export function agentDirectory(scope, { holdInitialConfig = false, afterStreamRelease } = {}) {
   const signal = changes();
   const requests = [];
   const releases = [];
@@ -104,8 +104,27 @@ export function agentDirectory(scope, { holdInitialConfig = false } = {}) {
   }
 
   const latest = () => present(connections.at(-1), "transport connection");
+  // A test can hold the release seen by Discovery after the real SDK has
+  // finished with the wire. This lets the test close the SDK and drain work
+  // while the release promise it handed to Discovery is still outstanding.
+  const agents = afterStreamRelease ? {
+    ...paseo.agents,
+    async list(options) {
+      const answer = await paseo.agents.list(options);
+      if (!answer.subscription) return answer;
+      const { subscription } = answer;
+      return { ...answer, subscription: {
+        ...subscription,
+        get subscriptionId() { return subscription.subscriptionId; },
+        async release() {
+          await subscription.release();
+          await afterStreamRelease();
+        },
+      } };
+    },
+  } : paseo.agents;
   return {
-    paseo, sdkErrors, requests, releases, connect: () => client.connect(), disconnect: () => latest().disconnect(),
+    paseo: { ...paseo, agents }, sdkErrors, requests, releases, connect: () => client.connect(), disconnect: () => latest().disconnect(),
     close: () => client.close(),
     sdkFailed: () => signal.until(() => sdkErrors.length > 0),
     setProviders: next => { providers = next; },
@@ -128,9 +147,9 @@ export function agentDirectory(scope, { holdInitialConfig = false } = {}) {
         pageInfo: { hasMore, nextCursor, prevCursor: null },
       });
     },
-    failList(request) {
+    failList(request, code = "directory_unavailable") {
       request.emit("rpc_error", {
-        requestId: request.requestId, requestType: request.type, code: "directory_unavailable",
+        requestId: request.requestId, requestType: request.type, code,
         error: "Directory unavailable",
       });
     },
