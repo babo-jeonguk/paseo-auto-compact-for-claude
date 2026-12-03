@@ -21,19 +21,26 @@ const project = {
 };
 
 // The SDK parses the daemon's frames and owns the requests, routes and subscription lifetimes.
-export function agentDirectory(scope) {
+export function agentDirectory(scope, { holdInitialConfig = false } = {}) {
   const signal = changes();
   const requests = [];
   const releases = [];
   const pendingReleases = new Set();
   const sdkErrors = [];
+  const configs = [];
   const connections = [];
   let holdRelease = false;
+  let providers = {};
 
   const client = new DaemonClient({
     url: "ws://127.0.0.1:6767/ws", clientId: "agent-directory-test",
     reconnect: { enabled: false },
-    logger: { trace() {}, debug() {}, info() {}, warn() {}, error({ err }) { if (err) sdkErrors.push(err); } },
+    logger: { trace() {}, debug() {}, info() {}, warn() {}, error({ err }) {
+      if (err) {
+        sdkErrors.push(err);
+        signal.changed();
+      }
+    } },
     transportFactory: () => {
       const events = new Map();
       const listen = event => listener => {
@@ -57,9 +64,12 @@ export function agentDirectory(scope) {
           }
           const message = outbound.message;
           if (message?.type === "get_daemon_config_request") {
-            queueMicrotask(() => emit("get_daemon_config_response", {
-              requestId: message.requestId, config: { mcp: { injectIntoAgents: false } },
-            }));
+            const finish = () => emit("get_daemon_config_response", {
+              requestId: message.requestId, config: { mcp: { injectIntoAgents: false }, providers },
+            });
+            configs.push(finish);
+            signal.changed();
+            if (!holdInitialConfig || configs.length > 1) queueMicrotask(finish);
           }
           if (message?.type === "fetch_agents_request") {
             requests.push({ ...message, emit });
@@ -96,6 +106,13 @@ export function agentDirectory(scope) {
   const latest = () => present(connections.at(-1), "transport connection");
   return {
     paseo, sdkErrors, requests, releases, connect: () => client.connect(), disconnect: () => latest().disconnect(),
+    close: () => client.close(),
+    sdkFailed: () => signal.until(() => sdkErrors.length > 0),
+    setProviders: next => { providers = next; },
+    async initialConfig() {
+      await signal.until(() => configs.length > 0);
+      return present(configs[0], "initial config request");
+    },
     holdReleases: () => { holdRelease = true; }, finishReleases,
     async list(index) {
       await signal.until(() => requests.length > index);
