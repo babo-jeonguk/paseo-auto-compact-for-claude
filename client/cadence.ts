@@ -163,7 +163,7 @@ export function nextRenderAt(input: {
   return times.length ? Math.min(...times) : null;
 }
 
-export type DirectoryTrigger = "mount" | "reconnect" | "visible" | "agents-changed" | "interval";
+export type DirectoryTrigger = "mount" | "reconnect" | "visible" | "interval";
 
 export function directoryRefreshDelay(input: { trigger: DirectoryTrigger; active: boolean }): number | false {
   if (!input.active) return false;

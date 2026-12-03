@@ -97,7 +97,7 @@ test("status stays fresh across one missed poll, and one failed poll does not re
   assert.ok(STATUS_FRESH_MS > SESSION_POLL_MS, "the poll after a failed one lands inside the grace");
 });
 
-test("directory discovery refreshes at once on mount, reconnect, visibility and directory changes", () => {
+test("directory discovery refreshes at once on mount, reconnect and visibility", () => {
   for (const trigger of ["mount", "reconnect", "visible"])
     assert.equal(directoryRefreshDelay({ trigger, active: true }), 0, trigger);
   assert.equal(directoryRefreshDelay({ trigger: "interval", active: true }), 5 * 60_000);

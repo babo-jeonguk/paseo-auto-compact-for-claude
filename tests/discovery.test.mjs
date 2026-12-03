@@ -26,11 +26,11 @@ async function discovery(scope) {
   const reconnects = [];
   const surfaceListeners = new Set();
   let brokenAgent;
-  const subscribeReconnect = cadence.onHostReconnected(() => {
+  const unsubscribeReconnect = cadence.onHostReconnected(() => {
     reconnects.push("reconnected");
     signal.changed();
   });
-  scope.defer(subscribeReconnect);
+  scope.defer(unsubscribeReconnect);
   const report = (subject, error) => { reports.push({ subject, error }); signal.changed(); };
   const installation = installDiscovery({
     paseo: daemon.paseo,
@@ -61,13 +61,19 @@ async function discovery(scope) {
     daemon.finishReleases();
     return installation.stop();
   });
+  const surface = active => { for (const listener of surfaceListeners) listener(active); };
   return {
     ...daemon, ...installation, pills, registrationChanges, reports, disconnects, reconnects, timers, signal, report,
     breakRegistration(id, error) { brokenAgent = { id, error }; },
     repairRegistration() { brokenAgent = undefined; },
-    surface(active) { for (const listener of surfaceListeners) listener(active); },
+    surface,
     get surfaceObservers() { return surfaceListeners.size; },
-    focus() { this.surface(false); this.surface(true); },
+    focus() { surface(false); surface(true); },
+    recoverStatus() {
+      const status = cadence.sessionFailures("host:recovering");
+      status.record("failure");
+      status.record("success");
+    },
   };
 }
 
@@ -92,7 +98,7 @@ function mountStatus(scope, fixture, agentId, { firstRead } = {}) {
   scope.defer(observer.subscribe(() => signal.changed()));
   const unmount = bindAgentStatus(fixture.subscribe, queryClient, { hostId: "host", agentId }, fixture.report);
   scope.defer(unmount);
-  return { reads, unmount, until: signal.until, get result() { return observer.getCurrentResult(); } };
+  return { queryClient, reads, unmount, until: signal.until, get result() { return observer.getCurrentResult(); } };
 }
 
 test("a plain list and local listener do not receive agent updates without a stream", async t => {
@@ -178,7 +184,7 @@ test("directory updates delivered during a held page survive its stale entries",
 
   fixture.upsert("live", agent("moved", { workspaceId: "new" }));
   fixture.remove("live", "removed");
-  fixture.page(continuation, [agent("moved"), agent("removed")]);
+  fixture.page(continuation, [agent("moved", { workspaceId: "stale" }), agent("removed")]);
   await fixture.signal.until(() => fixture.pills.get("moved") === "new" && !fixture.pills.has("removed"));
   assert.deepEqual(fixture.registrationChanges, [
     ["moved", "w"], ["removed", "w"], ["moved", null], ["moved", "new"], ["removed", null],
@@ -350,4 +356,106 @@ test("stopping cancels a deferred status invalidation before the old RPC settles
   firstRead.resolve("old");
   await status.until(() => status.result.isSuccess);
   assert.deepEqual(status.reads, ["a"]);
+});
+
+test("refresh triggers heard during a read share one further read while visible", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  fixture.focus();
+  const held = await fixture.list(1);
+  fixture.focus();
+  fixture.focus();
+  fixture.page(held, [agent("a")]);
+
+  const next = await fixture.list(2);
+  fixture.upsert("live", agent("after"));
+  fixture.page(next, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("after"));
+  assert.equal(fixture.requests.length, 3);
+});
+
+test("the safety refresh due during a held read runs after it", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  fixture.focus();
+  const held = await fixture.list(1);
+  await fixture.timers.tick(DIRECTORY_REFRESH_MS);
+  fixture.page(held, [agent("a")]);
+
+  const refresh = await fixture.list(2);
+  assert.equal(refresh.subscribe, undefined);
+  fixture.page(refresh, [agent("after")]);
+  await fixture.signal.until(() => fixture.pills.has("after"));
+});
+
+test("a queued refresh waits for the next visible event if the app hides before it starts", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  fixture.focus();
+  const held = await fixture.list(1);
+  fixture.focus();
+  fixture.surface(false);
+  fixture.upsert("live", agent("after"));
+  fixture.page(held, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("after"));
+  assert.equal(fixture.requests.length, 2);
+  fixture.surface(true);
+  fixture.page(await fixture.list(2), [agent("visible")]);
+  await fixture.signal.until(() => fixture.pills.has("visible"));
+  assert.deepEqual([...fixture.pills.keys()], ["visible"]);
+});
+
+test("a recovered status read refreshes discovery and announces recovery", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  fixture.recoverStatus();
+  await fixture.timers.tick(0);
+  fixture.page(await fixture.list(1), [agent("after")]);
+  await fixture.signal.until(() => fixture.pills.has("after"));
+  assert.deepEqual(fixture.reconnects, ["reconnected"]);
+});
+
+test("a plain read completing after stop cannot register a pill", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  fixture.focus();
+  const held = await fixture.list(1);
+  const stopping = fixture.stop();
+  await fixture.release(0);
+  fixture.page(held, [agent("late")]);
+  await stopping;
+  assert.deepEqual(fixture.registrationChanges, [["a", "w"], ["a", null]]);
+  assert.deepEqual(fixture.reports, []);
+});
+
+test("an incomplete directory page that omits its continuation cannot remove an absent pill", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  fixture.focus();
+  const request = await fixture.list(1);
+  fixture.page(request, [], { hasMore: true });
+  await fixture.signal.until(() => fixture.reports.length === 1);
+  assert.deepEqual([...fixture.pills.keys()], ["a"]);
+});
+
+test("two mounted views of one status query share the read for a single stream update", async t => {
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  const status = mountStatus(scope, fixture, "a");
+  scope.defer(bindAgentStatus(fixture.subscribe, status.queryClient, { hostId: "host", agentId: "a" }, fixture.report));
+  await status.until(() => status.result.isSuccess);
+
+  fixture.upsert("live", agent("a"));
+  await status.until(() => status.reads.length >= 2 && !status.result.isFetching);
+  fixture.upsert("live", agent("b"));
+  await fixture.signal.until(() => fixture.pills.has("b"));
+  assert.deepEqual(status.reads, ["a", "a"]);
 });

@@ -18,7 +18,7 @@ export function installConversationControls(client: PluginClientContext, report:
   function register(agent: DiscoveredAgent, workspaceId: string): { remove(): void } {
     let registration: PluginButtonRegistration | undefined;
     function StatusIcon(props: PluginButtonIconProps) {
-      const state = useConversation(props.host.id, agent.id);
+      const state = useConversation(props.host.id, agent.id, discovery.subscribe);
       useEffect(() => {
         registration?.update({
           label: pillLabel(state.status),
@@ -33,7 +33,9 @@ export function installConversationControls(client: PluginClientContext, report:
       agentId: agent.id,
       button: {
         title: "Auto Compact",
-        icon: StatusIcon,
+        icon: (props) => (
+          <ReporterContext.Provider value={report}><StatusIcon {...props} /></ReporterContext.Provider>
+        ),
         behavior: {
           kind: "popover",
           Content: (props) => (
@@ -41,6 +43,7 @@ export function installConversationControls(client: PluginClientContext, report:
               <ConversationControls
                 {...props}
                 agentId={agent.id}
+                subscribe={discovery.subscribe}
                 onSettings={() => {
                   props.close();
                   client.openSettings("automation");
@@ -54,12 +57,13 @@ export function installConversationControls(client: PluginClientContext, report:
     return registration;
   }
 
-  return installDiscovery({
+  const discovery = installDiscovery({
     paseo: client.paseo,
     register,
     surface: { active: surfaceActive(AppState.currentState), onChange: onSurfaceChange },
     signals: { hostFailed, hostReconnected, onSessionRecovered },
     timers: systemClockTimers,
     report,
-  }).stop;
+  });
+  return discovery.stop;
 }

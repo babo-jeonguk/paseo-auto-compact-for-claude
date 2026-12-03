@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
-  usePaseo,
   useRpc,
   useSettings,
   type PluginButtonContentProps,
@@ -25,12 +24,15 @@ import { sharedClock } from "./clock";
 import { useStateChanges } from "./state-events";
 import { useClockRender, useSurfaceActive } from "./surface";
 import { Toggle } from "./toggle";
+import { bindAgentStatus } from "./agent-status";
+import type { AgentChanges } from "./discovery";
+import { useReport } from "./report";
 
-export function useConversation(hostId: string, agentId: string) {
+export function useConversation(hostId: string, agentId: string, subscribe: AgentChanges) {
   const read = useRpc(sessionRpc);
   const settings = useSettings(compactSettings);
   const queryClient = useQueryClient();
-  const paseo = usePaseo();
+  const report = useReport();
   const key = sessionKey(hostId, agentId);
   const active = useSurfaceActive();
   const failures = sessionFailures(key.join(":"));
@@ -72,11 +74,8 @@ export function useConversation(hostId: string, agentId: string) {
   );
   const now = sharedClock.now();
   useEffect(
-    () =>
-      paseo.agents.ref(agentId).subscribe(() => {
-        void queryClient.invalidateQueries({ queryKey: sessionKey(hostId, agentId) });
-      }),
-    [paseo, agentId, hostId, queryClient]
+    () => bindAgentStatus(subscribe, queryClient, { hostId, agentId }, report),
+    [subscribe, agentId, hostId, queryClient, report]
   );
   const row = query.data?.row ?? null;
   const fresh = !query.isError && query.dataUpdatedAt > 0 && now - query.dataUpdatedAt < STATUS_FRESH_MS;
@@ -120,9 +119,10 @@ export function ConversationControls({
   host,
   theme,
   layout,
+  subscribe,
   onSettings,
-}: PluginButtonContentProps & { agentId: string; onSettings(): void }) {
-  const state = useConversation(host.id, agentId);
+}: PluginButtonContentProps & { agentId: string; subscribe: AgentChanges; onSettings(): void }) {
+  const state = useConversation(host.id, agentId, subscribe);
   const { row, query, settings, ready, status } = state;
   const queryClient = useQueryClient();
   const toast = useToast();

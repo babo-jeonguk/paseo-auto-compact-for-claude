@@ -36,19 +36,30 @@ export function changedQueries(event: StateChangeEvent, view: StateChangeView) {
 export async function refetchChanged(
   queryClient: QueryClient,
   queries: NonNullable<ReturnType<typeof changedQueries>>,
+  lifetimes: readonly AbortSignal[] = [],
 ): Promise<void> {
   const cache = queryClient.getQueryCache();
+  const stopped = () => lifetimes.some(signal => signal.aborted);
+  if (stopped()) return;
   await Promise.all(cache.findAll(queries).map(async query => {
     const own = { queryKey: query.queryKey, exact: true };
-    if (queryClient.isFetching(own) > 0)
-      await new Promise<void>(resolve => {
-        const unsubscribe = cache.subscribe(() => {
-          if (queryClient.isFetching(own) > 0) return;
+    const waiting = queryClient.isFetching(own) > 0
+      ? new Promise<void>(resolve => {
+        const finish = () => {
           unsubscribe();
+          for (const signal of lifetimes) signal.removeEventListener("abort", finish);
           resolve();
+        };
+        const unsubscribe = cache.subscribe(() => {
+          if (queryClient.isFetching(own) === 0) finish();
         });
-      });
-    await queryClient.invalidateQueries(own, { cancelRefetch: false });
+        for (const signal of lifetimes) signal.addEventListener("abort", finish);
+      })
+      : undefined;
+    // Views told by the same delivery see the same in-flight state before any
+    // of them starts the next read.
+    await waiting;
+    if (!stopped()) await queryClient.invalidateQueries(own, { cancelRefetch: false });
   }));
 }
 

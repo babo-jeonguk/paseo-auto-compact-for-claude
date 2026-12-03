@@ -25,6 +25,7 @@ export function agentDirectory(scope) {
   const signal = changes();
   const requests = [];
   const releases = [];
+  const pendingReleases = new Set();
   const sdkErrors = [];
   const connections = [];
   let holdRelease = false;
@@ -66,7 +67,11 @@ export function agentDirectory(scope) {
           }
           if (message?.type === "subscription.release.request") {
             const { requestId, subscriptionId } = message;
-            const finish = () => emit("subscription.release.response", { requestId, subscriptionId });
+            const finish = () => {
+              pendingReleases.delete(finish);
+              emit("subscription.release.response", { requestId, subscriptionId });
+            };
+            pendingReleases.add(finish);
             releases.push({ subscriptionId, finish });
             signal.changed();
             if (!holdRelease) queueMicrotask(finish);
@@ -76,16 +81,16 @@ export function agentDirectory(scope) {
     },
   });
   // close() ends the SDK's own handshake, request and heartbeat timers.
-  scope.defer(() => client.close());
-  const paseo = createPaseoApi(client);
-  scope.defer(() => {
-    finishReleases();
-    return paseo.dispose();
+  let paseo;
+  scope.defer(async () => {
+    await client.close();
+    await paseo?.dispose();
   });
+  paseo = createPaseoApi(client);
 
   function finishReleases() {
     holdRelease = false;
-    for (const release of releases) release.finish();
+    for (const finish of pendingReleases) finish();
   }
 
   const latest = () => present(connections.at(-1), "transport connection");
@@ -100,10 +105,10 @@ export function agentDirectory(scope) {
       await signal.until(() => releases.length > index);
       return present(releases[index], "subscription release request");
     },
-    page(request, agents, { subscriptionId, nextCursor = null } = {}) {
+    page(request, agents, { subscriptionId, nextCursor = null, hasMore = nextCursor !== null } = {}) {
       request.emit("fetch_agents_response", {
         requestId: request.requestId, subscriptionId, entries: agents.map(agent => ({ agent, project })),
-        pageInfo: { hasMore: nextCursor !== null, nextCursor, prevCursor: null },
+        pageInfo: { hasMore, nextCursor, prevCursor: null },
       });
     },
     failList(request) {

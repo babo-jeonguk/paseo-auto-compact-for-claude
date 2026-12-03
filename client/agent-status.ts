@@ -1,12 +1,23 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { AgentChanges } from "./discovery";
 import type { ClientReport } from "./report";
+import { sessionKey } from "./session-state";
+import { refetchChanged } from "./state-events";
 
 export function bindAgentStatus(
-  _subscribe: AgentChanges,
-  _queryClient: QueryClient,
-  _view: { hostId: string; agentId: string },
-  _report: ClientReport,
+  subscribe: AgentChanges,
+  queryClient: QueryClient,
+  view: { hostId: string; agentId: string },
+  report: ClientReport,
 ): () => void {
-  throw new Error("not implemented");
+  const mounted = new AbortController();
+  const queries = { queryKey: sessionKey(view.hostId, view.agentId) };
+  const unsubscribe = subscribe(view.agentId, stream => {
+    refetchChanged(queryClient, queries, [mounted.signal, stream])
+      .catch(error => report("conversation status", error));
+  });
+  return () => {
+    mounted.abort();
+    unsubscribe();
+  };
 }
