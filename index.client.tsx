@@ -18,7 +18,7 @@ export default function contribute(client: PluginClientContext) {
   });
   const stopConversations = installConversationControls(client, report);
   return async () => {
-    stopConversations();
+    await stopConversations();
     await stopSettings();
   };
 }

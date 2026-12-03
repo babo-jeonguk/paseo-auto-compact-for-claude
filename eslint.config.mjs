@@ -57,7 +57,7 @@ const turnWait = 'A unit test does not wait for a bare event-loop turn: work can
 const serverRealTime = 'Server code waits on time only through the injected timers (Timers), whose one real ' +
   'implementation is systemTimers in server/deadline.ts, so a unit test drives every wait and can tell when ' +
   'processing has ended (CODING_STANDARDS.md "Decisions apart from effects").';
-const combinedWait = 'Server code and unit tests wait on several works through waitAll in server/group.ts, ' +
+const combinedWait = 'Server code and unit tests wait on several works through waitAll in shared/wait-all.ts, ' +
   'which waits for every work and delivers every failure. A fail-fast combinator consumes the rejection of a work ' +
   'that fails after another already has, and race or any leaves the other works running unowned; a test that ' +
   'waits for whichever of two things happens first waits on observable state (CODING_STANDARDS.md ' +

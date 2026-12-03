@@ -1,175 +1,955 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { bindAgentStatus } from "../client/agent-status.ts";
 import { installDiscovery } from "../client/discovery.ts";
 import { DIRECTORY_REFRESH_MS, createSessionSignals } from "../client/cadence.ts";
+import { sessionKey } from "../client/session-state.ts";
+import { agent, agentDirectory } from "./support/agent-directory.mjs";
 import { changes } from "./support/changes.ts";
 import { drainer } from "./support/drained.ts";
-import { gate } from "./support/gate.ts";
+import { gate, held } from "./support/gate.ts";
 import { assertSame } from "./support/same.ts";
 import { cleanupScope } from "./support/scope.ts";
 import { fakeTimers } from "./support/timers.ts";
+import { waitAll } from "../server/group.ts";
 
-// A conversation as the host lists it, eligible for controls unless changed.
-const agent = (id, fields = {}) => ({ id, provider: "claude", workspaceId: "w", archivedAt: null, internal: false,
-  background: false, providerUnavailable: false, labels: {}, status: "idle", ...fields });
-
-// Discovery installed against a fake host. `listing` holds the first agent
-// listing; `listFailure` and `registerFailure` make the listing or the next
-// registration fail. Every listing, registration, report and reconnect
-// announcement is recorded and wakes the tests waiting on it.
-function discovery(scope, options = {}) {
+async function discovery(scope, options) {
+  const daemon = agentDirectory(scope, options);
+  await daemon.connect();
   const signal = changes();
   const timers = fakeTimers();
-  // The cadence's own signals on the same timers; each time the status
-  // controls are told the host is back is counted.
-  const signals = createSessionSignals(timers);
-  signals.onHostReconnected(() => { state.reconnects++; signal.changed(); });
-  const listeners = new Set();
+  const cadence = createSessionSignals(timers);
+  const pills = new Map();
+  const reports = [];
+  const registrationChanges = [];
+  const disconnects = [];
+  const reconnects = [];
   const surfaceListeners = new Set();
-  const state = { lists: 0, listFailure: options.listFailure ?? null, registerFailure: options.registerFailure ?? null,
-    listing: options.listing ?? null, registered: [], reports: [], reconnects: 0 };
-  const paseo = {
-    config: { get: async () => ({ config: { providers: {} } }) },
-    agents: {
-      list: async () => {
-        state.lists++;
-        signal.changed();
-        const listing = state.listing;
-        state.listing = null;
-        if (listing) await listing.pass();
-        if (state.listFailure) throw state.listFailure;
-        return { entries: [{ agent: agent("a") }], pageInfo: { hasMore: false, nextCursor: null } };
-      },
-      subscribe: listener => {
-        listeners.add(listener);
-        return () => { listeners.delete(listener); };
-      },
-    },
-  };
-  scope.defer(installDiscovery({
-    paseo,
-    register: (registered, workspaceId) => {
-      const failure = state.registerFailure;
-      state.registerFailure = null;
-      if (failure) throw failure;
-      state.registered.push([registered.id, workspaceId]);
+  let brokenAgent;
+  let brokenRemoval;
+  const unsubscribeReconnect = cadence.onHostReconnected(() => {
+    reconnects.push("reconnected");
+    signal.changed();
+  });
+  scope.defer(unsubscribeReconnect);
+  const report = (subject, error) => { reports.push({ subject, error }); signal.changed(); };
+  const installation = installDiscovery({
+    paseo: daemon.paseo,
+    register: ({ id }, workspaceId) => {
+      if (brokenAgent?.id === id) throw brokenAgent.error;
+      pills.set(id, workspaceId);
+      registrationChanges.push([id, workspaceId]);
       signal.changed();
-      return { remove: () => {} };
+      return { remove() {
+        if (brokenRemoval?.id === id) throw brokenRemoval.error;
+        pills.delete(id);
+        registrationChanges.push([id, null]);
+        signal.changed();
+      } };
     },
     surface: { active: true, onChange: listener => {
       surfaceListeners.add(listener);
-      return () => { surfaceListeners.delete(listener); };
+      return () => surfaceListeners.delete(listener);
     } },
-    signals,
+    signals: { ...cadence, hostFailed() {
+      cadence.hostFailed();
+      disconnects.push("failed");
+      signal.changed();
+    } },
     timers,
-    report: (subject, error) => { state.reports.push({ subject, error }); signal.changed(); },
-  }));
-  return { state, signal, timers, emit: update => { for (const listener of listeners) listener(update); },
-    // A conversation's status read that succeeds after a failure.
-    recover: () => {
-      const status = signals.sessionFailures("host:recovering");
+    report,
+  });
+  scope.defer(() => {
+    daemon.finishReleases();
+    return installation.stop();
+  });
+  const surface = active => { for (const listener of surfaceListeners) listener(active); };
+  return {
+    ...daemon, ...installation, pills, registrationChanges, reports, disconnects, reconnects, timers, signal, report,
+    breakRegistration(id, error) { brokenAgent = { id, error }; },
+    repairRegistration() { brokenAgent = undefined; },
+    breakRemoval(id, error) { brokenRemoval = { id, error }; },
+    repairRemoval() { brokenRemoval = undefined; },
+    surface,
+    get surfaceObservers() { return surfaceListeners.size; },
+    focus() { surface(false); surface(true); },
+    recoverStatus() {
+      const status = cadence.sessionFailures("host:recovering");
       status.record("failure");
       status.record("success");
     },
-    // The app being shown or hidden, as Paseo's app state reports it.
-    surface: active => { for (const listener of surfaceListeners) listener(active); } };
+  };
 }
 
-test("a host listing failure is no defect: nothing is reported, and the next host event retries after a reconnect", async (t) => {
+async function open(fixture, agents = []) {
+  const request = await fixture.list(0);
+  assert.deepEqual(request.subscribe, {}, "discovery must request delivery from the host");
+  assert.deepEqual(request.filter, { includeBackground: true });
+  fixture.page(request, agents, { subscriptionId: "live" });
+}
+
+function mountStatus(scope, fixture, agentId, { firstRead } = {}) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  scope.defer(() => queryClient.clear());
+  const queryKey = sessionKey("host", agentId);
+  const signal = changes();
+  const reads = [];
+  const observer = new QueryObserver(queryClient, { queryKey, async queryFn() {
+    reads.push(agentId);
+    signal.changed();
+    return reads.length === 1 && firstRead ? await firstRead.promise : agentId;
+  } });
+  scope.defer(observer.subscribe(() => signal.changed()));
+  function mount() {
+    let deliveries = 0;
+    const subscribe = (id, listener) => fixture.subscribe(id, lifetimes => {
+      listener(lifetimes);
+      deliveries += 1;
+    });
+    const unmount = bindAgentStatus(subscribe, queryClient, { hostId: "host", agentId }, fixture.report);
+    scope.defer(unmount);
+    return { unmount, get deliveries() { return deliveries; } };
+  }
+  return { mount, reads, view: mount(), until: signal.until,
+    get result() { return observer.getCurrentResult(); },
+  };
+}
+
+test("a plain list and local listener do not receive agent updates without a stream", async t => {
   const scope = cleanupScope(t);
+  const daemon = agentDirectory(scope);
+  await daemon.connect();
+  const updates = [];
+  scope.defer(daemon.paseo.agents.subscribe(update => updates.push(update)));
+  const read = daemon.paseo.agents.list({ filter: { includeBackground: true } });
+  const request = await daemon.list(0);
+  assert.equal(request.subscribe, undefined);
+  daemon.page(request, [agent("a")]);
+  assert.equal((await read).entries[0]?.agent.id, "a");
+  daemon.upsert("unowned", agent("b"));
+  assert.deepEqual(updates, []);
+});
+
+test("one stream adds, moves and removes pills and mounted status reads only its conversation", async t => {
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  const status = mountStatus(scope, fixture, "a");
+  await status.until(() => status.result.isSuccess);
+
+  fixture.upsert("live", agent("b"));
+  await fixture.signal.until(() => fixture.pills.get("b") === "w");
+  fixture.upsert("live", agent("a", { workspaceId: "new-workspace" }));
+  await status.until(() => status.reads.length === 2 && !status.result.isFetching);
+  assert.equal(fixture.pills.get("a"), "new-workspace");
+  assert.deepEqual(status.reads, ["a", "a"]);
+
+  status.view.unmount();
+  fixture.upsert("live", agent("a", { archivedAt: "2026-01-01" }));
+  fixture.remove("live", "b");
+  await fixture.signal.until(() => fixture.pills.size === 0);
+  assert.deepEqual(status.reads, ["a", "a"]);
+  assert.equal(fixture.requests.length, 1);
+  assert.deepEqual(fixture.reports, []);
+});
+
+test("initial and restored snapshots are page one and only a complete read removes absent pills", async t => {
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  const request = await fixture.list(0);
+  assert.deepEqual(request.subscribe, {});
+  fixture.page(request, [agent("a")], { subscriptionId: "live", nextCursor: "second" });
+  const continuation = await fixture.list(1);
+  assert.deepEqual(continuation.filter, request.filter);
+  assert.equal(continuation.page.cursor, "second");
+  assert.equal(continuation.subscribe, undefined);
+  fixture.page(continuation, [agent("b")]);
+  await fixture.signal.until(() => fixture.pills.size === 2);
+  const status = mountStatus(scope, fixture, "b");
+  const absent = mountStatus(scope, fixture, "a");
+  await waitAll([status.until(() => status.result.isSuccess), absent.until(() => absent.result.isSuccess)]);
+
+  fixture.disconnect();
+  await fixture.connect();
+  const restored = await fixture.list(2);
+  assert.deepEqual(restored.subscribe, {});
+  fixture.page(restored, [agent("b")], { subscriptionId: "restored", nextCursor: "second" });
+  const failed = await fixture.list(3);
+  assert.deepEqual(failed.filter, request.filter);
+  assert.equal(failed.subscribe, undefined);
+  assert.equal(failed.page.cursor, "second");
+  fixture.failList(failed);
+  await fixture.signal.until(() => fixture.disconnects.length === 1);
+  assert.deepEqual([...fixture.pills.keys()], ["a", "b"]);
+
+  fixture.focus();
+  const refresh = await fixture.list(4);
+  assert.equal(refresh.subscribe, undefined);
+  fixture.page(refresh, [agent("b"), agent("c")]);
+  await fixture.signal.until(() => fixture.pills.has("c"));
+  assert.deepEqual([...fixture.pills.keys()], ["b", "c"]);
+  assert.equal(fixture.releases.length, 0, "the SDK restored the existing handle");
+  assert.deepEqual(status.reads, ["b", "b"]);
+  assert.deepEqual(absent.reads, ["a"]);
+});
+
+test("directory updates delivered during a held page survive its stale entries", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("moved"), agent("removed")]);
+  await fixture.signal.until(() => fixture.pills.size === 2);
+  fixture.focus();
+  fixture.page(await fixture.list(1), [], { nextCursor: "held" });
+  const continuation = await fixture.list(2);
+
+  fixture.upsert("live", agent("moved", { workspaceId: "new" }));
+  fixture.remove("live", "removed");
+  fixture.page(continuation, [agent("moved", { workspaceId: "stale" }), agent("removed")]);
+  await fixture.signal.until(() => fixture.pills.get("moved") === "new" && !fixture.pills.has("removed"));
+  assert.deepEqual(fixture.registrationChanges, [
+    ["moved", "w"], ["removed", "w"], ["moved", null], ["moved", "new"], ["removed", null],
+  ]);
+});
+
+test("a live upsert retries a failed refresh without a status view and announces one recovery", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  fixture.focus();
+  fixture.failList(await fixture.list(1));
+  await fixture.signal.until(() => fixture.disconnects.length === 1);
+
+  fixture.upsert("live", agent("a"));
+  const retry = await fixture.list(2);
+  assert.equal(retry.subscribe, undefined);
+  fixture.upsert("live", agent("a"));
+  fixture.page(retry, [agent("a"), agent("retry-result")]);
+  await fixture.signal.until(() => fixture.pills.has("retry-result"));
+  assert.deepEqual(fixture.reconnects, ["reconnected"]);
+});
+
+test("a transient disconnect restores the same handle and its snapshot updates mounted status", async t => {
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("a"), agent("removed")]);
+  await fixture.signal.until(() => fixture.pills.size === 2);
+  const status = mountStatus(scope, fixture, "a");
+  await status.until(() => status.result.isSuccess);
+  fixture.focus();
+  await fixture.list(1);
+  fixture.disconnect();
+  await fixture.signal.until(() => fixture.disconnects.length === 1);
+  await fixture.connect();
+  fixture.page(await fixture.list(2), [agent("a"), agent("added")], { subscriptionId: "restored" });
+  await status.until(() => status.reads.length === 2 && !status.result.isFetching);
+  assert.deepEqual([...fixture.pills.keys()], ["a", "added"]);
+  assert.deepEqual(fixture.reconnects, ["reconnected"]);
+  assert.deepEqual(fixture.reports, []);
+  assert.equal(fixture.requests.length, 3);
+});
+
+test("a failed open falls back to a plain list and the safety cadence reopens the stream", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  const request = await fixture.list(0);
+  assert.deepEqual(request.subscribe, {});
+  // A host can decline an open while its plain directory reads still succeed.
+  fixture.failList(request);
+  const fallback = await fixture.list(1);
+  assert.equal(fallback.subscribe, undefined);
+  fixture.page(fallback, [agent("fallback")]);
+  await fixture.signal.until(() => fixture.pills.has("fallback"));
+  assert.equal(fixture.reports.length, 1);
+  await fixture.timers.tick(DIRECTORY_REFRESH_MS);
+  const retry = await fixture.list(2);
+  assert.deepEqual(retry.subscribe, {});
+  fixture.page(retry, [agent("reopened")], { subscriptionId: "replacement" });
+  await fixture.signal.until(() => fixture.pills.has("reopened"));
+  assert(!fixture.pills.has("fallback"));
+});
+
+test("a terminal restore error retires the stream and the next visible refresh reopens it", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  fixture.disconnect();
+  await fixture.connect();
+  fixture.failList(await fixture.list(1));
+  await fixture.signal.until(() => fixture.reports.length === 1);
+  const fallback = await fixture.list(2);
+  fixture.page(fallback, [agent("fallback")]);
+  await fixture.signal.until(() => fixture.pills.has("fallback"));
+  fixture.focus();
+  const retry = await fixture.list(3);
+  assert.deepEqual(retry.subscribe, {});
+  fixture.page(retry, [agent("new")], { subscriptionId: "replacement" });
+
+  fixture.upsert("live", agent("retired"));
+  fixture.upsert("replacement", agent("current"));
+  await fixture.signal.until(() => fixture.pills.has("current"));
+  assert.deepEqual([...fixture.pills.keys()], ["new", "current"]);
+});
+
+test("stopping before open completes aborts it and the SDK releases a late accepted stream", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  const request = await fixture.list(0);
+  assert.deepEqual(request.subscribe, {});
+  await fixture.stop();
+  assert.equal(fixture.timers.pending, 0);
+  assert.equal(fixture.surfaceObservers, 0);
+  fixture.page(request, [agent("late")], { subscriptionId: "late" });
+  assert.equal((await fixture.release(0)).subscriptionId, "late");
+  await fixture.paseo.dispose();
+  fixture.upsert("late", agent("late-update"));
+  assert.deepEqual(fixture.registrationChanges, []);
+  assert.deepEqual(fixture.reports, []);
+});
+
+for (const concurrentDispose of [false, true]) {
+  test(`stop awaits stream release ${concurrentDispose ? "alongside host disposal" : "with a live handle"}`, async t => {
+    const drained = drainer();
+    const scope = cleanupScope(t);
+    const release = gate(scope);
+    const fixture = await discovery(scope, { afterStreamRelease: release.pass });
+    await open(fixture, [agent("a")]);
+    await fixture.signal.until(() => fixture.pills.has("a"));
+    fixture.holdReleases();
+    let stopped = false;
+    const disposed = concurrentDispose ? fixture.paseo.dispose() : Promise.resolve();
+    const stopping = fixture.stop().then(() => { stopped = true; });
+    assert.equal((await fixture.release(0)).subscriptionId, "live");
+    assert.equal(stopped, false);
+    assert.equal(fixture.timers.pending, 0);
+    assert.equal(fixture.surfaceObservers, 0);
+    fixture.upsert("live", agent("late"));
+    fixture.finishReleases();
+    await release.reached;
+    await fixture.close();
+    await drained();
+    assert.equal(stopped, false, "stop remains pending until the acquired handle's release settles");
+    release.release();
+    await waitAll([stopping, disposed]);
+    assert.deepEqual(fixture.registrationChanges, [["a", "w"], ["a", null]]);
+    assert.equal(fixture.releases.length, 1);
+    assert.deepEqual(fixture.reports, []);
+  });
+}
+
+test("stream reconciliation defects reach the client reporter and a later safety refresh still runs", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  const snapshotDefect = new TypeError("snapshot registration failed");
+  fixture.breakRegistration("snapshot", snapshotDefect);
+  await open(fixture, [agent("snapshot")]);
+  await fixture.signal.until(() => fixture.reports.length === 1);
+  const updateDefect = new TypeError("update registration failed");
+  fixture.breakRegistration("update", updateDefect);
+  fixture.upsert("live", agent("update"));
+  await fixture.signal.until(() => fixture.reports.length === 2);
+  assertSame(fixture.reports, [
+    { subject: "discovery", error: snapshotDefect },
+    { subject: "discovery", error: updateDefect },
+  ]);
+  assert.deepEqual(fixture.sdkErrors, []);
+  fixture.repairRegistration();
+  await fixture.timers.tick(DIRECTORY_REFRESH_MS);
+  fixture.page(await fixture.list(1), [agent("snapshot"), agent("update")]);
+  await fixture.signal.until(() => fixture.pills.size === 2);
+});
+
+test("an agent update during the first status read causes another read after it settles", async t => {
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  const firstRead = held(scope);
+  const status = mountStatus(scope, fixture, "a", { firstRead });
+  await status.until(() => status.reads.length === 1);
+  fixture.upsert("live", agent("a", { workspaceId: "new" }));
+  await fixture.signal.until(() => fixture.pills.get("a") === "new");
+  firstRead.resolve("old");
+  await status.until(() => status.result.data === "a");
+  assert.deepEqual(status.reads, ["a", "a"]);
+});
+
+test("stopping cancels a deferred status invalidation before the old RPC settles", async t => {
   const drained = drainer();
-  const fixture = discovery(scope, { listFailure: new Error("Daemon client closed") });
-  const { state, signal } = fixture;
-  await signal.until(() => state.lists === 1);
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  const firstRead = held(scope);
+  const status = mountStatus(scope, fixture, "a", { firstRead });
+  await status.until(() => status.reads.length === 1);
+  fixture.upsert("live", agent("a", { workspaceId: "new" }));
+  await fixture.signal.until(() => fixture.pills.get("a") === "new");
+  await fixture.stop();
+  firstRead.resolve("old");
+  await status.until(() => status.result.isSuccess);
+  await fixture.close();
   await drained();
-  assertSame(state.reports, [], "the host not answering is reported by nothing");
-  assert.deepEqual(state.registered, []);
-  state.listFailure = null;
-  // A conversation update is the host answering again.
-  fixture.emit({ kind: "upsert", agent: agent("a") });
-  await signal.until(() => state.registered.length === 1);
-  assert.equal(state.reconnects, 1, "mounted status controls are told the host is back");
-  assert.deepEqual(state.registered, [["a", "w"]]);
-  assertSame(state.reports, []);
+  assert.deepEqual(status.reads, ["a"]);
 });
 
-test("a defect in reconciling the listing is reported with its stack, and later refreshes still run", async (t) => {
-  const scope = cleanupScope(t);
-  const broken = new TypeError("registration failed");
-  const fixture = discovery(scope, { registerFailure: broken });
-  const { state, signal } = fixture;
-  await signal.until(() => state.reports.length === 1);
-  assertSame(state.reports, [{ subject: "discovery", error: broken }], "the error itself, so its stack is logged");
-  assert.equal(state.reconnects, 0, "a defect of ours is not taken for the host failing");
-  fixture.emit({ kind: "remove", agentId: "gone" });
-  await signal.until(() => state.registered.length === 1);
-  assert.equal(state.lists, 2, "the next trigger refreshes again");
-  await fixture.timers.jump(DIRECTORY_REFRESH_MS);
-  await signal.until(() => state.lists === 3);
-  assertSame(state.reports, [{ subject: "discovery", error: broken }], "the safety refresh stays armed");
+test("refresh triggers heard during a read share one further read while visible", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  fixture.focus();
+  const held = await fixture.list(1);
+  fixture.focus();
+  fixture.focus();
+  fixture.page(held, [agent("a")]);
+
+  const next = await fixture.list(2);
+  fixture.upsert("live", agent("after"));
+  fixture.page(next, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("after"));
+  assert.equal(fixture.requests.length, 3);
 });
 
-test("triggers heard during a refresh share one more refresh after it", async (t) => {
-  const scope = cleanupScope(t);
-  const drained = drainer();
-  const listing = gate(scope);
-  const fixture = discovery(scope, { listing });
-  const { state, signal } = fixture;
-  await listing.reached;
-  for (let i = 0; i < 3; i++) fixture.emit({ kind: "remove", agentId: `gone-${i}` });
-  listing.release();
-  await signal.until(() => state.lists === 2);
-  await drained();
-  assert.equal(state.lists, 2, "three triggers, one more refresh");
-  assert.deepEqual(state.registered, [["a", "w"]]);
-  assertSame(state.reports, []);
+test("the safety refresh due during a held read runs after it", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  fixture.focus();
+  const held = await fixture.list(1);
+  await fixture.timers.tick(DIRECTORY_REFRESH_MS);
+  fixture.page(held, [agent("a")]);
+
+  const refresh = await fixture.list(2);
+  assert.equal(refresh.subscribe, undefined);
+  fixture.page(refresh, [agent("after")]);
+  await fixture.signal.until(() => fixture.pills.has("after"));
 });
 
-test("a refresh waiting behind a running one does not read the host once the app is hidden", async (t) => {
-  const scope = cleanupScope(t);
-  const drained = drainer();
-  const listing = gate(scope);
-  const fixture = discovery(scope, { listing });
-  const { state, signal } = fixture;
-  await listing.reached;
-  fixture.emit({ kind: "remove", agentId: "gone" });
+test("a queued refresh waits for the next visible event if the app hides before it starts", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  fixture.focus();
+  const held = await fixture.list(1);
+  fixture.focus();
   fixture.surface(false);
-  listing.release();
-  await signal.until(() => state.registered.length === 1);
-  await drained();
-  assert.equal(state.lists, 1, "a hidden app does not refresh");
+  fixture.upsert("live", agent("after"));
+  fixture.page(held, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("after"));
+  assert.equal(fixture.requests.length, 2);
   fixture.surface(true);
-  await signal.until(() => state.lists === 2);
-  assertSame(state.reports, []);
+  fixture.page(await fixture.list(2), [agent("visible")]);
+  await fixture.signal.until(() => fixture.pills.has("visible"));
+  assert.deepEqual([...fixture.pills.keys()], ["visible"]);
 });
 
-test("the safety refresh that comes due during a slow refresh runs once after it", async (t) => {
-  const scope = cleanupScope(t);
-  const drained = drainer();
-  const listing = gate(scope);
-  const fixture = discovery(scope, { listing });
-  const { state, signal, timers } = fixture;
-  await listing.reached;
-  await timers.jump(DIRECTORY_REFRESH_MS);
-  listing.release();
-  await signal.until(() => state.lists === 2);
-  await drained();
-  assert.equal(state.lists, 2);
-  await timers.jump(DIRECTORY_REFRESH_MS);
-  await signal.until(() => state.lists === 3);
-  assertSame(state.reports, []);
+test("a recovered status read refreshes discovery and announces recovery", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  fixture.recoverStatus();
+  await fixture.timers.tick(0);
+  fixture.page(await fixture.list(1), [agent("after")]);
+  await fixture.signal.until(() => fixture.pills.has("after"));
+  assert.deepEqual(fixture.reconnects, ["reconnected"]);
 });
 
-test("a status read that recovers refreshes the conversation list and tells the status controls once", async (t) => {
-  const scope = cleanupScope(t);
+test("a plain read completing after stop cannot register a pill", async t => {
   const drained = drainer();
-  const fixture = discovery(scope);
-  const { state, signal, timers } = fixture;
-  await signal.until(() => state.registered.length === 1);
-  fixture.recover();
-  await timers.tick(0);
-  await signal.until(() => state.lists === 2);
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  fixture.focus();
+  const held = await fixture.list(1);
+  const stopping = fixture.stop();
+  await fixture.release(0);
+  fixture.page(held, [agent("late")]);
+  await stopping;
+  await fixture.close();
   await drained();
-  assert.equal(state.reconnects, 1);
-  assertSame(state.reports, []);
+  assert.deepEqual(fixture.registrationChanges, [["a", "w"], ["a", null]]);
+  assert.deepEqual(fixture.reports, []);
+});
+
+test("an incomplete directory page that omits its continuation cannot remove an absent pill", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  fixture.focus();
+  const request = await fixture.list(1);
+  fixture.page(request, [], { hasMore: true });
+  await fixture.signal.until(() => fixture.reports.length === 1);
+  assert.equal(fixture.reports[0].error.code, "INCOMPLETE_DIRECTORY_PAGE");
+  assert.equal(fixture.reports[0].error.cursor, undefined);
+  assert.deepEqual([...fixture.pills.keys()], ["a"]);
+});
+
+test("two mounted views of one status query share the read for a single stream update", async t => {
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  const status = mountStatus(scope, fixture, "a");
+  status.mount();
+  await status.until(() => status.result.isSuccess);
+
+  fixture.upsert("live", agent("a"));
+  await status.until(() => status.reads.length >= 2 && !status.result.isFetching);
+  fixture.upsert("live", agent("b"));
+  await fixture.signal.until(() => fixture.pills.has("b"));
+  assert.deepEqual(status.reads, ["a", "a"]);
+});
+
+test("a stream waits for visibility if the app hides during the config read", async t => {
+  const fixture = await discovery(cleanupScope(t), { holdInitialConfig: true });
+  const respond = await fixture.initialConfig();
+  fixture.surface(false);
+  respond();
+  // The transport answers this read after the preflight reply, while still hidden.
+  await fixture.paseo.config.get();
+  assert.deepEqual(fixture.requests, []);
+
+  fixture.surface(true);
+  await open(fixture, [agent("visible")]);
+  await fixture.signal.until(() => fixture.pills.has("visible"));
+});
+
+test("a delayed open uses provider eligibility from the newer directory refresh", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  const opening = await fixture.list(0);
+  const aliased = agent("aliased", { provider: "custom-claude" });
+  fixture.setProviders({ "custom-claude": { extends: "claude" } });
+  fixture.focus();
+  fixture.page(await fixture.list(1), [aliased]);
+  await fixture.signal.until(() => fixture.pills.has(aliased.id));
+
+  fixture.page(opening, [aliased, agent("snapshot")], { subscriptionId: "live" });
+  await fixture.signal.until(() => fixture.pills.has("snapshot"));
+  assert.deepEqual(fixture.registrationChanges, [[aliased.id, "w"], ["snapshot", "w"]]);
+});
+
+test("a successful plain list does not consume a pending stream recovery", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("before")]);
+  await fixture.signal.until(() => fixture.pills.has("before"));
+  fixture.focus();
+  await fixture.list(1);
+  fixture.disconnect();
+  await fixture.signal.until(() => fixture.disconnects.length === 1);
+  await fixture.connect();
+  const restore = await fixture.list(2);
+  fixture.focus();
+  fixture.page(await fixture.list(3), [agent("plain")]);
+  await fixture.signal.until(() => fixture.pills.has("plain"));
+
+  fixture.page(restore, [agent("restored")], { subscriptionId: "restored" });
+  await fixture.signal.until(() => fixture.pills.has("restored"));
+  assert.deepEqual(fixture.reconnects, ["reconnected"]);
+});
+
+test("a recovering upsert refreshes every mounted status once", async t => {
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("a"), agent("b")]);
+  await fixture.signal.until(() => fixture.pills.size === 2);
+  const a = mountStatus(scope, fixture, "a");
+  const b = mountStatus(scope, fixture, "b");
+  a.mount();
+  await waitAll([a.until(() => a.result.isSuccess), b.until(() => b.result.isSuccess)]);
+
+  fixture.focus();
+  fixture.failList(await fixture.list(1));
+  await fixture.signal.until(() => fixture.disconnects.length === 1);
+  fixture.upsert("live", agent("a"));
+  fixture.page(await fixture.list(2), [agent("a"), agent("b"), agent("retry")]);
+  await fixture.signal.until(() => fixture.pills.has("retry"));
+  assert.deepEqual(a.reads, ["a", "a"]);
+  assert.deepEqual(b.reads, ["b", "b"]);
+  assert.deepEqual(fixture.reconnects, ["reconnected"]);
+});
+
+test("recovery and the recovering upsert share one refetch after the initial status read", async t => {
+  const drained = drainer();
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  const firstRead = held(scope);
+  const status = mountStatus(scope, fixture, "a", { firstRead });
+  const views = [status.view, status.mount()];
+  await status.until(() => status.result.isFetching);
+
+  fixture.focus();
+  fixture.failList(await fixture.list(1));
+  await fixture.signal.until(() => fixture.disconnects.length === 1);
+  const moved = agent("a", { workspaceId: "moved" });
+  const beforeUpdate = views.map(view => view.deliveries);
+  fixture.upsert("live", moved);
+  const retry = await fixture.list(2);
+  assert.equal(fixture.pills.get("a"), "moved", "the upsert moves the pill before the retry reply");
+  assert.deepEqual(fixture.reconnects, ["reconnected"]);
+  assert.deepEqual(views.map((view, index) => view.deliveries - beforeUpdate[index]), [2, 2],
+    "each view receives recovery and the upsert while the first read is held");
+  assert.deepEqual(status.reads, ["a"]);
+  fixture.page(retry, [moved, agent("after-retry")]);
+  await fixture.signal.until(() => fixture.pills.has("after-retry"));
+
+  firstRead.resolve("before-recovery");
+  await status.until(() => status.result.data === "a" && !status.result.isFetching);
+  // End the SDK's timers before checking for any queued extra read, with the status binding still mounted.
+  await fixture.close();
+  await drained();
+  assert.deepEqual(status.reads, ["a", "a"]);
+});
+
+test("a live upsert reports its reconciliation defect before notifying and still retries", async t => {
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  const defect = new TypeError("upsert registration failed");
+  fixture.breakRegistration("broken", defect);
+  const reportedAtDelivery = [];
+  scope.defer(fixture.subscribe("broken", () => {
+    reportedAtDelivery.push(fixture.reports.some(({ error }) => error === defect));
+  }));
+  fixture.focus();
+  fixture.failList(await fixture.list(1));
+  await fixture.signal.until(() => fixture.disconnects.length === 1);
+  fixture.upsert("live", agent("broken"));
+  await fixture.signal.until(() => fixture.reports.length === 2);
+  assertSame(fixture.reports[1].error, defect);
+  assert.deepEqual(fixture.reconnects, ["reconnected"]);
+  const retry = await fixture.list(2);
+  assert.deepEqual(reportedAtDelivery, [true, true]);
+  fixture.page(retry, [agent("retried")]);
+  await fixture.signal.until(() => fixture.pills.has("retried"));
+});
+
+test("a terminal restore error fences a held directory read and deferred status refetch", async t => {
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("a")]);
+  await fixture.signal.until(() => fixture.pills.has("a"));
+  const firstRead = held(scope);
+  const status = mountStatus(scope, fixture, "a", { firstRead });
+  await status.until(() => status.reads.length === 1);
+  fixture.upsert("live", agent("a", { workspaceId: "moved" }));
+  await fixture.signal.until(() => fixture.pills.get("a") === "moved");
+
+  fixture.disconnect();
+  await fixture.connect();
+  const restore = await fixture.list(1);
+  fixture.focus();
+  const plain = await fixture.list(2);
+  fixture.focus();
+  fixture.failList(restore);
+  await fixture.sdkFailed();
+  firstRead.resolve("old");
+  await status.until(() => status.result.isSuccess);
+  fixture.page(plain, [agent("stale")]);
+  const fallback = await fixture.list(3);
+  assert.equal(fallback.subscribe, undefined);
+  fixture.page(fallback, [agent("a", { workspaceId: "moved" }), agent("fallback")]);
+  await fixture.signal.until(() => fixture.pills.has("fallback"));
+
+  assert.deepEqual(status.reads, ["a"]);
+  assert.deepEqual(fixture.registrationChanges, [["a", "w"], ["a", null], ["a", "moved"], ["fallback", "w"]]);
+  const replacement = await fixture.list(4);
+  assert.deepEqual(replacement.subscribe, {});
+  fixture.page(replacement, [agent("replacement")], { subscriptionId: "replacement" });
+  await fixture.signal.until(() => fixture.pills.has("replacement"));
+});
+
+test("a failed directory commit leaves the next live upsert owing a retry", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("existing")]);
+  await fixture.signal.until(() => fixture.pills.has("existing"));
+  const missed = agent("missed");
+  const defect = new TypeError("registration failed");
+  fixture.breakRegistration(missed.id, defect);
+  fixture.focus();
+  fixture.page(await fixture.list(1), [agent("existing"), missed]);
+  await fixture.signal.until(() => fixture.reports.length === 1);
+  assertSame(fixture.reports[0].error, defect);
+
+  fixture.repairRegistration();
+  fixture.upsert("live", agent("updated"));
+  await fixture.signal.until(() => fixture.pills.has("updated"));
+  const retry = await fixture.list(2);
+  assert.equal(retry.subscribe, undefined);
+  assert.deepEqual(retry.filter, { includeBackground: true });
+  fixture.page(retry, [agent("existing"), agent("updated"), missed]);
+  await fixture.signal.until(() => fixture.pills.has(missed.id));
+  assert.deepEqual(fixture.reconnects, []);
+});
+
+test("retirement reports an independent error from an issued directory read", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("existing")]);
+  await fixture.signal.until(() => fixture.pills.has("existing"));
+  fixture.disconnect();
+  await fixture.connect();
+  const restore = await fixture.list(1);
+  fixture.focus();
+  const plain = await fixture.list(2);
+
+  fixture.failList(restore, "restore_refused");
+  await fixture.sdkFailed();
+  fixture.failList(plain, "directory_refused");
+  fixture.page(await fixture.list(3), [agent("fallback")]);
+  await fixture.signal.until(() => fixture.pills.has("fallback"));
+  assert.deepEqual(fixture.reports.map(({ error }) => error.code).sort(), ["directory_refused", "restore_refused"]);
+});
+
+test("stop cannot suppress a terminal error already delivered behind a held read", async t => {
+  const drained = drainer();
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("existing")]);
+  await fixture.signal.until(() => fixture.pills.has("existing"));
+  fixture.disconnect();
+  await fixture.connect();
+  const restore = await fixture.list(1);
+  fixture.focus();
+  const plain = await fixture.list(2);
+
+  fixture.failList(restore, "restore_refused");
+  await fixture.sdkFailed();
+  await fixture.stop();
+  fixture.page(plain, [agent("stale")]);
+  await fixture.close();
+  await drained();
+  assert.deepEqual(fixture.reports.map(({ error }) => error.code), ["restore_refused"]);
+  assert.deepEqual([...fixture.pills.keys()], []);
+  assert.equal(fixture.requests.length, 3);
+});
+
+test("a recovering upsert publishes both notices after moving its pill", async t => {
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("existing")]);
+  await fixture.signal.until(() => fixture.pills.has("existing"));
+  const workspaces = [];
+  scope.defer(fixture.subscribe("existing", () => { workspaces.push(fixture.pills.get("existing")); }));
+  fixture.focus();
+  fixture.failList(await fixture.list(1));
+  await fixture.signal.until(() => fixture.disconnects.length === 1);
+
+  const moved = agent("existing", { workspaceId: "moved" });
+  fixture.upsert("live", moved);
+  const retry = await fixture.list(2);
+  assert.deepEqual(workspaces, ["moved", "moved"]);
+  fixture.page(retry, [moved, agent("retried")]);
+  await fixture.signal.until(() => fixture.pills.has("retried"));
+});
+
+test("a terminal refusal does not rearm an outage after a newer status recovery", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  await open(fixture, [agent("existing")]);
+  await fixture.signal.until(() => fixture.pills.has("existing"));
+  fixture.disconnect();
+  await fixture.connect();
+  const restore = await fixture.list(1);
+  fixture.focus();
+  const plain = await fixture.list(2);
+
+  fixture.failList(restore, "restore_refused");
+  await fixture.sdkFailed();
+  fixture.recoverStatus();
+  await fixture.timers.tick(0);
+  assert.deepEqual(fixture.reconnects, ["reconnected"]);
+
+  fixture.page(plain, [agent("stale")]);
+  const fallback = await fixture.list(3);
+  assert.equal(fallback.subscribe, undefined);
+  fixture.page(fallback, [agent("fallback")]);
+  const replacement = await fixture.list(4);
+  assert.deepEqual(replacement.subscribe, {});
+  fixture.page(replacement, [agent("replacement")], { subscriptionId: "replacement" });
+  await fixture.signal.until(() => fixture.pills.has("replacement"));
+  assert.deepEqual(fixture.reconnects, ["reconnected"]);
+});
+
+test("an accepted open refusal is reported even if stop precedes its handler", async t => {
+  const drained = drainer();
+  const fixture = await discovery(cleanupScope(t));
+  const request = await fixture.list(0);
+  fixture.failList(request, "open_refused");
+  await fixture.sdkFailed();
+  await fixture.stop();
+  await fixture.close();
+  await drained();
+  assert.deepEqual(fixture.reports.map(({ error }) => error.code), ["open_refused"]);
+  assert.equal(fixture.requests.length, 1);
+});
+
+test("an accepted RPC refusal with the SDK close wording is reported after stop", async t => {
+  const drained = drainer();
+  const fixture = await discovery(cleanupScope(t));
+  const request = await fixture.list(0);
+  request.emit("rpc_error", { requestId: request.requestId, error: "Daemon client closed" });
+  await fixture.sdkFailed();
+  const [failure] = fixture.sdkErrors;
+  assert.equal(failure.requestId, request.requestId);
+  assert.deepEqual(fixture.reports, []);
+
+  await fixture.stop();
+  await fixture.close();
+  await drained();
+  assertSame(fixture.reports, [{ subject: "discovery", error: failure }]);
+  assert.deepEqual(fixture.disconnects, []);
+  assert.deepEqual(fixture.reconnects, []);
+  assert.deepEqual(fixture.registrationChanges, []);
+  assert.equal(fixture.requests.length, 1);
+});
+
+test("an open response missing its subscription ID remains reportable after stop", async t => {
+  const drained = drainer();
+  const fixture = await discovery(cleanupScope(t));
+  const request = await fixture.list(0);
+  fixture.page(request, []);
+  await fixture.sdkFailed();
+  const [sdkError] = fixture.sdkErrors;
+  await fixture.stop();
+  await fixture.close();
+  await drained();
+  assert.equal(fixture.reports.length, 1);
+  assertSame(fixture.reports[0].error, sdkError);
+  assert.equal(fixture.requests.length, 1);
+});
+
+test("an open refusal racing stop leaves SDK-owned cancellation quiet", async t => {
+  const drained = drainer();
+  const fixture = await discovery(cleanupScope(t));
+  const request = await fixture.list(0);
+  fixture.failList(request, "open_refused");
+  await fixture.stop();
+  await fixture.close();
+  await drained();
+  assert.deepEqual(fixture.reports, []);
+  assert.equal(fixture.requests.length, 1);
+});
+
+test("a complete restored snapshot publishes absence even when registering another pill fails", async t => {
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("omitted")]);
+  await fixture.signal.until(() => fixture.pills.has("omitted"));
+  const status = mountStatus(scope, fixture, "omitted");
+  await status.until(() => status.result.isSuccess);
+  const broken = agent("broken");
+  const defect = new TypeError("snapshot registration failed");
+  fixture.breakRegistration(broken.id, defect);
+
+  fixture.disconnect();
+  await fixture.connect();
+  fixture.page(await fixture.list(1), [broken], { subscriptionId: "restored" });
+  await fixture.signal.until(() => fixture.reports.length === 1);
+  await status.until(() => status.reads.length === 2 && !status.result.isFetching);
+  assertSame(fixture.reports[0].error, defect);
+  assert.equal(fixture.pills.has("omitted"), false);
+  assert.deepEqual(fixture.reconnects, []);
+
+  fixture.repairRegistration();
+  const updated = agent("updated");
+  fixture.upsert("restored", updated);
+  await fixture.signal.until(() => fixture.pills.has(updated.id));
+  const retry = await fixture.list(2);
+  assert.equal(retry.subscribe, undefined);
+  fixture.page(retry, [broken, updated]);
+  await fixture.signal.until(() => fixture.pills.has(broken.id));
+});
+
+test("an acquired handle closed before attachment is reported and released once", async t => {
+  const fixture = await discovery(cleanupScope(t));
+  const request = await fixture.list(0);
+  fixture.page(request, [agent("unattached")], { subscriptionId: "live" });
+  const disposal = fixture.paseo.dispose();
+
+  const fallback = await fixture.list(1);
+  assert.equal(fallback.subscribe, undefined);
+  fixture.page(fallback, [agent("fallback")]);
+  await fixture.signal.until(() => fixture.pills.has("fallback"));
+  await disposal;
+  assert.deepEqual(fixture.reports.map(({ subject }) => subject), ["discovery"]);
+  assert.deepEqual(fixture.disconnects, []);
+  assert.deepEqual(fixture.releases.map(({ subscriptionId }) => subscriptionId), ["live"]);
+  assert.deepEqual(fixture.registrationChanges, [["fallback", "w"]]);
+});
+
+for (const operation of ["move", "removal"]) {
+  test(`a failed directory ${operation} is repaired by the next live upsert's retry`, async t => {
+    const fixture = await discovery(cleanupScope(t));
+    const existing = agent("existing");
+    await open(fixture, [existing]);
+    await fixture.signal.until(() => fixture.pills.has(existing.id));
+    const defect = new TypeError("registration effect failed");
+    const moving = operation === "move";
+    const directory = moving ? [agent(existing.id, { workspaceId: "moved" })] : [];
+    if (moving) fixture.breakRegistration(existing.id, defect);
+    else fixture.breakRemoval(existing.id, defect);
+    fixture.focus();
+    fixture.page(await fixture.list(1), directory);
+    await fixture.signal.until(() => fixture.reports.length === 1);
+    assertSame(fixture.reports[0].error, defect);
+    assert.equal(fixture.pills.get(existing.id), moving ? undefined : "w");
+
+    fixture.repairRegistration();
+    fixture.repairRemoval();
+    const updated = agent("updated");
+    fixture.upsert("live", updated);
+    await fixture.signal.until(() => fixture.pills.has(updated.id));
+    const reconciled = agent("reconciled");
+    fixture.page(await fixture.list(2), [...directory, updated, reconciled]);
+    await fixture.signal.until(() => fixture.pills.has(reconciled.id));
+    assert.equal(fixture.pills.get(existing.id), moving ? "moved" : undefined);
+    assert.deepEqual(fixture.reconnects, []);
+  });
+}
+
+test("a failing subscriber reaches the platform and its sibling still receives the update", async t => {
+  const scope = cleanupScope(t);
+  const loader = new URL("./support/loader.mjs", import.meta.url).href;
+  const probe = fileURLToPath(new URL("./support/discovery-listener-error.mjs", import.meta.url));
+  const { stdout } = await scope.run(process.execPath, ["--import", loader, probe], { timeout: 15_000 });
+  assert.deepEqual(JSON.parse(stdout), {
+    platform: [true, true],
+    reporter: [],
+    received: ["moved", "moved"],
+    global: ["moved"],
+  });
+});
+
+test("deferred delivery respects subscription replacement and visibility", async t => {
+  const drained = drainer();
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("updated"), agent("unrelated")]);
+  await fixture.signal.until(() => fixture.pills.has("unrelated"));
+  const scoped = [];
+  const replaced = [];
+  const global = [];
+  const replacedListener = () => { replaced.push("delivered"); };
+  let unsubscribe = () => {};
+  scope.defer(fixture.subscribe("updated", () => {
+    fixture.surface(false);
+    unsubscribe();
+    unsubscribe = fixture.subscribe("updated", replacedListener);
+  }));
+  unsubscribe = fixture.subscribe("updated", replacedListener);
+  scope.defer(() => unsubscribe());
+  scope.defer(fixture.subscribe("updated", () => {
+    scoped.push(fixture.pills.get("updated"));
+    fixture.signal.changed();
+  }));
+  scope.defer(fixture.subscribe("unrelated", () => { global.push("delivered"); }));
+  fixture.focus();
+  fixture.failList(await fixture.list(1));
+  await fixture.signal.until(() => fixture.disconnects.length === 1);
+
+  fixture.upsert("live", agent("updated", { workspaceId: "moved" }));
+  await fixture.signal.until(() => scoped.length > 0);
+  await fixture.close();
+  await drained();
+  assert.deepEqual(scoped, ["moved"]);
+  assert.deepEqual(replaced, []);
+  assert.deepEqual(global, []);
 });
