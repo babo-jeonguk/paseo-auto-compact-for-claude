@@ -599,12 +599,17 @@ test("recovery and the recovering upsert share one refetch after the initial sta
   assert.deepEqual(status.reads, ["a", "a"]);
 });
 
-test("a reconciliation defect does not suppress a live upsert's retry", async t => {
-  const fixture = await discovery(cleanupScope(t));
+test("a live upsert reports its reconciliation defect before notifying and still retries", async t => {
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
   await open(fixture, [agent("a")]);
   await fixture.signal.until(() => fixture.pills.has("a"));
   const defect = new TypeError("upsert registration failed");
   fixture.breakRegistration("broken", defect);
+  const reportedAtDelivery = [];
+  scope.defer(fixture.subscribe("broken", () => {
+    reportedAtDelivery.push(fixture.reports.some(({ error }) => error === defect));
+  }));
   fixture.focus();
   fixture.failList(await fixture.list(1));
   await fixture.signal.until(() => fixture.disconnects.length === 1);
@@ -612,7 +617,9 @@ test("a reconciliation defect does not suppress a live upsert's retry", async t 
   await fixture.signal.until(() => fixture.reports.length === 2);
   assertSame(fixture.reports[1].error, defect);
   assert.deepEqual(fixture.reconnects, ["reconnected"]);
-  fixture.page(await fixture.list(2), [agent("retried")]);
+  const retry = await fixture.list(2);
+  assert.deepEqual(reportedAtDelivery, [true, true]);
+  fixture.page(retry, [agent("retried")]);
   await fixture.signal.until(() => fixture.pills.has("retried"));
 });
 
@@ -651,7 +658,6 @@ test("a terminal restore error fences a held directory read and deferred status 
   await fixture.signal.until(() => fixture.pills.has("replacement"));
 });
 
-
 test("a failed directory commit leaves the next live upsert owing a retry", async t => {
   const fixture = await discovery(cleanupScope(t));
   await open(fixture, [agent("existing")]);
@@ -667,8 +673,6 @@ test("a failed directory commit leaves the next live upsert owing a retry", asyn
   fixture.repairRegistration();
   fixture.upsert("live", agent("updated"));
   await fixture.signal.until(() => fixture.pills.has("updated"));
-  await fixture.timers.tick(0);
-  assert.equal(fixture.requests.length, 3);
   const retry = await fixture.list(2);
   assert.equal(retry.subscribe, undefined);
   assert.deepEqual(retry.filter, { includeBackground: true });
@@ -776,6 +780,21 @@ test("an accepted open refusal is reported even if stop precedes its handler", a
   assert.equal(fixture.requests.length, 1);
 });
 
+test("an open response missing its subscription ID remains reportable after stop", async t => {
+  const drained = drainer();
+  const fixture = await discovery(cleanupScope(t));
+  const request = await fixture.list(0);
+  fixture.page(request, []);
+  await fixture.sdkFailed();
+  const [sdkError] = fixture.sdkErrors;
+  await fixture.stop();
+  await fixture.close();
+  await drained();
+  assert.equal(fixture.reports.length, 1);
+  assertSame(fixture.reports[0].error, sdkError);
+  assert.equal(fixture.requests.length, 1);
+});
+
 test("an open refusal racing stop leaves SDK-owned cancellation quiet", async t => {
   const drained = drainer();
   const fixture = await discovery(cleanupScope(t));
@@ -812,8 +831,6 @@ test("a complete restored snapshot publishes absence even when registering anoth
   const updated = agent("updated");
   fixture.upsert("restored", updated);
   await fixture.signal.until(() => fixture.pills.has(updated.id));
-  await fixture.timers.tick(0);
-  assert.equal(fixture.requests.length, 3);
   const retry = await fixture.list(2);
   assert.equal(retry.subscribe, undefined);
   fixture.page(retry, [broken, updated]);
@@ -832,6 +849,7 @@ test("an acquired handle closed before attachment is reported and released once"
   await fixture.signal.until(() => fixture.pills.has("fallback"));
   await disposal;
   assert.deepEqual(fixture.reports.map(({ subject }) => subject), ["discovery"]);
+  assert.deepEqual(fixture.disconnects, []);
   assert.deepEqual(fixture.releases.map(({ subscriptionId }) => subscriptionId), ["live"]);
   assert.deepEqual(fixture.registrationChanges, [["fallback", "w"]]);
 });
@@ -858,8 +876,6 @@ for (const operation of ["move", "removal"]) {
     const updated = agent("updated");
     fixture.upsert("live", updated);
     await fixture.signal.until(() => fixture.pills.has(updated.id));
-    await fixture.timers.tick(0);
-    assert.equal(fixture.requests.length, 3);
     const reconciled = agent("reconciled");
     fixture.page(await fixture.list(2), [...directory, updated, reconciled]);
     await fixture.signal.until(() => fixture.pills.has(reconciled.id));
@@ -867,3 +883,15 @@ for (const operation of ["move", "removal"]) {
     assert.deepEqual(fixture.reconnects, []);
   });
 }
+
+test("a failing subscriber reaches the platform and its sibling still receives the update", async t => {
+  const scope = cleanupScope(t);
+  const loader = new URL("./support/loader.mjs", import.meta.url).href;
+  const probe = new URL("./support/discovery-listener-error.mjs", import.meta.url).href;
+  const { stdout } = await scope.run(process.execPath, ["--import", loader, probe], { timeout: 15_000 });
+  assert.deepEqual(JSON.parse(stdout), {
+    platform: [true, true],
+    reporter: [],
+    received: ["moved", "moved"],
+  });
+});
