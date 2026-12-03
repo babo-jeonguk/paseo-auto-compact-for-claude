@@ -11,12 +11,22 @@ type Paseo = PluginClientContext["paseo"];
 type AgentPage = Awaited<ReturnType<Paseo["agents"]["list"]>>;
 type DirectorySubscription = NonNullable<AgentPage["subscription"]>;
 export type DiscoveredAgent = NonNullable<ReturnType<ReturnType<Paseo["agents"]["ref"]>["current"]>>;
-export type AgentChanges = (agentId: string, listener: (signal: AbortSignal) => void) => () => void;
+type StatusListener = (lifetimes: readonly AbortSignal[]) => void;
+export type AgentChanges = (agentId: string, listener: StatusListener) => () => void;
 
 const directoryRequest = (cursor?: string) => ({
   filter: { includeBackground: true },
   page: { limit: 200, ...(cursor === undefined ? {} : { cursor }) },
 });
+
+class IncompleteDirectoryPage extends Error {
+  override readonly name = "IncompleteDirectoryPage";
+  readonly code = "INCOMPLETE_DIRECTORY_PAGE";
+
+  constructor(readonly cursor: string | undefined) {
+    super("Paseo returned an incomplete conversation directory page without a continuation cursor");
+  }
+}
 
 interface Stream {
   lifetime: AbortController;
@@ -32,26 +42,27 @@ export interface DiscoveryOptions {
   // Adds the controls of an eligible conversation, in the workspace it belongs to.
   register(agent: DiscoveredAgent, workspaceId: string): { remove(): void };
   surface: { active: boolean; onChange(listener: (active: boolean) => void): () => void };
-  signals: Pick<SessionSignals, "hostFailed" | "hostReconnected" | "onSessionRecovered">;
+  signals: Pick<SessionSignals, "hostFailed" | "hostReconnected" | "onHostReconnected" | "onSessionRecovered">;
   timers: Pick<ClockTimers, "setTimeout" | "clearTimeout">;
   report: ClientReport;
 }
 
 export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<void>; subscribe: AgentChanges } {
   const registrations = new Map<string, { workspaceId: string; registration: { remove(): void } }>();
-  const listeners = new Map<string, Set<(signal: AbortSignal) => void>>();
+  const listeners = new Map<string, Set<StatusListener>>();
+  const lifetime = new AbortController();
   const queue = createQueue();
   let providers: Record<string, unknown> | null = null;
   let stream: Stream | null = null;
   let stopping: Promise<void> | null = null;
-  let stopped = false;
   let waitingTrigger: DirectoryTrigger | null = null;
   let timer: unknown = null;
   let active = options.surface.active;
-  let refreshFailed = false;
+  let refreshFailure: "host" | "page" | null = null;
 
+  const owns = (attempt: Stream | null) => !lifetime.signal.aborted && stream === attempt;
   const current = (attempt: Stream | null) =>
-    !stopped && stream === attempt && !attempt?.lifetime.signal.aborted;
+    owns(attempt) && !attempt?.lifetime.signal.aborted;
 
   const enqueue = (work: () => Promise<void>) => {
     queue.run(work).catch(error => options.report("discovery", error));
@@ -62,11 +73,12 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
   }
 
   function failed(error: unknown) {
-    if (!refreshFailed) {
-      refreshFailed = true;
+    const disconnected = hostDisconnected(error);
+    if (refreshFailure !== "host" || disconnected) {
       options.signals.hostFailed();
     }
-    reportHostError(error);
+    refreshFailure = "host";
+    if (!disconnected) options.report("discovery", error);
   }
 
   function clearTimer() {
@@ -102,7 +114,7 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
   }
 
   const subscribe: AgentChanges = (agentId, listener) => {
-    if (stopped) return () => {};
+    if (lifetime.signal.aborted) return () => {};
     const own = listeners.get(agentId) ?? new Set();
     own.add(listener);
     listeners.set(agentId, own);
@@ -112,10 +124,11 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
     };
   };
 
-  function notify(agentId: string, attempt: Stream) {
+  function notify(agentId: string, source?: AbortSignal) {
     const own = listeners.get(agentId);
     if (!own) return;
-    for (const listener of [...own]) listener(attempt.lifetime.signal);
+    const lifetimes = source ? [lifetime.signal, source] : [lifetime.signal];
+    for (const listener of [...own]) listener(lifetimes);
   }
 
   async function readProviders(attempt: Stream | null) {
@@ -124,52 +137,63 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
       answer = await options.paseo.config.get();
     } catch (error) {
       if (current(attempt)) failed(error);
-      return null;
+      return false;
     }
-    return current(attempt) ? answer.config.providers : null;
+    if (!current(attempt)) return false;
+    providers = answer.config.providers;
+    return true;
   }
 
-  async function refreshDirectory(attempt: Stream | null, snapshot?: AgentPage, initialProviders?: Record<string, unknown>) {
-    const configured = initialProviders ?? await readProviders(attempt);
-    if (!configured || !current(attempt)) return;
-    providers = configured;
+  async function refreshDirectory(attempt: Stream | null, snapshot?: AgentPage, initial = false) {
     const agents = new Map<string, DiscoveredAgent>();
+    for (const { agent } of snapshot?.entries ?? []) agents.set(agent.id, agent);
     let page = snapshot;
     let cursor: string | undefined;
-    do {
-      if (!page) {
-        try {
-          page = await options.paseo.agents.list(directoryRequest(cursor));
-        } catch (error) {
-          if (current(attempt)) failed(error);
+    let complete = false;
+    try {
+      // The first snapshot uses the current config from preflight or a newer plain read.
+      if (!initial && !await readProviders(attempt)) return;
+      if (!current(attempt)) return;
+      do {
+        if (!page) {
+          try {
+            page = await options.paseo.agents.list(directoryRequest(cursor));
+          } catch (error) {
+            if (current(attempt)) failed(error);
+            return;
+          }
+          if (!current(attempt)) return;
+          for (const { agent } of page.entries) agents.set(agent.id, agent);
+        }
+        const { hasMore, nextCursor } = page.pageInfo;
+        if (hasMore && nextCursor === null) {
+          refreshFailure ??= "page";
+          options.report("discovery", new IncompleteDirectoryPage(cursor));
           return;
         }
-        if (!current(attempt)) return;
-      }
-      for (const { agent } of page.entries) agents.set(agent.id, agent);
-      const { hasMore, nextCursor } = page.pageInfo;
-      if (hasMore && nextCursor === null) {
-        failed(new Error("Paseo returned an incomplete conversation directory page without a continuation cursor"));
-        return;
-      }
-      cursor = hasMore ? nextCursor ?? undefined : undefined;
-      page = undefined;
-    } while (cursor !== undefined);
+        cursor = hasMore ? nextCursor ?? undefined : undefined;
+        page = undefined;
+      } while (cursor !== undefined);
+      complete = true;
 
-    // Updates received while pagination was waiting run next in delivery order.
-    // Skip those IDs here so the read cannot temporarily undo their changes.
-    for (const agentId of registrations.keys()) {
-      if (!agents.has(agentId) && !attempt?.updates.has(agentId)) remove(agentId);
-    }
-    for (const [agentId, agent] of agents) {
-      if (!attempt?.updates.has(agentId)) reconcile(agent);
-    }
-    const recovered = refreshFailed;
-    refreshFailed = false;
-    if (attempt && snapshot) {
-      if (recovered) options.signals.hostReconnected();
-      for (const agentId of [...listeners.keys()]) {
-        if (!attempt.updates.has(agentId)) notify(agentId, attempt);
+      // Updates received while pagination was waiting run next in delivery order.
+      // Skip those IDs here so the read cannot temporarily undo their changes.
+      for (const agentId of registrations.keys()) {
+        if (!agents.has(agentId) && !attempt?.updates.has(agentId)) remove(agentId);
+      }
+      for (const [agentId, agent] of agents) {
+        if (!attempt?.updates.has(agentId)) reconcile(agent);
+      }
+      refreshFailure = null;
+    } finally {
+      if (attempt && snapshot && current(attempt)) {
+        const source = attempt.lifetime.signal;
+        // A partial snapshot can tell us about agents we saw, even when a later
+        // failed read prevents us from proving omissions or announcing recovery.
+        if (complete) options.signals.hostReconnected(source);
+        for (const agentId of [...listeners.keys()]) {
+          if ((complete || agents.has(agentId)) && !attempt.updates.has(agentId)) notify(agentId, source);
+        }
       }
     }
   }
@@ -180,19 +204,18 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
     attempt.updates.set(agentId, update);
     enqueue(async () => {
       if (!current(attempt)) return;
+      const source = attempt.lifetime.signal;
       try {
         if (update.kind === "upsert") {
+          if (refreshFailure) schedule("reconnect");
+          options.signals.hostReconnected(source);
           reconcile(update.agent);
-          if (refreshFailed) {
-            schedule("reconnect");
-            options.signals.hostReconnected();
-          }
         } else {
           remove(agentId);
         }
-        notify(agentId, attempt);
       } finally {
         if (attempt.updates.get(agentId) === update) attempt.updates.delete(agentId);
+        notify(agentId, source);
       }
     });
   }
@@ -214,17 +237,21 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
   }
 
   function receiveError(attempt: Stream, error: unknown) {
+    if (!current(attempt)) return;
+    // Fence in-flight pages and deferred query invalidations while the queue
+    // is still waiting. Retirement keeps ownership until release completes.
+    attempt.lifetime.abort();
     enqueue(async () => {
-      if (!current(attempt)) return;
+      if (!owns(attempt)) return;
       await closeStream(attempt);
-      if (stopped) return;
+      if (!owns(attempt)) return;
       stream = null;
       failed(error);
       if (active) await refreshDirectory(null);
     });
   }
 
-  function openStream(configured: Record<string, unknown>) {
+  function openStream() {
     const attempt: Stream = { lifetime: new AbortController(), updates: new Map() };
     stream = attempt;
     attempt.opening = (async () => {
@@ -236,13 +263,13 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
         });
         attempt.subscription = subscription;
         if (!current(attempt)) return;
-        let initialProviders: Record<string, unknown> | undefined = configured;
+        let initial = true;
         attempt.detach = subscription.subscribe({
           snapshot(snapshot) {
-            const initial = initialProviders;
-            initialProviders = undefined;
+            const first = initial;
+            initial = false;
             enqueue(async () => {
-              if (current(attempt)) await refreshDirectory(attempt, snapshot, initial);
+              if (current(attempt)) await refreshDirectory(attempt, snapshot, first);
             });
           },
           update(message) {
@@ -261,28 +288,32 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
   // Triggers during a running refresh share one queued refresh. Opening a stream
   // hands page one to its observer, so the queue can run while SDK ready waits.
   function start(trigger: DirectoryTrigger) {
-    if (waitingTrigger !== null) {
-      waitingTrigger = trigger;
+    const alreadyQueued = waitingTrigger !== null;
+    waitingTrigger = trigger;
+    if (!alreadyQueued) enqueue(runRefresh);
+  }
+
+  async function runRefresh() {
+    if (lifetime.signal.aborted || waitingTrigger === null) return;
+    if (stream?.lifetime.signal.aborted) {
+      // The terminal handoff queued retirement behind this refresh.
+      enqueue(runRefresh);
       return;
     }
-    waitingTrigger = trigger;
-    enqueue(async () => {
-      const queued = waitingTrigger;
-      waitingTrigger = null;
-      if (stopped || queued === null || directoryRefreshDelay({ trigger: queued, active }) === false) return;
-      schedule("interval");
-      if (stream) {
-        await refreshDirectory(stream);
-        return;
-      }
-      // The SDK gates this list filter on the connected host's capabilities.
-      const configured = await readProviders(null);
-      if (configured && current(null)) openStream(configured);
-    });
+    const trigger = waitingTrigger;
+    waitingTrigger = null;
+    if (directoryRefreshDelay({ trigger, active }) === false) return;
+    schedule("interval");
+    if (stream) {
+      await refreshDirectory(stream);
+      return;
+    }
+    // The SDK gates this list filter on the connected host's capabilities.
+    if (await readProviders(null) && active && current(null)) openStream();
   }
 
   function schedule(trigger: DirectoryTrigger) {
-    if (stopped) return;
+    if (lifetime.signal.aborted) return;
     const delay = directoryRefreshDelay({ trigger, active });
     if (delay === false) return;
     if (delay === 0) {
@@ -298,6 +329,10 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
 
   schedule("mount");
   const stopRecovered = options.signals.onSessionRecovered(() => schedule("reconnect"));
+  const stopReconnected = options.signals.onHostReconnected(source => {
+    if (!active || lifetime.signal.aborted || source?.aborted) return;
+    for (const agentId of [...listeners.keys()]) notify(agentId, source);
+  });
   const stopSurface = options.surface.onChange(next => {
     const was = active;
     active = next;
@@ -309,11 +344,12 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
     subscribe,
     stop() {
       if (stopping) return stopping;
-      stopped = true;
+      lifetime.abort();
       waitingTrigger = null;
       clearTimer();
       listeners.clear();
       stopRecovered();
+      stopReconnected();
       stopSurface();
       stopping = stream ? closeStream(stream) : Promise.resolve();
       stream = null;

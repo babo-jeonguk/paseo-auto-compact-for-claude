@@ -18,7 +18,7 @@ import { canSkip, errorLabel, tokenLabel } from "./format";
 import { canUndoSkip, compactCompletionNotice, compactOutcomeNotice, INPUT_IDLE_GRACE_MS, operationKey, pendingPresentation,
   sessionKey, sessionPresentation, type Presentation } from "./session-state";
 import { compactSubmissions } from "./compact-submission";
-import { OPERATION_LOOKUP_MS, nextRenderAt, onHostReconnected, operationPollDelay,
+import { OPERATION_LOOKUP_MS, nextRenderAt, operationPollDelay,
   sessionFailures, sessionPollDelay, STATUS_FRESH_MS } from "./cadence";
 import { sharedClock } from "./clock";
 import { useStateChanges } from "./state-events";
@@ -65,13 +65,6 @@ export function useConversation(hostId: string, agentId: string, subscribe: Agen
     }
     previousActive.current = active;
   }, [active, queryClient, key]);
-  useEffect(
-    () =>
-      onHostReconnected(() => {
-        if (active) void queryClient.invalidateQueries({ queryKey: key });
-      }),
-    [active, queryClient, key]
-  );
   const now = sharedClock.now();
   useEffect(
     () => bindAgentStatus(subscribe, queryClient, { hostId, agentId }, report),

@@ -55,6 +55,7 @@ test("a tracked rejection the caller drops is an unhandled rejection", async (t)
   const scope = cleanupScope(t);
   // A file URL, which imports the same on every OS.
   const module = new URL("./group.ts", import.meta.url).href;
+  const loader = new URL("../tests/support/loader.mjs", import.meta.url).href;
   // The caller drops the promise `track` returns; nothing in the group may
   // mark its rejection handled.
   const program = `import { createGroup } from ${JSON.stringify(module)};\n` +
@@ -62,7 +63,7 @@ test("a tracked rejection the caller drops is an unhandled rejection", async (t)
     `group.track(Promise.reject(new Error("dropped-sentinel")));\n` +
     `await group.idle();\n`;
   const outcome = await scope.run(process.execPath,
-    ["--unhandled-rejections=strict", "--input-type=module", "--eval", program], { timeout: CHILD_MS })
+    ["--import", loader, "--unhandled-rejections=strict", "--input-type=module", "--eval", program], { timeout: CHILD_MS })
     .then(() => null, (error: { code?: number; stderr?: string }) => error);
   assert.ok(outcome, "the child does not exit cleanly");
   assert.notEqual(outcome.code, 0);

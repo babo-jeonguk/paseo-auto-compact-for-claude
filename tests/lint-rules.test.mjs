@@ -363,7 +363,7 @@ test('server code waits on time only through injected timers', () => {
 // A fail-fast built-in combinator consumes the rejection of a sibling that
 // fails after it already failed, and a race leaves the rest running unowned,
 // so server code, the server entry point and the unit tests wait on several
-// works only through waitAll in server/group.ts.
+// works only through waitAll in shared/wait-all.ts.
 test('server code and unit tests combine waits only through waitAll', () => {
   for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'index.server.ts', 'server/deadline.ts',
     'server/a.test.ts', 'tests/a.test.mjs', 'client/nested/a.test.tsx', 'tests/support/a.ts', 'tests/support/scope.ts',
@@ -380,7 +380,7 @@ test('server code and unit tests combine waits only through waitAll', () => {
       'const { race: first } = globalThis.Promise;',
       "const { any } = global['Promise'];",
       '({ allSettled } = Promise);',
-    ]) flags(file, code, /waitAll in server\/group\.ts/);
+    ]) flags(file, code, /waitAll in shared\/wait-all\.ts/);
     for (const code of [
       'await waitAll([read(), write()]);',
       'await Promise.resolve(value);',

@@ -1,6 +1,7 @@
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useSubscription } from "@getpaseo/plugin/client";
 import { stateChangedSubscription } from "../shared/rpc";
+import { waitAll } from "../shared/wait-all";
 import { listKey } from "./format";
 import { sessionKey } from "./session-state";
 
@@ -41,7 +42,7 @@ export async function refetchChanged(
   const cache = queryClient.getQueryCache();
   const stopped = () => lifetimes.some(signal => signal.aborted);
   if (stopped()) return;
-  await Promise.all(cache.findAll(queries).map(async query => {
+  await waitAll(cache.findAll(queries).map(async query => {
     const own = { queryKey: query.queryKey, exact: true };
     const waiting = queryClient.isFetching(own) > 0
       ? new Promise<void>(resolve => {

@@ -18,18 +18,18 @@ export interface SessionSignals {
   /** A status read that succeeds after failures says the host is reachable again. */
   onSessionRecovered(listener: () => void): () => void;
   /** A detected reconnect refreshes every mounted status control. */
-  onHostReconnected(listener: () => void): () => void;
+  onHostReconnected(listener: (source?: AbortSignal) => void): () => void;
   /** A host read for conversation discovery failed; the next host event announces a reconnect. */
   hostFailed(): void;
-  hostReconnected(): void;
+  hostReconnected(source?: AbortSignal): void;
   sessionFailures(key: string): { count(): number; record(event: PollEvent): void };
 }
 
 export function createSessionSignals(timers: Pick<ClockTimers, "setTimeout">): SessionSignals {
   const failuresBySession = new Map<string, number>();
   const recoveryListeners = new Set<() => void>();
-  const reconnectListeners = new Set<() => void>();
-  let announced = false; // this outage was already announced to the mounted status controls
+  const reconnectListeners = new Set<(source?: AbortSignal) => void>();
+  let awaitingHost = false;
 
   // Every state change happens when its event is recorded; only the recovery's
   // notification waits for a later task, after the read that recorded it has
@@ -60,7 +60,7 @@ export function createSessionSignals(timers: Pick<ClockTimers, "setTimeout">): S
   };
 
   // A detected reconnect refreshes every mounted status control.
-  const onHostReconnected = (listener: () => void) => {
+  const onHostReconnected: SessionSignals["onHostReconnected"] = listener => {
     reconnectListeners.add(listener);
     return () => { reconnectListeners.delete(listener); };
   };
@@ -69,23 +69,23 @@ export function createSessionSignals(timers: Pick<ClockTimers, "setTimeout">): S
   // It announces the outage once; a later host event in the same outage does
   // not tell the controls again.
   const hostFailed = () => {
-    announced = false;
+    awaitingHost = true;
   };
 
   // The host is reachable again: this outage is announced, and every
   // conversation starts over from the ten-second poll. Both kinds of evidence
   // make this change at once, before anyone is told.
   const reconnected = () => {
-    announced = true;
+    awaitingHost = false;
     failuresBySession.clear();
   };
 
   // A host event after discovery's failure, announced once per outage and told
   // to every status control at once.
-  const hostReconnected = () => {
-    if (announced) return;
+  const hostReconnected: SessionSignals["hostReconnected"] = source => {
+    if (!awaitingHost) return;
     reconnected();
-    for (const listener of [...reconnectListeners]) listener();
+    for (const listener of [...reconnectListeners]) listener(source);
   };
 
   // Every control of one conversation shares its backoff, however many are mounted.

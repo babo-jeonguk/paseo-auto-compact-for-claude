@@ -12,8 +12,8 @@ export function bindAgentStatus(
 ): () => void {
   const mounted = new AbortController();
   const queries = { queryKey: sessionKey(view.hostId, view.agentId) };
-  const unsubscribe = subscribe(view.agentId, stream => {
-    refetchChanged(queryClient, queries, [mounted.signal, stream])
+  const unsubscribe = subscribe(view.agentId, lifetimes => {
+    refetchChanged(queryClient, queries, [mounted.signal, ...lifetimes])
       .catch(error => report("conversation status", error));
   });
   return () => {

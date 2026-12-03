@@ -6,7 +6,7 @@ import type {
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { ActivityIndicator, AppState } from "react-native";
 import { useEffect } from "react";
-import { hostFailed, hostReconnected, onSessionRecovered, surfaceActive } from "./cadence";
+import { hostFailed, hostReconnected, onHostReconnected, onSessionRecovered, surfaceActive } from "./cadence";
 import { ConversationControls, useConversation } from "./conversation";
 import { installDiscovery, type DiscoveredAgent } from "./discovery";
 import { ReporterContext, type ClientReport } from "./report";
@@ -61,7 +61,7 @@ export function installConversationControls(client: PluginClientContext, report:
     paseo: client.paseo,
     register,
     surface: { active: surfaceActive(AppState.currentState), onChange: onSurfaceChange },
-    signals: { hostFailed, hostReconnected, onSessionRecovered },
+    signals: { hostFailed, hostReconnected, onHostReconnected, onSessionRecovered },
     timers: systemClockTimers,
     report,
   });
