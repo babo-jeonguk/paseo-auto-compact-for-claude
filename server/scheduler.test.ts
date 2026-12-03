@@ -2373,9 +2373,11 @@ test("a scan that sees a busy conversation fences an older status read's finishe
 test("every blocked row the scheduler builds carries its reason code; other rows carry none", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
   const row = () => s.session("a");
-  assert.deepEqual([(await row())?.status, (await row())?.blockedReason], ["blocked", "waiting_for_turn"]);
+  // The row's status and reason code, from one read of it.
+  const coded = async () => { const read = await row(); return [read?.status, read?.blockedReason]; };
+  assert.deepEqual(await coded(), ["blocked", "waiting_for_turn"]);
   await s.observedTurn(f.agents[0]);
-  assert.deepEqual([(await row())?.status, (await row())?.blockedReason], ["scheduled", undefined]);
+  assert.deepEqual(await coded(), ["scheduled", undefined]);
   f.config = null;
   assert.equal((await row())?.blockedReason, "settings_unreadable");
   f.config = { ...DEFAULT_SETTINGS };
@@ -2388,11 +2390,11 @@ test("every blocked row the scheduler builds carries its reason code; other rows
   for (const reason of ["observer_starting", "observer_missing", "observer_unreadable", "claude_working",
     "waiting_for_reply", "cache_window_passed", "idle_delay_exceeds_cache"] as const) {
     f.gateway.readiness = () => ({ reason, detail: "worded freely" });
-    assert.deepEqual([(await row())?.status, (await row())?.blockedReason], ["blocked", reason]);
+    assert.deepEqual(await coded(), ["blocked", reason]);
   }
   f.gateway.readiness = () => null;
   f.agents[0].idle = false;
-  assert.deepEqual([(await row())?.status, (await row())?.blockedReason], ["busy", undefined]);
+  assert.deepEqual(await coded(), ["busy", undefined]);
 
   const stock = fixture(t, false), other = stock.make(); await other.ready;
   await other.observedTurn(stock.agents[0]);
