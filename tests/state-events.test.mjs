@@ -4,6 +4,7 @@ import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { changedQueries, refetchChanged } from "../client/state-events.ts";
 import { waitAll } from '../server/group.ts';
 import { cleanupScope } from "./support/scope.ts";
+import { gate, held } from "./support/gate.ts";
 import { listKey } from "../client/format.ts";
 import { operationKey, sessionKey } from "../client/session-state.ts";
 import { stateChangedSubscription } from "../shared/rpc.ts";
@@ -37,20 +38,19 @@ test("a change heard while a screen's first read is in flight reads again after 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   scope.defer(() => client.clear());
   let reads = 0;
-  let firstStarted, releaseFirst;
-  const started = new Promise(resolve => { firstStarted = resolve; });
+  const firstRead = gate(scope);
   // The first read captures the state from before the change and answers after the change's event.
-  const queryFn = () => {
+  const queryFn = async () => {
     reads++;
-    if (reads > 1) return Promise.resolve("after the change");
-    firstStarted();
-    return new Promise(resolve => { releaseFirst = () => resolve("before the change"); });
+    if (reads > 1) return "after the change";
+    await firstRead.pass();
+    return "before the change";
   };
   const observer = new QueryObserver(client, { queryKey: listKey("h"), queryFn });
   scope.defer(observer.subscribe(() => {}));
-  await started;
+  await firstRead.reached;
   const refreshed = refetchChanged(client, changedQueries(event(null), { hostId: "h" }));
-  releaseFirst();
+  firstRead.release();
   await refreshed;
   assert.equal(reads, 2);
   assert.equal(client.getQueryData(listKey("h")), "after the change");
@@ -61,23 +61,22 @@ test("several changes heard during one read lead to one more read after it, not 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   scope.defer(() => client.clear());
   let reads = 0;
-  let secondStarted, releaseSecond;
-  const started = new Promise(resolve => { secondStarted = resolve; });
-  const queryFn = () => {
+  const secondRead = gate(scope);
+  const queryFn = async () => {
     reads++;
-    if (reads !== 2) return Promise.resolve(`read ${reads}`);
-    secondStarted();
-    return new Promise(resolve => { releaseSecond = () => resolve("read 2"); });
+    if (reads !== 2) return `read ${reads}`;
+    await secondRead.pass();
+    return "read 2";
   };
   const observer = new QueryObserver(client, { queryKey: listKey("h"), queryFn });
   const first = new Promise(resolve => { scope.defer(observer.subscribe(result => { if (result.data) resolve(); })); });
   await first;
   const view = { hostId: "h" };
   const refreshes = [refetchChanged(client, changedQueries(event("a"), view))];
-  await started;
+  await secondRead.reached;
   // The plugin's request cannot be stopped once sent, so the reads must not overlap.
   for (const agentId of ["a", "b", null]) refreshes.push(refetchChanged(client, changedQueries(event(agentId), view)));
-  releaseSecond();
+  secondRead.release();
   await waitAll(refreshes);
   assert.equal(reads, 3);
   assert.equal(client.getQueryData(listKey("h")), "read 3");
@@ -90,18 +89,19 @@ test("a change reads each of a conversation's queries again when its own read en
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   scope.defer(() => client.clear());
   const order = [];
-  let statusReads = 0, operationReads = 0, releaseStatus;
+  let statusReads = 0, operationReads = 0;
+  const slowStatus = held(scope);
   const statusFn = () => {
     statusReads++;
     order.push(`status ${statusReads}`);
     if (statusReads !== 2) return Promise.resolve(`status ${statusReads}`);
-    return new Promise(resolve => { releaseStatus = () => resolve("status 2"); });
+    return slowStatus.promise;
   };
   const operationFn = () => {
     operationReads++;
     order.push(`operation ${operationReads}`);
     // The operation read after the change ends the slow status read.
-    if (operationReads === 2) releaseStatus();
+    if (operationReads === 2) slowStatus.resolve("status 2");
     return Promise.resolve(`operation ${operationReads}`);
   };
   const mounted = (queryKey, queryFn) => {

@@ -1,6 +1,7 @@
 import { Stopped } from "../../server/deadline";
 import { attributedCauses, type Reporter } from "../../server/report";
-import type { CleanupScope } from "./scope";
+import { causeChain } from "../../shared/causes";
+import { TestEndedHolding, type CleanupScope } from "./scope";
 import { assertSame } from "./same";
 
 export type Report = { subject: string; error: unknown };
@@ -22,9 +23,12 @@ export function testReporter(scope: CleanupScope, changed: () => void = () => {}
   // How many reports an assertion has covered; the rest are unexpected.
   let asserted = 0;
   let answers = 0;
+  // A failure the end of the test caused, by settling a step the test still
+  // held, is not the test's to expect, wherever it is reported.
+  const endOfTest = (cause: unknown) => causeChain(cause).some(link => link instanceof TestEndedHolding);
   const record = (subject: string, error: unknown) => {
     for (const [label, cause] of attributedCauses(subject, error))
-      if (!(cause instanceof Stopped)) reports.push({ subject: label, error: cause });
+      if (!(cause instanceof Stopped) && !endOfTest(cause)) reports.push({ subject: label, error: cause });
   };
 
   scope.defer(() => {
@@ -47,7 +51,8 @@ export function testReporter(scope: CleanupScope, changed: () => void = () => {}
   };
   return {
     ...reporter,
-    log(subject: string, error: unknown) { reports.push({ subject, error }); changed(); },
+    // The plugin never logs its own stop, so a stop that reaches its log is kept.
+    log(subject: string, error: unknown) { if (!endOfTest(error)) reports.push({ subject, error }); changed(); },
     // Everything reported so far, in order, with its subject.
     get reports(): Report[] { return reports.slice(); },
     // The same, errors only.

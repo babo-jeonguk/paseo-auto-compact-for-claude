@@ -2,24 +2,27 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { bounded, createLifetime, DeadlineExceeded, pause, Stopped } from "./deadline";
 import { fakeTimers, reusedHandleTimers, undefinedHandleTimers } from "../tests/support/timers";
+import { changes } from "../tests/support/changes";
+import { held } from "../tests/support/gate";
+import { cleanupScope } from "../tests/support/scope";
 
 // The owner of a wait's work, for a rejection that arrives after the wait has
-// ended; `handed` resolves with the first one it is given.
+// ended; `handed()` resolves with the first one it is given.
 function owner() {
   const received: unknown[] = [];
-  let hand!: (error: unknown) => void;
-  const handed = new Promise<unknown>(resolve => { hand = resolve; });
-  return { received, handed, late: (error: unknown) => { received.push(error); hand(error); } };
+  const signal = changes();
+  const handed = async () => { await signal.until(() => received.length > 0); return received[0]; };
+  return { received, handed, late: (error: unknown) => { received.push(error); signal.changed(); } };
 }
 
-test("a bounded wait runs on the caller's timers and clears its timer once the work settles", async () => {
+test("a bounded wait runs on the caller's timers and clears its timer once the work settles", async (t) => {
   const timers = fakeTimers();
   const work = owner();
-  let finish!: (value: string) => void;
-  const waiting = bounded(new Promise<string>(resolve => { finish = resolve; }), 5_000, timers, work.late);
+  const finish = held<string>(cleanupScope(t));
+  const waiting = bounded(finish.promise, 5_000, timers, work.late);
   assert.equal(timers.pending, 1, "the deadline is armed on the injected timers");
   await timers.tick(4_999);
-  finish("done");
+  finish.resolve("done");
   assert.equal(await waiting, "done");
   assert.equal(timers.pending, 0, "nothing is left armed after the work ends");
   const failure = new Error("EIO");
@@ -30,32 +33,32 @@ test("a bounded wait runs on the caller's timers and clears its timer once the w
   assert.deepEqual(work.received, [], "and is not handed to the owner as well");
 });
 
-test("a bounded wait fails at its deadline, and a later rejection of its work goes to the work's owner", async () => {
+test("a bounded wait fails at its deadline, and a later rejection of its work goes to the work's owner", async (t) => {
   const timers = fakeTimers();
   const work = owner();
-  let fail!: (error: Error) => void;
-  const waiting = bounded(new Promise<never>((_resolve, reject) => { fail = reject; }), 5_000, timers, work.late);
+  const fail = held<never>(cleanupScope(t));
+  const waiting = bounded(fail.promise, 5_000, timers, work.late);
   await timers.tick(5_000);
   await assert.rejects(waiting, DeadlineExceeded);
   assert.equal(timers.pending, 0);
   const late = new Error("late");
-  fail(late);
-  assert.equal(await work.handed, late, "the owner receives the original error");
+  fail.reject(late);
+  assert.equal(await work.handed(), late, "the owner receives the original error");
   assert.deepEqual(work.received, [late]);
 });
 
-test("a rejection after the wait was stopped goes to the work's owner", async () => {
+test("a rejection after the wait was stopped goes to the work's owner", async (t) => {
   const timers = fakeTimers();
   const work = owner();
   const attempt = new AbortController();
-  let fail!: (error: Error) => void;
-  const waiting = bounded(new Promise<never>((_resolve, reject) => { fail = reject; }), Infinity, timers, work.late,
+  const fail = held<never>(cleanupScope(t));
+  const waiting = bounded(fail.promise, Infinity, timers, work.late,
     attempt.signal);
   attempt.abort();
   await assert.rejects(waiting, Stopped);
   const late = new Error("late after stop");
-  fail(late);
-  assert.equal(await work.handed, late);
+  fail.reject(late);
+  assert.equal(await work.handed(), late);
   assert.deepEqual(work.received, [late]);
 });
 
@@ -73,14 +76,14 @@ test("a bounded wait ends when its attempt stops, and leaves no timer armed", as
   assert.equal(armed, 0, "a wait started after its attempt stopped arms no deadline");
 });
 
-test("a wait with no deadline of its own arms no timer and ends only when its attempt stops", async () => {
+test("a wait with no deadline of its own arms no timer and ends only when its attempt stops", async (t) => {
   const timers = fakeTimers();
   const attempt = new AbortController();
-  let finish!: (value: string) => void;
-  const finishing = bounded(new Promise<string>(resolve => { finish = resolve; }), Infinity, timers, owner().late,
+  const finish = held<string>(cleanupScope(t));
+  const finishing = bounded(finish.promise, Infinity, timers, owner().late,
     attempt.signal);
   assert.equal(timers.pending, 0, "no deadline is armed");
-  finish("done");
+  finish.resolve("done");
   assert.equal(await finishing, "done");
   const stopped = bounded(new Promise<never>(() => {}), Infinity, timers, owner().late, attempt.signal);
   assert.equal(timers.pending, 0);
@@ -98,19 +101,18 @@ test("a stopped wait clears its timer whatever handle the timers returned", asyn
   assert.deepEqual(timers.cleared, [undefined], "the armed deadline is cleared");
 });
 
-test("a bounded wait clears only its own timer, even on timers that reuse a retired handle", async () => {
+test("a bounded wait clears only its own timer, even on timers that reuse a retired handle", async (t) => {
   // Numbered handles, the lowest free one reused, as some timer implementations do.
   const timers = reusedHandleTimers();
   const late = owner();
-  let fail!: (error: Error) => void;
-  const work = new Promise<never>((_resolve, reject) => { fail = reject; });
-  const first = bounded(work, 5_000, timers, late.late);
+  const fail = held<never>(cleanupScope(t));
+  const first = bounded(fail.promise, 5_000, timers, late.late);
   timers.fire(1);
   await assert.rejects(first, DeadlineExceeded);
   // The next wait takes the retired handle; then the first wait's work settles late.
   const second = bounded(new Promise<never>(() => {}), 5_000, timers, owner().late);
-  fail(new Error("late"));
-  await late.handed;
+  fail.reject(new Error("late"));
+  await late.handed();
   assert.equal(timers.pending, 1, "the second wait's deadline is still armed");
   timers.fire(1);
   await assert.rejects(second, DeadlineExceeded);
@@ -143,22 +145,23 @@ test("a lifetime begins work only while it lasts", async () => {
   assert.equal(timers.pending, 0);
 });
 
-test("a lifetime hands a rejection after it ended to its owner, or to the owner a wait names", async () => {
+test("a lifetime hands a rejection after it ended to its owner, or to the owner a wait names", async (t) => {
   const timers = fakeTimers();
   const component = owner(), attempt = owner();
   const lifetime = createLifetime(timers, component.late);
-  let failComponent!: (error: Error) => void, failAttempt!: (error: Error) => void;
+  const scope = cleanupScope(t);
+  const failComponent = held<never>(scope), failAttempt = held<never>(scope);
   const waits = [
-    lifetime.wait(new Promise<never>((_resolve, reject) => { failComponent = reject; })),
-    lifetime.wait(new Promise<never>((_resolve, reject) => { failAttempt = reject; }), 5_000, attempt.late),
+    lifetime.wait(failComponent.promise),
+    lifetime.wait(failAttempt.promise, 5_000, attempt.late),
   ];
   lifetime.end();
   for (const waiting of waits) await assert.rejects(waiting, Stopped);
   const first = new Error("component work failed late"), second = new Error("attempt work failed late");
-  failComponent(first);
-  failAttempt(second);
-  assert.equal(await component.handed, first);
-  assert.equal(await attempt.handed, second);
+  failComponent.reject(first);
+  failAttempt.reject(second);
+  assert.equal(await component.handed(), first);
+  assert.equal(await attempt.handed(), second);
   assert.deepEqual(component.received, [first]);
   assert.deepEqual(attempt.received, [second]);
 });

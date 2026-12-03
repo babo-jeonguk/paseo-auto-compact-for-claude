@@ -27,3 +27,13 @@ test('a condition that throws fails the wait, not the caller of changed()', asyn
   assert.doesNotThrow(() => signal.changed());
   await assert.rejects(waiting, sameAs(failure));
 });
+
+// A wait's condition is read the same way at once and at every change, so a
+// broken one fails the wait either way, never the call that started it.
+test('a condition that throws at once fails the wait, not the call to until()', async () => {
+  const signal = changes();
+  const failure = new Error('broken');
+  let waiting;
+  assert.doesNotThrow(() => { waiting = signal.until(() => { throw failure; }); });
+  await assert.rejects(waiting, sameAs(failure));
+});

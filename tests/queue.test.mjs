@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createKeyedQueue, createQueue } from "../shared/queue.ts";
-import { gate } from "./support/gate.ts";
+import { gate, held } from "./support/gate.ts";
+import { cleanupScope } from "./support/scope.ts";
 import { drainer } from "./support/drained.ts";
 
-test("a queue runs its entries in call order, one at a time, and gives each caller its own outcome", async () => {
+test("a queue runs its entries in call order, one at a time, and gives each caller its own outcome", async (t) => {
+  const scope = cleanupScope(t);
   const queue = createQueue();
   const drained = drainer();
   const order= [];
-  const first = gate();
+  const first = gate(scope);
   const failure = new Error("second failed");
   const one = queue.run(async () => { order.push("one"); await first.pass(); return 1; });
   const two = queue.run(async () => { order.push("two"); throw failure; })
@@ -32,10 +34,11 @@ test("an entry after work that throws synchronously still runs", async () => {
   assert.equal(await queue.run(async () => "next"), "next");
 });
 
-test("a keyed queue keeps the chains of different keys independent and reuses a key once it is idle", async () => {
+test("a keyed queue keeps the chains of different keys independent and reuses a key once it is idle", async (t) => {
+  const scope = cleanupScope(t);
   const queue = createKeyedQueue();
   const drained = drainer();
-  const held = gate();
+  const held = gate(scope);
   const order= [];
   const a = queue.run("a", async () => { order.push("a1"); await held.pass(); });
   const b = queue.run("b", async () => { order.push("b1"); return "b"; });
@@ -75,27 +78,28 @@ test("holding a key blocks it until released, and a release before the hold is r
   assert.equal(await queue.run("a", async () => "again"), "again", "a second release changes nothing");
 });
 
-test("a hold released after other work keeps the key until that work has ended", async () => {
+test("a hold released after other work keeps the key until that work has ended", async (t) => {
   const queue = createKeyedQueue();
   const drained = drainer();
   const hold = queue.hold("a");
   await hold.ready;
-  let finish;
-  hold.release(new Promise(resolve => { finish = resolve; }));
+  const work = held(cleanupScope(t));
+  hold.release(work.promise);
   let ran = false;
   const next = queue.run("a", async () => { ran = true; });
   await drained();
   assert.equal(ran, false, "the key stays held until the work it was released after ends");
-  finish();
+  work.resolve();
   await next;
   assert.equal(ran, true);
 });
 
-test("a key's idle resolves once the entries queued so far have ended, and never rejects", async () => {
+test("a key's idle resolves once the entries queued so far have ended, and never rejects", async (t) => {
+  const scope = cleanupScope(t);
   const queue = createKeyedQueue();
   const drained = drainer();
   assert.equal(await queue.idle("a"), undefined, "an unused key is idle");
-  const held = gate();
+  const held = gate(scope);
   const failure = new Error("queued work failed");
   const failing = queue.run("a", async () => { await held.pass(); throw failure; })
     .then(() => null, error => error);

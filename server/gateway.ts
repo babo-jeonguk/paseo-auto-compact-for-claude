@@ -1,6 +1,6 @@
 import type { PluginHandlerContext, PluginHookEvents } from "@getpaseo/plugin/server";
 import { Refusal, readable, targetOf, unchanged, type AttemptEvidence, type Gateway, type Observation, type DispatchGuard,
-  type ExecutionContext, type LeftoverDecision, type OperationEvidence, type StoredOperation } from "./model";
+  type ExecutionContext, type LeftoverDecision, type StoredOperation } from "./model";
 import { claudeWorking, type createObserver, type ObserverReading } from "./observer";
 import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVATION_MS, MARKER_SAVE_TIMEOUT_MS, observationEndBy,
   pause, readWithin, SEND_TIMEOUT_MS, Stopped, type Timers } from "./deadline";
@@ -62,7 +62,7 @@ export class SendWindowPassed extends Error {
   }
 }
 export function createGateway(options: {
-  observer?: Observer; now: () => number; timers: Timers; timeoutMs?: number; pollMs?: number; dispatchTimeoutMs?: number;
+  observer: Observer; now: () => number; timers: Timers; timeoutMs?: number; pollMs?: number; dispatchTimeoutMs?: number;
   cleanupTimeoutMs?: number;
   // Called whenever a host call answers, so the reporter can measure how long
   // the host has been unavailable.
@@ -93,7 +93,7 @@ export function createGateway(options: {
   // launch without its request ID, splitting native completion from the durable
   // operation.
   const staleLaunch = (agentId: string, launchId: string) =>
-    !!observer && !observer.startedHere(agentId, launchId);
+    !observer.startedHere(agentId, launchId);
   async function observation(agent: Agent, providers?: Record<string, unknown>): Promise<Observation> {
     providers ??= (await answered(requireApi().config.get())).config.providers;
     const tokens = agent.lastUsage?.contextWindowUsedTokens;
@@ -103,7 +103,7 @@ export function createGateway(options: {
     // What reading the observer found; a read that fails travels on the
     // observation as that fault, with its error, for its consumer to own.
     let reading: ObserverReading | undefined;
-    if (eligible && observer) {
+    if (eligible) {
       try { reading = await observer.read(agent.id); }
       catch (error) { reading = { kind: "fault", error }; }
     }
@@ -135,7 +135,7 @@ export function createGateway(options: {
       ...(reading ? { observer: reading } : {}),
     };
   }
-  const gateway: Gateway = {
+  const gateway: Required<Gateway> = {
     async list(observe) {
       const { config } = await answered(requireApi().config.get());
       let cursor: string | undefined;
@@ -154,28 +154,26 @@ export function createGateway(options: {
       const current = await answered(requireApi().agents.ref(id).refresh());
       return current ? observation(current.agent) : null;
     },
-    ...(observer ? {
-      automatic: (expected: Observation, guard: DispatchGuard | undefined, execution: ExecutionContext) =>
-        compact(expected.agentId, expected, true, guard, execution),
-      readiness: (expected: Observation, dueAt?: number) => observer.readiness(expected, dueAt),
-      async release(operation: StoredOperation) {
-        const native = operation.evidence?.native;
-        if (!native) return;
-        await turns.run(operation.agentId, () => observer.release(operation.agentId, native,
-          operation.evidence?.dispatchStartedAt !== undefined));
-      },
-      // Startup retires what an earlier instance left prepared, as the
-      // scheduler's leftover decision says; each conversation's failure is the
-      // scheduler's to report.
-      recover: async (decide: LeftoverDecision) => observer.recoverPrepared(decide),
-    } : {}),
+    automatic: (expected: Observation, guard: DispatchGuard | undefined, execution: ExecutionContext) =>
+      compact(expected.agentId, expected, true, guard, execution),
+    readiness: (expected: Observation, dueAt?: number) => observer.readiness(expected, dueAt),
+    async release(operation: StoredOperation) {
+      const native = operation.evidence?.native;
+      if (!native) return;
+      await turns.run(operation.agentId, () => observer.release(operation.agentId, native,
+        operation.evidence?.dispatchStartedAt !== undefined));
+    },
+    // Startup retires what an earlier instance left prepared, as the
+    // scheduler's leftover decision says; each conversation's failure is the
+    // scheduler's to report.
+    recover: async (decide: LeftoverDecision) => observer.recoverPrepared(decide),
     compact: (id, expected, execution) => compact(id, expected, false, undefined, execution),
     async inspect(operation) {
       const evidence = operation.evidence;
       // Set when the observer changed at the dispatch boundary, and by releases
       // that still treated later input as a change; neither can complete now.
       if (evidence?.invalidated) return { status: "unknown", detail: "Compaction evidence no longer attributable; no automatic retry" };
-      if (!evidence?.native || !observer) return null;
+      if (!evidence?.native) return null;
       const native = await observer.receipt(operation.agentId, evidence.native);
       if (native && native.observedAt > deadlineOf(operation)) return null;
       if (native?.status !== "completed") return native;
@@ -226,12 +224,7 @@ export function createGateway(options: {
     const ref = requireApi().agents.ref(agentId);
     busy.add(agentId);
     const id = execution.id;
-    let operation: Awaited<ReturnType<Observer['prepare']>['ready']> | undefined;
     let preparation: ReturnType<Observer['prepare']> | undefined;
-    // The observer, the prepared request and its native evidence, held together
-    // for the evidence loop below.
-    let prepared: { observer: Observer; operation: Awaited<ReturnType<Observer['prepare']>['ready']>;
-      evidence: NonNullable<OperationEvidence["native"]> } | undefined;
     let turn: ReturnType<typeof turns.hold> | undefined;
     let sent = false, armed = false, ownershipLost = false, releasing = false;
     let boundary = false;
@@ -266,10 +259,8 @@ export function createGateway(options: {
       recordSaved(value);
     }
     try {
-      if (observer) {
-        turn = turns.hold(agentId);
-        await read(turn.ready);
-      }
+      turn = turns.hold(agentId);
+      await read(turn.ready);
       const before = await read(gateway.refresh(agentId).then(readable));
       // Each condition is its own refusal; the user reads one reason for all.
       const unusable = "Claude session unavailable, busy or changed";
@@ -283,18 +274,15 @@ export function createGateway(options: {
       // Both bound only when sending may start. Claude admits the compaction
       // for as long as it can still be observed.
       const startBy = Math.min(guard?.expiresAt ?? Infinity, sendBy);
-      if (observer) {
-        preparation = observer.prepare(before, automatic, observationEndBy(sendBy), id);
-        operation = await read(preparation.ready);
-        const { launchId, generation, sessionId, revision } = operation;
-        // The preparation names this exact request, so a receipt from another
-        // preparation of the same operation cannot settle it.
-        const nativeEvidence = { id, launchId, generation, sessionId, revision,
-          ...(operation.preparation ? { preparation: operation.preparation } : {}) };
-        evidence.native = nativeEvidence;
-        prepared = { observer, operation, evidence: nativeEvidence };
-        await checkpoint(true);
-      } else if (automatic) throw new Refusal("Claude observer unavailable", "observer_unavailable");
+      preparation = observer.prepare(before, automatic, observationEndBy(sendBy), id);
+      const operation = await read(preparation.ready);
+      const { launchId, generation, sessionId, revision } = operation;
+      // The preparation names this exact request, so a receipt from another
+      // preparation of the same operation cannot settle it.
+      const nativeEvidence = { id, launchId, generation, sessionId, revision,
+        ...(operation.preparation ? { preparation: operation.preparation } : {}) };
+      evidence.native = nativeEvidence;
+      await checkpoint(true);
       pending.set(agentId, entry);
       completions.set(agentId, event => { if (armed && event.turnId) endings.set(event.turnId, event); });
       subscription = ref.timeline.subscribe(({ event }) => {
@@ -345,7 +333,7 @@ export function createGateway(options: {
       // marker means "may have sent" to everything that reads it later, so the
       // outcome is the conservative unknown.
       // Invalidating the evidence ends it at once instead of after observation.
-      if (operation && staleLaunch(agentId, operation.launchId)) {
+      if (staleLaunch(agentId, operation.launchId)) {
         ownershipLost = true;
         await checkpoint(true);
         return { status: "unknown", detail: "Observer changed at dispatch boundary; no automatic retry" };
@@ -361,13 +349,12 @@ export function createGateway(options: {
         .catch(keep);
       while (currentWorker()) {
         await checkpoint();
-        const native = prepared ? await observe(prepared.observer.receipt(agentId, prepared.evidence)) ??
-          await observe(prepared.observer.result(agentId, prepared.operation)) : null;
+        const native = await observe(observer.receipt(agentId, nativeEvidence)) ??
+          await observe(observer.result(agentId, operation));
         if (native && native.status !== "completed") return native;
-        // With an observer, history is only worth reading once Claude reports
-        // completion; without one, the command turn's end is the other half.
+        // History is only worth reading once Claude reports completion.
         const refetchAt = timers.now();
-        if (losses && (!operation || native?.status === "completed") &&
+        if (losses && native?.status === "completed" &&
             refetchAt - lastRefetch >= HISTORY_REFETCH_INTERVAL_MS) {
           lastRefetch = refetchAt;
           const at = losses;
@@ -381,7 +368,7 @@ export function createGateway(options: {
         const ended = turnId ? endings.get(turnId) : null;
         if (ended && ended.outcome.kind !== "completed")
           return { status: "failed", detail: "Compact turn failed or was cancelled; no automatic retry" };
-        if (proven && (operation ? native?.status === "completed" : ended?.outcome.kind === "completed")) {
+        if (proven && native?.status === "completed") {
           const at = losses;
           // An observer fault in this check says nothing about the session, but
           // it is still the attempt's fault, and the wait must not hide it.

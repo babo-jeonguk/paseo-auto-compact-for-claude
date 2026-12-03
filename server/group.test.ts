@@ -19,31 +19,32 @@ test("tracking work gives the caller the work's own value and rejection", async 
   assert.equal(await rejected, failure, "the caller's view rejects with the work's own error");
 });
 
-test("idle resolves once every tracked task has settled, including ones tracked while waiting, and never rejects", async () => {
+test("idle resolves once every tracked task has settled, including ones tracked while waiting, and never rejects", async (t) => {
+  const scope = cleanupScope(t);
   const group = createGroup();
   const drained = drainer();
   assert.equal(group.busy(), false);
   assert.equal(await group.idle(), undefined, "an empty group is idle");
-  let fail!: (error: Error) => void;
-  const failing = group.track(new Promise<never>((_resolve, reject) => { fail = reject; }))
+  const fail = held<never>(scope);
+  const failing = group.track(fail.promise)
     .then(() => null, (error: unknown) => error);
-  const held = gate();
-  const passing = group.track(held.pass());
+  const passed = gate(scope);
+  const passing = group.track(passed.pass());
   assert.equal(group.busy(), true);
   let idle = false;
   const waiting = group.idle().then(() => { idle = true; });
   const failure = new Error("one task failed");
-  fail(failure);
+  fail.reject(failure);
   assert.equal(await failing, failure);
-  await held.reached;
-  let finish!: () => void;
-  const late = group.track(new Promise<void>(resolve => { finish = resolve; }));
-  held.release();
+  await passed.reached;
+  const finish = held<void>(scope);
+  const late = group.track(finish.promise);
+  passed.release();
   await passing;
   await drained();
   assert.equal(idle, false, "work tracked while waiting holds idle too");
   assert.equal(group.busy(), true);
-  finish();
+  finish.resolve();
   await late;
   await waiting;
   assert.equal(idle, true);
@@ -71,8 +72,9 @@ test("a tracked rejection the caller drops is an unhandled rejection", async (t)
 const rejection = (work: Promise<unknown>) => work.then(
   value => assert.fail(`expected a rejection, got ${String(value)}`), (error: unknown) => error);
 
-test("waitAll resolves with every work's value in the order given", async () => {
-  const first = held<string>(), second = held<number>();
+test("waitAll resolves with every work's value in the order given", async (t) => {
+  const scope = cleanupScope(t);
+  const first = held<string>(scope), second = held<number>(scope);
   const all = waitAll([first.promise, second.promise, Promise.resolve(true)] as const);
   second.resolve(2);
   first.resolve("one");
@@ -80,17 +82,19 @@ test("waitAll resolves with every work's value in the order given", async () => 
   assert.deepEqual(await waitAll([]), [], "an empty list resolves at once");
 });
 
-test("waitAll delivers a single failure as itself, whatever its type", async () => {
+test("waitAll delivers a single failure as itself, whatever its type", async (t) => {
+  const scope = cleanupScope(t);
   for (const failure of [new Refusal("refused", "session_changed"), new Stopped(), new DeadlineExceeded(), new TypeError("defect")]) {
-    const passing = held<string>();
+    const passing = held<string>(scope);
     const all = rejection(waitAll([passing.promise, Promise.reject(failure)]));
     passing.resolve("value");
     assert.equal(await all, failure, `${failure.name} arrives as itself`);
   }
 });
 
-test("waitAll delivers several failures as one group in the order given, including one that fails after another", async () => {
-  const early = held<never>(), late = held<never>(), passing = held<string>();
+test("waitAll delivers several failures as one group in the order given, including one that fails after another", async (t) => {
+  const scope = cleanupScope(t);
+  const early = held<never>(scope), late = held<never>(scope), passing = held<string>(scope);
   const all = rejection(waitAll([late.promise, passing.promise, early.promise]));
   const first = new Error("fails first"), second = new Error("fails later");
   early.reject(first);
@@ -101,9 +105,10 @@ test("waitAll delivers several failures as one group in the order given, includi
   assertSame(error.errors, [second, first], "in the order the works were given, not the order they failed");
 });
 
-test("waitAll settles only once every work has ended", async () => {
+test("waitAll settles only once every work has ended", async (t) => {
+  const scope = cleanupScope(t);
   const drained = drainer();
-  const failing = held<never>(), pending = held<string>();
+  const failing = held<never>(scope), pending = held<string>(scope);
   let settled = false;
   const all = rejection(waitAll([failing.promise, pending.promise])).finally(() => { settled = true; });
   const failure = new Error("fails first");

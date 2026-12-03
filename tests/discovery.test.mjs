@@ -112,7 +112,7 @@ test("a defect in reconciling the listing is reported with its stack, and later 
 test("triggers heard during a refresh share one more refresh after it", async (t) => {
   const scope = cleanupScope(t);
   const drained = drainer();
-  const listing = gate();
+  const listing = gate(scope);
   const fixture = discovery(scope, { listing });
   const { state, signal } = fixture;
   await listing.reached;
@@ -128,7 +128,7 @@ test("triggers heard during a refresh share one more refresh after it", async (t
 test("a refresh waiting behind a running one does not read the host once the app is hidden", async (t) => {
   const scope = cleanupScope(t);
   const drained = drainer();
-  const listing = gate();
+  const listing = gate(scope);
   const fixture = discovery(scope, { listing });
   const { state, signal } = fixture;
   await listing.reached;
@@ -146,7 +146,7 @@ test("a refresh waiting behind a running one does not read the host once the app
 test("the safety refresh that comes due during a slow refresh runs once after it", async (t) => {
   const scope = cleanupScope(t);
   const drained = drainer();
-  const listing = gate();
+  const listing = gate(scope);
   const fixture = discovery(scope, { listing });
   const { state, signal, timers } = fixture;
   await listing.reached;

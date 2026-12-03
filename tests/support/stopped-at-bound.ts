@@ -15,6 +15,7 @@ import { DEFAULT_SETTINGS } from "../../shared/settings";
 import { cleanupScope } from "./scope";
 import { testReporter } from "./report";
 import { fakeTimers } from "./timers";
+import { present } from "./present";
 
 // Longer than the runner's bound, so the bound, not the child's own limit,
 // is what stops the test; shorter than the run the cleanup-scope test gives
@@ -41,7 +42,7 @@ test("holds what a unit test acquires until the runner's bound stops it", async 
   const child = await scope.spawn(process.execPath, [fileURLToPath(new URL("./child.mjs", import.meta.url)), "tree"],
     { timeout: CHILD_MS });
   const pids: string[] = [];
-  for await (const line of createInterface({ input: child.stdout! })) {
+  for await (const line of createInterface({ input: present(child.stdout, "the child's output") })) {
     const [name, value] = line.split(" ");
     if (name === "child" || name === "grandchild") pids.push(value);
     if (pids.length === 2) break;

@@ -76,17 +76,17 @@ test("turn-ended hooks use native activity without reading the deprecated timeli
   });
   // The hook passes only the conversation's ID on to an observation, which
   // reads the host; by then the event is no longer in reach.
-  let observed!: () => void;
-  const observing = new Promise<void>(resolve => { observed = resolve; });
+  const refreshes = changes();
+  let refreshed = false;
   const paseo = {
     config: { get: async () => ({ config: { providers: {} } }) },
     agents: {
       list: async () => ({ entries: [], pageInfo: { hasMore: false } }),
-      ref: () => ({ refresh: async () => { observed(); return null; } }),
+      ref: () => ({ refresh: async () => { refreshed = true; refreshes.changed(); return null; } }),
     },
   };
   await ended(event, { paseo });
-  await observing;
+  await refreshes.until(() => refreshed);
   assert.equal(timelineRead, false, "turn_ended.timeline must not be read");
 });
 

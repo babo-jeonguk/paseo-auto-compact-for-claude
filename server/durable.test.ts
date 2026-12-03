@@ -6,11 +6,11 @@ import { join } from "node:path";
 import { createDurableWrites, type DurableFiles } from "./durable";
 import { createReporter } from "./report";
 import { Stopped } from "./deadline";
-import { cleanupScope } from "../tests/support/scope";
+import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { anInstanceOf, assertSame } from "../tests/support/same";
 import { drainer } from "../tests/support/drained";
 import { heldFiles } from "../tests/support/files";
-import { gate } from "../tests/support/gate";
+import { gate, held as heldWork } from "../tests/support/gate";
 
 // The owner the writes are given as they close; `handed` is what it received.
 function teardown() {
@@ -49,8 +49,9 @@ test("once closed, durable writes start nothing and touch no file", async (t) =>
 });
 
 test("a replacement whose rename was not issued when writes close is never published", async (t) => {
+  const scope = cleanupScope(t);
   const { root, path } = await folder(t);
-  const { files, holdWrite } = heldFiles();
+  const { files, holdWrite } = heldFiles(scope);
   const writes = createDurableWrites(files);
   const drained = drainer();
   await writeFile(path, "before");
@@ -72,8 +73,9 @@ test("a replacement whose rename was not issued when writes close is never publi
 });
 
 test("a rename already issued when writes close is drained until it lands, whoever stopped waiting on it", async (t) => {
+  const scope = cleanupScope(t);
   const { path } = await folder(t);
-  const { files, holdRename } = heldFiles();
+  const { files, holdRename, until } = heldFiles(scope);
   const writes = createDurableWrites(files);
   const drained = drainer();
   await writeFile(path, "before");
@@ -90,21 +92,21 @@ test("a rename already issued when writes close is drained until it lands, whoev
   assert.equal(ended, false, "the drain waits for the issued rename");
   held.release();
   await draining;
-  await held.landed;
+  await until(held.landed);
   assert.equal(await readFile(path, "utf8"), "after", "an issued rename completes before the drain ends");
   assert.equal(await replacing, undefined, "the issued replacement succeeds");
   assertSame(shutdown.handed, []);
 });
 
 test("a drain covers every write in flight, and work run through the writes is drained with them", async (t) => {
+  const scope = cleanupScope(t);
   const { path } = await folder(t);
-  const { files, holdRename } = heldFiles();
+  const { files, holdRename } = heldFiles(scope);
   const writes = createDurableWrites(files);
   const drained = drainer();
   const held = holdRename(path);
-  let release!: () => void;
-  const work = new Promise<void>(resolve => { release = resolve; });
-  const running = writes.run(() => work);
+  const work = heldWork<void>(scope);
+  const running = writes.run(() => work.promise);
   const replacing = writes.replace(path, "after");
   await held.reached;
   const shutdown = teardown();
@@ -115,7 +117,7 @@ test("a drain covers every write in flight, and work run through the writes is d
   await replacing;
   await drained();
   assert.equal(ended, false, "the run still holds the drain");
-  release();
+  work.resolve();
   await running;
   await draining;
   assert.deepEqual(shutdown.handed, []);
@@ -123,8 +125,8 @@ test("a drain covers every write in flight, and work run through the writes is d
 
 // A rename onto the target that is held once called, then fails with
 // `failure` when released, as a disk that fails a rename the OS had issued.
-function failingRename(failure: Error) {
-  const held = gate();
+function failingRename(scope: CleanupScope, failure: Error) {
+  const held = gate(scope);
   const files: DurableFiles = { writeFile: fs.writeFile, rm: fs.rm,
     rename: async () => { await held.pass(); throw failure; } };
   return { files, held };
@@ -133,7 +135,7 @@ function failingRename(failure: Error) {
 test("a write that fails once writes have closed is logged once at teardown, through nested writes, and its caller still gets it", async (t) => {
   const { path } = await folder(t);
   const failure = new Error("EIO: rename");
-  const { files, held } = failingRename(failure);
+  const { files, held } = failingRename(cleanupScope(t), failure);
   const writes = createDurableWrites(files);
   const lines: { subject: string; error: unknown }[] = [];
   const reporter = createReporter((subject, error) => { lines.push({ subject, error }); }, { now: () => 0 });
@@ -152,7 +154,7 @@ test("a write that fails once writes have closed is logged once at teardown, thr
 test("a write that fails before writes close is its caller's alone", async (t) => {
   const { path } = await folder(t);
   const failure = new Error("EIO: rename");
-  const { files, held } = failingRename(failure);
+  const { files, held } = failingRename(cleanupScope(t), failure);
   const writes = createDurableWrites(files);
   const replacing = writes.replace(path, "after").then(() => null, (error: unknown) => error);
   await held.reached;

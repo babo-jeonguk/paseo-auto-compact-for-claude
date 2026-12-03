@@ -18,6 +18,8 @@ import { heldFiles } from '../tests/support/files';
 import { fakeTimers } from '../tests/support/timers';
 import { drainer } from '../tests/support/drained';
 import { failuresOf } from '../tests/support/failures';
+import { changes } from '../tests/support/changes';
+import { present } from '../tests/support/present';
 import { anInstanceOf, assertSame, sameAs } from '../tests/support/same';
 import type { PluginHandlerContext } from '@getpaseo/plugin/server';
 
@@ -299,7 +301,8 @@ test('a conversation whose active launch cannot be read is left alone, and its f
 });
 
 test('a launch still being opened is never pruned, even once it reads as closed', async (t) => {
-  const { files, holdRename } = heldFiles();
+  const scope = cleanupScope(t);
+  const { files, holdRename } = heldFiles(scope);
   const f = await fixture(cleanupScope(t), files);
   const held = holdRename(join(f.parent, 'current.json'));
   const opening = f.observer.prepareSession(f.request, true);
@@ -766,7 +769,8 @@ test('a request an earlier release prepared, without a preparation identity, is 
 });
 
 test('a retirement and a newer preparation of the same request land in the order they were asked for', async (t) => {
-  const { files, holdRename } = heldFiles();
+  const scope = cleanupScope(t);
+  const { files, holdRename } = heldFiles(scope);
   const f = await fixture(cleanupScope(t), files);
   const drained = drainer();
   const first = await f.observer.prepare(f.agent, false, 1_030_000, 'same-operation').ready;
@@ -788,8 +792,18 @@ test('a retirement and a newer preparation of the same request land in the order
   assert.equal(request.preparation, second.preparation);
 });
 
+// The plugin directory a prepared session hands Claude: the last one listed.
+function pluginDirectory(env: Record<string, string>) {
+  return present(env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter).at(-1), "the session's plugin directory");
+}
+// The launch whose directory holds that plugin directory.
+function launchOf(env: Record<string, string>) {
+  return present(pluginDirectory(env).split(/[\\/]/).at(-2), "the plugin directory's launch");
+}
+
 test('a delayed publication of an earlier launch cannot replace a newer active launch', async (t) => {
-  const { files, holdRename } = heldFiles();
+  const scope = cleanupScope(t);
+  const { files, holdRename } = heldFiles(scope);
   const f = await fixture(cleanupScope(t), files);
   const drained = drainer();
   const manifestPath = join(f.parent, 'current.json');
@@ -803,9 +817,9 @@ test('a delayed publication of an earlier launch cannot replace a newer active l
   held.release();
   await earlier;
   const newest = await later;
-  const launch = newest.env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter).at(-1)!.split(/[\\/]/).at(-2);
+  const launch = launchOf(newest.env);
   assert.equal(JSON.parse(await readFile(manifestPath, 'utf8')).launchId, launch);
-  assert.equal(f.observer.startedHere('a', launch!), true);
+  assert.equal(f.observer.startedHere('a', launch), true);
 });
 
 test('once durable writes close, no launch, preparation or retirement is written', async (t) => {
@@ -831,30 +845,29 @@ test('after a reload the gateway sends nothing to the launch the previous instan
   const host = createGateway({ observer: next, now: f.now, timers: fakeTimers(), answered: () => {} });
   scope.defer(() => host.stop());
   let sends = 0;
-  let sentOnce!: () => void;
-  const sent = new Promise<void>(resolve => { sentOnce = resolve; });
+  const sent = changes();
   const agent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
     pendingPermissions: [], lastUserMessageAt: f.agent.revision, persistence: { sessionId: 'native-a' } };
   host.attach({ config: { get: async () => ({ config: { providers: {} } }) },
-    agents: { ref: () => ({ refresh: async () => ({ agent }), send: async () => { sends++; sentOnce(); },
+    agents: { ref: () => ({ refresh: async () => ({ agent }), send: async () => { sends++; sent.changed(); },
       timeline: { subscribe: () => ({ ready: Promise.resolve(), release() {} }) } }) },
   } as unknown as PluginHandlerContext['paseo']);
   // The worker's part in each attempt; nothing here is late, so its owner is handed nothing.
   const faults: unknown[] = [];
   const execution = (id: string): ExecutionContext => ({ id, sendBy: f.now() + 10_000, dispatch: admitted, checkpoint: async () => {},
     current: () => true, fault: error => { faults.push(error); }, cleanupFault: error => { faults.push(error); } });
-  assert.equal((await host.gateway.refresh('a'))!.resumeRequired, true);
+  assert.equal((await host.gateway.refresh('a'))?.resumeRequired, true);
   await assert.rejects(host.gateway.compact('a', undefined, execution('stale')),
     sameAs(anInstanceOf(Refusal, { code: 'resume_required' })));
   // An ordinary message reopens the session, which prepares a fresh launch.
   const reopened = await next.prepareSession(f.request, true);
-  const launchId = reopened.env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter).at(-1)!.split(/[\\/]/).at(-2)!;
+  const launchId = launchOf(reopened.env);
   await writeFile(join(f.parent, launchId, 'ledger.json'), JSON.stringify({ ...f.ledger, launchId }));
-  assert.equal((await host.gateway.refresh('a'))!.resumeRequired, undefined);
+  assert.equal(present(await host.gateway.refresh('a'), "a's observation").resumeRequired, undefined);
   assert.equal(sends, 0);
   // The next request then goes to the fresh launch.
   const compacting = host.gateway.compact('a', undefined, execution('fresh'));
-  await sent;
+  await sent.until(() => sends > 0);
   assert.equal(sends, 1);
   const request = await requestFile(join(f.parent, launchId));
   assert.equal(request.status, 'prepared');
@@ -972,7 +985,7 @@ test('a request that does not validate is never rewritten by a retirement or rec
 // A leftover prepared request in conversation `agentId`'s active launch.
 async function leftover(f: Awaited<ReturnType<typeof fixture>>, agentId: string) {
   const opened = await f.observer.prepareSession({ ...f.request, agentId }, true);
-  const directory = opened.env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter).at(-1)!.split(/[\\/]mod$/)[0];
+  const directory = pluginDirectory(opened.env).split(/[\\/]mod$/)[0];
   await writeFile(join(directory, 'request.json'), JSON.stringify({ id: `${agentId}-operation`,
     preparation: `${agentId}-preparation`, status: 'prepared' }));
   return directory;
@@ -1001,7 +1014,8 @@ test('recovery tries every conversation, then delivers each one it could not rea
 });
 
 test('a conversation whose retirement is held does not hold another conversation\'s', async (t) => {
-  const { files, holdRename } = heldFiles();
+  const scope = cleanupScope(t);
+  const { files, holdRename, until } = heldFiles(scope);
   const f = await fixture(cleanupScope(t));
   const first = await leftover(f, 'b');
   const second = await leftover(f, 'c');
@@ -1012,7 +1026,7 @@ test('a conversation whose retirement is held does not hold another conversation
   // Both reach their own write while neither has landed.
   await waitAll([heldFirst.reached, heldSecond.reached]);
   heldSecond.release();
-  await heldSecond.landed;
+  await until(heldSecond.landed);
   assert.equal((await requestFile(second)).status, 'settled');
   assert.equal((await requestFile(first)).status, 'prepared');
   heldFirst.release();
@@ -1021,7 +1035,8 @@ test('a conversation whose retirement is held does not hold another conversation
 });
 
 test('across a reload, a retirement the stopped instance had issued lands before the next instance prepares the same request', async (t) => {
-  const { files, holdRename } = heldFiles();
+  const scope = cleanupScope(t);
+  const { files, holdRename } = heldFiles(scope);
   const f = await fixture(cleanupScope(t), files);
   const drained = drainer();
   const first = await f.observer.prepare(f.agent, false, 1_030_000, 'operation').ready;
@@ -1049,7 +1064,8 @@ test('across a reload, a retirement the stopped instance had issued lands before
 });
 
 test('across a reload, a launch publication the stopped instance had issued lands before the next instance opens one', async (t) => {
-  const { files, holdRename } = heldFiles();
+  const scope = cleanupScope(t);
+  const { files, holdRename } = heldFiles(scope);
   const f = await fixture(cleanupScope(t), files);
   const drained = drainer();
   const manifestPath = join(f.parent, 'current.json');
@@ -1069,7 +1085,7 @@ test('across a reload, a launch publication the stopped instance had issued land
   assertSame(f.torndown, [], 'and handed its owner nothing');
   const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
   const reopened = await next.prepareSession(f.request, true);
-  const launchId = reopened.env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter).at(-1)!.split(/[\\/]/).at(-2)!;
+  const launchId = launchOf(reopened.env);
   assert.equal(JSON.parse(await readFile(manifestPath, 'utf8')).launchId, launchId,
     'the earlier publication cannot replace the next instance\'s launch');
 });
@@ -1089,7 +1105,8 @@ test('a retirement leaves a request that is no longer prepared, or in a state it
 // A preparation retires its own request: whenever its file work ends, and
 // only if that work reached the file.
 test('a retirement asked for before its preparation lands runs once it has, and retires exactly that preparation', async (t) => {
-  const { files, holdRename } = heldFiles();
+  const scope = cleanupScope(t);
+  const { files, holdRename } = heldFiles(scope);
   const f = await fixture(cleanupScope(t), files);
   const drained = drainer();
   const held = holdRename(join(f.directory, 'request.json'));

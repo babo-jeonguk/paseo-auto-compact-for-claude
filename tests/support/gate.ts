@@ -1,15 +1,46 @@
-// A work the test settles when it chooses.
-export function held<T>() {
+import type { CleanupScope, TestEndedHolding } from "./scope";
+
+// The one place a promise hands its resolver out, so a held step and a wait
+// for a change each have one implementation: what settles the promise is given
+// to whoever holds it.
+export function settleable<T>() {
   const settle: { resolve: (value: T) => void; reject: (error: unknown) => void } = { resolve: () => {}, reject: () => {} };
   const promise = new Promise<T>((resolve, reject) => { settle.resolve = resolve; settle.reject = reject; });
-  return { promise, resolve: (value: T) => settle.resolve(value), reject: (error: unknown) => settle.reject(error) };
+  return { promise, ...settle };
+}
+
+// A work the test settles when it chooses, with a value or a rejection. It is
+// held through the test's cleanup scope: when the test ends while still
+// holding it, the scope rejects it with the end of the test (TestEndedHolding),
+// so the code under test waiting on it takes its failure path, and a release
+// waiting on that code does not wait for the runner's bound. A step the test
+// settled is left as it is.
+export function held<T>(scope: CleanupScope) {
+  const step = settleable<T>();
+  let settled = false;
+  scope.hold((ended: TestEndedHolding) => {
+    if (settled) return;
+    settled = true;
+    // Nothing may be awaiting the step, so the end's own rejection is marked
+    // handled here; that one error only, by identity.
+    step.promise.catch((error: unknown) => { if (error !== ended) throw error; });
+    step.reject(ended);
+  });
+  return {
+    promise: step.promise,
+    resolve: (value: T) => { settled = true; step.resolve(value); },
+    reject: (error: unknown) => { settled = true; step.reject(error); },
+  };
 }
 
 // A step the code under test waits on, held by the test: `pass` is the step,
-// which resolves `reached` and then waits for `release`, so a test waits for the
-// code to reach the step instead of guessing when it has.
-export function gate() {
-  const reach = held<void>(), released = held<void>();
-  return { reached: reach.promise, release: () => released.resolve(), pass: async () => { reach.resolve(); await released.promise; } };
+// which resolves `reached` and gives back the held release, so a test waits for
+// the code to reach the step instead of guessing when it has. The release is
+// held through the test's cleanup scope as held() is, so `pass` rejects with the
+// end of the test if the test ends first, as that same handled promise, even
+// where nothing awaits it; `reached` is the test's own signal.
+export function gate(scope: CleanupScope) {
+  const reach = settleable<void>(), released = held<void>(scope);
+  return { reached: reach.promise, release: () => released.resolve(), pass: () => { reach.resolve(); return released.promise; } };
 }
 export type Gate = ReturnType<typeof gate>;

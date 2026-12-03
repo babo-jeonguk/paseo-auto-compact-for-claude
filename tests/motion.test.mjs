@@ -3,15 +3,16 @@ import { test } from "node:test";
 import { playWhileMounted, watchReducedMotion } from "../client/motion.ts";
 import { changes } from "./support/changes.ts";
 import { held } from "./support/gate.ts";
+import { cleanupScope } from "./support/scope.ts";
 import { assertSame } from "./support/same.ts";
 import { drainer } from "./support/drained.ts";
 
 // The platform's reduce-motion setting: a read the test settles, and change
 // events it sends. `subscribes: false` is a browser without media queries,
-// where subscribing returns nothing.
-function platform({ subscribes = true } = {}) {
+// where subscribing returns nothing. The read is held through the test's scope.
+function platform(t, { subscribes = true } = {}) {
   const signal = changes();
-  const read = held();
+  const read = held(cleanupScope(t));
   const handlers = new Set();
   const set = [], reports = [];
   return {
@@ -31,17 +32,17 @@ function platform({ subscribes = true } = {}) {
   };
 }
 
-test("the reduce-motion read sets the switch's motion", async () => {
-  const motion = platform();
+test("the reduce-motion read sets the switch's motion", async (t) => {
+  const motion = platform(t);
   watchReducedMotion(motion.port, motion.setReduced, motion.report);
   motion.read.resolve(true);
   await motion.signal.until(() => motion.set.length === 1);
   assert.deepEqual(motion.set, [true]);
 });
 
-test("a platform without the reduce-motion module keeps motion on and reports nothing", async () => {
+test("a platform without the reduce-motion module keeps motion on and reports nothing", async (t) => {
   const drained = drainer();
-  const motion = platform();
+  const motion = platform(t);
   const stop = watchReducedMotion(motion.port, motion.setReduced, motion.report);
   // React Native rejects the read with null when its native module is absent.
   motion.read.reject(null);
@@ -51,8 +52,8 @@ test("a platform without the reduce-motion module keeps motion on and reports no
   stop();
 });
 
-test("a reduce-motion read that fails for another reason is reported", async () => {
-  const motion = platform();
+test("a reduce-motion read that fails for another reason is reported", async (t) => {
+  const motion = platform(t);
   watchReducedMotion(motion.port, motion.setReduced, motion.report);
   const failure = new Error("native module failed");
   motion.read.reject(failure);
@@ -61,9 +62,9 @@ test("a reduce-motion read that fails for another reason is reported", async () 
   assert.deepEqual(motion.set, []);
 });
 
-test("a change event beats a read that answers after it", async () => {
+test("a change event beats a read that answers after it", async (t) => {
   const drained = drainer();
-  const motion = platform();
+  const motion = platform(t);
   const stop = watchReducedMotion(motion.port, motion.setReduced, motion.report);
   motion.change(true);
   motion.read.resolve(false);
@@ -72,9 +73,9 @@ test("a change event beats a read that answers after it", async () => {
   assert.deepEqual(motion.set, [true], "the newer setting wins");
 });
 
-test("nothing is set once the switch is gone, and its subscription is removed", async () => {
+test("nothing is set once the switch is gone, and its subscription is removed", async (t) => {
   const drained = drainer();
-  const motion = platform();
+  const motion = platform(t);
   const stop = watchReducedMotion(motion.port, motion.setReduced, motion.report);
   stop();
   assert.equal(motion.handlers.size, 0);
@@ -83,8 +84,8 @@ test("nothing is set once the switch is gone, and its subscription is removed", 
   assert.deepEqual(motion.set, []);
 });
 
-test("a browser without media queries has no subscription to remove", async () => {
-  const motion = platform({ subscribes: false });
+test("a browser without media queries has no subscription to remove", async (t) => {
+  const motion = platform(t, { subscribes: false });
   const stop = watchReducedMotion(motion.port, motion.setReduced, motion.report);
   motion.read.resolve(false);
   await motion.signal.until(() => motion.set.length === 1);

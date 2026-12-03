@@ -69,6 +69,13 @@ const droppedError = 'This drops an error: a catch with no binding, a rejection 
 const plainError = 'A plain Error can be told apart only by its wording: give each condition it throws for its own ' +
   'type or code, with what the failure concerns (a path, an ID) as a field, so an owner, a test and the reporter ' +
   'classify it by type (CODING_STANDARDS.md "Errors are classified").';
+const heldStep = 'A test holds a step the code under test waits on through held() or gate() in tests/support/gate.ts, ' +
+  'given the test\'s cleanup scope, which settles a step the test has not settled first when the test ends, so the ' +
+  'code waiting on it takes its failure path instead of holding the test, and every release behind it, until the ' +
+  'runner\'s bound. A resolver captured out of a promise executor or taken from Promise.withResolvers is held by ' +
+  'nothing (CODING_STANDARDS.md "Tests").';
+const discardedPromise = 'void discards a value, and a promise it discards has no owner: its failure goes nowhere. ' +
+  'Await the promise where its outcome is observed, or hand it to its owner (CODING_STANDARDS.md "Tests").';
 const definiteAssignment = 'A definite assignment asserts a value present instead of letting the type checker see ' +
   'it set: initialize it, narrow it or handle the case where it is not (CODING_STANDARDS.md "General path first").';
 const looseMatcher = 'A test names an error by its type, its code or fields, or, when the test made it, by ' +
@@ -223,7 +230,8 @@ const unitTestRules = [
         },
         {
           // A wait inside finally: it runs only when the test body ends on its
-          // own. Releasing a held step without waiting is a test step and passes.
+          // own. A finally that only calls something passes; a held step needs
+          // none, as the cleanup scope settles it at the end.
           selector: "TryStatement > BlockStatement.finalizer :matches(AwaitExpression, ForOfStatement[await=true])",
           message: cleanupInFinally,
         },
@@ -343,6 +351,28 @@ const combinatorRules = [{
   message: combinedWait,
 }];
 
+// A resolver captured by hand: an assignment, to a variable or a property, made
+// directly in a promise executor (`new Promise`, also through the global object
+// with a written key) and not inside a callback the executor registers, and
+// Promise.withResolvers called, taken as a value or destructured. A resolver
+// handed out through a collection (`waiting.push(resolve)`) reads the same as a
+// stored callback and is left to review. One rule, so the held-step helpers'
+// module is a boundary that lifts it alone.
+const executor = `NewExpression${promiseAt("callee.")} > :function:first-child`;
+const capturedResolver = {
+  selector: `${executor} AssignmentExpression:not(${executor} :function:not(${executor}) AssignmentExpression), ` +
+    `MemberExpression${globalObject("Promise")}${writtenKey("withResolvers")}, ` +
+    `:matches(VariableDeclarator${promiseAt("init.")} > ObjectPattern.id, ` +
+    `AssignmentExpression${promiseAt("right.")} > ObjectPattern.left) > Property${writtenAt("key", "'withResolvers'")}`,
+  message: heldStep,
+};
+const capturedResolverRules = [capturedResolver];
+
+// A value discarded with void. Its own list, so product code can take it with
+// the floating-promise rule's ignoreVoid turned off. `void` as a type is not an
+// expression and passes.
+const voidRules = [{ selector: "UnaryExpression[operator='void']", message: discardedPromise }];
+
 // A handler that takes no error: a catch with no binding, a function given as
 // a rejection handler (`.catch`'s first argument, `.then`'s second) or as an
 // 'error' listener with no parameter or an underscored one. A named function
@@ -415,7 +445,8 @@ const directives = {
 
 // The selectors of each group of files, listed once so a boundary below takes
 // the same list less the one rule it is the boundary for.
-const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules, ...droppedErrorRules, ...combinatorRules];
+const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules, ...droppedErrorRules, ...combinatorRules,
+  ...definiteRules, ...capturedResolverRules, ...voidRules];
 const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
   ...definiteRules, ...ambientRules];
 const scriptSyntax = [...namedTimingRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
@@ -445,7 +476,7 @@ export const projectRules = [
     files: unitTests,
     ignores: [...testSupport, ...processSuites],
     rules: { "no-restricted-syntax": ["error", ...unitTestRules, ...mockTimersRules, ...ownTimerFakeRules, ...turnWaitRules,
-      ...scopeRules, ...droppedErrorRules, ...combinatorRules] },
+      ...scopeRules, ...droppedErrorRules, ...combinatorRules, ...definiteRules, ...capturedResolverRules, ...voidRules] },
   },
   {
     files: testSupport,
@@ -456,6 +487,19 @@ export const projectRules = [
     // and bound its cleanup, so they keep real time (CODING_STANDARDS.md "Tests").
     files: ["tests/support/scope.ts"],
     rules: { "no-restricted-syntax": ["error", ...without(testSupportSyntax, delayedTimeout)] },
+  },
+  {
+    // The held-step helpers hand a promise's resolver out in one place, so a
+    // held step has one implementation (CODING_STANDARDS.md "Tests").
+    files: ["tests/support/gate.ts"],
+    rules: { "no-restricted-syntax": ["error", ...without(testSupportSyntax, capturedResolver)] },
+  },
+  {
+    // A value a test asserts present fails, when it is not, far from the cause.
+    // Process suites drive real processes and are left to review.
+    files: unitTests,
+    ignores: processSuites,
+    rules: { "@typescript-eslint/no-non-null-assertion": "error" },
   },
   {
     // The client's own plain errors go with the sub-issue that rewrites them.
@@ -493,7 +537,8 @@ export const projectRules = [
   },
   {
     // A value asserted present hides the case where it is not. The client's
-    // and the tests' assertions go with the sub-issues that rewrite them.
+    // assertions go with the sub-issue that rewrites them; the unit tests'
+    // entry is above.
     files: product,
     ignores: [...tests, "client/**", "index.client.tsx"],
     rules: { "@typescript-eslint/no-non-null-assertion": "error" },
@@ -510,7 +555,8 @@ export const projectRules = [
 // ends with.
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
   sharedMockTimersRules, namedTimingRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
-  ambientRules, globalTimeout, delayedTimeout, droppedErrorRules, discardedOutcomeRules };
+  ambientRules, globalTimeout, delayedTimeout, droppedErrorRules, discardedOutcomeRules, capturedResolverRules,
+  capturedResolver, voidRules };
 
 // Rules that read types, so they apply where type information is: every
 // TypeScript file.

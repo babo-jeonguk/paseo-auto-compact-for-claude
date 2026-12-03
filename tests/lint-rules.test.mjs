@@ -8,9 +8,13 @@ import { ESLint, Linter } from 'eslint';
 import { projectRules, ruleGroups, typedRules } from '../eslint.config.mjs';
 
 // The project rules are syntax selectors, so they are checked without type
-// information against the files they are scoped to.
+// information against the files they are scoped to, each parsed with the
+// TypeScript parser as eslint.config.mjs parses every file: the fixture
+// generator's .mts, and the .mjs tests, where a TypeScript-only form still
+// reaches the rules.
 const linter = new Linter({ configType: 'flat' });
-const config = [{ files: ['**/*.ts', '**/*.tsx'], languageOptions: { parser: tseslint.parser } }, ...projectRules];
+const config = [{ files: ['**/*.ts', '**/*.tsx', '**/*.mts', '**/*.mjs'], languageOptions: { parser: tseslint.parser } },
+  ...projectRules];
 const findings = (file, code) => linter.verify(code, config, file).map(({ message, fatal }) => {
   assert(!fatal, message);
   return message;
@@ -489,8 +493,93 @@ test('product code outside the client asserts no value present', () => {
       'class Holder { value?: string; }',
     ]) passes(file, code);
   }
-  for (const file of ['client/a.tsx', 'index.client.tsx', 'server/a.test.ts', 'tests/support/a.ts'])
+  for (const file of ['client/a.tsx', 'index.client.tsx'])
     for (const code of ['const sendBy = operation.sendBy!;', 'let release!: () => void;']) passes(file, code);
+});
+
+// A value a test asserts present fails, when it is not, with a TypeError far
+// from the cause, or passes on a value the test never looked at.
+test('unit tests, their support and the fixture generator assert no value present', () => {
+  const nonNull = /Forbidden non-null assertion/;
+  const definite = /handle the case where it is not[^]*CODING_STANDARDS\.md "General path first"/;
+  for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'client/nested/a.test.tsx',
+    'tests/support/a.ts', 'tests/support/scope.ts', 'tests/support/gate.ts', 'tests/fixtures/a.generate.mts']) {
+    for (const code of [
+      'const row = (await s.session("a"))!;',
+      'await s.skip("a", f.agents[0].revision!);',
+      'const held = writes.get(target)!.pass();',
+    ]) flags(file, code, nonNull);
+    for (const code of [
+      'let release!: () => void;',
+      'let emit!: (message: unknown) => void, done!: boolean;',
+      'class Holder { value!: string; }',
+    ]) flags(file, code, ...code.split('!:').slice(1).map(() => definite));
+    for (const code of [
+      'const row = present(await s.session("a"), "a\'s status");',
+      'if (a !== b) report();',
+      'let listener: ((message: unknown) => void) | undefined;',
+    ]) passes(file, code);
+  }
+  for (const file of ['tests/simulation/a.ts', 'tests/e2e/a.ts'])
+    for (const code of ['const row = rows.get("a")!;', 'let release!: () => void;']) passes(file, code);
+});
+
+// A resolver captured by hand is held by nothing: when the test ends early,
+// code waiting on it waits until the runner's bound, and every release behind
+// it with it. The shared helpers hold each step through the cleanup scope.
+test('unit tests hold a step only through the shared helpers, never with a resolver of their own', () => {
+  const heldStep = /held\(\) or gate\(\) in tests\/support\/gate\.ts[^]*cleanup scope[^]*CODING_STANDARDS\.md "Tests"/;
+  const captures = [
+    ['let release; const held = new Promise(resolve => { release = resolve; });', 1],
+    ['const held = new Promise(resolve => release = resolve);', 1],
+    ['const held = new Promise((resolve, reject) => { step.resolve = resolve; step.reject = reject; });', 2],
+    ['const held = new globalThis.Promise(resolve => { release = resolve; });', 1],
+    ["const held = new global['Promise'](resolve => { release = resolve; });", 1],
+    ['const held = new Promise(resolve => { if (ready) release = resolve; });', 1],
+    ['const held = new Promise(outer => { new Promise(inner => { release = inner; }); outer(); });', 1],
+    ['const { promise, resolve } = Promise.withResolvers();', 1],
+    ['const step = globalThis.Promise.withResolvers();', 1],
+    ["const make = Promise['withResolvers'];", 1],
+    ['const { withResolvers } = Promise;', 1],
+    ['const { withResolvers: make } = globalThis.Promise;', 1],
+    ['({ withResolvers } = Promise);', 1],
+  ];
+  const others = [
+    'const spawned = new Promise(resolve => { child.once("spawn", () => { started = true; resolve(); }); });',
+    'const closed = new Promise(resolve => server.close(resolve));',
+    'const stalled = new Promise(() => {});',
+    // A resolver handed out through a collection reads as a stored callback.
+    'const held = new Promise(resolve => { waiting.push(resolve); });',
+    'const step = held(scope); step.resolve(value);',
+    'const { resolve } = Promise;',
+  ];
+  for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'client/nested/a.test.tsx',
+    'tests/support/a.ts', 'tests/support/scope.ts', 'tests/fixtures/a.generate.mts']) {
+    for (const [code, count] of captures) flags(file, code, ...Array.from({ length: count }, () => heldStep));
+    for (const code of others) passes(file, code);
+  }
+  // The held-step helpers' own module is the one place a resolver is handed out.
+  for (const file of ['tests/support/gate.ts', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs', 'server/a.ts', 'client/a.tsx'])
+    for (const [code] of captures) passes(file, code);
+});
+
+// A promise discarded with void has no owner: its failure goes nowhere.
+test('unit tests, their support and the fixture generator discard no value with void', () => {
+  const discarded = /void[^]*owner[^]*CODING_STANDARDS\.md "Tests"/;
+  for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'client/nested/a.test.tsx',
+    'tests/support/a.ts', 'tests/support/scope.ts', 'tests/support/gate.ts', 'tests/fixtures/a.generate.mts']) {
+    for (const code of [
+      'void run();',
+      'void held.reached.then(reach);',
+      'items.forEach(item => void save(item));',
+      'const nothing = void 0;',
+    ]) flags(file, code, discarded);
+    for (const code of ['await run();', 'scope.defer(() => stop());']) passes(file, code);
+  }
+  for (const file of ['server/a.test.ts', 'client/nested/a.test.tsx', 'tests/support/a.ts', 'tests/fixtures/a.generate.mts'])
+    for (const code of ['type Done = () => void;', 'function stop(): void {}', 'let done: Promise<void>;']) passes(file, code);
+  for (const file of ['tests/simulation/a.mjs', 'tests/e2e/a.mjs', 'server/a.ts', 'client/a.tsx'])
+    passes(file, 'void run();');
 });
 
 // A decision that reads the real clock or a random number gives different
@@ -789,8 +878,9 @@ test('ordinary comments are not directives', () => {
 test('each group of files ends with every selector it is meant to have', async () => {
   const g = ruleGroups;
   const unitTest = [...g.unitTestRules, ...g.mockTimersRules, ...g.ownTimerFakeRules, ...g.turnWaitRules, ...g.scopeRules,
-    ...g.droppedErrorRules, ...g.combinatorRules];
-  const testSupport = [...g.unitTestRules, ...g.sharedMockTimersRules, ...g.droppedErrorRules, ...g.combinatorRules];
+    ...g.droppedErrorRules, ...g.combinatorRules, ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules];
+  const testSupport = [...g.unitTestRules, ...g.sharedMockTimersRules, ...g.droppedErrorRules, ...g.combinatorRules,
+    ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules];
   const server = [...g.namedTimingRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules,
     ...g.definiteRules, ...g.ambientRules];
   const expected = {
@@ -815,6 +905,7 @@ test('each group of files ends with every selector it is meant to have', async (
     'tests/fixtures/state-v1.0.2.generate.mts': unitTest,
     'tests/support/a.ts': testSupport,
     'tests/support/scope.ts': testSupport.filter(rule => rule !== g.delayedTimeout),
+    'tests/support/gate.ts': testSupport.filter(rule => rule !== g.capturedResolver),
     'tests/simulation/a.mjs': [],
     'tests/e2e/a.mjs': [],
   };
@@ -823,5 +914,10 @@ test('each group of files ends with every selector it is meant to have', async (
     const config = await eslint.calculateConfigForFile(join(root, file));
     const [, ...entries] = config.rules['no-restricted-syntax'] ?? [0];
     assert.deepEqual(entries.map(entry => entry.selector).sort(), rules.map(rule => rule.selector).sort(), file);
+    // Every unit test, support module and the generator, and the product
+    // outside the client, reject a non-null assertion.
+    const nonNull = !['client/a.tsx', 'index.client.tsx', 'tests/unit.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs']
+      .includes(file);
+    assert.equal(config.rules['@typescript-eslint/no-non-null-assertion']?.[0] === 2, nonNull, `${file}: non-null`);
   }
 });
