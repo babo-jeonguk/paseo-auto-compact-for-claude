@@ -26,25 +26,25 @@ import type {
   PluginHookEvents,
 } from "@getpaseo/plugin/server";
 
-// A gateway test's clock and timers. Time moves only when the test moves it:
-// `tick` moves the clock and the timers on; `pollUntil` moves them on one poll
-// each time an attempt has armed its next check, until what the test waits for
-// holds; and `settle` does so until an attempt the test started ends. A longer
-// wait, such as the deadline of a stalled call, passes only as those polls add
-// up or when the test ticks past it.
+// A gateway test's clock and timers. Time moves only when the test moves it,
+// and the clock reads the shared fake timers' own time (from START), so there is
+// one time:
+// `tick` moves it on by `ms` and runs what was due; `jump` moves it on by `ms`
+// to each timer's due time in turn, so a test can move it exactly through the
+// polls an attempt arms; `pollUntil` moves it on one poll each time an attempt
+// has armed its next check, until what the test waits for holds; and `settle`
+// does so until an attempt the test started ends, for a test that checks the
+// outcome, not when it came. A longer wait, such as the deadline of a stalled
+// call, passes only as those polls add up or when the test moves past it.
 const START = 1_000_000;
 
 // The worker's admission of the dispatch marker, for an attempt whose test does
 // not look at it: admitted at once.
 const admit = async () => {};
 function testClock(pollMs: number) {
-  let time = START;
   const signal = changes();
   const timers = fakeTimers(() => signal.changed());
-  async function tick(ms: number) {
-    time += ms;
-    await timers.tick(ms);
-  }
+  const tick = (ms: number) => timers.tick(ms);
   // `done` is read whenever a timer is armed, so it holds once the poll that
   // made it true has armed the next one.
   async function pollUntil(done: () => boolean) {
@@ -65,7 +65,7 @@ function testClock(pollMs: number) {
     if (outcome === null || "error" in outcome) throw outcome?.error;
     return outcome.value;
   }
-  return { now: () => time, timers, tick, pollUntil, settle,
+  return { now: () => START + timers.now(), timers, tick, jump: (ms: number) => timers.jump(ms), pollUntil, settle,
     // Resolves once `done` holds when a timer is armed, or at once.
     until: signal.until,
     // Resolves once a timer that `tick(ms)` would run is armed.
@@ -573,7 +573,9 @@ test("live observation lasts its budget in elapsed time from the send, whatever 
     // The poll that time reached reads Claude's receipt before arming the next.
     await host.clock.armed(1);
     assert.equal(settled, false, `${step}: still observed a moment before the budget ends`);
-    await host.clock.tick(1);
+    // The last millisecond, through whatever the poll arms on the way (its
+    // read's deadline, then its pause).
+    await host.clock.jump(1);
     // No more time passes: the attempt ends at the budget itself.
     assert.equal((await ended).status, "unknown", `${step}: ended by the elapsed budget`);
     host.stop();
@@ -2098,12 +2100,17 @@ test("a send that only outlasts its own wait is no fault of the attempt", async 
   const host = fixture(scope, [], undefined, false, [], { dispatchTimeoutMs: 10, observer: native });
   host.ref.send = () => new Promise<never>(() => {});
   const start = host.clock.now();
-  const attempt = host.gateway.compact("a");
+  let settled = false;
+  const ended = host.gateway.compact("a").finally(() => { settled = true; });
   await host.clock.armed(10);
   await host.clock.tick(10);
-  assert.equal((await host.clock.settle(attempt)).status, "unknown");
+  // The rest of the live budget (40 ms from the start), through every poll
+  // observation arms on the way, and no more.
+  await host.clock.jump(30);
+  assert.equal(settled, true, "the attempt ends when the live budget does, with no more time");
+  assert.equal((await ended).status, "unknown");
   // Observation starts once the send's own wait has ended and polls until the
-  // live budget (40 ms from the start) ends, neither before nor after it.
+  // live budget ends, not before it.
   assert.deepEqual([reads[0], reads.at(-1)], [10, 39], "observed from the send's wait to the end of the live budget");
   assert.deepEqual(host.faults, [], "the send's own deadline is expected");
 });
