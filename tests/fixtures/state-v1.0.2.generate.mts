@@ -67,6 +67,9 @@ test("writes the state v1.0.2 saved", async (t) => {
   const interrupted = agent("interrupted", 7);
   agents.set("interrupted", interrupted);
   const leftRunning = s.compactNow("interrupted", interrupted.revision);
+  // It writes to the scratch folder until it ends, so the folder goes only
+  // after it, also when the test ends while its compaction is still held.
+  scope.defer(() => leftRunning);
   await interruption.reached;
   writeFileSync(out, readFileSync(path, "utf8"));
   interruption.release();
