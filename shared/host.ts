@@ -2,11 +2,13 @@
 // out waiting for one (`DaemonConnectionError` in @getpaseo/client).
 const HOST_CONNECTION_CODES: readonly unknown[] = ["DAEMON_CONNECTION_LOST", "DAEMON_REQUEST_TIMEOUT"];
 
-// Whether a failure says the host is not answering: the Paseo client reports a
-// lost connection or a timed-out request by one of its own codes, and a client
-// that has closed by the plain Error named below (CODING_STANDARDS "Errors
-// are classified").
-export const hostDisconnected = (error: unknown): boolean =>
-  (error instanceof Error && "code" in error && HOST_CONNECTION_CODES.includes(error.code)) ||
-  // The Paseo client rejects with a plain Error carrying only this message.
-  (error instanceof Error && error.message === "Daemon client closed");
+export function hostDisconnected(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  // The SDK preserves these fields on a correlated RPC refusal and copies
+  // its code from the reply. That code can coincide with a connection code.
+  if ("requestId" in error && typeof error.requestId === "string" &&
+    "userMessage" in error && typeof error.userMessage === "string") return false;
+  if ("code" in error) return HOST_CONNECTION_CODES.includes(error.code);
+  // The SDK rejects pending requests on close with this plain, uncoded Error.
+  return Object.getPrototypeOf(error) === Error.prototype && error.message === "Daemon client closed";
+}
