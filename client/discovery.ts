@@ -14,6 +14,29 @@ export type DiscoveredAgent = NonNullable<ReturnType<ReturnType<Paseo["agents"][
 type StatusListener = (lifetimes: readonly AbortSignal[]) => void;
 export type AgentChanges = (agentId: string, listener: StatusListener) => () => void;
 
+type SdkFailure = { kind: "sdk-failure"; error: unknown; disconnected: boolean };
+type Failure = SdkFailure | { kind: "local-failure"; error: unknown };
+type Ready = { kind: "ready" };
+type Superseded = { kind: "superseded" };
+type RefreshOutcome = { kind: "committed" } | Failure | Superseded;
+
+interface DirectoryEvidence {
+  agents: Map<string, DiscoveredAgent>;
+  complete: boolean;
+}
+
+function sdkFailure(error: unknown): SdkFailure {
+  return { kind: "sdk-failure", error, disconnected: hostDisconnected(error) };
+}
+
+async function readSdk<T>(read: () => Promise<T>): Promise<{ kind: "read"; value: T } | SdkFailure> {
+  try {
+    return { kind: "read", value: await read() };
+  } catch (error) {
+    return sdkFailure(error);
+  }
+}
+
 const directoryRequest = (cursor?: string) => ({
   filter: { includeBackground: true },
   page: { limit: 200, ...(cursor === undefined ? {} : { cursor }) },
@@ -58,7 +81,8 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
   let waitingTrigger: DirectoryTrigger | null = null;
   let timer: unknown = null;
   let active = options.surface.active;
-  let refreshFailure: "host" | "page" | null = null;
+  let retryNeeded = false;
+  let sdkFailureEpisode = false;
 
   const owns = (attempt: Stream | null) => !lifetime.signal.aborted && stream === attempt;
   const current = (attempt: Stream | null) =>
@@ -68,17 +92,37 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
     queue.run(work).catch(error => options.report("discovery", error));
   };
 
-  function reportHostError(error: unknown) {
-    if (!hostDisconnected(error)) options.report("discovery", error);
+  function reportFailure(failure: Failure) {
+    if (failure.kind === "local-failure" || !failure.disconnected) options.report("discovery", failure.error);
   }
 
-  function failed(error: unknown) {
-    const disconnected = hostDisconnected(error);
-    if (refreshFailure !== "host" || disconnected) {
-      options.signals.hostFailed();
+  function recordRefreshFailure(failure: Failure) {
+    retryNeeded = true;
+    if (failure.kind === "sdk-failure") {
+      // A plain commit starts a new episode without consuming the pending
+      // recovery signal. Connection loss can also start an outage again.
+      if (!sdkFailureEpisode || failure.disconnected) options.signals.hostFailed();
+      sdkFailureEpisode = true;
     }
-    refreshFailure = "host";
-    if (!disconnected) options.report("discovery", error);
+  }
+
+  function settleRefresh(attempt: Stream | null, outcome: RefreshOutcome): void {
+    switch (outcome.kind) {
+      case "committed":
+        if (current(attempt)) {
+          retryNeeded = false;
+          sdkFailureEpisode = false;
+        }
+        return;
+      case "sdk-failure":
+      case "local-failure":
+        if (current(attempt)) recordRefreshFailure(outcome);
+        reportFailure(outcome);
+        return;
+      case "superseded":
+        return;
+    }
+    return outcome satisfies never;
   }
 
   function clearTimer() {
@@ -128,54 +172,65 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
     const own = listeners.get(agentId);
     if (!own) return;
     const lifetimes = source ? [lifetime.signal, source] : [lifetime.signal];
-    for (const listener of [...own]) listener(lifetimes);
+    for (const listener of [...own]) {
+      if (lifetime.signal.aborted || source?.aborted) return;
+      try {
+        listener(lifetimes);
+      } catch (error) {
+        options.report("discovery", error);
+      }
+    }
   }
 
-  async function readProviders(attempt: Stream | null) {
-    let answer: Awaited<ReturnType<DiscoveryOptions["paseo"]["config"]["get"]>>;
+  async function readProviders(attempt: Stream | null): Promise<Ready | SdkFailure | Superseded> {
+    let answer: Awaited<ReturnType<Paseo["config"]["get"]>>;
     try {
       answer = await options.paseo.config.get();
     } catch (error) {
-      if (current(attempt)) failed(error);
-      return false;
+      return sdkFailure(error);
     }
-    if (!current(attempt)) return false;
+    if (!current(attempt)) return { kind: "superseded" };
     providers = answer.config.providers;
-    return true;
+    return { kind: "ready" };
   }
 
-  async function refreshDirectory(attempt: Stream | null, snapshot?: AgentPage, initial = false) {
-    const agents = new Map<string, DiscoveredAgent>();
-    for (const { agent } of snapshot?.entries ?? []) agents.set(agent.id, agent);
+  async function readDirectory(
+    attempt: Stream | null,
+    directory: DirectoryEvidence,
+    snapshot: AgentPage | undefined,
+    initial: boolean,
+  ): Promise<Ready | Failure | Superseded> {
+    // The first snapshot uses config from preflight or a newer plain read.
+    if (!initial) {
+      const config = await readProviders(attempt);
+      if (config.kind !== "ready") return config;
+    }
+    if (!current(attempt)) return { kind: "superseded" };
+
+    const { agents } = directory;
     let page = snapshot;
     let cursor: string | undefined;
-    let complete = false;
-    try {
-      // The first snapshot uses the current config from preflight or a newer plain read.
-      if (!initial && !await readProviders(attempt)) return;
-      if (!current(attempt)) return;
-      do {
-        if (!page) {
-          try {
-            page = await options.paseo.agents.list(directoryRequest(cursor));
-          } catch (error) {
-            if (current(attempt)) failed(error);
-            return;
-          }
-          if (!current(attempt)) return;
-          for (const { agent } of page.entries) agents.set(agent.id, agent);
-        }
-        const { hasMore, nextCursor } = page.pageInfo;
-        if (hasMore && nextCursor === null) {
-          refreshFailure ??= "page";
-          options.report("discovery", new IncompleteDirectoryPage(cursor));
-          return;
-        }
-        cursor = hasMore ? nextCursor ?? undefined : undefined;
-        page = undefined;
-      } while (cursor !== undefined);
-      complete = true;
+    do {
+      if (!page) {
+        const answer = await readSdk(() => options.paseo.agents.list(directoryRequest(cursor)));
+        if (answer.kind === "sdk-failure") return answer;
+        if (!current(attempt)) return { kind: "superseded" };
+        page = answer.value;
+        for (const { agent } of page.entries) agents.set(agent.id, agent);
+      }
+      const { hasMore, nextCursor } = page.pageInfo;
+      if (hasMore && nextCursor === null)
+        return { kind: "local-failure", error: new IncompleteDirectoryPage(cursor) };
+      cursor = hasMore ? nextCursor ?? undefined : undefined;
+      page = undefined;
+    } while (cursor !== undefined);
+    directory.complete = true;
+    return { kind: "ready" };
+  }
 
+  function commitDirectory(attempt: Stream | null, agents: ReadonlyMap<string, DiscoveredAgent>): RefreshOutcome {
+    if (!current(attempt)) return { kind: "superseded" };
+    try {
       // Updates received while pagination was waiting run next in delivery order.
       // Skip those IDs here so the read cannot temporarily undo their changes.
       for (const agentId of registrations.keys()) {
@@ -184,18 +239,27 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
       for (const [agentId, agent] of agents) {
         if (!attempt?.updates.has(agentId)) reconcile(agent);
       }
-      refreshFailure = null;
-    } finally {
-      if (attempt && snapshot && current(attempt)) {
-        const source = attempt.lifetime.signal;
-        // A partial snapshot can tell us about agents we saw, even when a later
-        // failed read prevents us from proving omissions or announcing recovery.
-        if (complete) options.signals.hostReconnected(source);
-        for (const agentId of [...listeners.keys()]) {
-          if ((complete || agents.has(agentId)) && !attempt.updates.has(agentId)) notify(agentId, source);
-        }
-      }
+      return { kind: "committed" };
+    } catch (error) {
+      return { kind: "local-failure", error };
     }
+  }
+
+  async function refreshDirectory(attempt: Stream | null, snapshot?: AgentPage, initial = false) {
+    const directory: DirectoryEvidence = { agents: new Map(), complete: false };
+    for (const { agent } of snapshot?.entries ?? []) directory.agents.set(agent.id, agent);
+    const read = await readDirectory(attempt, directory, snapshot, initial);
+    const outcome = read.kind === "ready" ? commitDirectory(attempt, directory.agents) : read;
+    settleRefresh(attempt, outcome);
+    if (!attempt || !snapshot || !current(attempt)) return;
+
+    const source = attempt.lifetime.signal;
+    // A partial snapshot can tell us about agents we saw, even when a later
+    // failed read prevents us from proving omissions or announcing recovery.
+    for (const agentId of [...listeners.keys()]) {
+      if ((directory.complete || directory.agents.has(agentId)) && !attempt.updates.has(agentId)) notify(agentId, source);
+    }
+    if (directory.complete && current(attempt)) options.signals.hostReconnected(source);
   }
 
   function receiveUpdate(attempt: Stream, update: PaseoAgentUpdate) {
@@ -205,18 +269,23 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
     enqueue(async () => {
       if (!current(attempt)) return;
       const source = attempt.lifetime.signal;
+      if (update.kind === "upsert" && retryNeeded) schedule("reconnect");
+      let failure: Failure | undefined;
       try {
         if (update.kind === "upsert") {
-          if (refreshFailure) schedule("reconnect");
-          options.signals.hostReconnected(source);
           reconcile(update.agent);
         } else {
           remove(agentId);
         }
+      } catch (error) {
+        failure = { kind: "local-failure", error };
       } finally {
         if (attempt.updates.get(agentId) === update) attempt.updates.delete(agentId);
-        notify(agentId, source);
       }
+      if (failure) reportFailure(failure);
+      if (!current(attempt)) return;
+      notify(agentId, source);
+      if (update.kind === "upsert" && current(attempt)) options.signals.hostReconnected(source);
     });
   }
 
@@ -230,23 +299,25 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
       try {
         await attempt.subscription?.release();
       } catch (error) {
-        reportHostError(error);
+        reportFailure(sdkFailure(error));
       }
     })();
     return attempt.closing;
   }
 
-  function receiveError(attempt: Stream, error: unknown) {
+  function retireStream(attempt: Stream, failure: Failure) {
+    // Reporting accepted errors does not depend on the stream or its queue.
+    queueMicrotask(() => reportFailure(failure));
     if (!current(attempt)) return;
-    // Fence in-flight pages and deferred query invalidations while the queue
-    // is still waiting. Retirement keeps ownership until release completes.
+    // Record the outage before a newer status read can recover it, even
+    // when retirement must wait behind a held directory read.
+    recordRefreshFailure(failure);
     attempt.lifetime.abort();
     enqueue(async () => {
       if (!owns(attempt)) return;
       await closeStream(attempt);
       if (!owns(attempt)) return;
       stream = null;
-      failed(error);
       if (active) await refreshDirectory(null);
     });
   }
@@ -255,14 +326,25 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
     const attempt: Stream = { lifetime: new AbortController(), updates: new Map() };
     stream = attempt;
     attempt.opening = (async () => {
+      const answer = await readSdk(() => options.paseo.agents.list({
+        ...directoryRequest(),
+        subscribe: {},
+        signal: attempt.lifetime.signal,
+      }));
+      if (answer.kind === "sdk-failure") {
+        const { error } = answer;
+        // If stop wins SDK ready settlement, no handle reaches Discovery
+        // and the SDK supplies an untyped teardown error. A distinguishable
+        // rejection still belongs to the request we issued.
+        if (lifetime.signal.aborted && error instanceof Error
+          && Object.getPrototypeOf(error) === Error.prototype && !("code" in error)) return;
+        retireStream(attempt, answer);
+        return;
+      }
+      const { subscription } = answer.value;
+      attempt.subscription = subscription;
+      if (!current(attempt)) return;
       try {
-        const { subscription } = await options.paseo.agents.list({
-          ...directoryRequest(),
-          subscribe: {},
-          signal: attempt.lifetime.signal,
-        });
-        attempt.subscription = subscription;
-        if (!current(attempt)) return;
         let initial = true;
         attempt.detach = subscription.subscribe({
           snapshot(snapshot) {
@@ -276,11 +358,11 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
             if (message.type === "agent_update") receiveUpdate(attempt, message.payload);
           },
           error(error) {
-            receiveError(attempt, error);
+            if (current(attempt)) retireStream(attempt, sdkFailure(error));
           },
         });
       } catch (error) {
-        if (current(attempt)) receiveError(attempt, error);
+        retireStream(attempt, { kind: "local-failure", error });
       }
     })();
   }
@@ -309,7 +391,9 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
       return;
     }
     // The SDK gates this list filter on the connected host's capabilities.
-    if (await readProviders(null) && active && current(null)) openStream();
+    const config = await readProviders(null);
+    if (config.kind !== "ready") settleRefresh(null, config);
+    else if (active && current(null)) openStream();
   }
 
   function schedule(trigger: DirectoryTrigger) {
