@@ -781,6 +781,26 @@ test("an accepted open refusal is reported even if stop precedes its handler", a
   assert.equal(fixture.requests.length, 1);
 });
 
+test("an accepted RPC refusal with the SDK close wording is reported after stop", async t => {
+  const drained = drainer();
+  const fixture = await discovery(cleanupScope(t));
+  const request = await fixture.list(0);
+  request.emit("rpc_error", { requestId: request.requestId, error: "Daemon client closed" });
+  await fixture.sdkFailed();
+  const [failure] = fixture.sdkErrors;
+  assert.equal(failure.requestId, request.requestId);
+  assert.deepEqual(fixture.reports, []);
+
+  await fixture.stop();
+  await fixture.close();
+  await drained();
+  assertSame(fixture.reports, [{ subject: "discovery", error: failure }]);
+  assert.deepEqual(fixture.disconnects, []);
+  assert.deepEqual(fixture.reconnects, []);
+  assert.deepEqual(fixture.registrationChanges, []);
+  assert.equal(fixture.requests.length, 1);
+});
+
 test("an open response missing its subscription ID remains reportable after stop", async t => {
   const drained = drainer();
   const fixture = await discovery(cleanupScope(t));
