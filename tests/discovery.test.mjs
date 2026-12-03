@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { bindAgentStatus } from "../client/agent-status.ts";
 import { installDiscovery } from "../client/discovery.ts";
@@ -887,11 +888,48 @@ for (const operation of ["move", "removal"]) {
 test("a failing subscriber reaches the platform and its sibling still receives the update", async t => {
   const scope = cleanupScope(t);
   const loader = new URL("./support/loader.mjs", import.meta.url).href;
-  const probe = new URL("./support/discovery-listener-error.mjs", import.meta.url).href;
+  const probe = fileURLToPath(new URL("./support/discovery-listener-error.mjs", import.meta.url));
   const { stdout } = await scope.run(process.execPath, ["--import", loader, probe], { timeout: 15_000 });
   assert.deepEqual(JSON.parse(stdout), {
     platform: [true, true],
     reporter: [],
     received: ["moved", "moved"],
+    global: ["moved"],
   });
+});
+
+test("deferred delivery respects subscription replacement and visibility", async t => {
+  const drained = drainer();
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("updated"), agent("unrelated")]);
+  await fixture.signal.until(() => fixture.pills.has("unrelated"));
+  const scoped = [];
+  const replaced = [];
+  const global = [];
+  const replacedListener = () => { replaced.push("delivered"); };
+  let unsubscribe = () => {};
+  scope.defer(fixture.subscribe("updated", () => {
+    fixture.surface(false);
+    unsubscribe();
+    unsubscribe = fixture.subscribe("updated", replacedListener);
+  }));
+  unsubscribe = fixture.subscribe("updated", replacedListener);
+  scope.defer(() => unsubscribe());
+  scope.defer(fixture.subscribe("updated", () => {
+    scoped.push(fixture.pills.get("updated"));
+    fixture.signal.changed();
+  }));
+  scope.defer(fixture.subscribe("unrelated", () => { global.push("delivered"); }));
+  fixture.focus();
+  fixture.failList(await fixture.list(1));
+  await fixture.signal.until(() => fixture.disconnects.length === 1);
+
+  fixture.upsert("live", agent("updated", { workspaceId: "moved" }));
+  await fixture.signal.until(() => scoped.length > 0);
+  await fixture.close();
+  await drained();
+  assert.deepEqual(scoped, ["moved"]);
+  assert.deepEqual(replaced, []);
+  assert.deepEqual(global, []);
 });

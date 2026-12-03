@@ -14,6 +14,7 @@ const defect = new TypeError("status subscriber failed");
 const platform = [];
 const reporter = [];
 const received = [];
+const global = [];
 const pills = new Map();
 let failed = false;
 process.on("uncaughtException", error => { platform.push(error === defect); });
@@ -34,8 +35,9 @@ const discovery = installDiscovery({
 });
 shutdown.push(discovery.stop);
 const original = agent("existing");
-fixture.page(await fixture.list(0), [original], { subscriptionId: "live" });
-await changed.until(() => pills.has(original.id));
+const unrelated = agent("unrelated");
+fixture.page(await fixture.list(0), [original, unrelated], { subscriptionId: "live" });
+await changed.until(() => pills.has(unrelated.id));
 
 // A failed refresh makes the next update publish both scoped and global changes.
 await timers.tick(DIRECTORY_REFRESH_MS);
@@ -43,10 +45,11 @@ fixture.failList(await fixture.list(1));
 await changed.until(() => failed);
 shutdown.push(discovery.subscribe(original.id, () => { throw defect; }));
 shutdown.push(discovery.subscribe(original.id, () => { received.push(pills.get(original.id)); }));
+shutdown.push(discovery.subscribe(unrelated.id, () => { global.push(pills.get(original.id)); }));
 const moved = agent(original.id, { workspaceId: "moved" });
 fixture.upsert("live", moved);
-fixture.page(await fixture.list(2), [moved, agent("retried")]);
+fixture.page(await fixture.list(2), [moved, unrelated, agent("retried")]);
 await changed.until(() => pills.has("retried"));
 
 for (const release of shutdown.reverse()) await release();
-process.on("exit", () => { console.log(JSON.stringify({ platform, reporter, received })); });
+process.on("exit", () => { console.log(JSON.stringify({ platform, reporter, received, global })); });

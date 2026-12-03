@@ -12,6 +12,7 @@ type AgentPage = Awaited<ReturnType<Paseo["agents"]["list"]>>;
 type DirectorySubscription = NonNullable<AgentPage["subscription"]>;
 export type DiscoveredAgent = NonNullable<ReturnType<ReturnType<Paseo["agents"]["ref"]>["current"]>>;
 type StatusListener = (lifetimes: readonly AbortSignal[]) => void;
+type StatusSubscription = { listener: StatusListener };
 export type AgentChanges = (agentId: string, listener: StatusListener) => () => void;
 
 type SdkFailure = { kind: "sdk-failure"; error: unknown; disconnected: boolean };
@@ -72,7 +73,7 @@ export interface DiscoveryOptions {
 
 export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<void>; subscribe: AgentChanges } {
   const registrations = new Map<string, { workspaceId: string; registration: { remove(): void } }>();
-  const listeners = new Map<string, Set<StatusListener>>();
+  const listeners = new Map<string, Set<StatusSubscription>>();
   const lifetime = new AbortController();
   const queue = createQueue();
   let providers: Record<string, unknown> | null = null;
@@ -160,25 +161,27 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
   const subscribe: AgentChanges = (agentId, listener) => {
     if (lifetime.signal.aborted) return () => {};
     const own = listeners.get(agentId) ?? new Set();
-    own.add(listener);
+    const subscription = { listener };
+    own.add(subscription);
     listeners.set(agentId, own);
     return () => {
-      own.delete(listener);
+      own.delete(subscription);
       if (own.size === 0 && listeners.get(agentId) === own) listeners.delete(agentId);
     };
   };
 
-  function notify(agentId: string, source?: AbortSignal) {
+  function notify(agentId: string, source?: AbortSignal, visibility: "visible" | "any" = "any") {
     const own = listeners.get(agentId);
     if (!own) return;
     const lifetimes = source ? [lifetime.signal, source] : [lifetime.signal];
-    for (const listener of [...own]) {
-      if (lifetime.signal.aborted || source?.aborted) return;
-      try {
-        listener(lifetimes);
-      } catch (error) {
-        options.report("discovery", error);
-      }
+    // Schedule both scoped and recovery deliveries before any listener runs.
+    // Each throw belongs to the platform, outside Discovery's serial work.
+    for (const subscription of own) {
+      queueMicrotask(() => {
+        if (lifetime.signal.aborted || source?.aborted || !own.has(subscription)) return;
+        if (visibility === "visible" && !active) return;
+        subscription.listener(lifetimes);
+      });
     }
   }
 
@@ -333,11 +336,11 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
       }));
       if (answer.kind === "sdk-failure") {
         const { error } = answer;
-        // If stop wins SDK ready settlement, no handle reaches Discovery
-        // and the SDK supplies an untyped teardown error. A distinguishable
-        // rejection still belongs to the request we issued.
-        if (lifetime.signal.aborted && error instanceof Error
-          && Object.getPrototypeOf(error) === Error.prototype && !("code" in error)) return;
+        // The SDK's ready teardown supplies only this plain, uncoded error.
+        // A different settled rejection still belongs to the request.
+        if (attempt.lifetime.signal.aborted && error instanceof Error
+          && Object.getPrototypeOf(error) === Error.prototype && !("code" in error)
+          && error.message === "Subscription released") return;
         retireStream(attempt, answer);
         return;
       }
@@ -415,7 +418,7 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
   const stopRecovered = options.signals.onSessionRecovered(() => schedule("reconnect"));
   const stopReconnected = options.signals.onHostReconnected(source => {
     if (!active || lifetime.signal.aborted || source?.aborted) return;
-    for (const agentId of [...listeners.keys()]) notify(agentId, source);
+    for (const agentId of [...listeners.keys()]) notify(agentId, source, "visible");
   });
   const stopSurface = options.surface.onChange(next => {
     const was = active;

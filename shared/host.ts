@@ -4,8 +4,8 @@ const HOST_CONNECTION_CODES: readonly unknown[] = ["DAEMON_CONNECTION_LOST", "DA
 
 // Whether a failure says the host is not answering: the Paseo client reports a
 // lost connection or a timed-out request by one of its own codes, and a client
-// that has closed by a plain Error carrying only this message, the one message
-// the plugin classifies by (CODING_STANDARDS "Errors are classified").
+// that has closed by the plain Error named below (CODING_STANDARDS "Errors
+// are classified").
 export const hostDisconnected = (error: unknown): boolean =>
   (error instanceof Error && "code" in error && HOST_CONNECTION_CODES.includes(error.code)) ||
   // The Paseo client rejects with a plain Error carrying only this message.
