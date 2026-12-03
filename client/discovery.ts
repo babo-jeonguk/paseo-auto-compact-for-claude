@@ -22,7 +22,7 @@ export interface DiscoveryOptions {
 // Finds the conversations that get controls and keeps them current; returns its
 // stop. It refreshes on mount, reconnect (a failed refresh or a recovered status
 // poll), visibility and directory events, with a five-minute safety refresh.
-export function installDiscovery(options: DiscoveryOptions): () => void {
+function installLegacyDiscovery(options: DiscoveryOptions): () => void {
   const registrations = new Map<string, { workspaceId: string; registration: { remove(): void } }>();
   const observed = new Map<string, { agent: DiscoveredAgent; version: number }>();
   const queue = createQueue();
@@ -199,5 +199,15 @@ export function installDiscovery(options: DiscoveryOptions): () => void {
     for (const { registration } of registrations.values()) registration.remove();
     registrations.clear();
     observed.clear();
+  };
+}
+
+export type AgentChanges = (agentId: string, listener: (signal: AbortSignal) => void) => () => void;
+
+export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<void>; subscribe: AgentChanges } {
+  const stop = installLegacyDiscovery(options);
+  return {
+    async stop() { stop(); },
+    subscribe() { throw new Error("not implemented"); },
   };
 }

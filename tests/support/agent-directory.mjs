@@ -1,0 +1,118 @@
+import { createPaseoApi } from "@getpaseo/client";
+import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { changes } from "./changes.ts";
+import { present } from "./present.ts";
+
+const stamp = "2026-01-01T00:00:00.000Z";
+
+export const agent = (id, fields = {}) => ({
+  id, provider: "claude", cwd: "/project", workspaceId: "w", status: "idle",
+  createdAt: stamp, updatedAt: stamp, lastUserMessageAt: null, model: null,
+  capabilities: { supportsStreaming: true, supportsSessionPersistence: true, supportsDynamicModes: false,
+    supportsMcpServers: false, supportsReasoningStream: true, supportsToolInvocations: true },
+  currentModeId: null, availableModes: [], pendingPermissions: [], persistence: null, title: id,
+  labels: {}, ...fields,
+});
+
+const project = {
+  projectKey: "project", projectName: "Project",
+  checkout: { cwd: "/project", isGit: false, currentBranch: null, remoteUrl: null,
+    isPaseoOwnedWorktree: false, mainRepoRoot: null },
+};
+
+// The SDK parses the daemon's frames and owns the requests, routes and subscription lifetimes.
+export function agentDirectory(scope) {
+  const signal = changes();
+  const requests = [];
+  const releases = [];
+  const sdkErrors = [];
+  const connections = [];
+  let holdRelease = false;
+
+  const client = new DaemonClient({
+    url: "ws://127.0.0.1:6767/ws", clientId: "agent-directory-test",
+    reconnect: { enabled: false },
+    logger: { trace() {}, debug() {}, info() {}, warn() {}, error({ err }) { if (err) sdkErrors.push(err); } },
+    transportFactory: () => {
+      const events = new Map();
+      const listen = event => listener => {
+        events.set(event, listener);
+        if (event === "open") queueMicrotask(listener);
+        return () => events.delete(event);
+      };
+      const emit = (type, payload) => events.get("message")?.(JSON.stringify({
+        type: "session", message: { type, payload },
+      }), false);
+      connections.push({ emit, disconnect: () => events.get("close")?.({ code: 1001, reason: "test disconnect" }) });
+      return {
+        onOpen: listen("open"), onClose: listen("close"), onMessage: listen("message"), onError: listen("error"),
+        close() {},
+        send(frame) {
+          const outbound = JSON.parse(frame);
+          if (outbound.type === "hello") {
+            queueMicrotask(() => emit("status", { status: "server_info", serverId: "directory-host",
+              features: { ownedSubscriptions: true, backgroundWorkspaces: true, backgroundAgents: true } }));
+            return;
+          }
+          const message = outbound.message;
+          if (message?.type === "get_daemon_config_request") {
+            queueMicrotask(() => emit("get_daemon_config_response", {
+              requestId: message.requestId, config: { mcp: { injectIntoAgents: false } },
+            }));
+          }
+          if (message?.type === "fetch_agents_request") {
+            requests.push({ ...message, emit });
+            signal.changed();
+          }
+          if (message?.type === "subscription.release.request") {
+            const { requestId, subscriptionId } = message;
+            const finish = () => emit("subscription.release.response", { requestId, subscriptionId });
+            releases.push({ subscriptionId, finish });
+            signal.changed();
+            if (!holdRelease) queueMicrotask(finish);
+          }
+        },
+      };
+    },
+  });
+  // close() ends the SDK's own handshake, request and heartbeat timers.
+  scope.defer(() => client.close());
+  const paseo = createPaseoApi(client);
+  scope.defer(() => {
+    finishReleases();
+    return paseo.dispose();
+  });
+
+  function finishReleases() {
+    holdRelease = false;
+    for (const release of releases) release.finish();
+  }
+
+  const latest = () => present(connections.at(-1), "transport connection");
+  return {
+    paseo, sdkErrors, requests, releases, connect: () => client.connect(), disconnect: () => latest().disconnect(),
+    holdReleases: () => { holdRelease = true; }, finishReleases,
+    async list(index) {
+      await signal.until(() => requests.length > index);
+      return present(requests[index], "agent list request");
+    },
+    async release(index) {
+      await signal.until(() => releases.length > index);
+      return present(releases[index], "subscription release request");
+    },
+    page(request, agents, { subscriptionId, nextCursor = null } = {}) {
+      request.emit("fetch_agents_response", {
+        requestId: request.requestId, subscriptionId, entries: agents.map(agent => ({ agent, project })),
+        pageInfo: { hasMore: nextCursor !== null, nextCursor, prevCursor: null },
+      });
+    },
+    failList(request) {
+      request.emit("rpc_error", {
+        requestId: request.requestId, requestType: request.type, code: "directory_unavailable",
+        error: "Directory unavailable",
+      });
+    },
+    upsert(subscriptionId, agent) { latest().emit("agent_update", { subscriptionId, kind: "upsert", agent }); },
+    remove(subscriptionId, agentId) { latest().emit("agent_update", { subscriptionId, kind: "remove", agentId }); },
+  };
+}

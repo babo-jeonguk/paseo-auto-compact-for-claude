@@ -61,5 +61,5 @@ export function installConversationControls(client: PluginClientContext, report:
     signals: { hostFailed, hostReconnected, onSessionRecovered },
     timers: systemClockTimers,
     report,
-  });
+  }).stop;
 }

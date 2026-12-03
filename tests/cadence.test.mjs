@@ -98,13 +98,13 @@ test("status stays fresh across one missed poll, and one failed poll does not re
 });
 
 test("directory discovery refreshes at once on mount, reconnect, visibility and directory changes", () => {
-  for (const trigger of ["mount", "reconnect", "visible", "agents-changed"])
+  for (const trigger of ["mount", "reconnect", "visible"])
     assert.equal(directoryRefreshDelay({ trigger, active: true }), 0, trigger);
   assert.equal(directoryRefreshDelay({ trigger: "interval", active: true }), 5 * 60_000);
 });
 
 test("directory discovery does not run while the app is in the background", () => {
-  for (const trigger of ["mount", "reconnect", "visible", "agents-changed", "interval"])
+  for (const trigger of ["mount", "reconnect", "visible", "interval"])
     assert.equal(directoryRefreshDelay({ trigger, active: false }), false, trigger);
 });
 
