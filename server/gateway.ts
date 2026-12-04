@@ -41,9 +41,8 @@ const sessionChanged = (current: string | null | undefined, prepared: string | n
   !!current && !!prepared && current !== prepared;
 // Unchanged evidence is still checkpointed this often, as a sign of progress.
 export const CHECKPOINT_INTERVAL_MS = 5_000;
-// After a lost live view, history is read at most this often while completion
-// is awaited: a 200-entry page on every 50 ms poll would load the host for
-// nothing, and a second is small next to the two-minute live observation.
+// After a lost live view, one history page per second is enough to check for
+// failure or completion without loading the host on every observer poll.
 const HISTORY_REFETCH_INTERVAL_MS = 1_000;
 // Between checks for completion evidence after sending. A check reads the
 // observer's local files and remembered live events, so polling often costs
@@ -177,22 +176,28 @@ export function createGateway(options: {
       // that still treated later input as a change; neither can complete now.
       if (evidence?.invalidated) return { status: "unknown", detail: "Compaction evidence no longer attributable; no automatic retry" };
       if (!evidence?.native) return null;
-      const native = await observer.receipt(operation.agentId, evidence.native);
-      if (native && native.observedAt > deadlineOf(operation)) return null;
-      if (native?.status !== "completed") return native;
+      const receipt = await observer.receipt(operation.agentId, evidence.native);
+      const native = receipt && receipt.observedAt <= deadlineOf(operation) ? receipt : null;
+      if (native?.status === "failed") return native;
       if (!api) return null;
-      const page = await history(operation.agentId);
-      if (sessionChanged(page.agent?.persistence?.sessionId, evidence.native.sessionId)) return SESSION_CHANGED;
-      if (pinnedCommand(page.entries, operation.id)?.boundary) return { status: "completed", detail: RECOVERED };
+      const page = await history(operation.agentId, operation.id, evidence.native.sessionId);
+      if (page.changedSession) return SESSION_CHANGED;
+      if (native?.status !== "completed") return null;
       // Older hosts can lose message and turn IDs on restart. Hosts that
       // expose retirements persist those IDs, so recovery requires fresh proof.
-      if (!Array.isArray((page as { retirements?: unknown }).retirements) && evidence.boundary && evidence.turnId)
+      if (page.command?.boundary || (!page.hasRetirements && evidence.boundary && evidence.turnId))
         return { status: "completed", detail: RECOVERED };
       return null;
     },
   };
-  const history = async (agentId: string) =>
-    answered(requireApi().agents.ref(agentId).timeline.refetch({ limit: 200 }));
+  const history = async (agentId: string, operationId: string, preparedSession: string | null) => {
+    const page = await answered(requireApi().agents.ref(agentId).timeline.refetch({ limit: 200 }));
+    return {
+      command: pinnedCommand(page.entries, operationId),
+      changedSession: sessionChanged(page.agent?.persistence?.sessionId, preparedSession),
+      hasRetirements: Array.isArray((page as { retirements?: unknown }).retirements),
+    };
+  };
   async function compact(agentId: string, expected: Observation | undefined, automatic: boolean,
     guard: DispatchGuard | undefined, execution: ExecutionContext): ReturnType<Gateway["compact"]> {
     if (stopped) throw new Stopped();
@@ -221,7 +226,7 @@ export function createGateway(options: {
       if (error instanceof DeadlineExceeded || error instanceof Stopped) return;
       lastFault = { error };
     };
-    // A native read other than a stop is no evidence; its fault is kept and the
+    // A failed evidence read other than a stop is not decisive; its fault is kept and the
     // next check reads again.
     const observe = async <T>(work: Promise<T>) => {
       try { return await read(work); }
@@ -380,28 +385,26 @@ export function createGateway(options: {
         const native = await observe(observer.receipt(agentId, nativeEvidence)) ??
           await observe(observer.result(agentId, operation));
         if (native?.status === "failed") return native;
-        // History is only worth reading once Claude reports completion.
+        const knownFailure = turnFailure();
+        if (knownFailure) return knownFailure;
         const refetchAt = timers.now();
-        if (losses && native?.status === "completed" &&
-            refetchAt - lastRefetch >= HISTORY_REFETCH_INTERVAL_MS) {
+        if (losses && refetchAt - lastRefetch >= HISTORY_REFETCH_INTERVAL_MS) {
           lastRefetch = refetchAt;
           const at = losses;
-          // A failed or late read is evidence of nothing; the next poll reads again.
-          const page = await wait(history(agentId)).catch(error => { keep(error); return null; });
-          // A page read across another loss may belong to the replaced epoch, so
-          // it pins neither a turn nor a boundary. The next poll reads history again.
-          if (page && losses === at) {
-            if (sessionChanged(page.agent?.persistence?.sessionId, sessionId)) return SESSION_CHANGED;
-            const found = pinnedCommand(page.entries, id);
-            if (found) {
-              pinned = found;
-              commandTurns.add(found.turnId);
+          const page = await observe(history(agentId, id, sessionId));
+          if (page) {
+            // The request ID identifies its turn even on a page superseded during the read.
+            if (page.command) commandTurns.add(page.command.turnId);
+            // Only a current page describes the active boundary and session.
+            if (losses === at) {
+              if (page.changedSession) return SESSION_CHANGED;
+              pinned = page.command;
             }
           }
+          const attributedFailure = turnFailure();
+          if (attributedFailure) return attributedFailure;
         }
-        const failure = turnFailure();
-        if (failure) return failure;
-        if (native?.status === "unknown") return native;
+        if (!losses && native?.status === "unknown") return native;
         if (proof().boundary && native?.status === "completed") {
           const at = losses;
           // An observer fault in this check says nothing about the session, but

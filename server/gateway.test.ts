@@ -305,7 +305,8 @@ function observer(result: Receipt | null) {
     readiness: () => null,
     startedHere: (_agentId: string, _launchId: string) => true,
     result: async () => result,
-    receipt: async () => result,
+    // A receipt's time is mandatory. Tests for expiry supply their own time.
+    receipt: async () => result && { ...result, observedAt: 0 },
     // Nothing an earlier instance left prepared.
     recoverPrepared: async () => {},
     // A finished operation's request: nothing is left to retire here.
@@ -1721,6 +1722,29 @@ test("a history page read across another lost live view proves nothing, not even
   }
 });
 
+test("a refetched session snapshot superseded by another lost view cannot fail the attempt", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, [], undefined, false, [], { timeoutMs: 2_000 });
+  const operationId = "stale-session";
+  const lose = () => host.emit({ agentId: "a", event: { type: "replacement", epoch: "next" } });
+  const send = host.ref.send;
+  host.ref.send = async (text, options) => { await send(text, options); lose(); };
+  let reads = 0;
+  host.ref.timeline.refetch = async () => {
+    const first = ++reads === 1;
+    if (first) lose();
+    return { entries: first ? [] : [command(operationId), { turnId: "compact-1", item: BOUNDARY }],
+      agent: { persistence: { sessionId: first ? "superseded" : "native-a" } } };
+  };
+  const result = await host.clock.settle(host.gateway.compact("a", undefined, {
+    id: operationId, sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {},
+    current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+  }));
+  assert.equal(result.status, "completed");
+  assert.equal(reads, 2);
+  assert.equal(host.sendCount(), 1);
+});
+
 test("after a lost live view, history is read at most once a second of elapsed time, whatever the wall clock does", async (t) => {
   const scope = cleanupScope(t);
   // The wall clock is the test clock's, stepped by `skew`; the timers keep elapsed time.
@@ -2080,12 +2104,12 @@ test("rewind during a gated checkpoint clears stored boundary proof before recon
 test("restart recovery waits for host attach and distinguishes a retired boundary from an established session change", async (t) => {
   const scope = cleanupScope(t);
   for (const mode of ["empty-retirements", "retired", "missing-session", "changed-session",
-    "changed-session-no-receipt", "changed-session-unknown-receipt"] as const) {
+    "changed-session-no-receipt", "changed-session-unknown-receipt", "unknown-receipt"] as const) {
     const retirements = mode === "empty-retirements" ? [] : [{ seq: 4, retireFromSeq: 2 }];
     const clock = testClock(1);
     const changed = mode.startsWith("changed-session");
     const native = observer(mode === "changed-session-no-receipt" ? null : {
-      status: mode === "changed-session-unknown-receipt" ? "unknown" : "completed", detail: "receipt",
+      status: mode.endsWith("unknown-receipt") ? "unknown" : "completed", detail: "receipt",
     });
     const gatewayHost = createGateway({
       observer: native, now: clock.now, timers: clock.timers, timeoutMs: 40, answered: () => {},
