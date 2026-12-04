@@ -1083,4 +1083,186 @@ export const scenarios = [
       }
     },
   },
+  {
+    name: 'switching Claude -> non-Claude -> Claude invalidates old reservations, blocks compaction on the other provider, and resumes fresh scheduling on return',
+    async run({ fixture: f }) {
+      if (typeof f.client.switchAgentProvider !== 'function')
+        return { skipped: 'host does not support provider switching' };
+
+      const pluginId = 'sim-switch-provider';
+      const providerId = 'sim-other';
+      const providerDir = join(f.root, 'sim-switch-provider');
+      const promptLog = join(providerDir, 'prompts.jsonl');
+      let id;
+      let installed = false;
+      try {
+        await mkdir(providerDir, { recursive: true });
+        await writeFile(join(providerDir, 'paseo-plugin.json'), JSON.stringify({
+          id: pluginId,
+          requirements: { paseo: '>=0.19.0' },
+        }));
+        await writeFile(join(providerDir, 'index.server.ts'), `import { appendFile } from "node:fs/promises";
+import type { ProviderEvent, ProviderInput, ProviderRegistration } from "@getpaseo/plugin/server/provider";
+
+const CAPABILITIES = ["prompt.message", "session.persistence"];
+const LOG_PATH = ${JSON.stringify(promptLog)};
+
+const provider: ProviderRegistration = {
+  id: ${JSON.stringify(providerId)},
+  label: "Simulation non-Claude provider",
+  async connect() {
+    let listener: ((event: ProviderEvent) => void) | null = null;
+    const emit = (event: ProviderEvent) => listener?.(event);
+    let turn = 0;
+    return {
+      version: 1,
+      capabilities: CAPABILITIES,
+      async send(input: ProviderInput) {
+        if (input.type === "catalog") {
+          emit({
+            type: "catalog",
+            requestId: input.requestId,
+            catalog: {
+              models: [{ id: "sim-other-model", label: "Sim other model" }],
+              modes: [],
+              thinkingOptions: [],
+              defaultModel: "sim-other-model",
+            },
+          });
+          return;
+        }
+        if (input.type === "session.open") {
+          emit({
+            type: "session.opened",
+            requestId: input.requestId,
+            sessionId: input.sessionId,
+            capabilities: CAPABILITIES,
+            restoration: "core",
+            persistence: { version: 1, data: { token: input.sessionId } },
+            cwd: input.config.cwd,
+          });
+          emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
+          return;
+        }
+        if (input.type === "session.prompt") {
+          turn += 1;
+          const text = typeof input.prompt.text === "string" ? input.prompt.text : JSON.stringify(input.prompt);
+          await appendFile(LOG_PATH, JSON.stringify({ turn, text }) + "\\n");
+          const turnId = "sim-other-turn-" + turn;
+          emit({
+            type: "session.prompt_result",
+            sessionId: input.sessionId,
+            clientMessageId: input.prompt.clientMessageId,
+            result: { type: "turn", turnId },
+          });
+          emit({ type: "session.turn", sessionId: input.sessionId, turnId, state: "started" });
+          emit({
+            type: "timeline.item",
+            sessionId: input.sessionId,
+            item: { type: "assistant_message", id: "sim-other-answer-" + turn, text: "SIM_OTHER_REPLY_" + turn },
+          });
+          emit({ type: "session.turn", sessionId: input.sessionId, turnId, state: "completed" });
+          return;
+        }
+        if (input.type === "session.close") {
+          emit({ type: "session.closed", sessionId: input.sessionId });
+        }
+        if ("requestId" in input) {
+          emit({ type: "request.completed", requestId: input.requestId });
+        }
+      },
+      onEvent(next: (event: ProviderEvent) => void) {
+        listener = next;
+        return () => { if (listener === next) listener = null; };
+      },
+      async close() {},
+    };
+  },
+};
+
+export default function contribute(server: { registerProvider(p: ProviderRegistration): void }) {
+  server.registerProvider(provider);
+  return () => undefined;
+}
+`);
+        assert.equal((await f.client.installDirectoryPlugin(providerDir)).status, 'running');
+        installed = true;
+
+        await f.settings({ idleMinutes: 50 });
+        id = await f.agent('claude');
+        await f.turn(id, 'SWITCH_CLAUDE_1: reply without tools.');
+        const row1 = await scheduled(f, id);
+        const sessionBefore = (await f.refresh(id)).persistence.sessionId;
+        const launchBefore = (await f.ledger(id)).launchId;
+
+        // Switch Claude -> non-Claude on the same conversation ID.
+        await f.client.switchAgentProvider(id, {
+          provider: providerId,
+          model: 'sim-other-model',
+          text: 'SWITCH_OTHER_1: reply on non-claude.',
+        });
+        await waitFor(async () => {
+          const agent = await f.refresh(id);
+          const rows = await f.timeline(id);
+          return agent.provider === providerId &&
+            rows.some(entry => entry.item.type === 'assistant_message' && entry.item.text.includes('SIM_OTHER_REPLY_1'))
+            ? true : null;
+        }, 'non-Claude reply after provider switch');
+
+        // Old Claude reservation must be invalidated, session RPC must return null
+        // for the ineligible provider, and Compact now must be refused on non-Claude.
+        assert.equal(await f.row(id), null, 'non-Claude conversation must not return an eligible Auto Compact row');
+        const statePath = join(f.home, 'plugin-data/auto-compact-for-claude/state.json');
+        const stateAfterSwitch = await waitFor(async () => {
+          const state = JSON.parse(await readFile(statePath, 'utf8'));
+          const job = state.jobs.find(entry => entry.agentId === id);
+          return job?.status === 'skipped' ? job : null;
+        }, 'invalidated reservation in state.json after switch to non-Claude');
+        assert.equal(stateAfterSwitch.status, 'skipped', JSON.stringify(stateAfterSwitch));
+        const refused = await f.rpc('now', { agentId: id, revision: row1.revision, target: row1.target });
+        assert.notEqual(refused.status, 'running', JSON.stringify(refused));
+
+        // Switch non-Claude -> Claude on the same conversation ID.
+        const repliesBeforeReturn = new Set(
+          (await f.timeline(id)).filter(e => e.item.type === 'assistant_message').map(e => e.item.text),
+        );
+        await f.client.switchAgentProvider(id, {
+          provider: 'claude',
+          model: 'claude-sonnet-4-6[1m]',
+          modeId: 'default',
+          text: 'SWITCH_CLAUDE_2: reply without tools.',
+        });
+        await waitFor(async () => {
+          const agent = await f.refresh(id);
+          const rows = await f.timeline(id);
+          const own = rows.findLast(e => e.item.type === 'assistant_message' && !repliesBeforeReturn.has(e.item.text));
+          return agent.provider === 'claude' && own ? own : null;
+        }, 'Claude reply after switching back from non-Claude');
+
+        const row2 = await scheduled(f, id);
+        const sessionAfter = (await f.refresh(id)).persistence.sessionId;
+        const launchAfter = (await f.ledger(id)).launchId;
+        assert.notEqual(sessionAfter, sessionBefore, 'returning to Claude must use a fresh Claude session');
+        assert.notEqual(launchAfter, launchBefore, 'returning to Claude must mount a fresh observer launch');
+
+        // Compact now must succeed cleanly on the returned Claude session.
+        const operationId = randomUUID();
+        const accepted = await f.rpc('now', { agentId: id, revision: row2.revision, target: row2.target, operationId });
+        assert.equal(accepted.status, 'running', JSON.stringify(accepted));
+        const settled = await settledAgainstEvidence(f, id, operationId);
+        assert.equal(settled.outcome, 'succeeded', JSON.stringify(settled));
+
+        // Confirm zero /compact commands ever reached the non-Claude provider.
+        const loggedPrompts = (await readFile(promptLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+        assert(loggedPrompts.some(entry => entry.text.includes('SWITCH_OTHER_1')), JSON.stringify(loggedPrompts));
+        assert(!loggedPrompts.some(entry => entry.text.includes('/compact')),
+          `non-Claude provider must never receive /compact: ${JSON.stringify(loggedPrompts)}`);
+        return { otherPrompts: loggedPrompts.length };
+      } finally {
+        if (id) await f.rpc('toggle', { agentId: id, enabled: false }).catch(error => console.error(error));
+        if (installed) await f.client.removePlugin(pluginId).catch(error => console.error(error));
+        await rm(providerDir, { recursive: true, force: true });
+      }
+    },
+  },
 ];
