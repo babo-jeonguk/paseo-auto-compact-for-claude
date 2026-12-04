@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawn, execFile } from 'node:child_process';
+import { spawn, exec, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdir, readFile, writeFile, rm, copyFile, cp } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, rm, copyFile } from 'node:fs/promises';
 import { openSync, closeSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { createRequire } from 'node:module';
@@ -23,15 +23,17 @@ export async function waitFor(fn, label, timeout = 45_000) {
 // Stage only the shipped package files (without node_modules or test files) so
 // Paseo compiles the plugin as a real user installation without devDependencies.
 export async function stagePlugin(source, target) {
-  const pkg = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'));
-  await mkdir(target, { recursive: true });
-  await copyFile(join(source, 'package.json'), join(target, 'package.json'));
-  for (const entry of pkg.files ?? []) {
-    if (entry.startsWith('!')) continue;
-    await cp(join(source, entry), join(target, entry), {
-      recursive: true,
-      filter: file => !/(?:^|[\\/])node_modules(?:$|[\\/])|\.test\.[cm]?[jt]sx?$|paseo-release\.ts$/.test(file),
-    });
+  // The shell resolves npm.cmd on Windows. Keep all paths out of the command.
+  const { stdout } = await promisify(exec)('npm pack --dry-run --ignore-scripts --json', {
+    cwd: source,
+    env: { ...process.env, npm_config_cache: join(dirname(target), 'npm-cache') },
+    windowsHide: true,
+  });
+  const [pack] = JSON.parse(stdout);
+  for (const { path } of pack.files) {
+    const destination = join(target, path);
+    await mkdir(dirname(destination), { recursive: true });
+    await copyFile(join(source, path), destination);
   }
   return target;
 }

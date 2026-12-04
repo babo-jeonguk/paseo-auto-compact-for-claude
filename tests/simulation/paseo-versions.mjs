@@ -7,3 +7,9 @@ export const paseoPackages = new Map([
   ['0.18.2', '@getpaseo/cli-0-18-2'],
   ['0.19.0', '@getpaseo/cli-0-19-0'],
 ]);
+
+export const timelineRewind = 'timeline rewind';
+export const providerSwitching = 'provider switching';
+export const requiredCapabilities = new Map([
+  ['0.19.0', new Set([timelineRewind, providerSwitching])],
+]);

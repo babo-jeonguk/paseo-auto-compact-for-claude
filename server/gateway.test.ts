@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { DeadlineExceeded, INSPECT_TIMEOUT_MS, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "./deadline";
+import contribute from "../index.server";
+import { CLEANUP_TIMEOUT_MS, DeadlineExceeded, INSPECT_TIMEOUT_MS, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "./deadline";
 import { ObserverFileFault, Refusal, targetOf, type AttemptEvidence, type ExecutionContext, type Observation, type OperationEvidence, type State,
   type StoredOperation } from "./model";
 import { CHECKPOINT_INTERVAL_MS, createGateway, EVIDENCE_POLL_MS, HostNotAttached, SendWindowPassed } from "./gateway";
@@ -12,6 +13,7 @@ import { createOperationWorker } from "./operations";
 import { createScheduler } from "./scheduler";
 import { createKeyedQueue, createQueue } from "../shared/queue";
 import { DEFAULT_SETTINGS } from "../shared/settings";
+import { compactRpc, operationRpc, stateChangedSubscription } from "../shared/rpc";
 import { changes } from "../tests/support/changes";
 import { anInstanceOf, assertSame, sameAs } from "../tests/support/same";
 import { present } from "../tests/support/present";
@@ -20,10 +22,12 @@ import { drainer } from "../tests/support/drained";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
 import { gate, held } from "../tests/support/gate";
+import { paseoHome, pluginHost } from "../tests/support/plugin-host";
 import { waitAll } from "./group";
 import type {
   PluginHandlerContext,
   PluginHookEvents,
+  PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
 
 // A gateway test's clock and timers. Time moves only when the test moves it,
@@ -1908,9 +1912,63 @@ test("established failures take precedence over a rewind: forked session and fai
   }
 });
 
+test("a failed history-pinned turn survives a second timeline loss", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, []);
+  const operationId = "rewind-after-history";
+  const rewind = { agentId: "a", event: { type: "rewind", epoch: "epoch-1", seq: 4, retireFromSeq: 2 }, subscriptionId: "s" };
+  let sent = false;
+  host.ref.send = async () => { sent = true; host.emit(rewind); };
+  host.ref.timeline.refetch = async () => ({ entries: [
+    { turnId: "history-turn", item: { type: "user_message", clientMessageId: operationId } },
+    { turnId: "history-turn", item: BOUNDARY_ITEM },
+  ] });
+  const refresh = host.ref.refresh;
+  const verifying = gate(scope);
+  host.ref.refresh = async () => {
+    if (sent) await verifying.pass();
+    return refresh();
+  };
+  const attempt = host.gateway.compact("a", undefined, {
+    id: operationId, sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {},
+    current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+  });
+  await verifying.reached;
+  const agent = { id: "a", provider: "claude", cwd: "/work", title: null,
+    parentAgentId: null, workspaceId: null, background: false, metadata: {} };
+  const owned = host.ended({ agent, turnId: "history-turn", outcome: { kind: "canceled", reason: "Canceled by host" } });
+  host.emit(rewind);
+  verifying.release();
+  assert.equal((await host.clock.settle(attempt)).status, "failed");
+  assert.equal(owned, true, "the gateway recognizes an ending for the refetched turn");
+});
+
+test("a refetched changed session establishes failure even without a command boundary", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, []);
+  const send = host.ref.send;
+  host.ref.send = async (text, options) => {
+    await send(text, options);
+    host.emit({ agentId: "a", event: { type: "rewind", epoch: "epoch-1", seq: 4, retireFromSeq: 2 }, subscriptionId: "s" });
+  };
+  host.ref.timeline.refetch = async () => ({ entries: [], retirements: [],
+    agent: { persistence: { sessionId: "native-b" } } });
+  assert.equal((await host.clock.settle(host.gateway.compact("a"))).status, "failed");
+  assert.equal(host.sendCount(), 1);
+});
+
+test("a missing session in final live verification is unconfirmed", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, [BOUNDARY_ITEM]);
+  const refresh = host.ref.refresh;
+  host.ref.refresh = async () => host.sendCount() ? null : refresh();
+  assert.equal((await host.clock.settle(host.gateway.compact("a"))).status, "unknown");
+  assert.equal(host.sendCount(), 1);
+});
+
 test("rewind during a gated checkpoint clears stored boundary proof before reconciliation", async (t) => {
   const scope = cleanupScope(t);
-  for (const mode of ["final-checkpoint", "timed-out-first-boundary"] as const) {
+  for (const mode of ["final-checkpoint", "timed-out-first-boundary", "late-revocation", "failed-late-revocation"] as const) {
     const host = fixture(scope, [], undefined, false, [BOUNDARY_ITEM], {
       observer: observer({ status: "completed", detail: "Native PostCompact" }),
       timeoutMs: 40,
@@ -1925,7 +1983,9 @@ test("rewind during a gated checkpoint clears stored boundary proof before recon
       inputFingerprint: `rewind-ckpt-${mode}`, sendBy: time + 10_000, attempt: 0,
     }] };
     const hold = gate(scope);
-    const targetHold = mode === "timed-out-first-boundary" ? 1 : 2;
+    const targetHold = mode === "final-checkpoint" ? 2 : 1;
+    const late = mode === "late-revocation" || mode === "failed-late-revocation";
+    const failure = new Error("Could not save the revocation");
     let boundaryWrites = 0;
     const queue = createQueue();
     const writesDone = changes();
@@ -1937,11 +1997,13 @@ test("rewind during a gated checkpoint clears stored boundary proof before recon
         const value = change(next);
         const writingBoundary = next.operations[0]?.evidence?.boundary === true;
         if (writingBoundary && ++boundaryWrites === targetHold) await hold.pass();
+        if (mode === "failed-late-revocation" && state.operations[0].evidence?.boundary && !writingBoundary) throw failure;
         state = next;
         return value;
       }).finally(() => { inFlight--; writesDone.changed(); });
     };
-    const reporter = testReporter(scope);
+    const reports = changes();
+    const reporter = testReporter(scope, reports.changed);
     const worker = createOperationWorker({
       store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
       update, gateway: host.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }),
@@ -1952,11 +2014,23 @@ test("rewind during a gated checkpoint clears stored boundary proof before recon
     await hold.reached;
     host.emit({ agentId: "a", event: { type: "rewind", epoch: "epoch-1", seq: 4, retireFromSeq: 2 }, subscriptionId: "s" });
     // Advance past the 40 ms live observation budget while keeping the 3-minute observation deadline open.
-    await host.clock.tick(mode === "timed-out-first-boundary" ? 60 : 50);
+    await host.clock.tick(60);
+    if (late) {
+      await host.clock.armed(CLEANUP_TIMEOUT_MS);
+      await host.clock.tick(CLEANUP_TIMEOUT_MS);
+      await host.clock.settle(running);
+      assert.equal(inFlight, 2, `${mode}: a revocation remains queued behind the held write`);
+    }
     hold.release();
     await host.clock.settle(running);
     await writesDone.until(() => inFlight === 0);
     assert.equal(state.operations[0].state, "observing", `${mode}: stays open for reconciliation`);
+    if (mode === "failed-late-revocation") {
+      assert.equal(state.operations[0].evidence?.boundary, true, "the failed save cannot clear the previous boundary");
+      await reports.until(() => reporter.reports.length > 0);
+      reporter.assertReports([{ subject: "operation rewind-ckpt-failed-late-revocation", error: failure }]);
+      continue;
+    }
     assert.equal(state.operations[0].evidence?.boundary, false, `${mode}: stored boundary cleared before reconciliation`);
     assert.equal(state.operations[0].evidence?.turnId, undefined, `${mode}: stored turnId cleared before reconciliation`);
     await host.clock.settle(worker.reconcile());
@@ -1969,9 +2043,10 @@ test("rewind during a gated checkpoint clears stored boundary proof before recon
   }
 });
 
-test("restart recovery defers stored boundary completion until host attach and rejects retired 0.19 pages including empty retirements", async (t) => {
+test("restart recovery waits for host attach and distinguishes a retired boundary from an established session change", async (t) => {
   const scope = cleanupScope(t);
-  for (const retirements of [[], [{ seq: 4, retireFromSeq: 2 }]] as const) {
+  for (const mode of ["empty-retirements", "retired", "missing-session", "changed-session"] as const) {
+    const retirements = mode === "empty-retirements" ? [] : [{ seq: 4, retireFromSeq: 2 }];
     const clock = testClock(1);
     const native = observer({ status: "completed", detail: "Native PostCompact" });
     const gatewayHost = createGateway({
@@ -1980,12 +2055,12 @@ test("restart recovery defers stored boundary completion until host attach and r
     scope.defer(() => gatewayHost.stop());
     const start = clock.now();
     let state: State = { version: 1, disabled: [], jobs: [], operations: [{
-      id: `recover-rewind-${retirements.length}`, agentId: "a", revision: "rev",
+      id: `recover-rewind-${mode}`, agentId: "a", revision: "rev",
       target: { sessionId: "native-a", activityKey: null },
       kind: "manual", state: "observing", createdAt: start, updatedAt: start, result: null, inputFingerprint: null,
       evidence: {
         dispatchStartedAt: start, turnId: "compact-1", boundary: true,
-        native: { id: `recover-rewind-${retirements.length}`, launchId: "launch", generation: "gen", sessionId: "native-a", revision: 1 },
+        native: { id: `recover-rewind-${mode}`, launchId: "launch", generation: "gen", sessionId: "native-a", revision: 1 },
       },
     }] };
     const queue = createQueue();
@@ -2007,13 +2082,23 @@ test("restart recovery defers stored boundary completion until host attach and r
       agents: {
         ref: () => ({
           timeline: {
-            refetch: async () => { reads++; return { entries: [], retirements }; },
+            refetch: async () => {
+              reads++;
+              return { entries: [], retirements, ...(mode === "missing-session" ? {} : { agent: { persistence: {
+                sessionId: mode === "changed-session" ? "native-b" : "native-a",
+              } } }) };
+            },
           },
         }),
       },
     } as unknown as PluginHandlerContext["paseo"]);
     await clock.settle(worker.reconcile(true));
     assert.equal(reads, 1, "attached recovery refetched timeline history");
+    if (mode === "changed-session") {
+      assert.equal(state.operations[0].result?.code, "failed_after_dispatch", "refetch established a changed session");
+      reporter.assertReports([]);
+      continue;
+    }
     assert.equal(state.operations[0].state, "observing", `retirements=${JSON.stringify(retirements)}: stale boundary rejected`);
     await clock.tick(OBSERVATION_MS);
     await clock.settle(worker.reconcile(true));
@@ -2025,30 +2110,113 @@ test("restart recovery defers stored boundary completion until host attach and r
 async function realObserverFixture(scope: CleanupScope, now: () => number) {
   const home = await scope.folder("compact-gateway-restart-");
   const native = createObserver({ home, now });
-  await native.prepareSession({
-    agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create",
-    cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {},
-  }, true);
+  await native.prepareSession(claudeOpenRequest(home), true);
+  return { native, ...await observerFiles(home, now) };
+}
+
+function claudeOpenRequest(home: string): PluginSessionOpenRequest {
+  return { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create",
+    cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {} };
+}
+
+async function observerFiles(home: string, now?: () => number) {
   const parent = join(home, "plugin-data/auto-compact-for-claude/observers",
     (await readdir(join(home, "plugin-data/auto-compact-for-claude/observers")))[0]);
   const manifest = JSON.parse(await readFile(join(parent, "current.json"), "utf8"));
+  const recordedAt = now ?? (() => manifest.preparedAt);
   const directory = join(parent, manifest.launchId);
   const ledger = {
     version: 1, launchId: manifest.launchId, generation: "gen-1", sessionId: "native-a",
-    updatedAt: now(), revision: 2, activeTurns: [] as string[], pendingInputs: 0,
-    ordinaryEndedAt: now(), ordinaryRevision: 2, clockEpoch: 0, transcriptPath: null,
-    cacheRequest: { startedAt: now(), model: "claude-sonnet-4-6", policy: { ttl: "1h", source: "settings" } },
+    updatedAt: recordedAt(), revision: 2, activeTurns: [] as string[], pendingInputs: 0,
+    ordinaryEndedAt: recordedAt(), ordinaryRevision: 2, clockEpoch: 0, transcriptPath: null,
+    cacheRequest: { startedAt: recordedAt(), model: "claude-sonnet-4-6", policy: { ttl: "1h", source: "settings" } },
     compact: null as Record<string, unknown> | null, closed: false,
   };
-  const saveLedger = () => writeFile(join(directory, "ledger.json"), JSON.stringify({ ...ledger, updatedAt: now() }));
+  const saveLedger = () => writeFile(join(directory, "ledger.json"), JSON.stringify({ ...ledger, updatedAt: recordedAt() }));
   await saveLedger();
   const readRequest = () => readFile(join(directory, "request.json"), "utf8").then(text => JSON.parse(text));
   const writeReceipt = (id: string, value: Record<string, unknown>) =>
     writeFile(join(parent, "receipts", `${encodeURIComponent(id)}.json`), JSON.stringify(value));
   return {
-    home, native, parent, directory, launchId: manifest.launchId as string, ledger,
+    home, parent, directory, launchId: manifest.launchId as string, ledger,
     saveLedger, readRequest, writeReceipt,
   };
+}
+
+for (const failureOrder of ["before", "after"] as const) {
+  test(`the registered turn hook preserves history-pinned cancellation ${failureOrder} a second loss`, async (t) => {
+    const scope = cleanupScope(t);
+    const home = await paseoHome(scope, "compact-hook-rewind-");
+    const plugin = pluginHost(DEFAULT_SETTINGS);
+    scope.defer(contribute(plugin.server, { log: testReporter(scope).log }));
+    const operationId = randomUUID();
+    const agent = {
+      id: "a", provider: "claude", cwd: home, title: null, parentAgentId: null, workspaceId: "w",
+      background: false, metadata: {}, labels: {}, status: "idle", activeTurn: null, pendingPermissions: [],
+      lastUserMessageAt: new Date(START).toISOString(), persistence: { sessionId: "native-a" },
+    };
+    const rewind = { agentId: "a", event: { type: "rewind" } };
+    let emit: (message: unknown) => void = () => assert.fail("timeline subscription is missing");
+    let pinned = false, verified = false;
+    const ended = plugin.hook<(event: PluginHookEvents["agent.turn.after"], context: unknown) => Promise<void>>("agent.turn.after");
+    const ref = {
+      refresh: async () => {
+        // Refetch named the command turn, but the live stream never showed its message.
+        if (pinned && !verified) {
+          verified = true;
+          const failure = { agent, turnId: "history-turn", outcome: { kind: "canceled", reason: "Canceled by host" } } as const;
+          if (failureOrder === "after") emit(rewind);
+          await ended(failure, context);
+          if (failureOrder === "before") emit(rewind);
+        }
+        return { agent };
+      },
+      send: async () => {
+        const request = await observer.readRequest();
+        await observer.writeReceipt(operationId, {
+          ...request, status: "completed", reason: "Native PostCompact", observedAt: request.preparedAt,
+        });
+        emit(rewind);
+      },
+      timeline: {
+        subscribe: (listener: typeof emit) => {
+          emit = listener;
+          return { ready: Promise.resolve(), release: async () => {} };
+        },
+        refetch: async () => {
+          pinned = true;
+          return { entries: [
+            { turnId: "history-turn", item: { type: "user_message", clientMessageId: operationId } },
+            { turnId: "history-turn", item: BOUNDARY_ITEM },
+          ], agent };
+        },
+      },
+    };
+    const context = { paseo: { config: { get: async () => ({ config: { providers: {} } }) },
+      agents: { ref: () => ref } } };
+    const open = plugin.hook<(event: { request: PluginSessionOpenRequest }, context: unknown) => Promise<unknown>>("agent.open.before");
+    await open({ request: claudeOpenRequest(home) }, context);
+    const observer = await observerFiles(home);
+    const subscribe = plugin.handler<(input: object, context: unknown) => Promise<void>>(stateChangedSubscription.name);
+    const stop = new AbortController();
+    const saved = changes();
+    let revision = 0;
+    const subscribed = subscribe({}, { ...context, signal: stop.signal,
+      push: async () => { revision++; saved.changed(); } });
+    scope.defer(async () => { stop.abort(); await subscribed; });
+    const request = plugin.handler<(input: object, context: unknown) => Promise<{ code: string }>>(compactRpc.name);
+    const lookup = plugin.handler<(input: object, context: unknown) => Promise<{ operation: { state: string } | null }>>(operationRpc.name);
+    assert.equal((await request({ agentId: "a", revision: agent.lastUserMessageAt, operationId }, context)).code, "accepted");
+    let state;
+    do {
+      const before = revision;
+      state = (await lookup({ operationId }, context)).operation?.state;
+      if (state === "requested" || state === "dispatching" || state === "observing") {
+        await saved.until(() => revision > before);
+      } else break;
+    } while (state);
+    assert.equal(state, "failed");
+  });
 }
 
 test("live observation reports a confirmed query-restart refusal promptly for both Compact now and automatic compaction", async (t) => {

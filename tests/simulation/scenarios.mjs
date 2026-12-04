@@ -4,6 +4,7 @@ import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { waitFor } from './fixture.mjs';
 import { connectionProxy } from './proxy.mjs';
+import { providerSwitching, timelineRewind } from './paseo-versions.mjs';
 
 const scheduled = (f, id, source) => waitFor(async () => {
   const row = await f.row(id);
@@ -1017,9 +1018,11 @@ export const scenarios = [
     },
   },
   {
-    name: 'timeline rewind retires a compacted turn and recovery rejects stale stored boundary evidence without resending',
+    name: 'timeline rewind retires a compacted turn and recovery reports its session change without resending',
+    capability: timelineRewind,
     async run({ fixture: f, model }) {
       const id = await f.agent();
+      let subscription;
       try {
         await f.settings({ idleMinutes: 50 });
         await f.turn(id, 'REWIND_T1: reply without tools.');
@@ -1037,33 +1040,52 @@ export const scenarios = [
         assert(targetMessageId, 'REWIND_T2 user message must have a messageId for rewind');
 
         const operationId = randomUUID();
+        let rewind;
+        const commands = [];
+        subscription = f.client.subscribeAgentTimeline(id, message => {
+          if (message.type === 'agent.timeline.rewind') rewind = message.payload;
+          if (message.type !== 'agent_stream') return;
+          const { event } = message.payload;
+          if (event.type === 'timeline' && event.item.type === 'user_message' &&
+              (event.item.clientMessageId === operationId || event.item.text === '/compact')) commands.push(event.item);
+        });
+        await subscription.ready;
         const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target, operationId });
         assert.equal(accepted.status, 'running');
         const settled = await settledAgainstEvidence(f, id, operationId);
         assert.equal(settled.outcome, 'succeeded', JSON.stringify(settled));
-
-        // Rewind past REWIND_T2 and the /compact turn, then verify the host retired them.
+        await waitFor(() => commands.length > 0, 'live delivery of the original /compact');
+        assert.equal(commands[0].clientMessageId, operationId);
+        const previousSession = settled.receipt.sessionId;
+        assert(previousSession, 'the completion receipt names the prepared Claude session');
+        // Rewind past REWIND_T2 and /compact, observing both live delivery and retired history.
         await f.client.rewindAgent(id, targetMessageId, 'conversation');
+        await waitFor(() => rewind, 'live Paseo timeline rewind');
         const rewound = await f.client.fetchAgentTimeline(id, { limit: 200 });
         assert(Array.isArray(rewound.retirements) && rewound.retirements.length > 0,
           `expected retirements after rewind: ${JSON.stringify(rewound.retirements)}`);
+        assert(rewound.retirements.some(entry => entry.seq === rewind.seq && entry.retireFromSeq === rewind.retireFromSeq),
+          'the live rewind agrees with history');
         assert(!rewound.entries.some(entry => entry.item.type === 'user_message' &&
           (entry.item.clientMessageId === operationId || entry.item.text?.includes('REWIND_T2'))),
           'rewound turns must leave active timeline entries');
         assert.equal(boundaries(rewound.entries).length, 0, 'rewound compaction boundary must leave active timeline');
 
-        // Re-open the operation as observing with stale stored boundary evidence
-        // intact, then restart the plugin: gateway.inspect() must reject stale
-        // boundary proof on a rewind-capable host and settle as unknown without resending.
+        const nextSession = rewound.agent?.persistence?.sessionId;
+        assert(nextSession, 'rewound timeline names the current Claude session');
+        assert.notEqual(nextSession, previousSession, 'conversation rewind forks the Claude session');
+
+        // A previous checkpoint can survive a restart. Keep the original deadline
+        // so the attached host must establish the failure before expiry.
         const requestsBefore = model.count;
         const statePath = join(f.home, 'plugin-data/auto-compact-for-claude/state.json');
         await f.client.disablePlugin('auto-compact-for-claude');
         const state = JSON.parse(await readFile(statePath, 'utf8'));
         const stored = state.operations.find(entry => entry.id === operationId);
         assert(stored?.evidence?.boundary && stored.evidence.turnId, 'stored completion boundary must exist');
+        assert.equal(stored.evidence.native.sessionId, previousSession, 'the stored evidence agrees with the completion receipt');
         stored.state = 'observing';
         stored.result = null;
-        stored.evidence.dispatchStartedAt = Date.now() - 178_000;
         await writeFile(statePath, JSON.stringify(state));
         assert.equal((await f.client.enablePlugin('auto-compact-for-claude')).status, 'running');
 
@@ -1071,20 +1093,25 @@ export const scenarios = [
           const current = (await f.rpc('operation', { operationId })).operation;
           return current && ['succeeded', 'failed', 'unknown'].includes(current.state) ? current : null;
         }, 'rewind-aware recovery after plugin restart');
-        assert.equal(recovered.state, 'unknown', JSON.stringify(recovered));
-        assert.equal(model.count, requestsBefore, 'recovery must not resend /compact');
+        assert.equal(recovered.state, 'failed', JSON.stringify(recovered));
+        assert.equal(recovered.result?.code, 'failed_after_dispatch', JSON.stringify(recovered));
+        assert.equal(recovered.result?.message, 'Claude session changed during compaction', JSON.stringify(recovered));
+        assert.equal(model.count, requestsBefore, 'recovery must not request another summary');
+        assert.equal(commands.length, 1, 'recovery must not deliver /compact again');
 
         // Follow-up activity on the rewound conversation schedules normally.
         await f.turn(id, 'REWIND_T3: reply without tools.');
         await scheduled(f, id);
         return { retirements: rewound.retirements.length };
       } finally {
-        await f.rpc('toggle', { agentId: id, enabled: false });
+        try { await subscription?.release(); }
+        finally { await f.rpc('toggle', { agentId: id, enabled: false }); }
       }
     },
   },
   {
     name: 'switching Claude -> non-Claude -> Claude invalidates old reservations, blocks compaction on the other provider, and resumes fresh scheduling on return',
+    capability: providerSwitching,
     async run({ fixture: f }) {
       if (typeof f.client.switchAgentProvider !== 'function')
         return { skipped: 'host does not support provider switching' };
@@ -1191,7 +1218,7 @@ export default function contribute(server: { registerProvider(p: ProviderRegistr
         await f.settings({ idleMinutes: 50 });
         id = await f.agent('claude');
         await f.turn(id, 'SWITCH_CLAUDE_1: reply without tools.');
-        const row1 = await scheduled(f, id);
+        await scheduled(f, id);
         const sessionBefore = (await f.refresh(id)).persistence.sessionId;
         const launchBefore = (await f.ledger(id)).launchId;
 
@@ -1201,12 +1228,13 @@ export default function contribute(server: { registerProvider(p: ProviderRegistr
           model: 'sim-other-model',
           text: 'SWITCH_OTHER_1: reply on non-claude.',
         });
-        await waitFor(async () => {
+        const other = await waitFor(async () => {
           const agent = await f.refresh(id);
           const rows = await f.timeline(id);
           return agent.provider === providerId &&
+            agent.status === 'idle' && !agent.activeTurn &&
             rows.some(entry => entry.item.type === 'assistant_message' && entry.item.text.includes('SIM_OTHER_REPLY_1'))
-            ? true : null;
+            ? agent : null;
         }, 'non-Claude reply after provider switch');
 
         // Old Claude reservation must be invalidated, session RPC must return null
@@ -1219,8 +1247,16 @@ export default function contribute(server: { registerProvider(p: ProviderRegistr
           return job?.status === 'skipped' ? job : null;
         }, 'invalidated reservation in state.json after switch to non-Claude');
         assert.equal(stateAfterSwitch.status, 'skipped', JSON.stringify(stateAfterSwitch));
-        const refused = await f.rpc('now', { agentId: id, revision: row1.revision, target: row1.target });
-        assert.notEqual(refused.status, 'running', JSON.stringify(refused));
+        // Use the current identity so the request reaches provider eligibility.
+        const refusedId = randomUUID();
+        const refused = await f.rpc('now', {
+          agentId: id, revision: other.lastUserMessageAt, operationId: refusedId,
+          target: { sessionId: other.persistence?.sessionId ?? null, activityKey: null },
+        });
+        assert.equal(refused.code, 'blocked', JSON.stringify(refused));
+        assert.equal(refused.detail, 'This conversation is unavailable for compaction', JSON.stringify(refused));
+        assert.equal(refused.operation, null);
+        assert.equal((await f.rpc('operation', { operationId: refusedId })).operation, null);
 
         // Switch non-Claude -> Claude on the same conversation ID.
         const repliesBeforeReturn = new Set(
