@@ -1692,11 +1692,9 @@ test("after a lost live view, completion still needs the native receipt and the 
     ] as const) {
       const { result, evidence, reads } = await lostView(scope, lost, { live: [BOUNDARY], timeoutMs: 60, ...options });
       assert.equal(result.status, "unknown", `${lost}: ${name}`);
-      // History is only worth reading once Claude reports completion; when it
-      // does, the outcome must come from having read it, not from the deadline.
-      assert.equal(reads > 0, options !== undefined && !("receipt" in options), `${lost}: ${name} reads history`);
+      assert.equal(reads, 1, `${lost}: ${name} reads history within the one-second interval`);
       assert.equal(evidence?.invalidated, false, `${lost}: ${name} leaves the evidence for reconciliation`);
-      assert.notEqual(evidence?.boundary, true, `${lost}: ${name} records no boundary`);
+      assert.equal(evidence?.boundary, "receipt" in options, `${lost}: ${name} records only its own boundary`);
     }
   }
 });
@@ -1948,16 +1946,49 @@ test("a failed history-pinned turn survives a second timeline loss", async (t) =
 
 test("a refetched changed session establishes failure even without a command boundary", async (t) => {
   const scope = cleanupScope(t);
-  const host = fixture(scope, []);
-  const send = host.ref.send;
-  host.ref.send = async (text, options) => {
-    await send(text, options);
-    host.emit({ agentId: "a", event: { type: "rewind", epoch: "epoch-1", seq: 4, retireFromSeq: 2 }, subscriptionId: "s" });
-  };
-  host.ref.timeline.refetch = async () => ({ entries: [], retirements: [],
-    agent: { persistence: { sessionId: "native-b" } } });
-  assert.equal((await host.clock.settle(host.gateway.compact("a"))).status, "failed");
-  assert.equal(host.sendCount(), 1);
+  for (const status of [null, "unknown", "completed"] as const) {
+    const host = fixture(scope, [], undefined, false, [], { observer: observer(status ? { status, detail: "receipt" } : null) });
+    const send = host.ref.send;
+    host.ref.send = async (text, options) => {
+      await send(text, options);
+      host.emit({ agentId: "a", event: { type: "rewind", epoch: "epoch-1", seq: 4, retireFromSeq: 2 }, subscriptionId: "s" });
+    };
+    host.ref.timeline.refetch = async () => ({ entries: [], retirements: [],
+      agent: { persistence: { sessionId: "native-b" } } });
+    assert.equal((await host.clock.settle(host.gateway.compact("a"))).status, "failed", String(status));
+    assert.equal(host.sendCount(), 1);
+  }
+});
+
+test("a history-only cancellation is attributed even without native completion or a current boundary", async (t) => {
+  const scope = cleanupScope(t);
+  for (const status of [null, "unknown", "completed"] as const) {
+    for (const anotherLoss of [false, true]) {
+      const host = fixture(scope, [], undefined, false, [], { observer: observer(status ? { status, detail: "receipt" } : null) });
+      const operationId = "history-only";
+      const agent = { id: "a", provider: "claude", cwd: "/work", title: null,
+        parentAgentId: null, workspaceId: null, background: false, metadata: {} };
+      const lose = () => host.emit({ agentId: agent.id, event: { type: "replacement", epoch: "next" } });
+      let sends = 0, reads = 0;
+      host.ref.send = async () => {
+        sends++;
+        lose();
+        host.ended({ agent, turnId: "compact-1", outcome: { kind: "canceled", reason: "Canceled by host" } });
+      };
+      host.ref.timeline.refetch = async () => {
+        reads++;
+        if (anotherLoss) lose();
+        return { entries: [command(operationId), { turnId: "compact-1", item: BOUNDARY }] };
+      };
+      const result = await host.clock.settle(host.gateway.compact(agent.id, undefined, {
+        id: operationId, sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {},
+        current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+      }));
+      assert.equal(result.status, "failed", `receipt ${status}, another loss ${anotherLoss}`);
+      assert.equal(reads, 1);
+      assert.equal(sends, 1);
+    }
+  }
 });
 
 test("a missing session in final live verification is unconfirmed", async (t) => {
@@ -2048,10 +2079,14 @@ test("rewind during a gated checkpoint clears stored boundary proof before recon
 
 test("restart recovery waits for host attach and distinguishes a retired boundary from an established session change", async (t) => {
   const scope = cleanupScope(t);
-  for (const mode of ["empty-retirements", "retired", "missing-session", "changed-session"] as const) {
+  for (const mode of ["empty-retirements", "retired", "missing-session", "changed-session",
+    "changed-session-no-receipt", "changed-session-unknown-receipt"] as const) {
     const retirements = mode === "empty-retirements" ? [] : [{ seq: 4, retireFromSeq: 2 }];
     const clock = testClock(1);
-    const native = observer({ status: "completed", detail: "Native PostCompact" });
+    const changed = mode.startsWith("changed-session");
+    const native = observer(mode === "changed-session-no-receipt" ? null : {
+      status: mode === "changed-session-unknown-receipt" ? "unknown" : "completed", detail: "receipt",
+    });
     const gatewayHost = createGateway({
       observer: native, now: clock.now, timers: clock.timers, timeoutMs: 40, answered: () => {},
     });
@@ -2088,7 +2123,7 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
             refetch: async () => {
               reads++;
               return { entries: [], retirements, ...(mode === "missing-session" ? {} : { agent: { persistence: {
-                sessionId: mode === "changed-session" ? "native-b" : "native-a",
+                sessionId: changed ? "native-b" : "native-a",
               } } }) };
             },
           },
@@ -2097,7 +2132,7 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
     } as unknown as PluginHandlerContext["paseo"]);
     await clock.settle(worker.reconcile(true));
     assert.equal(reads, 1, "attached recovery refetched timeline history");
-    if (mode === "changed-session") {
+    if (changed) {
       assert.equal(state.operations[0].result?.code, "failed_after_dispatch", "refetch established a changed session");
       reporter.assertReports([]);
       continue;
