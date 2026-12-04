@@ -370,6 +370,7 @@ export function createOperationWorker(options: {
       const merge = (stored: StoredOperation["evidence"], incoming: AttemptEvidence): OperationEvidence => {
         const merged: OperationEvidence = { ...stored, ...incoming,
           invalidated: !!stored?.invalidated || !!incoming.invalidated };
+        if (incoming.boundary === false && incoming.turnId === undefined) delete merged.turnId;
         if (stored?.dispatchStartedAt === undefined) delete merged.dispatchStartedAt;
         else merged.dispatchStartedAt = stored.dispatchStartedAt;
         return merged;
