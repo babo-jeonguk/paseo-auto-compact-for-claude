@@ -860,7 +860,10 @@ export const scenarios = [
       await f.turn(id, 'EFFORT_COMPACT_NOW: reply without tools.');
       const row = await scheduled(f, id);
       const before = await f.ledger(id);
-      await f.client.setAgentThinkingOption(id, 'high');
+      // Paseo 0.18+ applies effort-to-effort moves (low -> high) live via
+      // applyFlagSettings; returning to default clears thinkingOptionId and
+      // restarts Claude's query across all tested Paseo versions.
+      await f.client.setAgentThinkingOption(id, 'default');
       const requestsBefore = model.count;
       const operationId = randomUUID();
       const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target, operationId });
@@ -918,7 +921,7 @@ export const scenarios = [
         await f.turn(id, 'EFFORT_AUTOMATIC: reply without tools.');
         await scheduled(f, id);
         const before = await f.ledger(id);
-        await f.client.setAgentThinkingOption(id, 'high');
+        await f.client.setAgentThinkingOption(id, 'default');
         const requestsBefore = model.count;
         const settled = await waitFor(async () => {
           const current = await f.row(id);
@@ -1011,6 +1014,73 @@ export const scenarios = [
       await logged(after, 'report sent after the refused ones');
       const all = await lines();
       assert(!all.some(line => line.includes(oversized) || line.includes(misordered)), 'refused reports are not logged');
+    },
+  },
+  {
+    name: 'timeline rewind retires a compacted turn and recovery rejects stale stored boundary evidence without resending',
+    async run({ fixture: f, model }) {
+      const id = await f.agent();
+      try {
+        await f.settings({ idleMinutes: 50 });
+        await f.turn(id, 'REWIND_T1: reply without tools.');
+        const probe = await f.client.fetchAgentTimeline(id, { limit: 1 });
+        // Paseo 0.19+ negotiates timeline_rewind_operations and always returns
+        // `retirements` (even empty); 0.16.2-0.18.2 omit it.
+        if (!Array.isArray(probe.retirements))
+          return { skipped: 'host does not negotiate timelineRewindOperations' };
+
+        await f.turn(id, 'REWIND_T2: reply without tools.');
+        const row = await scheduled(f, id);
+        const before = await f.timeline(id);
+        const targetMessageId = before.find(entry => entry.item.type === 'user_message' &&
+          entry.item.text?.includes('REWIND_T2'))?.item.messageId;
+        assert(targetMessageId, 'REWIND_T2 user message must have a messageId for rewind');
+
+        const operationId = randomUUID();
+        const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target, operationId });
+        assert.equal(accepted.status, 'running');
+        const settled = await settledAgainstEvidence(f, id, operationId);
+        assert.equal(settled.outcome, 'succeeded', JSON.stringify(settled));
+
+        // Rewind past REWIND_T2 and the /compact turn, then verify the host retired them.
+        await f.client.rewindAgent(id, targetMessageId, 'conversation');
+        const rewound = await f.client.fetchAgentTimeline(id, { limit: 200 });
+        assert(Array.isArray(rewound.retirements) && rewound.retirements.length > 0,
+          `expected retirements after rewind: ${JSON.stringify(rewound.retirements)}`);
+        assert(!rewound.entries.some(entry => entry.item.type === 'user_message' &&
+          (entry.item.clientMessageId === operationId || entry.item.text?.includes('REWIND_T2'))),
+          'rewound turns must leave active timeline entries');
+        assert.equal(boundaries(rewound.entries).length, 0, 'rewound compaction boundary must leave active timeline');
+
+        // Re-open the operation as observing with stale stored boundary evidence
+        // intact, then restart the plugin: gateway.inspect() must reject stale
+        // boundary proof on a rewind-capable host and settle as unknown without resending.
+        const requestsBefore = model.count;
+        const statePath = join(f.home, 'plugin-data/auto-compact-for-claude/state.json');
+        await f.client.disablePlugin('auto-compact-for-claude');
+        const state = JSON.parse(await readFile(statePath, 'utf8'));
+        const stored = state.operations.find(entry => entry.id === operationId);
+        assert(stored?.evidence?.boundary && stored.evidence.turnId, 'stored completion boundary must exist');
+        stored.state = 'observing';
+        stored.result = null;
+        stored.evidence.dispatchStartedAt = Date.now() - 178_000;
+        await writeFile(statePath, JSON.stringify(state));
+        assert.equal((await f.client.enablePlugin('auto-compact-for-claude')).status, 'running');
+
+        const recovered = await waitFor(async () => {
+          const current = (await f.rpc('operation', { operationId })).operation;
+          return current && ['succeeded', 'failed', 'unknown'].includes(current.state) ? current : null;
+        }, 'rewind-aware recovery after plugin restart');
+        assert.equal(recovered.state, 'unknown', JSON.stringify(recovered));
+        assert.equal(model.count, requestsBefore, 'recovery must not resend /compact');
+
+        // Follow-up activity on the rewound conversation schedules normally.
+        await f.turn(id, 'REWIND_T3: reply without tools.');
+        await scheduled(f, id);
+        return { retirements: rewound.retirements.length };
+      } finally {
+        await f.rpc('toggle', { agentId: id, enabled: false });
+      }
     },
   },
 ];
