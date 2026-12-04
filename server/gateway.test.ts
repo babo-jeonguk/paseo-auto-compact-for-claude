@@ -418,7 +418,10 @@ async function overlap(scope: CleanupScope, { receipt = { status: 'completed', d
     // Every event, the turn's end included, is seen after the command and the steered input.
     const end = host.ended;
     let ending: Parameters<typeof end>[0] | undefined;
-    host.ended = event => { ending = event; };
+    host.ended = event => {
+      ending = event;
+      return host.ownTurn(event.agent.id, event.turnId);
+    };
     await send(text, options);
     host.ended = end;
     for (const { turnId, item } of events) host.emit({ agentId: 'a', event: { type: 'timeline', provider: 'claude', turnId, item } });

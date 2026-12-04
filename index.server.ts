@@ -113,10 +113,7 @@ export default function contribute(server: PluginServerContext,
     }));
     releases.push(server.addHook("agent.turn.after", async (event, { paseo }) => {
       host.attach(paseo);
-      if (host.ownTurn(event.agent.id, event.turnId)) {
-        host.ended(event);
-        return;
-      }
+      if (host.ended(event)) return;
       // The event carries no history; observe native activity instead. The
       // scheduler deduplicates the unchanged activity identity a manual compact
       // produces.
