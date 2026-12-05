@@ -2225,6 +2225,7 @@ test("recovery settles established failures independently of evidence read fault
       if (mode === "host-timeout") {
         assert.equal(state.operations[0].result?.message, nativeFailure.detail, "native failure needs no host response");
         assert.equal(reads, 1, "the pending host read belongs to the same inspection");
+        await clock.tick(INSPECT_TIMEOUT_MS);
         stalled.reject(hostFault);
         await reports.until(() => reporter.errors.includes(hostFault));
         reporter.assertReports([{ subject: `operation ${id}`, error: hostFault }]);
@@ -2243,6 +2244,46 @@ test("recovery settles established failures independently of evidence read fault
       if (mode !== "both-faults") assert.match(state.operations[0].result?.message ?? "", /session changed/i);
     });
   }
+});
+
+test("recovery verifies a completed receipt against history fetched after reading that receipt", async (t) => {
+  const scope = cleanupScope(t);
+  const native = observer(null);
+  const host = fixture(scope, [], undefined, false, [], { observer: native });
+  const observedAt = host.clock.now();
+  const receipt = held<Awaited<ReturnType<Observer["receipt"]>>>(scope);
+  native.receipt = () => receipt.promise;
+  const operation: StoredOperation = {
+    id: "recover-rewound-during-receipt", agentId: "a", revision: "rev",
+    target: { sessionId: "native-a", activityKey: null }, kind: "manual", state: "observing",
+    createdAt: observedAt, updatedAt: observedAt, result: null, inputFingerprint: null,
+    evidence: { dispatchStartedAt: observedAt, native: { id: "recover-rewound-during-receipt",
+      launchId: "launch", generation: "gen", sessionId: "native-a", revision: 1 } },
+  };
+  const changesInHistory = changes();
+  const drained = drainer();
+  let reads = 0, rewound = false;
+  host.ref.timeline.refetch = async () => {
+    reads++;
+    changesInHistory.changed();
+    return rewound ? { agent: { persistence: { sessionId: "native-b" } },
+      entries: [], retirements: [{ seq: 4, retireFromSeq: 2 }] } : {
+      agent: { persistence: { sessionId: "native-a" } }, retirements: [], entries: [
+        { turnId: "command", item: { type: "user_message", clientMessageId: operation.id } },
+        { turnId: "command", item: { type: "compaction", status: "completed", trigger: "manual" } },
+      ],
+    };
+  };
+  const inspection = host.inspect(operation);
+  await changesInHistory.until(() => reads === 1);
+  await drained();
+  rewound = true;
+  receipt.resolve({ status: "completed", detail: "Native PostCompact", observedAt });
+  const outcome = await inspection;
+  assert.equal(outcome?.status, "failed", "a boundary retired while waiting for the receipt cannot complete recovery");
+  assert.match(outcome.detail, /session changed/i);
+  assert.equal(reads, 2);
+  assert.equal(host.sendCount(), 0);
 });
 
 async function realObserverFixture(scope: CleanupScope, now: () => number) {
