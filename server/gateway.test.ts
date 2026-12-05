@@ -2198,6 +2198,7 @@ test("recovery settles established failures independently of evidence read fault
   for (const mode of ["receipt-fault", "receipt-timeout", "host-timeout", "both-faults"] as const) {
     await t.test(mode, async t => {
       const scope = cleanupScope(t);
+      const drained = drainer();
       const nativeFailure = { status: "failed", detail: "Claude query restarted before compaction ran" } as const;
       const native = observer(mode === "host-timeout" ? nativeFailure : null);
       const host = fixture(scope, [], undefined, false, [], { observer: native });
@@ -2242,6 +2243,7 @@ test("recovery settles established failures independently of evidence read fault
         await stalledRead.until(() => waiting);
         await clock.armed(INSPECT_TIMEOUT_MS);
         assert.equal(reads, 1, "the timeline read starts inside the same window as the held receipt");
+        await drained();
         await clock.tick(INSPECT_TIMEOUT_MS);
       }
       await recovery;

@@ -324,11 +324,13 @@ export function createOperationWorker(options: {
         const inspect = gateway.inspect;
         if (inspect && (connected || operation.evidence?.boundary)) {
           const inspectUntil = timers.now() + INSPECT_TIMEOUT_MS;
+          const timeLeft = () => inspectUntil - timers.now();
           const read: InspectionRead = async work => {
-            const remaining = inspectUntil - timers.now();
-            if (remaining <= 0) return null;
-            try { return await wait(begin(work), remaining, late); }
-            catch (error) {
+            if (timeLeft() <= 0) return null;
+            try {
+              const value = await wait(begin(work), timeLeft(), late);
+              return timeLeft() > 0 ? value : null;
+            } catch (error) {
               if (!bound(error)) reportError(error);
               return null;
             }

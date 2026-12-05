@@ -184,12 +184,14 @@ export function createGateway(options: {
       const receipt = await receiptRead;
       const native = receipt && receipt.observedAt <= deadlineOf(operation) ? receipt : null;
       if (native?.status === "failed") return native;
-      // A rewind may have retired a boundary read before Claude's receipt arrived.
-      const verificationRead = native?.status === "completed" && timelineRead ? readTimeline() : null;
+      const completed = native?.status === "completed";
+      // The host can attach while the receipt is being read. A success also
+      // needs a refetch now, since a rewind may have retired an earlier boundary.
+      const latestRead = api && (!timelineRead || completed) ? readTimeline() : null;
       if ((await timelineRead)?.changedSession) return SESSION_CHANGED;
-      const page = await verificationRead;
-      if (!page) return null;
-      if (page.changedSession) return SESSION_CHANGED;
+      const page = await latestRead;
+      if (page?.changedSession) return SESSION_CHANGED;
+      if (!completed || !page) return null;
       // Older hosts can lose message and turn IDs on restart. Hosts that
       // expose retirements persist those IDs, so recovery requires fresh proof.
       if (page.command?.boundary || (!page.hasRetirements && evidence.boundary && evidence.turnId))
