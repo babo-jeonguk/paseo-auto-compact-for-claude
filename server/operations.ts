@@ -325,7 +325,9 @@ export function createOperationWorker(options: {
         if (inspect && (connected || operation.evidence?.boundary)) {
           const inspectUntil = timers.now() + INSPECT_TIMEOUT_MS;
           const read: InspectionRead = async work => {
-            try { return await wait(begin(work), inspectUntil - timers.now(), late); }
+            const remaining = inspectUntil - timers.now();
+            if (remaining <= 0) return null;
+            try { return await wait(begin(work), remaining, late); }
             catch (error) {
               if (!bound(error)) reportError(error);
               return null;

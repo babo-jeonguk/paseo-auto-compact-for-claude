@@ -179,14 +179,17 @@ export function createGateway(options: {
       const prepared = evidence.native;
       const receiptRead = read(() => observer.receipt(operation.agentId, prepared));
       // A slow or unreadable receipt cannot hide a session change from the host.
-      const timelineRead = api ? read(() => history(operation.agentId, operation.id, prepared.sessionId)) : null;
+      const readTimeline = () => read(() => history(operation.agentId, operation.id, prepared.sessionId));
+      const timelineRead = api ? readTimeline() : null;
       const receipt = await receiptRead;
       const native = receipt && receipt.observedAt <= deadlineOf(operation) ? receipt : null;
       if (native?.status === "failed") return native;
-      const page = await timelineRead;
+      // A rewind may have retired a boundary read before Claude's receipt arrived.
+      const verificationRead = native?.status === "completed" && timelineRead ? readTimeline() : null;
+      if ((await timelineRead)?.changedSession) return SESSION_CHANGED;
+      const page = await verificationRead;
       if (!page) return null;
       if (page.changedSession) return SESSION_CHANGED;
-      if (native?.status !== "completed") return null;
       // Older hosts can lose message and turn IDs on restart. Hosts that
       // expose retirements persist those IDs, so recovery requires fresh proof.
       if (page.command?.boundary || (!page.hasRetirements && evidence.boundary && evidence.turnId))

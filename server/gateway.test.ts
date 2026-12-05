@@ -2109,9 +2109,10 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
     const retirements = mode === "empty-retirements" ? [] : [{ seq: 4, retireFromSeq: 2 }];
     const clock = testClock(1);
     const changed = mode.startsWith("changed-session");
-    const native = observer(mode === "changed-session-no-receipt" ? null : {
+    const receipt: Receipt | null = mode === "changed-session-no-receipt" ? null : {
       status: mode.endsWith("unknown-receipt") ? "unknown" : "completed", detail: "receipt",
-    });
+    };
+    const native = observer(receipt);
     const gatewayHost = createGateway({
       observer: native, now: clock.now, timers: clock.timers, timeoutMs: 40, answered: () => {},
     });
@@ -2156,7 +2157,8 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
       },
     } as unknown as PluginHandlerContext["paseo"]);
     await clock.settle(worker.reconcile(true));
-    assert.equal(reads, 1, "attached recovery refetched timeline history");
+    assert.equal(reads, receipt?.status === "completed" ? 2 : 1,
+      "attached recovery checks for a session change and verifies an available completion receipt");
     if (changed) {
       assert.equal(state.operations[0].result?.code, "failed_after_dispatch", "refetch established a changed session");
       reporter.assertReports([]);
