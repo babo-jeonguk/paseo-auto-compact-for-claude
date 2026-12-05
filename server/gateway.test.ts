@@ -2169,6 +2169,81 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
   }
 });
 
+test("recovery settles established failures independently of evidence read faults", async (t) => {
+  for (const mode of ["receipt-fault", "receipt-timeout", "host-timeout", "both-faults"] as const) {
+    await t.test(mode, async t => {
+      const scope = cleanupScope(t);
+      const nativeFailure = { status: "failed", detail: "Claude query restarted before compaction ran" } as const;
+      const native = observer(mode === "host-timeout" ? nativeFailure : null);
+      const host = fixture(scope, [], undefined, false, [], { observer: native });
+      const { clock } = host;
+      const start = clock.now();
+      const id = `recover-${mode}`;
+      const receiptFault = new ObserverFileFault("Claude observer file could not be read", "/unused/receipt.json",
+        { cause: new Error("EACCES") });
+      const hostFault = new Error("timeline refetch failed");
+      const stalled = held<never>(scope);
+      const stalledRead = changes();
+      let reads = 0;
+      let waiting = false;
+      const waitForFault = () => { waiting = true; stalledRead.changed(); return stalled.promise; };
+      if (mode !== "host-timeout") native.receipt = async () => {
+        if (mode === "receipt-timeout") return waitForFault();
+        throw receiptFault;
+      };
+      host.ref.timeline.refetch = async () => {
+        reads++;
+        if (mode === "both-faults") throw hostFault;
+        if (mode === "host-timeout") return waitForFault();
+        return { entries: [], retirements: [], agent: { persistence: { sessionId: "native-b" } } };
+      };
+      let state: State = { version: 1, disabled: [], jobs: [], operations: [{
+        id, agentId: "a", revision: "rev", target: { sessionId: "native-a", activityKey: null },
+        kind: "manual", state: "observing", createdAt: start, updatedAt: start, result: null, inputFingerprint: null,
+        evidence: { dispatchStartedAt: start, native: { id, launchId: "launch", generation: "gen",
+          sessionId: "native-a", revision: 1 } },
+      }] };
+      const reports = changes();
+      const reporter = testReporter(scope, reports.changed);
+      const worker = createOperationWorker({
+        store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
+        update: async change => { const next = structuredClone(state); const value = change(next); state = next; return value; },
+        gateway: host.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: clock.now, timers: clock.timers, reporter,
+      });
+      scope.defer(worker.stop);
+      await clock.tick(OBSERVATION_MS);
+      const recovery = worker.reconcile();
+      if (mode === "receipt-timeout") {
+        await stalledRead.until(() => waiting);
+        await clock.armed(INSPECT_TIMEOUT_MS);
+        assert.equal(reads, 1, "the timeline read starts inside the same window as the held receipt");
+        await clock.tick(INSPECT_TIMEOUT_MS);
+      }
+      await recovery;
+      assert.equal(host.sendCount(), 0, "reconciliation never sends /compact");
+      if (mode === "host-timeout") {
+        assert.equal(state.operations[0].result?.message, nativeFailure.detail, "native failure needs no host response");
+        assert.equal(reads, 1, "the pending host read belongs to the same inspection");
+        stalled.reject(hostFault);
+        await reports.until(() => reporter.errors.includes(hostFault));
+        reporter.assertReports([{ subject: `operation ${id}`, error: hostFault }]);
+        return;
+      }
+      if (mode === "receipt-timeout") {
+        stalled.reject(receiptFault);
+        await reports.until(() => reporter.errors.includes(receiptFault));
+        reporter.assertReports([{ subject: `operation ${id}`, error: receiptFault }]);
+      } else {
+        reporter.assertReports((mode === "both-faults" ? [receiptFault, hostFault] : [receiptFault])
+          .map(error => ({ subject: `operation ${id}`, error })));
+      }
+      assert.equal(reads, 1, "recovery reads the timeline independently of the receipt");
+      assert.equal(state.operations[0].result?.code, mode === "both-faults" ? "unknown" : "failed_after_dispatch");
+      if (mode !== "both-faults") assert.match(state.operations[0].result?.message ?? "", /session changed/i);
+    });
+  }
+});
+
 async function realObserverFixture(scope: CleanupScope, now: () => number) {
   const home = await scope.folder("compact-gateway-restart-");
   const native = createObserver({ home, now });
