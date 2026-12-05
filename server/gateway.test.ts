@@ -2105,14 +2105,21 @@ test("rewind during a gated checkpoint clears stored boundary proof before recon
 test("restart recovery waits for host attach and distinguishes a retired boundary from an established session change", async (t) => {
   const scope = cleanupScope(t);
   for (const mode of ["empty-retirements", "retired", "missing-session", "changed-session",
-    "changed-session-no-receipt", "changed-session-unknown-receipt", "unknown-receipt"] as const) {
-    const retirements = mode === "empty-retirements" ? [] : [{ seq: 4, retireFromSeq: 2 }];
+    "changed-session-no-receipt", "changed-session-unknown-receipt", "unknown-receipt",
+    "startup-attaches", "startup-attaches-no-receipt"] as const) {
+    const retirements = mode === "empty-retirements" || mode === "startup-attaches" ? [] : [{ seq: 4, retireFromSeq: 2 }];
     const clock = testClock(1);
-    const changed = mode.startsWith("changed-session");
-    const receipt: Receipt | null = mode === "changed-session-no-receipt" ? null : {
+    const attachesDuringReceipt = mode.startsWith("startup-attaches");
+    const changed = mode.startsWith("changed-session") || mode === "startup-attaches-no-receipt";
+    const receipt: Receipt | null = mode.endsWith("no-receipt") ? null : {
       status: mode.endsWith("unknown-receipt") ? "unknown" : "completed", detail: "receipt",
     };
     const native = observer(receipt);
+    const receiptRead = gate(scope);
+    if (attachesDuringReceipt) {
+      const read = native.receipt;
+      native.receipt = async (...args) => { await receiptRead.pass(); return read(...args); };
+    }
     const gatewayHost = createGateway({
       observer: native, now: clock.now, timers: clock.timers, timeoutMs: 40, answered: () => {},
     });
@@ -2136,10 +2143,13 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
       now: clock.now, timers: clock.timers, reporter,
     });
     scope.defer(() => worker.stop());
-    // Startup before host attachment must not finalize stored boundary evidence offline.
-    await clock.settle(worker.reconcile(false));
+    // Startup can be reading a receipt when a lifecycle hook attaches the host.
+    if (attachesDuringReceipt) await clock.tick(OBSERVATION_MS);
+    const startup = worker.reconcile(false);
+    if (attachesDuringReceipt) await receiptRead.reached;
+    else await clock.settle(startup);
     assert.equal(state.operations[0].state, "observing", "offline startup does not complete from stale boundary");
-    // Attach a rewind-capable host whose timeline page returns `retirements` (empty or non-empty) without the command.
+    // A rewind-capable host advertises the capability even when its retirement list is empty.
     let reads = 0;
     gatewayHost.attach({
       config: { get: async () => ({ config: { providers: {} } }) },
@@ -2148,7 +2158,11 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
           timeline: {
             refetch: async () => {
               reads++;
-              return { entries: [], retirements, ...(mode === "missing-session" ? {} : { agent: { persistence: {
+              const entries = mode === "startup-attaches" ? [
+                { turnId: "compact-1", item: { type: "user_message", clientMessageId: state.operations[0].id } },
+                { turnId: "compact-1", item: { type: "compaction", status: "completed", trigger: "manual" } },
+              ] : [];
+              return { entries, retirements, ...(mode === "missing-session" ? {} : { agent: { persistence: {
                 sessionId: changed ? "native-b" : "native-a",
               } } }) };
             },
@@ -2156,6 +2170,14 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
         }),
       },
     } as unknown as PluginHandlerContext["paseo"]);
+    if (attachesDuringReceipt) {
+      receiptRead.release();
+      await clock.settle(startup);
+      assert.equal(reads, 1, "the in-flight startup inspection uses the newly attached host");
+      assert.equal(state.operations[0].result?.code, changed ? "failed_after_dispatch" : "completed");
+      reporter.assertReports([]);
+      continue;
+    }
     await clock.settle(worker.reconcile(true));
     assert.equal(reads, receipt?.status === "completed" ? 2 : 1,
       "attached recovery checks for a session change and verifies an available completion receipt");
