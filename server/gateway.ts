@@ -170,17 +170,21 @@ export function createGateway(options: {
     // scheduler's to report.
     recover: async (decide: LeftoverDecision) => observer.recoverPrepared(decide),
     compact: (id, expected, execution) => compact(id, expected, false, undefined, execution),
-    async inspect(operation) {
+    async inspect(operation, read) {
       const evidence = operation.evidence;
       // Set when the observer changed at the dispatch boundary, and by releases
       // that still treated later input as a change; neither can complete now.
       if (evidence?.invalidated) return { status: "unknown", detail: "Compaction evidence no longer attributable; no automatic retry" };
       if (!evidence?.native) return null;
-      const receipt = await observer.receipt(operation.agentId, evidence.native);
+      const prepared = evidence.native;
+      const receiptRead = read(() => observer.receipt(operation.agentId, prepared));
+      // A slow or unreadable receipt cannot hide a session change from the host.
+      const timelineRead = api ? read(() => history(operation.agentId, operation.id, prepared.sessionId)) : null;
+      const receipt = await receiptRead;
       const native = receipt && receipt.observedAt <= deadlineOf(operation) ? receipt : null;
       if (native?.status === "failed") return native;
-      if (!api) return null;
-      const page = await history(operation.agentId, operation.id, evidence.native.sessionId);
+      const page = await timelineRead;
+      if (!page) return null;
       if (page.changedSession) return SESSION_CHANGED;
       if (native?.status !== "completed") return null;
       // Older hosts can lose message and turn IDs on restart. Hosts that

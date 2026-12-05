@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { finishedState, operationRowStatus, operationPending, type CompactOperation, type CompactTarget,
   type ResultCode } from "../shared/rpc";
 import { Refusal, readable, samePreparation, unchanged, type AttemptEvidence, type CompactOutcome, type ExecutionContext, type Gateway,
-  type LeftoverRequest, type Observation, type OperationEvidence, type State, type StateStore, type StoredOperation } from "./model";
+  type InspectionRead, type LeftoverRequest, type Observation, type OperationEvidence, type State, type StateStore, type StoredOperation } from "./model";
 import type { Settings } from "../shared/settings";
 import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, readWithin, sendByOf, Stopped,
   type Timers } from "./deadline";
@@ -323,9 +323,18 @@ export function createOperationWorker(options: {
         let result: CompactOutcome | null = null;
         const inspect = gateway.inspect;
         if (inspect && (connected || operation.evidence?.boundary)) {
+          const inspectUntil = timers.now() + INSPECT_TIMEOUT_MS;
+          const read: InspectionRead = async work => {
+            try { return await wait(begin(work), inspectUntil - timers.now(), late); }
+            catch (error) {
+              if (!bound(error)) reportError(error);
+              return null;
+            }
+          };
           try {
-            result = await wait(begin(() => inspect(operation)), INSPECT_TIMEOUT_MS, late);
+            result = await wait(begin(() => inspect(operation, read)), Infinity, late);
           } catch (error) { reportError(error); }
+          if (!live()) return;
         }
         if (result) return await finishRun(operation.id, result);
         if (now() >= deadlineOf(operation)) return await finishRun(operation.id,

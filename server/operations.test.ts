@@ -376,7 +376,7 @@ test("an older run's inspection that fails after a newer run finished the operat
   f.operation.evidence = { dispatchStartedAt: 1000 };
   const held = gate(scope);
   const late = new Error("EIO: receipt");
-  f.gateway.inspect = async () => { await held.pass(); throw late; };
+  f.gateway.inspect = (_operation, read) => read(async () => { await held.pass(); throw late; });
   const worker = f.make();
   const first = worker.reconcile();
   await held.reached;
@@ -388,9 +388,7 @@ test("an older run's inspection that fails after a newer run finished the operat
   assert.equal(f.operation.state, "succeeded");
   held.release();
   await f.until(() => f.reporter.errors.includes(late));
-  f.reporter.assertReported(all => all.map(({ subject, error }) => [subject, error]),
-    [["operation operation-a", anInstanceOf(DeadlineExceeded)], ["operation operation-a", late]],
-    "the timed-out inspection, which the reporter keeps quiet, then its late failure");
+  f.reporter.assertReports([ofOperationA(late)], "only the underlying failure of the timed-out read is reported");
 });
 
 test("unconfirmed send remains observable until its fixed deadline, never retried", async (t) => {
@@ -608,7 +606,10 @@ const stopPoints: Record<string, (f: Fixture) => { worker: ReturnType<Fixture["m
     f.operation.state = "observing";
     f.operation.evidence = { dispatchStartedAt: f.time };
     const held = gate(f.scope);
-    f.gateway.inspect = async () => { await held.pass(); return { status: "completed", detail: "matching evidence" }; };
+    f.gateway.inspect = (_operation, read) => read(async () => {
+      await held.pass();
+      return { status: "completed", detail: "matching evidence" };
+    });
     return { worker: f.make(), held };
   },
   "a fault's retry write": f => {

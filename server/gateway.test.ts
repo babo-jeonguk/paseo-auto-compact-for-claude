@@ -173,6 +173,7 @@ function fixture(
     agents: { ref: () => ref },
   } as unknown as PluginHandlerContext["paseo"]);
   return { ...host, ...attempts(host, clock.now), ref, clock, sendCount: () => sends, answers: () => answers,
+    inspect: (operation: StoredOperation) => host.gateway.inspect(operation, work => work()),
     setAgent: (patch: Record<string, unknown>) => Object.assign(agent, patch),
     // Sends a message on the live timeline the attempt subscribed to last.
     emit: (message: unknown) => present(liveListener, "the attempt's live timeline")(message) };
@@ -1272,30 +1273,30 @@ test("recovery requires both the native receipt and the exact message's command 
     id: "caller-request", agentId: "a", revision: "rev", target: { sessionId: "native-a", activityKey: null },
     kind: "manual", state: "observing", createdAt: 1, updatedAt: 1, result: null, inputFingerprint: null, evidence,
   };
-  assert.equal(await host.gateway.inspect(operation), null, "native completion alone is insufficient");
+  assert.equal(await host.inspect(operation), null, "native completion alone is insufficient");
   host.ref.timeline.refetch = async () => ({ entries: [
     { turnId: "our-turn", item: { type: "user_message", clientMessageId: operation.id } },
     { turnId: "foreign-turn", item: { type: "compaction", status: "completed", trigger: "manual" } },
   ] });
-  assert.equal(await host.gateway.inspect(operation), null);
+  assert.equal(await host.inspect(operation), null);
   host.ref.timeline.refetch = async () => ({ entries: [
     { turnId: "our-turn", item: { type: "user_message", clientMessageId: operation.id } },
     { turnId: "our-turn", item: { type: "compaction", status: "completed", trigger: "manual" } },
   ] });
-  assert.equal((await host.gateway.inspect(operation))?.status, "completed");
+  assert.equal((await host.inspect(operation))?.status, "completed");
   host.ref.timeline.refetch = async () => ({ entries: [
     { turnId: "our-turn", item: { type: "user_message", clientMessageId: operation.id } },
     { turnId: "next-turn", item: { type: "user_message", clientMessageId: "steered" } },
     { turnId: "our-turn", item: { type: "compaction", status: "completed", trigger: "manual" } },
   ] });
-  assert.equal((await host.gateway.inspect(operation))?.status, "completed", "later input is not evidence");
+  assert.equal((await host.inspect(operation))?.status, "completed", "later input is not evidence");
   // A record stored as invalidated by an earlier release keeps its answer.
   evidence.invalidated = true;
-  assert.equal((await host.gateway.inspect(operation))?.status, "unknown");
+  assert.equal((await host.inspect(operation))?.status, "unknown");
   evidence.invalidated = false;
   // Observation runs a fixed time from the marker; a receipt after that never counts.
   native.receipt = async () => ({ status: "completed", detail: "late receipt", observedAt: 1 + OBSERVATION_MS + 1 });
-  assert.equal(await host.gateway.inspect(operation), null, "late completion cannot extend the observation deadline");
+  assert.equal(await host.inspect(operation), null, "late completion cannot extend the observation deadline");
 });
 
 test('native activity identity survives compaction without restoring its scheduling window', async (t) => {
@@ -1584,7 +1585,7 @@ test("recovery completes from stored boundary evidence when history no longer pi
     { turnId: null, item: { type: "user_message", text: "/compact" } },
     { turnId: null, item: { type: "user_message", clientMessageId: "steered" } },
   ] });
-  assert.equal((await host.gateway.inspect(operation))?.status, "completed");
+  assert.equal((await host.inspect(operation))?.status, "completed");
 });
 
 test("a live view lost while completion is verified is proved again from history", async (t) => {
@@ -2513,7 +2514,7 @@ test("stopping the plugin after dispatch preserves request.json so a query-resta
     kind: "manual", state: "observing", createdAt: time, updatedAt: time, result: null, inputFingerprint: null,
     evidence: saved,
   };
-  const recovered = await restarted.gateway.inspect(stored);
+  const recovered = await restarted.inspect(stored);
   assert.equal(recovered?.status, "failed");
   assert.match(recovered.detail, /query restarted/i);
   assert.equal(restarted.sendCount(), 0);
@@ -2536,7 +2537,7 @@ test("recovery accepts a confirmed query-restart refusal within the deadline and
     status: "failed", reason: "Claude query restarted before compaction ran", observedAt: 1_000_500,
     refusal: QUERY_RESTARTED_REFUSAL, prepared,
   });
-  const recovered = await host.gateway.inspect(operation);
+  const recovered = await host.inspect(operation);
   assert.equal(recovered?.status, "failed");
   assert.match(recovered.detail, /query restarted/i);
 
@@ -2546,7 +2547,7 @@ test("recovery accepts a confirmed query-restart refusal within the deadline and
     status: "failed", reason: "Claude query restarted before compaction ran",
     observedAt: 1_000_000 + OBSERVATION_MS + 1, refusal: QUERY_RESTARTED_REFUSAL, prepared,
   });
-  assert.equal(await host.gateway.inspect(operation), null);
+  assert.equal(await host.inspect(operation), null);
 
   // Foreign-generation completion never completes recovery, even with a matching timeline boundary.
   host.ref.timeline.refetch = async () => ({ entries: [
@@ -2557,14 +2558,14 @@ test("recovery accepts a confirmed query-restart refusal within the deadline and
     id: native.id, launchId: obs.launchId, generation: "gen-2", sessionId: "native-a", revision: 0,
     status: "completed", reason: null, observedAt: 1_000_500, refusal: QUERY_RESTARTED_REFUSAL, prepared,
   });
-  assert.equal(await host.gateway.inspect(operation), null);
+  assert.equal(await host.inspect(operation), null);
 
   // Normal matching completion with matching boundary still succeeds.
   await obs.writeReceipt(native.id, {
     id: native.id, launchId: obs.launchId, generation: "gen-1", sessionId: "native-a", revision: 2,
     status: "completed", reason: null, observedAt: 1_000_500,
   });
-  assert.equal((await host.gateway.inspect(operation))?.status, "completed");
+  assert.equal((await host.inspect(operation))?.status, "completed");
   host.stop();
 });
 
