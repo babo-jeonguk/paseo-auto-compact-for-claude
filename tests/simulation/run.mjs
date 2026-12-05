@@ -11,7 +11,7 @@ import { startFixture } from './fixture.mjs';
 import { startModel } from './model.mjs';
 import { scenarios } from './scenarios.mjs';
 import { acquireNativeSlot } from './execution.mjs';
-import { paseoPackages } from './paseo-versions.mjs';
+import { paseoPackages, requiredCapabilities } from './paseo-versions.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const plugin = resolve(here, '../..');
@@ -113,8 +113,12 @@ try {
     try {
       // A scenario may return what the host did, for checks that accept more than one host behavior.
       const detail = await scenario.run(context);
-      report.checks.push({ name: scenario.name, result: 'passed', durationMs: Date.now() - started, ...(detail ? { detail } : {}) });
-      console.log(`PASS ${scenario.name}${detail ? ` ${JSON.stringify(detail)}` : ''}`);
+      const skipped = detail?.skipped;
+      if (skipped && requiredCapabilities.get(report.paseo)?.has(scenario.capability))
+        throw new Error(`Paseo ${report.paseo} must exercise ${scenario.capability}: ${skipped}`);
+      report.checks.push({ name: scenario.name, result: skipped ? 'skipped' : 'passed',
+        durationMs: Date.now() - started, ...(detail ? { detail } : {}) });
+      console.log(`${skipped ? 'SKIP' : 'PASS'} ${scenario.name}${detail ? ` ${JSON.stringify(detail)}` : ''}`);
     } catch (error) {
       report.checks.push({ name: scenario.name, result: 'failed', durationMs: Date.now() - started, error: String(error.stack ?? error) });
       throw error;
@@ -143,7 +147,9 @@ try {
   report.checks.push(...notRun);
   await writeFile(join(reportDir, 'report.json'), JSON.stringify(report, null, 2) + '\n');
   const tests = report.checks.map(check => `<testcase name="${xml(check.name)}" time="${(check.durationMs ?? 0) / 1000}">${
-    check.result === 'not-run' ? '<skipped/>' : check.result === 'failed' ? `<failure>${xml(check.error)}</failure>` : ''}</testcase>`).join('\n');
+    check.result === 'not-run' ? '<skipped/>' :
+      check.result === 'skipped' ? `<skipped message="${xml(check.detail.skipped)}"/>` :
+        check.result === 'failed' ? `<failure>${xml(check.error)}</failure>` : ''}</testcase>`).join('\n');
   const infrastructureFailure = report.result !== 'passed' && !report.checks.some(check => check.result === 'failed');
   await writeFile(join(reportDir, 'junit.xml'), `<testsuite name="Auto Compact ${process.platform}" tests="${report.checks.length + Number(infrastructureFailure)}" failures="${Number(report.result !== 'passed')}">\n${tests}\n${infrastructureFailure ? `<testcase name="setup or cleanup"><failure>${xml(report.error ?? report.cleanupError)}</failure></testcase>` : ''}\n</testsuite>\n`);
   console.log(`${report.result.toUpperCase()}: ${report.checks.filter(c => c.result === 'passed').length}/${scenarios.length}; ${join(reportDir, 'report.json')}`);

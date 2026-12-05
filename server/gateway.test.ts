@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { DeadlineExceeded, INSPECT_TIMEOUT_MS, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "./deadline";
+import contribute from "../index.server";
+import { CLEANUP_TIMEOUT_MS, DeadlineExceeded, INSPECT_TIMEOUT_MS, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "./deadline";
 import { ObserverFileFault, Refusal, targetOf, type AttemptEvidence, type ExecutionContext, type Observation, type OperationEvidence, type State,
   type StoredOperation } from "./model";
 import { CHECKPOINT_INTERVAL_MS, createGateway, EVIDENCE_POLL_MS, HostNotAttached, SendWindowPassed } from "./gateway";
@@ -12,6 +13,7 @@ import { createOperationWorker } from "./operations";
 import { createScheduler } from "./scheduler";
 import { createKeyedQueue, createQueue } from "../shared/queue";
 import { DEFAULT_SETTINGS } from "../shared/settings";
+import { compactRpc, operationRpc, stateChangedSubscription } from "../shared/rpc";
 import { changes } from "../tests/support/changes";
 import { anInstanceOf, assertSame, sameAs } from "../tests/support/same";
 import { present } from "../tests/support/present";
@@ -20,10 +22,12 @@ import { drainer } from "../tests/support/drained";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
 import { gate, held } from "../tests/support/gate";
+import { paseoHome, pluginHost } from "../tests/support/plugin-host";
 import { waitAll } from "./group";
 import type {
   PluginHandlerContext,
   PluginHookEvents,
+  PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
 
 // A gateway test's clock and timers. Time moves only when the test moves it,
@@ -169,6 +173,7 @@ function fixture(
     agents: { ref: () => ref },
   } as unknown as PluginHandlerContext["paseo"]);
   return { ...host, ...attempts(host, clock.now), ref, clock, sendCount: () => sends, answers: () => answers,
+    inspect: (operation: StoredOperation) => host.gateway.inspect(operation, work => work()),
     setAgent: (patch: Record<string, unknown>) => Object.assign(agent, patch),
     // Sends a message on the live timeline the attempt subscribed to last.
     emit: (message: unknown) => present(liveListener, "the attempt's live timeline")(message) };
@@ -301,7 +306,8 @@ function observer(result: Receipt | null) {
     readiness: () => null,
     startedHere: (_agentId: string, _launchId: string) => true,
     result: async () => result,
-    receipt: async () => result,
+    // A receipt's time is mandatory. Tests for expiry supply their own time.
+    receipt: async () => result && { ...result, observedAt: 0 },
     // Nothing an earlier instance left prepared.
     recoverPrepared: async () => {},
     // A finished operation's request: nothing is left to retire here.
@@ -414,7 +420,10 @@ async function overlap(scope: CleanupScope, { receipt = { status: 'completed', d
     // Every event, the turn's end included, is seen after the command and the steered input.
     const end = host.ended;
     let ending: Parameters<typeof end>[0] | undefined;
-    host.ended = event => { ending = event; };
+    host.ended = event => {
+      ending = event;
+      return host.ownTurn(event.agent.id, event.turnId);
+    };
     await send(text, options);
     host.ended = end;
     for (const { turnId, item } of events) host.emit({ agentId: 'a', event: { type: 'timeline', provider: 'claude', turnId, item } });
@@ -1264,30 +1273,30 @@ test("recovery requires both the native receipt and the exact message's command 
     id: "caller-request", agentId: "a", revision: "rev", target: { sessionId: "native-a", activityKey: null },
     kind: "manual", state: "observing", createdAt: 1, updatedAt: 1, result: null, inputFingerprint: null, evidence,
   };
-  assert.equal(await host.gateway.inspect(operation), null, "native completion alone is insufficient");
+  assert.equal(await host.inspect(operation), null, "native completion alone is insufficient");
   host.ref.timeline.refetch = async () => ({ entries: [
     { turnId: "our-turn", item: { type: "user_message", clientMessageId: operation.id } },
     { turnId: "foreign-turn", item: { type: "compaction", status: "completed", trigger: "manual" } },
   ] });
-  assert.equal(await host.gateway.inspect(operation), null);
+  assert.equal(await host.inspect(operation), null);
   host.ref.timeline.refetch = async () => ({ entries: [
     { turnId: "our-turn", item: { type: "user_message", clientMessageId: operation.id } },
     { turnId: "our-turn", item: { type: "compaction", status: "completed", trigger: "manual" } },
   ] });
-  assert.equal((await host.gateway.inspect(operation))?.status, "completed");
+  assert.equal((await host.inspect(operation))?.status, "completed");
   host.ref.timeline.refetch = async () => ({ entries: [
     { turnId: "our-turn", item: { type: "user_message", clientMessageId: operation.id } },
     { turnId: "next-turn", item: { type: "user_message", clientMessageId: "steered" } },
     { turnId: "our-turn", item: { type: "compaction", status: "completed", trigger: "manual" } },
   ] });
-  assert.equal((await host.gateway.inspect(operation))?.status, "completed", "later input is not evidence");
+  assert.equal((await host.inspect(operation))?.status, "completed", "later input is not evidence");
   // A record stored as invalidated by an earlier release keeps its answer.
   evidence.invalidated = true;
-  assert.equal((await host.gateway.inspect(operation))?.status, "unknown");
+  assert.equal((await host.inspect(operation))?.status, "unknown");
   evidence.invalidated = false;
   // Observation runs a fixed time from the marker; a receipt after that never counts.
   native.receipt = async () => ({ status: "completed", detail: "late receipt", observedAt: 1 + OBSERVATION_MS + 1 });
-  assert.equal(await host.gateway.inspect(operation), null, "late completion cannot extend the observation deadline");
+  assert.equal(await host.inspect(operation), null, "late completion cannot extend the observation deadline");
 });
 
 test('native activity identity survives compaction without restoring its scheduling window', async (t) => {
@@ -1576,7 +1585,7 @@ test("recovery completes from stored boundary evidence when history no longer pi
     { turnId: null, item: { type: "user_message", text: "/compact" } },
     { turnId: null, item: { type: "user_message", clientMessageId: "steered" } },
   ] });
-  assert.equal((await host.gateway.inspect(operation))?.status, "completed");
+  assert.equal((await host.inspect(operation))?.status, "completed");
 });
 
 test("a live view lost while completion is verified is proved again from history", async (t) => {
@@ -1603,7 +1612,7 @@ test("a live view lost while completion is verified is proved again from history
 });
 
 const BOUNDARY_ITEM = { type: "compaction", status: "completed", trigger: "manual" };
-const LOST_VIEW = ["subscription_restored", "replacement", "error"] as const;
+const LOST_VIEW = ["subscription_restored", "replacement", "rewind", "error"] as const;
 type HistoryEntry = { turnId: string | null; item: unknown };
 const BOUNDARY = { type: "compaction", status: "completed", trigger: "manual" };
 interface LostViewOptions {
@@ -1621,6 +1630,7 @@ async function lostView(scope: CleanupScope, lost: typeof LOST_VIEW[number], { l
     now: () => now(host.clock.now()) });
   const send = host.ref.send;
   const lose = () => host.emit({ agentId: "a", event: lost === "replacement" ? { type: lost, epoch: "epoch-2" }
+    : lost === "rewind" ? { type: lost, epoch: "epoch-1", seq: 4, retireFromSeq: 2 }
     : lost === "error" ? { type: lost, error: "transport closed" } : { type: lost }, subscriptionId: "s" });
   host.ref.send = async (text, options) => {
     await send(text, options);
@@ -1684,11 +1694,9 @@ test("after a lost live view, completion still needs the native receipt and the 
     ] as const) {
       const { result, evidence, reads } = await lostView(scope, lost, { live: [BOUNDARY], timeoutMs: 60, ...options });
       assert.equal(result.status, "unknown", `${lost}: ${name}`);
-      // History is only worth reading once Claude reports completion; when it
-      // does, the outcome must come from having read it, not from the deadline.
-      assert.equal(reads > 0, options !== undefined && !("receipt" in options), `${lost}: ${name} reads history`);
+      assert.equal(reads, 1, `${lost}: ${name} reads history within the one-second interval`);
       assert.equal(evidence?.invalidated, false, `${lost}: ${name} leaves the evidence for reconciliation`);
-      assert.notEqual(evidence?.boundary, true, `${lost}: ${name} records no boundary`);
+      assert.equal(evidence?.boundary, "receipt" in options, `${lost}: ${name} records only its own boundary`);
     }
   }
 });
@@ -1713,6 +1721,29 @@ test("a history page read across another lost live view proves nothing, not even
     assert.equal(result.status, "completed", lost);
     assert.equal(evidence?.invalidated, false, lost);
   }
+});
+
+test("a refetched session snapshot superseded by another lost view cannot fail the attempt", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, [], undefined, false, [], { timeoutMs: 2_000 });
+  const operationId = "stale-session";
+  const lose = () => host.emit({ agentId: "a", event: { type: "replacement", epoch: "next" } });
+  const send = host.ref.send;
+  host.ref.send = async (text, options) => { await send(text, options); lose(); };
+  let reads = 0;
+  host.ref.timeline.refetch = async () => {
+    const first = ++reads === 1;
+    if (first) lose();
+    return { entries: first ? [] : [command(operationId), { turnId: "compact-1", item: BOUNDARY }],
+      agent: { persistence: { sessionId: first ? "superseded" : "native-a" } } };
+  };
+  const result = await host.clock.settle(host.gateway.compact("a", undefined, {
+    id: operationId, sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {},
+    current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+  }));
+  assert.equal(result.status, "completed");
+  assert.equal(reads, 2);
+  assert.equal(host.sendCount(), 1);
 });
 
 test("after a lost live view, history is read at most once a second of elapsed time, whatever the wall clock does", async (t) => {
@@ -1804,33 +1835,593 @@ test("an attempt that ends unknown after a lost live view stays open for reconci
   assert.equal(state.operations[0].evidence?.invalidated, false);
 });
 
+test("live rewind retiring the command in the same session prevents completion without resending", async (t) => {
+  const scope = cleanupScope(t);
+  for (const when of ["during-poll", "during-refresh"] as const) {
+    const host = fixture(scope, [], undefined, false, [BOUNDARY_ITEM], {
+      observer: observer({ status: "completed", detail: "Native PostCompact" }),
+      timeoutMs: 80,
+    });
+    const send = host.ref.send;
+    let sent = false, rewound = false;
+    const emitRewind = () => {
+      rewound = true;
+      host.emit({ agentId: "a", event: { type: "rewind", epoch: "epoch-1", seq: 4, retireFromSeq: 2 }, subscriptionId: "s" });
+    };
+    host.ref.send = async (text, options) => {
+      await send(text, options);
+      sent = true;
+      if (when === "during-poll") emitRewind();
+    };
+    const refresh = host.ref.refresh;
+    host.ref.refresh = async () => {
+      const current = await refresh();
+      if (when === "during-refresh" && sent && !rewound) emitRewind();
+      return current;
+    };
+    let reads = 0;
+    host.ref.timeline.refetch = async () => {
+      reads++;
+      return { entries: [], retirements: [{ seq: 4, retireFromSeq: 2 }] } as { entries: HistoryEntry[] };
+    };
+    const result = await host.clock.settle(host.gateway.automatic(await observation(host.gateway, "a"), undefined, {
+      id: `rewind-${when}`, sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {},
+      current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+    }));
+    assert.equal(result.status, "unknown", when);
+    assert.ok(reads > 0, `${when}: refetched retired history`);
+    assert.equal(host.sendCount(), 1, `${when}: /compact is never sent twice`);
+  }
+});
+
+test("established failures take precedence over a rewind: forked session and failed turn ending", async (t) => {
+  const scope = cleanupScope(t);
+  // Forked session on rewind: refresh sees the new session ID and fails promptly.
+  {
+    const host = fixture(scope, [], undefined, true, [BOUNDARY_ITEM], {
+      observer: observer({ status: "completed", detail: "Native PostCompact" }),
+      timeoutMs: 80,
+    });
+    const refresh = host.ref.refresh;
+    let sent = false, rewound = false;
+    const send = host.ref.send;
+    host.ref.send = async (text, options) => { await send(text, options); sent = true; };
+    host.ref.refresh = async () => {
+      const current = await refresh();
+      if (sent && !rewound) {
+        rewound = true;
+        host.emit({ agentId: "a", event: { type: "rewind", epoch: "epoch-1", seq: 4, retireFromSeq: 2 }, subscriptionId: "s" });
+      }
+      return current;
+    };
+    const result = await host.clock.settle(host.gateway.automatic(await observation(host.gateway, "a"), undefined, {
+      id: "rewind-forked", sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {},
+      current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+    }));
+    assert.equal(result.status, "failed");
+    assert.equal(host.sendCount(), 1);
+  }
+  // Turn failure recorded before rewind during polling: clearing proof().turnId cannot hide it.
+  {
+    const host = fixture(scope, [], { kind: "canceled" }, false, [], { observer: observer(null), timeoutMs: 80 });
+    const send = host.ref.send;
+    host.ref.send = async (text, options) => {
+      await send(text, options);
+      host.emit({ agentId: "a", event: { type: "rewind", epoch: "epoch-1", seq: 4, retireFromSeq: 2 }, subscriptionId: "s" });
+    };
+    const result = await host.clock.settle(host.gateway.automatic(await observation(host.gateway, "a"), undefined, {
+      id: "rewind-after-cancel", sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {},
+      current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+    }));
+    assert.equal(result.status, "failed");
+    assert.equal(host.sendCount(), 1);
+  }
+  // Turn failure + rewind arriving while a checkpoint is held past the live deadline still fails.
+  {
+    const host = fixture(scope, [], { kind: "canceled" }, false, [], { observer: observer(null), timeoutMs: 40 });
+    const hold = gate(scope);
+    let sent = false;
+    const send = host.ref.send;
+    host.ref.send = async (text, options) => { await send(text, options); sent = true; };
+    const attempt = host.gateway.automatic(await observation(host.gateway, "a"), undefined, {
+      id: "rewind-held-checkpoint-cancel", sendBy: host.clock.now() + 30_000, dispatch: admit,
+      checkpoint: async () => { if (sent) await hold.pass(); },
+      current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+    });
+    await hold.reached;
+    host.emit({ agentId: "a", event: { type: "rewind", epoch: "epoch-1", seq: 4, retireFromSeq: 2 }, subscriptionId: "s" });
+    await host.clock.tick(100);
+    hold.release();
+    const result = await host.clock.settle(attempt);
+    assert.equal(result.status, "failed");
+    assert.equal(host.sendCount(), 1);
+  }
+});
+
+test("a failed history-pinned turn survives a second timeline loss", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, []);
+  const operationId = "rewind-after-history";
+  const rewind = { agentId: "a", event: { type: "rewind", epoch: "epoch-1", seq: 4, retireFromSeq: 2 }, subscriptionId: "s" };
+  let sent = false;
+  host.ref.send = async () => { sent = true; host.emit(rewind); };
+  host.ref.timeline.refetch = async () => ({ entries: [
+    { turnId: "history-turn", item: { type: "user_message", clientMessageId: operationId } },
+    { turnId: "history-turn", item: BOUNDARY_ITEM },
+  ] });
+  const refresh = host.ref.refresh;
+  const verifying = gate(scope);
+  host.ref.refresh = async () => {
+    if (sent) await verifying.pass();
+    return refresh();
+  };
+  const attempt = host.gateway.compact("a", undefined, {
+    id: operationId, sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {},
+    current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+  });
+  await verifying.reached;
+  const agent = { id: "a", provider: "claude", cwd: "/work", title: null,
+    parentAgentId: null, workspaceId: null, background: false, metadata: {} };
+  const owned = host.ended({ agent, turnId: "history-turn", outcome: { kind: "canceled", reason: "Canceled by host" } });
+  host.emit(rewind);
+  verifying.release();
+  assert.equal((await host.clock.settle(attempt)).status, "failed");
+  assert.equal(owned, true, "the gateway recognizes an ending for the refetched turn");
+});
+
+test("a refetched changed session establishes failure even without a command boundary", async (t) => {
+  const scope = cleanupScope(t);
+  for (const status of [null, "unknown", "completed"] as const) {
+    const host = fixture(scope, [], undefined, false, [], { observer: observer(status ? { status, detail: "receipt" } : null) });
+    const send = host.ref.send;
+    host.ref.send = async (text, options) => {
+      await send(text, options);
+      host.emit({ agentId: "a", event: { type: "rewind", epoch: "epoch-1", seq: 4, retireFromSeq: 2 }, subscriptionId: "s" });
+    };
+    host.ref.timeline.refetch = async () => ({ entries: [], retirements: [],
+      agent: { persistence: { sessionId: "native-b" } } });
+    assert.equal((await host.clock.settle(host.gateway.compact("a"))).status, "failed", String(status));
+    assert.equal(host.sendCount(), 1);
+  }
+});
+
+test("a history-only cancellation is attributed even without native completion or a current boundary", async (t) => {
+  const scope = cleanupScope(t);
+  for (const status of [null, "unknown", "completed"] as const) {
+    for (const anotherLoss of [false, true]) {
+      const host = fixture(scope, [], undefined, false, [], { observer: observer(status ? { status, detail: "receipt" } : null) });
+      const operationId = "history-only";
+      const agent = { id: "a", provider: "claude", cwd: "/work", title: null,
+        parentAgentId: null, workspaceId: null, background: false, metadata: {} };
+      const lose = () => host.emit({ agentId: agent.id, event: { type: "replacement", epoch: "next" } });
+      let sends = 0, reads = 0;
+      host.ref.send = async () => {
+        sends++;
+        lose();
+        host.ended({ agent, turnId: "compact-1", outcome: { kind: "canceled", reason: "Canceled by host" } });
+      };
+      host.ref.timeline.refetch = async () => {
+        reads++;
+        if (anotherLoss) lose();
+        return { entries: [command(operationId), { turnId: "compact-1", item: BOUNDARY }] };
+      };
+      const result = await host.clock.settle(host.gateway.compact(agent.id, undefined, {
+        id: operationId, sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {},
+        current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+      }));
+      assert.equal(result.status, "failed", `receipt ${status}, another loss ${anotherLoss}`);
+      assert.equal(reads, 1);
+      assert.equal(sends, 1);
+    }
+  }
+});
+
+test("a missing session in final live verification is unconfirmed", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, [BOUNDARY_ITEM]);
+  const refresh = host.ref.refresh;
+  host.ref.refresh = async () => host.sendCount() ? null : refresh();
+  assert.equal((await host.clock.settle(host.gateway.compact("a"))).status, "unknown");
+  assert.equal(host.sendCount(), 1);
+});
+
+test("rewind during a gated checkpoint clears stored boundary proof before reconciliation", async (t) => {
+  const scope = cleanupScope(t);
+  for (const mode of ["final-checkpoint", "timed-out-first-boundary", "late-revocation", "failed-late-revocation"] as const) {
+    const host = fixture(scope, [], undefined, false, [BOUNDARY_ITEM], {
+      observer: observer({ status: "completed", detail: "Native PostCompact" }),
+      timeoutMs: 40,
+    });
+    host.ref.timeline.refetch = async () => ({ entries: [], retirements: [{ seq: 4, retireFromSeq: 2 }] } as { entries: HistoryEntry[] });
+    const agent = await observation(host.gateway, "a");
+    const time = host.clock.now();
+    let state: State = { version: 1, disabled: [], jobs: [], operations: [{
+      id: `rewind-ckpt-${mode}`, agentId: "a", revision: present(agent.revision, "a's revision"),
+      target: { sessionId: agent.sessionId, activityKey: agent.activityKey ?? null },
+      kind: "manual", state: "requested", createdAt: time, updatedAt: time, result: null,
+      inputFingerprint: `rewind-ckpt-${mode}`, sendBy: time + 10_000, attempt: 0,
+    }] };
+    const hold = gate(scope);
+    const targetHold = mode === "final-checkpoint" ? 2 : 1;
+    const late = mode === "late-revocation" || mode === "failed-late-revocation";
+    const failure = new Error("Could not save the revocation");
+    let boundaryWrites = 0;
+    const queue = createQueue();
+    const writesDone = changes();
+    let inFlight = 0;
+    const update = <T>(change: (next: State) => T): Promise<T> => {
+      inFlight++;
+      return queue.run(async () => {
+        const next = structuredClone(state);
+        const value = change(next);
+        const writingBoundary = next.operations[0]?.evidence?.boundary === true;
+        if (writingBoundary && ++boundaryWrites === targetHold) await hold.pass();
+        if (mode === "failed-late-revocation" && state.operations[0].evidence?.boundary && !writingBoundary) throw failure;
+        state = next;
+        return value;
+      }).finally(() => { inFlight--; writesDone.changed(); });
+    };
+    const reports = changes();
+    const reporter = testReporter(scope, reports.changed);
+    const worker = createOperationWorker({
+      store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
+      update, gateway: host.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }),
+      now: host.clock.now, timers: host.clock.timers, reporter,
+    });
+    scope.defer(() => worker.stop());
+    const running = worker.reconcile();
+    await hold.reached;
+    host.emit({ agentId: "a", event: { type: "rewind", epoch: "epoch-1", seq: 4, retireFromSeq: 2 }, subscriptionId: "s" });
+    // Advance past the 40 ms live observation budget while keeping the 3-minute observation deadline open.
+    await host.clock.tick(60);
+    if (late) {
+      await host.clock.armed(CLEANUP_TIMEOUT_MS);
+      await host.clock.tick(CLEANUP_TIMEOUT_MS);
+      await host.clock.settle(running);
+      assert.equal(inFlight, 2, `${mode}: a revocation remains queued behind the held write`);
+    }
+    hold.release();
+    await host.clock.settle(running);
+    await writesDone.until(() => inFlight === 0);
+    assert.equal(state.operations[0].state, "observing", `${mode}: stays open for reconciliation`);
+    if (mode === "failed-late-revocation") {
+      assert.equal(state.operations[0].evidence?.boundary, true, "the failed save cannot clear the previous boundary");
+      await reports.until(() => reporter.reports.length > 0);
+      reporter.assertReports([{ subject: "operation rewind-ckpt-failed-late-revocation", error: failure }]);
+      continue;
+    }
+    assert.equal(state.operations[0].evidence?.boundary, false, `${mode}: stored boundary cleared before reconciliation`);
+    assert.equal(state.operations[0].evidence?.turnId, undefined, `${mode}: stored turnId cleared before reconciliation`);
+    await host.clock.settle(worker.reconcile());
+    assert.equal(state.operations[0].state, "observing", `${mode}: retired history cannot complete reconciliation`);
+    await host.clock.tick(OBSERVATION_MS);
+    await host.clock.settle(worker.reconcile());
+    assert.equal(state.operations[0].state, "unknown", `${mode}: ends unknown at observation deadline`);
+    assert.equal(host.sendCount(), 1, `${mode}: /compact is never sent twice`);
+    reporter.assertReports([]);
+  }
+});
+
+test("restart recovery waits for host attach and distinguishes a retired boundary from an established session change", async (t) => {
+  const scope = cleanupScope(t);
+  for (const mode of ["empty-retirements", "retired", "missing-session", "changed-session",
+    "changed-session-no-receipt", "changed-session-unknown-receipt", "unknown-receipt",
+    "startup-attaches", "startup-attaches-no-receipt"] as const) {
+    const retirements = mode === "empty-retirements" || mode === "startup-attaches" ? [] : [{ seq: 4, retireFromSeq: 2 }];
+    const clock = testClock(1);
+    const attachesDuringReceipt = mode.startsWith("startup-attaches");
+    const changed = mode.startsWith("changed-session") || mode === "startup-attaches-no-receipt";
+    const receipt: Receipt | null = mode.endsWith("no-receipt") ? null : {
+      status: mode.endsWith("unknown-receipt") ? "unknown" : "completed", detail: "receipt",
+    };
+    const native = observer(receipt);
+    const receiptRead = gate(scope);
+    if (attachesDuringReceipt) {
+      const read = native.receipt;
+      native.receipt = async (...args) => { await receiptRead.pass(); return read(...args); };
+    }
+    const gatewayHost = createGateway({
+      observer: native, now: clock.now, timers: clock.timers, timeoutMs: 40, answered: () => {},
+    });
+    scope.defer(() => gatewayHost.stop());
+    const start = clock.now();
+    let state: State = { version: 1, disabled: [], jobs: [], operations: [{
+      id: `recover-rewind-${mode}`, agentId: "a", revision: "rev",
+      target: { sessionId: "native-a", activityKey: null },
+      kind: "manual", state: "observing", createdAt: start, updatedAt: start, result: null, inputFingerprint: null,
+      evidence: {
+        dispatchStartedAt: start, turnId: "compact-1", boundary: true,
+        native: { id: `recover-rewind-${mode}`, launchId: "launch", generation: "gen", sessionId: "native-a", revision: 1 },
+      },
+    }] };
+    const queue = createQueue();
+    const reporter = testReporter(scope);
+    const worker = createOperationWorker({
+      store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
+      update: change => queue.run(async () => { const next = structuredClone(state); const value = change(next); state = next; return value; }),
+      gateway: gatewayHost.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }),
+      now: clock.now, timers: clock.timers, reporter,
+    });
+    scope.defer(() => worker.stop());
+    // Startup can be reading a receipt when a lifecycle hook attaches the host.
+    if (attachesDuringReceipt) await clock.tick(OBSERVATION_MS);
+    const startup = worker.reconcile(false);
+    if (attachesDuringReceipt) await receiptRead.reached;
+    else await clock.settle(startup);
+    assert.equal(state.operations[0].state, "observing", "offline startup does not complete from stale boundary");
+    // A rewind-capable host advertises the capability even when its retirement list is empty.
+    let reads = 0;
+    gatewayHost.attach({
+      config: { get: async () => ({ config: { providers: {} } }) },
+      agents: {
+        ref: () => ({
+          timeline: {
+            refetch: async () => {
+              reads++;
+              const entries = mode === "startup-attaches" ? [
+                { turnId: "compact-1", item: { type: "user_message", clientMessageId: state.operations[0].id } },
+                { turnId: "compact-1", item: { type: "compaction", status: "completed", trigger: "manual" } },
+              ] : [];
+              return { entries, retirements, ...(mode === "missing-session" ? {} : { agent: { persistence: {
+                sessionId: changed ? "native-b" : "native-a",
+              } } }) };
+            },
+          },
+        }),
+      },
+    } as unknown as PluginHandlerContext["paseo"]);
+    if (attachesDuringReceipt) {
+      receiptRead.release();
+      await clock.settle(startup);
+      assert.equal(reads, 1, "the in-flight startup inspection uses the newly attached host");
+      assert.equal(state.operations[0].result?.code, changed ? "failed_after_dispatch" : "completed");
+      reporter.assertReports([]);
+      continue;
+    }
+    await clock.settle(worker.reconcile(true));
+    assert.equal(reads, receipt?.status === "completed" ? 2 : 1,
+      "attached recovery checks for a session change and verifies an available completion receipt");
+    if (changed) {
+      assert.equal(state.operations[0].result?.code, "failed_after_dispatch", "refetch established a changed session");
+      reporter.assertReports([]);
+      continue;
+    }
+    assert.equal(state.operations[0].state, "observing", `retirements=${JSON.stringify(retirements)}: stale boundary rejected`);
+    await clock.tick(OBSERVATION_MS);
+    await clock.settle(worker.reconcile(true));
+    assert.equal(state.operations[0].state, "unknown", `retirements=${JSON.stringify(retirements)}: ends unknown at observation deadline`);
+    reporter.assertReports([]);
+  }
+});
+
+test("recovery settles established failures independently of evidence read faults", async (t) => {
+  for (const mode of ["receipt-fault", "receipt-timeout", "host-timeout", "both-faults"] as const) {
+    await t.test(mode, async t => {
+      const scope = cleanupScope(t);
+      const drained = drainer();
+      const nativeFailure = { status: "failed", detail: "Claude query restarted before compaction ran" } as const;
+      const native = observer(mode === "host-timeout" ? nativeFailure : null);
+      const host = fixture(scope, [], undefined, false, [], { observer: native });
+      const { clock } = host;
+      const start = clock.now();
+      const id = `recover-${mode}`;
+      const receiptFault = new ObserverFileFault("Claude observer file could not be read", "/unused/receipt.json",
+        { cause: new Error("EACCES") });
+      const hostFault = new Error("timeline refetch failed");
+      const stalled = held<never>(scope);
+      const stalledRead = changes();
+      let reads = 0;
+      let waiting = false;
+      const waitForFault = () => { waiting = true; stalledRead.changed(); return stalled.promise; };
+      if (mode !== "host-timeout") native.receipt = async () => {
+        if (mode === "receipt-timeout") return waitForFault();
+        throw receiptFault;
+      };
+      host.ref.timeline.refetch = async () => {
+        reads++;
+        if (mode === "both-faults") throw hostFault;
+        if (mode === "host-timeout") return waitForFault();
+        return { entries: [], retirements: [], agent: { persistence: { sessionId: "native-b" } } };
+      };
+      let state: State = { version: 1, disabled: [], jobs: [], operations: [{
+        id, agentId: "a", revision: "rev", target: { sessionId: "native-a", activityKey: null },
+        kind: "manual", state: "observing", createdAt: start, updatedAt: start, result: null, inputFingerprint: null,
+        evidence: { dispatchStartedAt: start, native: { id, launchId: "launch", generation: "gen",
+          sessionId: "native-a", revision: 1 } },
+      }] };
+      const reports = changes();
+      const reporter = testReporter(scope, reports.changed);
+      const worker = createOperationWorker({
+        store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
+        update: async change => { const next = structuredClone(state); const value = change(next); state = next; return value; },
+        gateway: host.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: clock.now, timers: clock.timers, reporter,
+      });
+      scope.defer(worker.stop);
+      await clock.tick(OBSERVATION_MS);
+      const recovery = worker.reconcile();
+      if (mode === "receipt-timeout") {
+        await stalledRead.until(() => waiting);
+        await clock.armed(INSPECT_TIMEOUT_MS);
+        assert.equal(reads, 1, "the timeline read starts inside the same window as the held receipt");
+        await drained();
+        await clock.tick(INSPECT_TIMEOUT_MS);
+      }
+      await recovery;
+      assert.equal(host.sendCount(), 0, "reconciliation never sends /compact");
+      if (mode === "host-timeout") {
+        assert.equal(state.operations[0].result?.message, nativeFailure.detail, "native failure needs no host response");
+        assert.equal(reads, 1, "the pending host read belongs to the same inspection");
+        await clock.tick(INSPECT_TIMEOUT_MS);
+        stalled.reject(hostFault);
+        await reports.until(() => reporter.errors.includes(hostFault));
+        reporter.assertReports([{ subject: `operation ${id}`, error: hostFault }]);
+        return;
+      }
+      if (mode === "receipt-timeout") {
+        stalled.reject(receiptFault);
+        await reports.until(() => reporter.errors.includes(receiptFault));
+        reporter.assertReports([{ subject: `operation ${id}`, error: receiptFault }]);
+      } else {
+        reporter.assertReports((mode === "both-faults" ? [receiptFault, hostFault] : [receiptFault])
+          .map(error => ({ subject: `operation ${id}`, error })));
+      }
+      assert.equal(reads, 1, "recovery reads the timeline independently of the receipt");
+      assert.equal(state.operations[0].result?.code, mode === "both-faults" ? "unknown" : "failed_after_dispatch");
+      if (mode !== "both-faults") assert.match(state.operations[0].result?.message ?? "", /session changed/i);
+    });
+  }
+});
+
+test("recovery verifies a completed receipt against history fetched after reading that receipt", async (t) => {
+  const scope = cleanupScope(t);
+  const native = observer(null);
+  const host = fixture(scope, [], undefined, false, [], { observer: native });
+  const observedAt = host.clock.now();
+  const receipt = held<Awaited<ReturnType<Observer["receipt"]>>>(scope);
+  native.receipt = () => receipt.promise;
+  const operation: StoredOperation = {
+    id: "recover-rewound-during-receipt", agentId: "a", revision: "rev",
+    target: { sessionId: "native-a", activityKey: null }, kind: "manual", state: "observing",
+    createdAt: observedAt, updatedAt: observedAt, result: null, inputFingerprint: null,
+    evidence: { dispatchStartedAt: observedAt, native: { id: "recover-rewound-during-receipt",
+      launchId: "launch", generation: "gen", sessionId: "native-a", revision: 1 } },
+  };
+  const changesInHistory = changes();
+  const drained = drainer();
+  let reads = 0, rewound = false;
+  host.ref.timeline.refetch = async () => {
+    reads++;
+    changesInHistory.changed();
+    return rewound ? { agent: { persistence: { sessionId: "native-b" } },
+      entries: [], retirements: [{ seq: 4, retireFromSeq: 2 }] } : {
+      agent: { persistence: { sessionId: "native-a" } }, retirements: [], entries: [
+        { turnId: "command", item: { type: "user_message", clientMessageId: operation.id } },
+        { turnId: "command", item: { type: "compaction", status: "completed", trigger: "manual" } },
+      ],
+    };
+  };
+  const inspection = host.inspect(operation);
+  await changesInHistory.until(() => reads === 1);
+  await drained();
+  rewound = true;
+  receipt.resolve({ status: "completed", detail: "Native PostCompact", observedAt });
+  const outcome = await inspection;
+  assert.equal(outcome?.status, "failed", "a boundary retired while waiting for the receipt cannot complete recovery");
+  assert.match(outcome.detail, /session changed/i);
+  assert.equal(reads, 2);
+  assert.equal(host.sendCount(), 0);
+});
+
 async function realObserverFixture(scope: CleanupScope, now: () => number) {
   const home = await scope.folder("compact-gateway-restart-");
   const native = createObserver({ home, now });
-  await native.prepareSession({
-    agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create",
-    cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {},
-  }, true);
+  await native.prepareSession(claudeOpenRequest(home), true);
+  return { native, ...await observerFiles(home, now) };
+}
+
+function claudeOpenRequest(home: string): PluginSessionOpenRequest {
+  return { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create",
+    cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {} };
+}
+
+async function observerFiles(home: string, now?: () => number) {
   const parent = join(home, "plugin-data/auto-compact-for-claude/observers",
     (await readdir(join(home, "plugin-data/auto-compact-for-claude/observers")))[0]);
   const manifest = JSON.parse(await readFile(join(parent, "current.json"), "utf8"));
+  const recordedAt = now ?? (() => manifest.preparedAt);
   const directory = join(parent, manifest.launchId);
   const ledger = {
     version: 1, launchId: manifest.launchId, generation: "gen-1", sessionId: "native-a",
-    updatedAt: now(), revision: 2, activeTurns: [] as string[], pendingInputs: 0,
-    ordinaryEndedAt: now(), ordinaryRevision: 2, clockEpoch: 0, transcriptPath: null,
-    cacheRequest: { startedAt: now(), model: "claude-sonnet-4-6", policy: { ttl: "1h", source: "settings" } },
+    updatedAt: recordedAt(), revision: 2, activeTurns: [] as string[], pendingInputs: 0,
+    ordinaryEndedAt: recordedAt(), ordinaryRevision: 2, clockEpoch: 0, transcriptPath: null,
+    cacheRequest: { startedAt: recordedAt(), model: "claude-sonnet-4-6", policy: { ttl: "1h", source: "settings" } },
     compact: null as Record<string, unknown> | null, closed: false,
   };
-  const saveLedger = () => writeFile(join(directory, "ledger.json"), JSON.stringify({ ...ledger, updatedAt: now() }));
+  const saveLedger = () => writeFile(join(directory, "ledger.json"), JSON.stringify({ ...ledger, updatedAt: recordedAt() }));
   await saveLedger();
   const readRequest = () => readFile(join(directory, "request.json"), "utf8").then(text => JSON.parse(text));
   const writeReceipt = (id: string, value: Record<string, unknown>) =>
     writeFile(join(parent, "receipts", `${encodeURIComponent(id)}.json`), JSON.stringify(value));
   return {
-    home, native, parent, directory, launchId: manifest.launchId as string, ledger,
+    home, parent, directory, launchId: manifest.launchId as string, ledger,
     saveLedger, readRequest, writeReceipt,
   };
+}
+
+for (const failureOrder of ["before", "after"] as const) {
+  test(`the registered turn hook preserves history-pinned cancellation ${failureOrder} a second loss`, async (t) => {
+    const scope = cleanupScope(t);
+    const home = await paseoHome(scope, "compact-hook-rewind-");
+    const plugin = pluginHost(DEFAULT_SETTINGS);
+    scope.defer(contribute(plugin.server, { log: testReporter(scope).log }));
+    const operationId = randomUUID();
+    const agent = {
+      id: "a", provider: "claude", cwd: home, title: null, parentAgentId: null, workspaceId: "w",
+      background: false, metadata: {}, labels: {}, status: "idle", activeTurn: null, pendingPermissions: [],
+      lastUserMessageAt: new Date(START).toISOString(), persistence: { sessionId: "native-a" },
+    };
+    const rewind = { agentId: "a", event: { type: "rewind" } };
+    let emit: (message: unknown) => void = () => assert.fail("timeline subscription is missing");
+    let pinned = false, verified = false;
+    const ended = plugin.hook<(event: PluginHookEvents["agent.turn.after"], context: unknown) => Promise<void>>("agent.turn.after");
+    const ref = {
+      refresh: async () => {
+        // Refetch named the command turn, but the live stream never showed its message.
+        if (pinned && !verified) {
+          verified = true;
+          const failure = { agent, turnId: "history-turn", outcome: { kind: "canceled", reason: "Canceled by host" } } as const;
+          if (failureOrder === "after") emit(rewind);
+          await ended(failure, context);
+          if (failureOrder === "before") emit(rewind);
+        }
+        return { agent };
+      },
+      send: async () => {
+        const request = await observer.readRequest();
+        await observer.writeReceipt(operationId, {
+          ...request, status: "completed", reason: "Native PostCompact", observedAt: request.preparedAt,
+        });
+        emit(rewind);
+      },
+      timeline: {
+        subscribe: (listener: typeof emit) => {
+          emit = listener;
+          return { ready: Promise.resolve(), release: async () => {} };
+        },
+        refetch: async () => {
+          pinned = true;
+          return { entries: [
+            { turnId: "history-turn", item: { type: "user_message", clientMessageId: operationId } },
+            { turnId: "history-turn", item: BOUNDARY_ITEM },
+          ], agent };
+        },
+      },
+    };
+    const context = { paseo: { config: { get: async () => ({ config: { providers: {} } }) },
+      agents: { ref: () => ref } } };
+    const open = plugin.hook<(event: { request: PluginSessionOpenRequest }, context: unknown) => Promise<unknown>>("agent.open.before");
+    await open({ request: claudeOpenRequest(home) }, context);
+    const observer = await observerFiles(home);
+    const subscribe = plugin.handler<(input: object, context: unknown) => Promise<void>>(stateChangedSubscription.name);
+    const stop = new AbortController();
+    const saved = changes();
+    let revision = 0;
+    const subscribed = subscribe({}, { ...context, signal: stop.signal,
+      push: async () => { revision++; saved.changed(); } });
+    scope.defer(async () => { stop.abort(); await subscribed; });
+    const request = plugin.handler<(input: object, context: unknown) => Promise<{ code: string }>>(compactRpc.name);
+    const lookup = plugin.handler<(input: object, context: unknown) => Promise<{ operation: { state: string } | null }>>(operationRpc.name);
+    assert.equal((await request({ agentId: "a", revision: agent.lastUserMessageAt, operationId }, context)).code, "accepted");
+    let state;
+    do {
+      const before = revision;
+      state = (await lookup({ operationId }, context)).operation?.state;
+      if (state === "requested" || state === "dispatching" || state === "observing") {
+        await saved.until(() => revision > before);
+      } else break;
+    } while (state);
+    assert.equal(state, "failed");
+  });
 }
 
 test("live observation reports a confirmed query-restart refusal promptly for both Compact now and automatic compaction", async (t) => {
@@ -1990,7 +2581,7 @@ test("stopping the plugin after dispatch preserves request.json so a query-resta
     kind: "manual", state: "observing", createdAt: time, updatedAt: time, result: null, inputFingerprint: null,
     evidence: saved,
   };
-  const recovered = await restarted.gateway.inspect(stored);
+  const recovered = await restarted.inspect(stored);
   assert.equal(recovered?.status, "failed");
   assert.match(recovered.detail, /query restarted/i);
   assert.equal(restarted.sendCount(), 0);
@@ -2013,7 +2604,7 @@ test("recovery accepts a confirmed query-restart refusal within the deadline and
     status: "failed", reason: "Claude query restarted before compaction ran", observedAt: 1_000_500,
     refusal: QUERY_RESTARTED_REFUSAL, prepared,
   });
-  const recovered = await host.gateway.inspect(operation);
+  const recovered = await host.inspect(operation);
   assert.equal(recovered?.status, "failed");
   assert.match(recovered.detail, /query restarted/i);
 
@@ -2023,7 +2614,7 @@ test("recovery accepts a confirmed query-restart refusal within the deadline and
     status: "failed", reason: "Claude query restarted before compaction ran",
     observedAt: 1_000_000 + OBSERVATION_MS + 1, refusal: QUERY_RESTARTED_REFUSAL, prepared,
   });
-  assert.equal(await host.gateway.inspect(operation), null);
+  assert.equal(await host.inspect(operation), null);
 
   // Foreign-generation completion never completes recovery, even with a matching timeline boundary.
   host.ref.timeline.refetch = async () => ({ entries: [
@@ -2034,14 +2625,14 @@ test("recovery accepts a confirmed query-restart refusal within the deadline and
     id: native.id, launchId: obs.launchId, generation: "gen-2", sessionId: "native-a", revision: 0,
     status: "completed", reason: null, observedAt: 1_000_500, refusal: QUERY_RESTARTED_REFUSAL, prepared,
   });
-  assert.equal(await host.gateway.inspect(operation), null);
+  assert.equal(await host.inspect(operation), null);
 
   // Normal matching completion with matching boundary still succeeds.
   await obs.writeReceipt(native.id, {
     id: native.id, launchId: obs.launchId, generation: "gen-1", sessionId: "native-a", revision: 2,
     status: "completed", reason: null, observedAt: 1_000_500,
   });
-  assert.equal((await host.gateway.inspect(operation))?.status, "completed");
+  assert.equal((await host.inspect(operation))?.status, "completed");
   host.stop();
 });
 

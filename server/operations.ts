@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { finishedState, operationRowStatus, operationPending, type CompactOperation, type CompactTarget,
   type ResultCode } from "../shared/rpc";
 import { Refusal, readable, samePreparation, unchanged, type AttemptEvidence, type CompactOutcome, type ExecutionContext, type Gateway,
-  type LeftoverRequest, type Observation, type OperationEvidence, type State, type StateStore, type StoredOperation } from "./model";
+  type InspectionRead, type LeftoverRequest, type Observation, type OperationEvidence, type State, type StateStore, type StoredOperation } from "./model";
 import type { Settings } from "../shared/settings";
 import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, readWithin, sendByOf, Stopped,
   type Timers } from "./deadline";
@@ -323,9 +323,22 @@ export function createOperationWorker(options: {
         let result: CompactOutcome | null = null;
         const inspect = gateway.inspect;
         if (inspect && (connected || operation.evidence?.boundary)) {
+          const inspectUntil = timers.now() + INSPECT_TIMEOUT_MS;
+          const timeLeft = () => inspectUntil - timers.now();
+          const read: InspectionRead = async work => {
+            if (timeLeft() <= 0) return null;
+            try {
+              const value = await wait(begin(work), timeLeft(), late);
+              return timeLeft() > 0 ? value : null;
+            } catch (error) {
+              if (!bound(error)) reportError(error);
+              return null;
+            }
+          };
           try {
-            result = await wait(begin(() => inspect(operation)), INSPECT_TIMEOUT_MS, late);
+            result = await wait(begin(() => inspect(operation, read)), Infinity, late);
           } catch (error) { reportError(error); }
+          if (!live()) return;
         }
         if (result) return await finishRun(operation.id, result);
         if (now() >= deadlineOf(operation)) return await finishRun(operation.id,
@@ -370,6 +383,7 @@ export function createOperationWorker(options: {
       const merge = (stored: StoredOperation["evidence"], incoming: AttemptEvidence): OperationEvidence => {
         const merged: OperationEvidence = { ...stored, ...incoming,
           invalidated: !!stored?.invalidated || !!incoming.invalidated };
+        if (incoming.boundary === false && incoming.turnId === undefined) delete merged.turnId;
         if (stored?.dispatchStartedAt === undefined) delete merged.dispatchStartedAt;
         else merged.dispatchStartedAt = stored.dispatchStartedAt;
         return merged;

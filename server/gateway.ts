@@ -1,5 +1,5 @@
 import type { PluginHandlerContext, PluginHookEvents } from "@getpaseo/plugin/server";
-import { Refusal, readable, targetOf, unchanged, type AttemptEvidence, type Gateway, type Observation, type DispatchGuard,
+import { Refusal, readable, targetOf, unchanged, type AttemptEvidence, type CompactOutcome, type Gateway, type Observation, type DispatchGuard,
   type ExecutionContext, type LeftoverDecision, type StoredOperation } from "./model";
 import { claudeWorking, type createObserver, type ObserverReading } from "./observer";
 import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVATION_MS, MARKER_SAVE_TIMEOUT_MS, observationEndBy,
@@ -30,17 +30,19 @@ function pinnedCommand(entries: ReadonlyArray<{ turnId?: string | null; item: Ti
   if (turnId === null) return null;
   return { turnId, boundary: entries.some(entry => commandBoundary(entry.item, entry.turnId, turnId)) };
 }
-// The SDK's lost live view: after a reconnect (`subscription_restored`) history
-// may have been missed, a `replacement` invalidates the previous timeline epoch,
-// and an `error` releases the subscription. None of them says the conversation
-// changed; they say the live events no longer show everything that happened.
-const LOST_VIEW = new Set(["subscription_restored", "replacement", "error"]);
+// A reconnect (`subscription_restored`) may miss history, a `replacement`
+// invalidates the previous epoch, a `rewind` retires entries, and an `error`
+// releases the subscription. Refetch history to establish fresh proof.
+const LOST_VIEW = new Set(["subscription_restored", "replacement", "rewind", "error"]);
 const RECOVERED = "Recovered matching native completion and command boundary";
+const SESSION_CHANGED: CompactOutcome = { status: "failed", detail: "Claude session changed during compaction" };
+const UNCONFIRMED: CompactOutcome = { status: "unknown", detail: "Compaction completion unconfirmed; no automatic retry" };
+const sessionChanged = (current: string | null | undefined, prepared: string | null) =>
+  !!current && !!prepared && current !== prepared;
 // Unchanged evidence is still checkpointed this often, as a sign of progress.
 export const CHECKPOINT_INTERVAL_MS = 5_000;
-// After a lost live view, history is read at most this often while completion
-// is awaited: a 200-entry page on every 50 ms poll would load the host for
-// nothing, and a second is small next to the two-minute live observation.
+// After a lost live view, one history page per second is enough to check for
+// failure or completion without loading the host on every observer poll.
 const HISTORY_REFETCH_INTERVAL_MS = 1_000;
 // Between checks for completion evidence after sending. A check reads the
 // observer's local files and remembered live events, so polling often costs
@@ -168,21 +170,43 @@ export function createGateway(options: {
     // scheduler's to report.
     recover: async (decide: LeftoverDecision) => observer.recoverPrepared(decide),
     compact: (id, expected, execution) => compact(id, expected, false, undefined, execution),
-    async inspect(operation) {
+    async inspect(operation, read) {
       const evidence = operation.evidence;
       // Set when the observer changed at the dispatch boundary, and by releases
       // that still treated later input as a change; neither can complete now.
       if (evidence?.invalidated) return { status: "unknown", detail: "Compaction evidence no longer attributable; no automatic retry" };
       if (!evidence?.native) return null;
-      const native = await observer.receipt(operation.agentId, evidence.native);
-      if (native && native.observedAt > deadlineOf(operation)) return null;
-      if (native?.status !== "completed") return native;
-      if (evidence.boundary && evidence.turnId) return { status: "completed", detail: RECOVERED };
-      return (await history(operation.agentId, operation.id))?.boundary ? { status: "completed", detail: RECOVERED } : null;
+      const prepared = evidence.native;
+      const receiptRead = read(() => observer.receipt(operation.agentId, prepared));
+      // A slow or unreadable receipt cannot hide a session change from the host.
+      const readTimeline = () => read(() => history(operation.agentId, operation.id, prepared.sessionId));
+      const timelineRead = api ? readTimeline() : null;
+      const receipt = await receiptRead;
+      const native = receipt && receipt.observedAt <= deadlineOf(operation) ? receipt : null;
+      if (native?.status === "failed") return native;
+      const completed = native?.status === "completed";
+      // The host can attach while the receipt is being read. A success also
+      // needs a refetch now, since a rewind may have retired an earlier boundary.
+      const latestRead = api && (!timelineRead || completed) ? readTimeline() : null;
+      if ((await timelineRead)?.changedSession) return SESSION_CHANGED;
+      const page = await latestRead;
+      if (page?.changedSession) return SESSION_CHANGED;
+      if (!completed || !page) return null;
+      // Older hosts can lose message and turn IDs on restart. Hosts that
+      // expose retirements persist those IDs, so recovery requires fresh proof.
+      if (page.command?.boundary || (!page.hasRetirements && evidence.boundary && evidence.turnId))
+        return { status: "completed", detail: RECOVERED };
+      return null;
     },
   };
-  const history = async (agentId: string, id: string) =>
-    pinnedCommand((await answered(requireApi().agents.ref(agentId).timeline.refetch({ limit: 200 }))).entries, id);
+  const history = async (agentId: string, operationId: string, preparedSession: string | null) => {
+    const page = await answered(requireApi().agents.ref(agentId).timeline.refetch({ limit: 200 }));
+    return {
+      command: pinnedCommand(page.entries, operationId),
+      changedSession: sessionChanged(page.agent?.persistence?.sessionId, preparedSession),
+      hasRetirements: Array.isArray((page as { retirements?: unknown }).retirements),
+    };
+  };
   async function compact(agentId: string, expected: Observation | undefined, automatic: boolean,
     guard: DispatchGuard | undefined, execution: ExecutionContext): ReturnType<Gateway["compact"]> {
     if (stopped) throw new Stopped();
@@ -211,7 +235,7 @@ export function createGateway(options: {
       if (error instanceof DeadlineExceeded || error instanceof Stopped) return;
       lastFault = { error };
     };
-    // A native read other than a stop is no evidence; its fault is kept and the
+    // A failed evidence read other than a stop is not decisive; its fault is kept and the
     // next check reads again.
     const observe = async <T>(work: Promise<T>) => {
       try { return await read(work); }
@@ -238,11 +262,19 @@ export function createGateway(options: {
     const evidence: AttemptEvidence = {};
     const entry = { turnId: null as string | null };
     let subscription: ReturnType<typeof ref.timeline.subscribe> | undefined;
-    const endings = new Map<string, End>();
+    // Attributing a turn lets a failure settle the attempt even if a later
+    // timeline loss revokes its boundary. The two events can arrive in either order.
+    const commandTurns = new Set<string>();
+    const failedTurns = new Set<string>();
+    const turnFailure = (): CompactOutcome | undefined => {
+      if (Array.from(commandTurns).some(turnId => failedTurns.has(turnId)))
+        return { status: "failed", detail: "Compact turn failed or was cancelled; no automatic retry" };
+    };
+    let boundaryCheckpointIssued = false;
     let saved = "", lastCheckpoint = -Infinity;
     // The evidence both saves carry: what this attempt has found so far, with
-    // any invalidation. A lost live view is not a change: the evidence stays
-    // valid, so reconciliation keeps checking it until the observation deadline.
+    // any invalidation. A lost live view revokes boundary proof and leaves
+    // reconciliation open until the observation deadline.
     const attemptEvidence = (): AttemptEvidence => {
       const { turnId, boundary } = proof();
       return { ...evidence, ...(turnId ? { turnId } : {}), boundary, invalidated: ownershipLost };
@@ -255,7 +287,10 @@ export function createGateway(options: {
     async function checkpoint(force = false) {
       const value = attemptEvidence();
       if (!force && JSON.stringify(value) === saved && timers.now() - lastCheckpoint < CHECKPOINT_INTERVAL_MS) return;
+      // A write can still land after its wait ends.
+      if (value.boundary) boundaryCheckpointIssued = true;
       await wait(execution.checkpoint(value));
+      if (!value.boundary) boundaryCheckpointIssued = false;
       recordSaved(value);
     }
     try {
@@ -284,13 +319,20 @@ export function createGateway(options: {
       evidence.native = nativeEvidence;
       await checkpoint(true);
       pending.set(agentId, entry);
-      completions.set(agentId, event => { if (armed && event.turnId) endings.set(event.turnId, event); });
+      completions.set(agentId, event => {
+        if (!armed || !event.turnId) return false;
+        if (event.outcome.kind !== "completed") failedTurns.add(event.turnId);
+        return commandTurns.has(event.turnId);
+      });
       subscription = ref.timeline.subscribe(({ event }) => {
         if (!armed) return;
         if (LOST_VIEW.has(event.type)) { losses++; pinned = null; }
         if (event.type !== "timeline") return;
         // Only the command's own message pins its turn; other input is not evidence.
-        if (event.item.type === "user_message" && event.item.clientMessageId === id) entry.turnId = event.turnId ?? null;
+        if (event.item.type === "user_message" && event.item.clientMessageId === id) {
+          entry.turnId = event.turnId ?? null;
+          if (entry.turnId) commandTurns.add(entry.turnId);
+        }
         if (commandBoundary(event.item, event.turnId, entry.turnId)) boundary = true;
       });
       // The Paseo client rejects readiness it never reached once the
@@ -351,24 +393,28 @@ export function createGateway(options: {
         await checkpoint();
         const native = await observe(observer.receipt(agentId, nativeEvidence)) ??
           await observe(observer.result(agentId, operation));
-        if (native && native.status !== "completed") return native;
-        // History is only worth reading once Claude reports completion.
+        if (native?.status === "failed") return native;
+        const knownFailure = turnFailure();
+        if (knownFailure) return knownFailure;
         const refetchAt = timers.now();
-        if (losses && native?.status === "completed" &&
-            refetchAt - lastRefetch >= HISTORY_REFETCH_INTERVAL_MS) {
+        if (losses && refetchAt - lastRefetch >= HISTORY_REFETCH_INTERVAL_MS) {
           lastRefetch = refetchAt;
           const at = losses;
-          // A failed or late read is evidence of nothing; the next poll reads again.
-          const found = await wait(history(agentId, id)).catch(error => { keep(error); return null; });
-          // A page read across another loss may belong to the replaced epoch, so
-          // it pins neither a turn nor a boundary. The next poll reads history again.
-          if (found && losses === at) pinned = found;
+          const page = await observe(history(agentId, id, sessionId));
+          if (page) {
+            // The request ID identifies its turn even on a page superseded during the read.
+            if (page.command) commandTurns.add(page.command.turnId);
+            // Only a current page describes the active boundary and session.
+            if (losses === at) {
+              if (page.changedSession) return SESSION_CHANGED;
+              pinned = page.command;
+            }
+          }
+          const attributedFailure = turnFailure();
+          if (attributedFailure) return attributedFailure;
         }
-        const { turnId, boundary: proven } = proof();
-        const ended = turnId ? endings.get(turnId) : null;
-        if (ended && ended.outcome.kind !== "completed")
-          return { status: "failed", detail: "Compact turn failed or was cancelled; no automatic retry" };
-        if (proven && native?.status === "completed") {
+        if (!losses && native?.status === "unknown") return native;
+        if (proof().boundary && native?.status === "completed") {
           const at = losses;
           // An observer fault in this check says nothing about the session, but
           // it is still the attempt's fault, and the wait must not hide it.
@@ -378,25 +424,28 @@ export function createGateway(options: {
             return observation;
           });
           const after = await wait(refreshed);
-          if (after?.sessionId !== before.sessionId)
-            return { status: "failed", detail: "Claude session changed during compaction" };
-          await checkpoint(true);
-          if (!currentWorker())
-            return { status: "unknown", detail: "Worker stopped during completion verification; no automatic retry" };
-          // A view lost during verification voids the proof read before it; the
-          // next poll proves the command's turn and boundary again from history.
-          if (losses === at) return { status: "completed", detail: "Compaction completed in the same Claude session" };
+          if (sessionChanged(after?.sessionId, sessionId)) return SESSION_CHANGED;
+          if (after?.sessionId && after.sessionId === sessionId) {
+            await checkpoint(true);
+            const finalFailure = turnFailure();
+            if (finalFailure) return finalFailure;
+            if (!currentWorker())
+              return { status: "unknown", detail: "Worker stopped during completion verification; no automatic retry" };
+            // A view lost during verification voids the proof read before it; the
+            // next poll proves the command's turn and boundary again from history.
+            if (losses === at) return { status: "completed", detail: "Compaction completed in the same Claude session" };
+          }
         }
         // The next check, or the deadline if it comes first; the loop then ends.
         await pause(Math.min(options.pollMs ?? EVIDENCE_POLL_MS, remaining()), timers, stopping.signal);
       }
-      return { status: "unknown", detail: "Compaction completion unconfirmed; no automatic retry" };
+      return turnFailure() ?? UNCONFIRMED;
     } catch (error) {
       // The marker exists, so the outcome is at least unknown; the failure is
       // still the attempt's fault unless it is a wait's own end.
       if (sent) {
         if (!(error instanceof DeadlineExceeded || error instanceof Stopped)) execution.fault(error);
-        return { status: "unknown", detail: "Compaction completion unconfirmed; no automatic retry" };
+        return turnFailure() ?? UNCONFIRMED;
       }
       // Before sending, refusals and faults alike are the worker's to classify.
       throw error;
@@ -428,13 +477,15 @@ export function createGateway(options: {
       };
       releasing = true;
       await waitAll([
+        sent && boundaryCheckpointIssued && !proof().boundary && !stopped
+          ? cleanup(execution.checkpoint(attemptEvidence())) : undefined,
         retirement && cleanup(retirement),
         subscription && cleanup(Promise.resolve(subscription.release())),
       ]);
       busy.delete(agentId);
     }
   }
-  const completions = new Map<string, (event: End) => void>();
+  const completions = new Map<string, (event: End) => boolean>();
   return {
     gateway,
     attach(value: Api) { api = value; },
@@ -443,7 +494,7 @@ export function createGateway(options: {
       return turnId !== null && pending.get(agentId)?.turnId === turnId;
     },
     started(_event: PluginHookEvents["agent.turn.before"]) {},
-    ended(event: End) { completions.get(event.agent.id)?.(event); },
+    ended(event: End) { return completions.get(event.agent.id)?.(event) ?? false; },
     stop() {
       stopped = true;
       stopping.abort();

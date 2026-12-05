@@ -1,4 +1,3 @@
-import type { PaseoAgentUpdate } from "@getpaseo/client";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { hostDisconnected } from "../shared/host";
 import { claudeProvider } from "../shared/providers";
@@ -10,6 +9,9 @@ import type { ClientReport } from "./report";
 type Paseo = PluginClientContext["paseo"];
 type AgentPage = Awaited<ReturnType<Paseo["agents"]["list"]>>;
 type DirectorySubscription = NonNullable<AgentPage["subscription"]>;
+type DirectoryObserver = Parameters<DirectorySubscription["subscribe"]>[0];
+type DirectoryMessage = Parameters<DirectoryObserver["update"]>[0];
+type PaseoAgentUpdate = Extract<DirectoryMessage, { type: "agent_update" }>["payload"];
 export type DiscoveredAgent = NonNullable<ReturnType<ReturnType<Paseo["agents"]["ref"]>["current"]>>;
 type StatusListener = (lifetimes: readonly AbortSignal[]) => void;
 type StatusSubscription = { listener: StatusListener };

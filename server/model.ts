@@ -86,6 +86,9 @@ export interface ExecutionContext {
 }
 // "failed" never says whether anything was sent; the persisted dispatch marker does.
 export type CompactOutcome = { status: "completed" | "failed" | "unknown"; detail: string };
+// One source of recovery evidence, read within the operation worker's shared
+// inspection window. The worker owns read faults. An unavailable source is null.
+export type InspectionRead = <T>(work: () => Promise<T>) => Promise<T | null>;
 // A condition that makes sending wrong, not a fault: the attempt ends without
 // retry. Any other error before the dispatch marker is a fault, retried until
 // the send deadline. The worker alone makes this distinction.
@@ -222,7 +225,7 @@ export interface Gateway {
     guard: DispatchGuard | undefined,
     execution: ExecutionContext
   ) => Promise<CompactOutcome>;
-  inspect?: (operation: StoredOperation) => Promise<CompactOutcome | null>;
+  inspect?: (operation: StoredOperation, read: InspectionRead) => Promise<CompactOutcome | null>;
   /** Retire a finished operation's native request; best effort. */
   release?: (operation: StoredOperation) => Promise<void>;
   /** Retire native requests an earlier plugin instance left prepared, as `decide` says; rejects with every

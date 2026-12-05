@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, execFile } from 'node:child_process';
+import { spawn, exec, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdir, readFile, writeFile, rm, copyFile } from 'node:fs/promises';
 import { openSync, closeSync } from 'node:fs';
@@ -18,6 +18,24 @@ export async function waitFor(fn, label, timeout = 45_000) {
     await new Promise(resolve => setTimeout(resolve, 150));
   }
   throw new Error(`Timed out: ${label}${lastError ? ` (${lastError.message})` : ''}`);
+}
+
+// Stage only the shipped package files (without node_modules or test files) so
+// Paseo compiles the plugin as a real user installation without devDependencies.
+export async function stagePlugin(source, target) {
+  // The shell resolves npm.cmd on Windows. Keep all paths out of the command.
+  const { stdout } = await promisify(exec)('npm pack --dry-run --ignore-scripts --json', {
+    cwd: source,
+    env: { ...process.env, npm_config_cache: join(dirname(target), 'npm-cache') },
+    windowsHide: true,
+  });
+  const [pack] = JSON.parse(stdout);
+  for (const { path } of pack.files) {
+    const destination = join(target, path);
+    await mkdir(dirname(destination), { recursive: true });
+    await copyFile(join(source, path), destination);
+  }
+  return target;
 }
 
 // `install` replaces the default checkout install, e.g. with a GitHub install through the CLI.
@@ -205,7 +223,10 @@ export async function startFixture({ root, plugin, cliPackage, appVersion, binar
   try {
     await start();
     if (install) await install(fixture);
-    else assert.equal((await client.installDirectoryPlugin(plugin)).status, 'running');
+    else {
+      const staged = await stagePlugin(plugin, join(root, 'plugin'));
+      assert.equal((await client.installDirectoryPlugin(staged)).status, 'running');
+    }
     workspace = (await client.createWorkspace({ source: { kind: 'directory', path: root }, title: 'Auto Compact simulation' })).workspace;
     return fixture;
   } catch (error) {

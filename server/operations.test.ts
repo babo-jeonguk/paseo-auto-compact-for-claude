@@ -376,7 +376,7 @@ test("an older run's inspection that fails after a newer run finished the operat
   f.operation.evidence = { dispatchStartedAt: 1000 };
   const held = gate(scope);
   const late = new Error("EIO: receipt");
-  f.gateway.inspect = async () => { await held.pass(); throw late; };
+  f.gateway.inspect = (_operation, read) => read(async () => { await held.pass(); throw late; });
   const worker = f.make();
   const first = worker.reconcile();
   await held.reached;
@@ -388,9 +388,39 @@ test("an older run's inspection that fails after a newer run finished the operat
   assert.equal(f.operation.state, "succeeded");
   held.release();
   await f.until(() => f.reporter.errors.includes(late));
-  f.reporter.assertReported(all => all.map(({ subject, error }) => [subject, error]),
-    [["operation operation-a", anInstanceOf(DeadlineExceeded)], ["operation operation-a", late]],
-    "the timed-out inspection, which the reporter keeps quiet, then its late failure");
+  f.reporter.assertReports([ofOperationA(late)], "only the underlying failure of the timed-out read is reported");
+});
+
+test("starting a recovery read spends time from the shared inspection window", async (t) => {
+  const f = fixture(t);
+  f.operation.state = "observing";
+  f.operation.evidence = { dispatchStartedAt: f.time };
+  f.advance(OBSERVATION_MS);
+  const firstRead = gate(f.scope);
+  const verifyingRead = gate(f.scope);
+  const setupMs = 100;
+  f.gateway.inspect = async (_operation, read) => {
+    await read(() => firstRead.pass());
+    return read(async () => {
+      await f.timers.tick(setupMs);
+      await verifyingRead.pass();
+      return { status: "completed", detail: "matching evidence" };
+    });
+  };
+  const worker = f.make();
+  f.scope.defer(worker.stop);
+  const inspection = worker.reconcile();
+  await firstRead.reached;
+  await f.timers.tick(INSPECT_TIMEOUT_MS - 2 * setupMs);
+  firstRead.release();
+  await verifyingRead.reached;
+  // The receipt and the synchronous start of the verification have spent most of the window.
+  await f.timers.tick(setupMs + setupMs / 2);
+  verifyingRead.release();
+  await inspection;
+  assert.equal(f.operation.result?.code, "unknown", "a result after the shared deadline cannot complete recovery");
+  assert.equal(f.sends, 0);
+  f.reporter.assertReports([]);
 });
 
 test("unconfirmed send remains observable until its fixed deadline, never retried", async (t) => {
@@ -608,7 +638,10 @@ const stopPoints: Record<string, (f: Fixture) => { worker: ReturnType<Fixture["m
     f.operation.state = "observing";
     f.operation.evidence = { dispatchStartedAt: f.time };
     const held = gate(f.scope);
-    f.gateway.inspect = async () => { await held.pass(); return { status: "completed", detail: "matching evidence" }; };
+    f.gateway.inspect = (_operation, read) => read(async () => {
+      await held.pass();
+      return { status: "completed", detail: "matching evidence" };
+    });
     return { worker: f.make(), held };
   },
   "a fault's retry write": f => {
