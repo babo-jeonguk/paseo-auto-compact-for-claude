@@ -25,6 +25,18 @@ const value = (name, fallback) => {
   if (!process.argv[at + 1] || process.argv[at + 1].startsWith('--')) throw new Error(`Missing value: ${name}`);
   return process.argv[at + 1];
 };
+// The lane runs on another OS or another native Claude Code than the job asked for;
+// the report keeps which check failed and both values, not only the message.
+class PreflightMismatch extends Error {
+  name = 'PreflightMismatch';
+  constructor(check, found, expected, hint) {
+    super(`${check} mismatch: found ${found}, expected ${expected}${hint ? `; ${hint}` : ''}`);
+    Object.assign(this, { check, found, expected });
+  }
+}
+const requireMatch = (check, found, expected, hint) => {
+  if (found !== expected) throw new PreflightMismatch(check, found, expected, hint);
+};
 const paseoRequested = value('--paseo', '0.16.2');
 assert(paseoPackages.has(paseoRequested), `Unsupported Paseo simulation version: ${paseoRequested}`);
 const reportRoot = resolve(value('--report-dir', join(plugin, 'test-results', `${process.platform}-${process.arch}`)));
@@ -58,7 +70,7 @@ try {
   assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
   const expected = value('--expect-platform', process.platform);
   const expectedClaude = value('--expect-claude');
-  assert.equal(process.platform, expected, 'Native OS mismatch: run this using that OS\'s Node executable');
+  requireMatch('platform', process.platform, expected, 'run this using that OS\'s Node executable');
   releaseSlot = await acquireNativeSlot();
   const requireTools = createRequire(join(tools, 'package.json'));
   const alias = paseoPackages.get(paseoRequested);
@@ -96,9 +108,7 @@ try {
   }
   binary = resolve(binary); await access(binary);
   report.claude = (await promisify(execFile)(binary, ['--version'], { timeout: 30_000, windowsHide: true })).stdout.trim();
-  if (expectedClaude !== undefined)
-    assert.equal(report.claude.split(/\s+/)[0], expectedClaude,
-      `Claude Code version mismatch: found ${report.claude}, expected ${expectedClaude}`);
+  if (expectedClaude !== undefined) requireMatch('claude', report.claude.split(/\s+/)[0], expectedClaude);
   console.log(`Native ${process.platform}/${process.arch}; Node ${process.version}; Paseo ${report.paseo}; Claude ${report.claude}`);
   for (const path of ['index.server.ts', 'server/cache.ts', 'server/observer.ts', 'server/observer-source.mjs',
     'server/observer-assets.generated.ts', 'server/gateway.ts', 'server/scheduler.ts', 'shared/settings.ts',
@@ -131,6 +141,8 @@ try {
   report.result = 'passed';
 } catch (error) {
   report.result = 'failed'; report.error = String(error.stack ?? error);
+  if (error instanceof PreflightMismatch)
+    report.mismatch = { check: error.check, found: error.found, expected: error.expected };
   if (fixture && context?.id) {
     try {
       report.failureState = { row: await fixture.row(context.id),
