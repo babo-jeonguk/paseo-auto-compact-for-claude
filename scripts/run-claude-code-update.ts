@@ -298,6 +298,11 @@ async function runSelect(options: SelectOptions): Promise<void> {
   }
 }
 
+// The update label's one definition: the bump PR and the failure tracker both carry it.
+function ensureUpdateLabel(): Promise<string> {
+  return ensureLabel(UPDATE_LABEL, "1d76db", "Claude Code simulation updates");
+}
+
 async function reportSuccess(options: ReportOptions): Promise<void> {
   const currentPinned = await readPinned();
   const openPr = await readOpenPr();
@@ -333,7 +338,7 @@ async function reportSuccess(options: ReportOptions): Promise<void> {
   await runCommand("git", ["add", "tests/simulation/package.json", "tests/simulation/package-lock.json"]);
   await runCommand("git", ["commit", "-m", prTitle(options.candidate)]);
   await runCommand("git", ["push", "--force", "origin", `HEAD:refs/heads/${UPDATE_BRANCH}`]);
-  await ensureLabel(UPDATE_LABEL, "1d76db", "Claude Code simulation updates");
+  await ensureUpdateLabel();
   const body = prBody(options.candidate, currentPinned, options.runUrl, options.paseoVersions);
   switch (action.kind) {
     case "create":
@@ -369,7 +374,7 @@ async function reportFailure(options: ReportOptions): Promise<void> {
   const owner = process.env.GITHUB_REPOSITORY_OWNER || undefined;
   switch (action.kind) {
     case "open":
-      await ensureLabel(UPDATE_LABEL, "1d76db", "Claude Code simulation updates");
+      await ensureUpdateLabel();
       await gh(
         ["issue", "create", "--title", failureIssueTitle(), "--label", UPDATE_LABEL, "--body-file", "-"],
         failureIssueBody(options.candidate, options.pinned, options.runUrl, owner),
