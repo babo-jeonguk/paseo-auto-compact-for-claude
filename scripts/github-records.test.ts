@@ -21,7 +21,7 @@ test("gh output that is not JSON fails as a gh payload error naming the read", (
   );
 });
 
-test("only issues the Actions bot opened are records; pull requests and anyone else's issues are not", () => {
+test("only issues the Actions bot opened are records; pull requests, anyone else's and authorless issues are not", () => {
   assert.equal(BOT_LOGIN, "github-actions[bot]", "the REST login of the Actions bot");
   assert.equal(BOT_TYPE, "Bot");
   const issues = parseIssuePages([
@@ -34,12 +34,15 @@ test("only issues the Actions bot opened are records; pull requests and anyone e
       { number: 4, body: "human", user: { login: "someone", type: "User" } },
       { number: 5, body: "named like the bot", user: { login: "github-actions[bot]", type: "User" } },
       { number: 6, body: "another app", user: { login: "renovate[bot]", type: "Bot" } },
+      { number: 7, body: "deleted account", user: null },
+      { number: 8, user: BOT },
     ],
     [],
   ]);
   assert.deepEqual(issues, [
     { number: 1, body: "bot body" },
     { number: 2, body: "" },
+    { number: 8, body: "" },
   ]);
 });
 
@@ -51,16 +54,19 @@ test("only comments the Actions bot posted are records, in order across pages", 
     ],
     [
       { body: null, user: BOT },
+      { body: "deleted account", user: null },
+      { user: BOT },
       { body: "second", user: BOT },
     ],
   ]);
-  assert.deepEqual(comments, ["first", "", "second"]);
+  assert.deepEqual(comments, ["first", "", "", "second"]);
 });
 
 test("pull requests are read across pages with an absent body read as empty", () => {
-  assert.deepEqual(parsePullPages([[{ number: 90, body: null }], [{ number: 91, body: "b" }]]), [
+  assert.deepEqual(parsePullPages([[{ number: 90, body: null }], [{ number: 91, body: "b" }, { number: 92 }]]), [
     { number: 90, body: "" },
     { number: 91, body: "b" },
+    { number: 92, body: "" },
   ]);
   assert.deepEqual(parsePullPages([[]]), []);
 });
@@ -70,6 +76,7 @@ test("REST pages of the wrong shape fail as a gh payload error naming the read",
     [parseIssuePages, "issues", [{ number: 1, body: "b", user: BOT }]],
     [parseIssuePages, "issues", [[{ number: 1, body: "b" }]]],
     [parseCommentPages, "comments", [[{ body: "b", user: { login: "x" } }]]],
+    [parseCommentPages, "comments", [[{ body: 42, user: BOT }]]],
     [parsePullPages, "pulls", { not: "pages" }],
   ];
   for (const [parse, command, raw] of cases) {
