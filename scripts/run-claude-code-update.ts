@@ -15,13 +15,12 @@ import {
   ensureLabel,
   fetchRegistryJson,
   gh,
-  listBotIssues,
+  listBotRecords,
   readSimulationDependencies,
   runCommand,
   runNpm,
-  updateIssueBody,
 } from "./ci-io";
-import { parseGhJson } from "./github-records";
+import { parseGhJson, parsePullPages } from "./github-records";
 import {
   BASE_BRANCH,
   CLAUDE_CODE_PACKAGE,
@@ -33,7 +32,6 @@ import {
   failureIssueBody,
   failureIssueTitle,
   failureIssues,
-  parseOpenPrs,
   parsePackument,
   pinnedClaudeCode,
   planFailureAction,
@@ -41,6 +39,7 @@ import {
   planSelection,
   prBody,
   prTitle,
+  readTrackedPr,
   type FailureIssue,
   type TrackedPr,
 } from "./claude-code-update";
@@ -258,33 +257,28 @@ async function readPinned(): Promise<string> {
   return pinnedClaudeCode(await readSimulationDependencies());
 }
 
-// GitHub allows one open PR per head/base, so the first is the tracked bump PR;
-// a fork can reuse the head name and is dropped by `parseOpenPrs`.
-async function readOpenPrs(): Promise<TrackedPr | null> {
+// The owner-qualified head names this repository's bot branch exactly: a fork's
+// same-named branch is excluded by the query, and there is no page cap.
+async function readOpenPr(): Promise<TrackedPr | null> {
   const output = await gh([
-    "pr",
-    "list",
-    "--state",
-    "open",
-    "--head",
-    UPDATE_BRANCH,
-    "--base",
-    BASE_BRANCH,
-    "--json",
-    "number,body,isCrossRepository",
+    "api",
+    "--paginate",
+    "--slurp",
+    `repos/{owner}/{repo}/pulls?state=open&head={owner}:${UPDATE_BRANCH}&base=${BASE_BRANCH}&per_page=100`,
   ]);
-  return parseOpenPrs(parseGhJson(output, "pr list"))[0] ?? null;
+  const pr = parsePullPages(parseGhJson(output, "pulls"))[0];
+  return pr ? readTrackedPr(pr) : null;
 }
 
 async function readFailureIssues(): Promise<FailureIssue[]> {
-  return failureIssues(await listBotIssues(UPDATE_LABEL, "open"));
+  return failureIssues(await listBotRecords(UPDATE_LABEL, "open"));
 }
 
 async function runSelect(options: SelectOptions): Promise<void> {
   const pinned = await readPinned();
   const paseoVersions = stablePaseoVersions();
   const packument = parsePackument(await fetchRegistryJson(PACKUMENT_URL, PACKUMENT_TIMEOUT_MS), PACKUMENT_URL);
-  const openPr = await readOpenPrs();
+  const openPr = await readOpenPr();
   const issues = await readFailureIssues();
   const decision = planSelection({
     packument,
@@ -307,7 +301,7 @@ async function runSelect(options: SelectOptions): Promise<void> {
 
 async function reportSuccess(options: ReportOptions): Promise<void> {
   const currentPinned = await readPinned();
-  const openPr = await readOpenPrs();
+  const openPr = await readOpenPr();
   const action = planPrAction({ candidate: options.candidate, pinned: currentPinned, openPr });
   console.log(JSON.stringify({ action }));
   if (options.dryRun || action.kind === "none") return;
@@ -383,8 +377,6 @@ async function reportFailure(options: ReportOptions): Promise<void> {
       );
       return;
     case "record":
-      // Record before notifying, so a failed step never repeats a notification.
-      await updateIssueBody(action.issue, action.body);
       await gh(
         ["issue", "comment", String(action.issue), "--body-file", "-"],
         failureCommentBody(options.candidate, options.pinned, options.runUrl, owner),

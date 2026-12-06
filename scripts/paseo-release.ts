@@ -1,6 +1,6 @@
 /**
  * Decides which Paseo releases to announce: a new minor line's betas and its first release, never a
- * patch. Each line gets one issue; later versions are recorded in the body and notified by a comment.
+ * patch. Each line gets one issue; later versions are announced by one comment carrying their marker.
  * Pure; the CLI acts.
  *
  * The baseline is the newest Paseo CLI the native simulation runs, not the SDK pin: the package stays
@@ -8,24 +8,22 @@
  */
 
 import { z } from "zod";
-import { appendMarker } from "./github-records";
 
 export interface DistTags {
   latest?: string;
   beta?: string;
 }
 
-/** A watch issue, read back from the markers in its body only; comments only notify. */
+/** A watch issue, read back from the markers in the bot's issue body and its comments. */
 export interface WatchIssue {
   number: number;
   line: string;
   versions: string[];
-  body: string;
 }
 
 export type Action =
   | { kind: "open"; line: string; version: string }
-  | { kind: "comment"; issue: number; line: string; version: string; body: string };
+  | { kind: "comment"; issue: number; line: string; version: string };
 
 // The npm registry's dist-tags document: tag names to version strings.
 export const distTagsSchema = z.record(z.string(), z.string());
@@ -149,21 +147,23 @@ export function planActions(tags: DistTags, tested: string, issues: WatchIssue[]
     const issue = issues.find((candidate) => candidate.line === line);
     if (!issue) actions.push({ kind: "open", line, version });
     else if (!issue.versions.includes(version)) {
-      actions.push({ kind: "comment", issue: issue.number, line, version, body: appendMarker(issue.body, marker(version)) });
+      actions.push({ kind: "comment", issue: issue.number, line, version });
     }
   }
   return actions;
 }
 
-/** An issue is read back from the markers in its body; comments only notify. */
-export function readIssue(number: number, body: string): WatchIssue | null {
+/** An issue is read back from the markers in every trusted text: its body and the bot's comments. */
+export function readIssue(number: number, texts: string[]): WatchIssue | null {
   let line: string | undefined;
   const versions: string[] = [];
-  for (const match of body.matchAll(MARKER)) {
-    line ??= match[1];
-    versions.push(match[2]);
+  for (const text of texts) {
+    for (const match of text.matchAll(MARKER)) {
+      line ??= match[1];
+      versions.push(match[2]);
+    }
   }
-  return line ? { number, line, versions, body } : null;
+  return line ? { number, line, versions } : null;
 }
 
 function marker(version: string): string {
@@ -201,7 +201,8 @@ export function commentBody(version: string, owner: string | undefined): string 
   const what = parseVersion(version).pre.length
     ? `Paseo **${version}** is on npm under the \`beta\` tag.`
     : `Paseo **${version}** is released under the \`latest\` tag. Recheck the pull request against it, then merge it.`;
-  return `${mention(owner)}${what}
+  return `${marker(version)}
+${mention(owner)}${what}
 
 Release notes: ${notes(version)}
 `;

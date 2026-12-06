@@ -6,8 +6,14 @@
 
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import { finished } from "node:stream";
 import { z } from "zod";
-import { parseBotIssues, parseGhJson, type BotIssue } from "./github-records";
+import {
+  parseCommentPages,
+  parseGhJson,
+  parseIssuePages,
+  type BotRecord,
+} from "./github-records";
 
 // The npm registry answers a small `dist-tags` document in well under a second;
 // a stalled request should fail the run, which the next day's run repeats,
@@ -26,7 +32,7 @@ export class GhCommandFailed extends Error {
   readonly args: string[];
   readonly stderr: string;
   constructor(args: string[], stderr: string, cause: Error) {
-    super(`gh ${args[0]} ${args[1]} failed: ${stderr.trim() || cause.message}`, { cause });
+    super(`gh ${args.join(" ")} failed: ${stderr.trim() || cause.message}`, { cause });
     this.args = args;
     this.stderr = stderr;
   }
@@ -80,6 +86,12 @@ export class InvalidSimulationManifest extends Error {
 // One child-process runner for `gh` and the other CLIs: the 4-argument
 // `execFile` call and `stdin.end` are the contract the fakes replace, and
 // `toError` builds the failure the caller classifies.
+//
+// A command can exit before reading all of its input: writing the rest then
+// fails with EPIPE even though the command's own exit reports. Both outcomes
+// must be heard before settling, so a write that did not reach the command is
+// rejected rather than reported as success. Rejecting a gh write that may still
+// have landed is safe: the next run reads any record it made back.
 function execText(
   command: string,
   args: string[],
@@ -87,11 +99,38 @@ function execText(
   toError: (stderr: string, cause: Error) => Error,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
+    let commandError: Error | null | undefined;
+    let commandStdout = "";
+    let commandStderr = "";
+    let commandDone = false;
+    let stdinError: Error | null = null;
+    let stdinDone = false;
+    const settle = () => {
+      if (!commandDone || !stdinDone) return;
+      if (commandError) reject(toError(commandStderr, commandError));
+      else if (stdinError) reject(toError(commandStderr, stdinError));
+      else resolve(commandStdout);
+    };
     const child = execFile(command, args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error) reject(toError(stderr, error));
-      else resolve(stdout);
+      commandError = error;
+      commandStdout = stdout;
+      commandStderr = stderr;
+      commandDone = true;
+      settle();
     });
-    child.stdin?.end(input ?? "");
+    if (child.stdin) {
+      // `finished` also attaches the error listener that keeps a broken pipe
+      // from becoming an unhandled event.
+      finished(child.stdin, (error) => {
+        stdinError = error ?? null;
+        stdinDone = true;
+        settle();
+      });
+      child.stdin.end(input ?? "");
+    } else {
+      stdinDone = true;
+      settle();
+    }
   });
 }
 
@@ -136,26 +175,27 @@ export function ensureLabel(name: string, color: string, description: string): P
   return gh(["label", "create", name, "--color", color, "--description", description, "--force"]);
 }
 
-/** The bot-authored issues under `label`; closed ones are included with `"all"`. */
-export async function listBotIssues(label: string, state: "open" | "all"): Promise<BotIssue[]> {
-  const output = await gh([
-    "issue",
-    "list",
-    "--state",
-    state,
-    "--label",
-    label,
-    "--limit",
-    "200",
-    "--json",
-    "number,body,author",
+/** The bot's records under `label`: each issue's body, then the bot's comments on it. */
+export async function listBotRecords(label: string, state: "open" | "all"): Promise<BotRecord[]> {
+  const issuesOutput = await gh([
+    "api",
+    "--paginate",
+    "--slurp",
+    `repos/{owner}/{repo}/issues?labels=${encodeURIComponent(label)}&state=${state}&per_page=100`,
   ]);
-  return parseBotIssues(parseGhJson(output, "issue list"));
-}
-
-/** Rewrites an issue body from stdin, the read-modify-write a record appends to. */
-export function updateIssueBody(issue: number, body: string): Promise<string> {
-  return gh(["issue", "edit", String(issue), "--body-file", "-"], body);
+  const issues = parseIssuePages(parseGhJson(issuesOutput, "issues"));
+  const records: BotRecord[] = [];
+  for (const issue of issues) {
+    const commentsOutput = await gh([
+      "api",
+      "--paginate",
+      "--slurp",
+      `repos/{owner}/{repo}/issues/${issue.number}/comments?per_page=100`,
+    ]);
+    const comments = parseCommentPages(parseGhJson(commentsOutput, "comments"));
+    records.push({ number: issue.number, texts: [issue.body, ...comments] });
+  }
+  return records;
 }
 
 export async function fetchRegistryJson(url: string, timeoutMs: number): Promise<unknown> {

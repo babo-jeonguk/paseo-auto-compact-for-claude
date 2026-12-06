@@ -5,7 +5,7 @@
  */
 
 import { z } from "zod";
-import { appendMarker, InvalidGhPayload, type BotIssue } from "./github-records";
+import type { BotRecord } from "./github-records";
 import { assertVersion, compareVersions, distTagsSchema, InvalidVersion, isPrerelease } from "./paseo-release";
 
 export const CLAUDE_CODE_PACKAGE = "@anthropic-ai/claude-code";
@@ -36,7 +36,6 @@ export interface TrackedPr {
 
 export interface FailureIssue {
   number: number;
-  body: string;
   versions: string[];
 }
 
@@ -53,7 +52,7 @@ export type PrAction =
 
 export type FailureAction =
   | { kind: "open"; candidate: string; pinned: string }
-  | { kind: "record"; issue: number; candidate: string; pinned: string; body: string }
+  | { kind: "record"; issue: number; candidate: string; pinned: string }
   | { kind: "none"; issue: number; candidate: string };
 
 // `tests/simulation/package.json` pins no `@anthropic-ai/claude-code` version.
@@ -91,14 +90,6 @@ const timeSchema = z
   .refine((time) => Object.keys(time).length > 0);
 
 const packumentRootSchema = z.record(z.string(), z.unknown());
-
-const openPrsSchema = z.array(
-  z.object({
-    number: z.number().int().positive(),
-    body: z.string(),
-    isCrossRepository: z.boolean(),
-  }),
-);
 
 const TRACKED_PR_MARKER = /<!-- claude-code-update version=(\S+) -->/;
 const FAILURE_MARKER = /<!-- claude-code-update-failure version=(\S+) -->/g;
@@ -145,14 +136,6 @@ export function parsePackument(raw: unknown, url: string): Packument {
   return { distTags, versions: versions.data, time: time.data };
 }
 
-export function parseOpenPrs(raw: unknown): TrackedPr[] {
-  const parsed = openPrsSchema.safeParse(raw);
-  if (!parsed.success) throw new InvalidGhPayload("pr list", "root");
-  // A fork may use the same head branch name; only a same-repository PR can be
-  // the bump branch this repository owns.
-  return parsed.data.filter((pr) => !pr.isCrossRepository).map(readTrackedPr);
-}
-
 export function selectMatureCandidate(
   packument: Packument,
   pinned: string,
@@ -189,15 +172,15 @@ export function readTrackedPr(pr: { number: number; body: string }): TrackedPr {
   return { number: pr.number, version: match?.[1] ?? null };
 }
 
-export function readFailureIssue(issue: { number: number; body: string }): FailureIssue | null {
-  const versions = [...issue.body.matchAll(FAILURE_MARKER)].map((match) => match[1]);
-  return versions.length > 0 ? { number: issue.number, body: issue.body, versions } : null;
+export function readFailureIssue(issue: { number: number; texts: string[] }): FailureIssue | null {
+  const versions = issue.texts.flatMap((text) => [...text.matchAll(FAILURE_MARKER)].map((match) => match[1]));
+  return versions.length > 0 ? { number: issue.number, versions } : null;
 }
 
-/** The bot-authored issues under the update label that carry a failure marker. */
-export function failureIssues(issues: BotIssue[]): FailureIssue[] {
-  return issues
-    .map((issue) => readFailureIssue({ number: issue.number, body: issue.body }))
+/** The bot's records that carry a failure marker, read from their trusted texts. */
+export function failureIssues(records: BotRecord[]): FailureIssue[] {
+  return records
+    .map((record) => readFailureIssue({ number: record.number, texts: record.texts }))
     .filter((issue): issue is FailureIssue => issue !== null);
 }
 
@@ -208,11 +191,11 @@ export function failureIssues(issues: BotIssue[]): FailureIssue[] {
 export function failureTracker(
   issues: FailureIssue[],
   candidate: string,
-): { kind: "reported"; issue: number } | { kind: "record"; issue: FailureIssue } | { kind: "open" } {
+): { kind: "reported"; issue: number } | { kind: "record"; issue: number } | { kind: "open" } {
   const reported = issues.find((issue) => issue.versions.includes(candidate));
   if (reported) return { kind: "reported", issue: reported.number };
   const first = issues[0];
-  if (first) return { kind: "record", issue: first };
+  if (first) return { kind: "record", issue: first.number };
   return { kind: "open" };
 }
 
@@ -266,10 +249,9 @@ export function planFailureAction(input: {
     case "record":
       return {
         kind: "record",
-        issue: tracker.issue.number,
+        issue: tracker.issue,
         candidate,
         pinned,
-        body: appendMarker(tracker.issue.body, failureMarker(candidate)),
       };
     case "open":
       return { kind: "open", candidate, pinned };
@@ -321,7 +303,8 @@ export function failureCommentBody(
   runUrl: string,
   owner: string | undefined,
 ): string {
-  return `${mention(owner)}Claude Code **${candidate}** also failed the simulation compatibility check while the plugin pins **${pinned}**.
+  return `${failureMarker(candidate)}
+${mention(owner)}Claude Code **${candidate}** also failed the simulation compatibility check while the plugin pins **${pinned}**.
 
 - Simulation run: ${runUrl}
 - Release notes: ${releaseNotes(candidate)}`;

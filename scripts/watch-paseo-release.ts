@@ -7,9 +7,8 @@ import {
   ensureLabel,
   fetchRegistryJson,
   gh,
-  listBotIssues,
+  listBotRecords,
   readSimulationDependencies,
-  updateIssueBody,
 } from "./ci-io";
 import {
   commentBody,
@@ -36,13 +35,9 @@ async function readTested(): Promise<string> {
 }
 
 // Closed issues still stop a line from being announced again; there is about
-// one issue per Paseo line, so 200 is ample.
+// one issue per Paseo line, so reading them all is cheap.
 async function readIssues(): Promise<WatchIssue[]> {
-  const issues = await listBotIssues(LABEL, "all");
-  return issues.flatMap((issue) => {
-    const read = readIssue(issue.number, issue.body);
-    return read ? [read] : [];
-  });
+  return (await listBotRecords(LABEL, "all")).flatMap((record) => readIssue(record.number, record.texts) ?? []);
 }
 
 async function main(): Promise<void> {
@@ -58,8 +53,6 @@ async function main(): Promise<void> {
       const body = issueBody(action.line, action.version, tested, owner);
       console.log(await gh(["issue", "create", "--title", issueTitle(action.line), "--label", LABEL, "--body-file", "-"], body));
     } else {
-      // Record before notifying, so a failed step never repeats a notification.
-      await updateIssueBody(action.issue, action.body);
       console.log(await gh(["issue", "comment", String(action.issue), "--body-file", "-"], commentBody(action.version, owner)));
     }
   }

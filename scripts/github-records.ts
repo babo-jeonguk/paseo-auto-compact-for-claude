@@ -1,7 +1,8 @@
 /**
  * Pure helpers for the records the Actions bot keeps on GitHub: the JSON a `gh`
- * call prints, the bot-authored issues that hold version markers, and the
- * marker line a later version appends to a record body. No I/O.
+ * call prints, and the REST pages of issues, comments and pulls. A record is the
+ * body of an issue the Actions bot opened and the comments it posted on that
+ * issue; each record is one write, and the author decides trust. No I/O.
  */
 
 import { z } from "zod";
@@ -28,38 +29,65 @@ export function parseGhJson(output: string, command: string): unknown {
   }
 }
 
-// The author form `gh … --json author` prints for an issue or pull request the
-// Actions bot opened: `{"is_bot":true,"login":"app/github-actions"}`.
-export const BOT_LOGIN = "app/github-actions";
+// How the REST API names the Actions bot: `user.login` and `user.type`, verified
+// on this repository's issue #65 (`{"login":"github-actions[bot]","type":"Bot"}`).
+export const BOT_LOGIN = "github-actions[bot]";
+export const BOT_TYPE = "Bot";
 
-export interface BotIssue {
-  number: number;
-  body: string;
+const userSchema = z.object({ login: z.string(), type: z.string() });
+
+// The only author rule: the Actions bot, not any bot and not a user reusing its name.
+function isBot(user: z.infer<typeof userSchema>): boolean {
+  return user.login === BOT_LOGIN && user.type === BOT_TYPE;
 }
 
-const botIssuesSchema = z.array(
-  z.object({
-    number: z.number().int().positive(),
-    body: z.string(),
-    author: z.object({ login: z.string(), is_bot: z.boolean() }),
-  }),
+// `gh api --paginate --slurp` wraps each page's array in one outer array.
+const issuePagesSchema = z.array(
+  z.array(
+    z.object({
+      number: z.number().int().positive(),
+      body: z.string().nullable(),
+      user: userSchema,
+      pull_request: z.unknown().optional(),
+    }),
+  ),
 );
 
-/** The issues the Actions bot opened; anyone else's issue is not an automation record. */
-export function parseBotIssues(raw: unknown): BotIssue[] {
-  const parsed = botIssuesSchema.safeParse(raw);
-  if (!parsed.success) throw new InvalidGhPayload("issue list", "root");
+const commentPagesSchema = z.array(z.array(z.object({ body: z.string().nullable(), user: userSchema })));
+
+const pullPagesSchema = z.array(
+  z.array(z.object({ number: z.number().int().positive(), body: z.string().nullable() })),
+);
+
+/** The issues the Actions bot opened, in order; pull requests and anyone else's issues are not records. */
+export function parseIssuePages(raw: unknown): Array<{ number: number; body: string }> {
+  const parsed = issuePagesSchema.safeParse(raw);
+  if (!parsed.success) throw new InvalidGhPayload("issues", "root");
   return parsed.data
-    .filter((issue) => issue.author.is_bot && issue.author.login === BOT_LOGIN)
-    .map(({ number, body }) => ({ number, body }));
+    .flat()
+    .filter((item) => item.pull_request === undefined && isBot(item.user))
+    .map(({ number, body }) => ({ number, body: body ?? "" }));
 }
 
-/**
- * Appends `marker` as the last line of a record body. The body is a record only
- * the bot (or a maintainer) can edit; the read-modify-write window is seconds,
- * so a concurrent maintainer edit can be lost (accepted).
- */
-export function appendMarker(body: string, marker: string): string {
-  const trimmed = body.trimEnd();
-  return trimmed === "" ? `${marker}\n` : `${trimmed}\n${marker}\n`;
+/** The bodies of the comments the Actions bot posted, in order across pages. */
+export function parseCommentPages(raw: unknown): string[] {
+  const parsed = commentPagesSchema.safeParse(raw);
+  if (!parsed.success) throw new InvalidGhPayload("comments", "root");
+  return parsed.data
+    .flat()
+    .filter((item) => isBot(item.user))
+    .map((item) => item.body ?? "");
+}
+
+/** Pull requests, in order, with an absent body read as empty. */
+export function parsePullPages(raw: unknown): Array<{ number: number; body: string }> {
+  const parsed = pullPagesSchema.safeParse(raw);
+  if (!parsed.success) throw new InvalidGhPayload("pulls", "root");
+  return parsed.data.flat().map(({ number, body }) => ({ number, body: body ?? "" }));
+}
+
+/** One record: an issue's body first, then the bot's comments on it. */
+export interface BotRecord {
+  number: number;
+  texts: string[];
 }
