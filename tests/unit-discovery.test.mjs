@@ -48,13 +48,19 @@ test('the published package leaves out every unit test file, wherever it lives',
   const scope = cleanupScope(t);
   const root = await scope.folder('compact-pack-');
   await copyFile(join(plugin, 'package.json'), join(root, 'package.json'));
-  await files(root, ['client/real.tsx', 'server/real.ts', 'scripts/real.mjs', 'client/nested/a.test.tsx',
-    'client/b.test.ts', 'scripts/nested/c.test.mjs', 'server/d.test.ts', 'shared/nested/e.test.ts', 'scripts/f.test.mjs']);
+  await files(root, ['client/real.tsx', 'server/real.ts', 'scripts/real.mjs',
+    'scripts/ci-io.ts', 'scripts/paseo-release.ts', 'scripts/watch-paseo-release.ts',
+    'scripts/claude-code-update.ts', 'scripts/run-claude-code-update.ts',
+    'client/nested/a.test.tsx', 'client/b.test.ts', 'scripts/nested/c.test.mjs',
+    'server/d.test.ts', 'shared/nested/e.test.ts', 'scripts/f.test.mjs']);
   const { stdout } = await scope.run(process.execPath,
     [process.env.npm_execpath, 'pack', '--dry-run', '--json', '--ignore-scripts'],
     { cwd: root, timeout: PACK_MS, env: { ...process.env, npm_config_cache: join(root, '.npm') } });
   const packed = JSON.parse(stdout)[0].files.map(file => file.path).sort();
   assert.deepEqual(packed.filter(path => /\.test\.(ts|tsx|mjs)$/.test(path)), [], 'no unit test file is packed');
+  for (const path of ['scripts/ci-io.ts', 'scripts/paseo-release.ts', 'scripts/watch-paseo-release.ts',
+    'scripts/claude-code-update.ts', 'scripts/run-claude-code-update.ts'])
+    assert.ok(!packed.includes(path), `${path} is excluded from the published package`);
   for (const path of ['client/real.tsx', 'server/real.ts', 'scripts/real.mjs'])
     assert.ok(packed.includes(path), `${path} is packed`);
 });

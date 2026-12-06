@@ -67,7 +67,9 @@
     "!**/*.test.ts",
     "!**/*.test.tsx",
     "!**/*.test.mjs",
+    "!scripts/ci-io.ts",
     "!scripts/*paseo-release.ts",
+    "!scripts/*claude-code-update.ts",
     "!tests"
   ]
 }

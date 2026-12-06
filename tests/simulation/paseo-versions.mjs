@@ -8,6 +8,11 @@ export const paseoPackages = new Map([
   ['0.19.0', '@getpaseo/cli-0-19-0'],
 ]);
 
+// Stable pinned Paseo versions run by the local matrix and CI workflows.
+export function stablePaseoVersions() {
+  return [...paseoPackages.keys()].filter(version => !version.includes('-'));
+}
+
 export const timelineRewind = 'timeline rewind';
 export const providerSwitching = 'provider switching';
 export const requiredCapabilities = new Map([
