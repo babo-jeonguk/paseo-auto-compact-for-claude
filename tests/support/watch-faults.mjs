@@ -1,23 +1,29 @@
 // Loaded with --import into the Paseo release watch's child process only: it
-// fakes the two things the watch reaches, the gh CLI and the npm registry, so
-// a test can make one of them fail without contacting GitHub or npm.
-// WATCH_FAULT names which: "gh" fails every gh call, printing WATCH_GH_STDERR,
-// "registry" answers 503. Importing it patches the process that imports it, so
-// a test only hands its path to the child.
-import childProcess from 'node:child_process';
-import { syncBuiltinESMExports } from 'node:module';
+// fakes the two things the watch reaches, the gh CLI (through fake-exec.mjs,
+// which logs every command) and the npm registry, so a test can make one of
+// them fail or assert the exact commands issued without contacting GitHub or
+// npm. WATCH_FAULT names a failure: "gh" fails every gh call, printing
+// WATCH_GH_STDERR, "registry" answers 503, "tags" answers dist-tags of the
+// wrong shape. WATCH_ISSUES is the JSON `gh issue list` prints.
+import { installFakeExec } from './fake-exec.mjs';
+import { PASEO_BETA, PASEO_LATEST } from './update-fixtures.mjs';
 
 const fault = process.env.WATCH_FAULT;
 const ghStderr = process.env.WATCH_GH_STDERR ?? '';
+const issues = process.env.WATCH_ISSUES ?? '[]';
+const writes = new Set(['label create', 'issue create', 'issue edit', 'issue comment']);
 
-childProcess.execFile = (_file, _args, _options, callback) => {
-  queueMicrotask(() => fault === 'gh'
-    ? callback(Object.assign(new Error('Command failed: gh'), { code: 4 }), '', `${ghStderr}\n`)
-    : callback(null, '[]', ''));
-  return { stdin: { end() {} } };
+installFakeExec((file, args) => {
+  if (file !== 'gh') return undefined;
+  if (fault === 'gh') return { code: 4, stderr: `${ghStderr}\n` };
+  const command = `${args[0]} ${args[1]}`;
+  if (command === 'issue list') return { stdout: issues };
+  if (writes.has(command)) return { stdout: '' };
+  return undefined;
+});
+
+globalThis.fetch = async () => {
+  if (fault === 'registry') return new Response('{}', { status: 503 });
+  if (fault === 'tags') return Response.json({ latest: 19 });
+  return Response.json({ latest: PASEO_LATEST, beta: PASEO_BETA });
 };
-// The script imports execFile by name; this makes that binding the fake.
-syncBuiltinESMExports();
-globalThis.fetch = async () => fault === 'registry'
-  ? new Response('{}', { status: 503 })
-  : Response.json({ latest: '0.18.0', beta: '0.19.0-beta.1' });

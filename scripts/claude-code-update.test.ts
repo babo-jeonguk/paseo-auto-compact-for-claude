@@ -1,19 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { anInstanceOf, sameAs } from "../tests/support/same";
+import { InvalidGhPayload, appendMarker } from "./github-records";
 import { InvalidVersion, isPrerelease } from "./paseo-release";
 import {
+  BASE_BRANCH,
   CLAUDE_CODE_PACKAGE,
   DAY_MS,
   DEFAULT_MIN_RELEASE_AGE_DAYS,
   DEFAULT_MIN_RELEASE_AGE_MS,
-  InvalidGhPayload,
   InvalidPackument,
   NoPinnedClaudeCodeVersion,
+  UPDATE_BRANCH,
   failureCommentBody,
   failureIssueBody,
   failureIssueTitle,
-  parseFailureIssues,
+  failureIssues,
+  failureTracker,
   parseOpenPrs,
   parsePackument,
   pinnedClaudeCode,
@@ -122,33 +125,38 @@ test("parsePackument validates required registry fields and fails closed on malf
   );
 });
 
-test("parseOpenPrs and parseFailureIssues validate gh JSON payloads", () => {
-  const prs = parseOpenPrs([
-    { number: 70, body: prBody("2.1.335", "2.1.306", "https://example.test/runs/1", ["0.16.2", "0.19.0"]) },
-    { number: 71, body: "Manual PR without marker" },
-  ]);
-  assert.deepEqual(prs, [
-    { number: 70, version: "2.1.335" },
-    { number: 71, version: null },
-  ]);
+test("only same-repository pull requests count as the tracked bump PR", () => {
+  const body = prBody("2.1.335", "2.1.306", "https://example.test/runs/1", ["0.16.2", "0.19.0"]);
+  assert.deepEqual(
+    parseOpenPrs([
+      { number: 69, body, isCrossRepository: true },
+      { number: 70, body, isCrossRepository: false },
+      { number: 71, body: "Manual PR without marker", isCrossRepository: false },
+    ]),
+    [
+      { number: 70, version: "2.1.335" },
+      { number: 71, version: null },
+    ],
+  );
   assert.throws(
     () => parseOpenPrs({ not: "an-array" }),
     sameAs(anInstanceOf(InvalidGhPayload, { name: "InvalidGhPayload", command: "pr list", field: "root" })),
   );
-
-  const issues = parseFailureIssues([
-    {
-      number: 72,
-      state: "OPEN",
-      body: failureIssueBody("2.1.335", "2.1.306", "https://example.test/runs/2", "maintainer"),
-      comments: [{ body: failureCommentBody("2.1.337", "2.1.306", "https://example.test/runs/3", "maintainer") }],
-    },
-    { number: 73, state: "OPEN", body: "Hand-written issue", comments: [] },
-  ]);
-  assert.deepEqual(issues, [{ number: 72, state: "OPEN", versions: ["2.1.335", "2.1.337"] }]);
   assert.throws(
-    () => parseFailureIssues([{ number: "bad", state: "OPEN", body: "", comments: [] }]),
-    sameAs(anInstanceOf(InvalidGhPayload, { name: "InvalidGhPayload", command: "issue list", field: "root" })),
+    () => parseOpenPrs([{ number: 70, body }]),
+    sameAs(anInstanceOf(InvalidGhPayload, { name: "InvalidGhPayload", command: "pr list", field: "root" })),
+  );
+});
+
+test("failure trackers are read from the markers in bot issue bodies only", () => {
+  const body = failureIssueBody("2.1.335", "2.1.306", "https://example.test/runs/2", "maintainer");
+  const recorded = appendMarker(body, "<!-- claude-code-update-failure version=2.1.337 -->");
+  assert.deepEqual(
+    failureIssues([
+      { number: 72, body: recorded },
+      { number: 73, body: "Hand-written issue under the label" },
+    ]),
+    [{ number: 72, body: recorded, versions: ["2.1.335", "2.1.337"] }],
   );
 });
 
@@ -174,7 +182,15 @@ test("selectMatureCandidate chooses the newest mature stable version up to dist-
   );
 });
 
-test("planSelection skips redundant runs unless forced, and retests newer candidates or closed issues", () => {
+test("one tracker lookup decides whether a candidate is already reported, recorded on a tracker, or needs one", () => {
+  const first: FailureIssue = { number: 72, body: "b72", versions: ["2.1.330"] };
+  const second: FailureIssue = { number: 74, body: "b74", versions: ["2.1.335"] };
+  assert.deepEqual(failureTracker([first, second], "2.1.335"), { kind: "reported", issue: 74 });
+  assert.deepEqual(failureTracker([first, second], "2.1.337"), { kind: "record", issue: first });
+  assert.deepEqual(failureTracker([], "2.1.337"), { kind: "open" });
+});
+
+test("planSelection skips redundant runs unless forced", () => {
   const packument = samplePackument();
   const base = {
     packument,
@@ -185,6 +201,10 @@ test("planSelection skips redundant runs unless forced, and retests newer candid
     issues: [] as FailureIssue[],
     force: false,
   };
+  const reportedOnSecond = [
+    { number: 72, body: "b72", versions: ["2.1.330"] },
+    { number: 74, body: "b74", versions: ["2.1.335"] },
+  ];
 
   assert.deepEqual(planSelection(base), { kind: "test", candidate: "2.1.335", pinned: "2.1.306" });
   assert.deepEqual(planSelection({ ...base, pinned: "2.1.335" }), { kind: "none", reason: "up-to-date" });
@@ -199,22 +219,22 @@ test("planSelection skips redundant runs unless forced, and retests newer candid
     candidate: "2.1.335",
     pinned: "2.1.306",
   });
-  assert.deepEqual(
-    planSelection({ ...base, issues: [{ number: 72, state: "OPEN", versions: ["2.1.335"] }] }),
-    { kind: "none", reason: "failure-already-reported", candidate: "2.1.335", issue: 72 },
-  );
-  assert.deepEqual(
-    planSelection({ ...base, issues: [{ number: 72, state: "CLOSED", versions: ["2.1.335"] }] }),
-    { kind: "test", candidate: "2.1.335", pinned: "2.1.306" },
-  );
-  assert.deepEqual(
-    planSelection({ ...base, force: true, issues: [{ number: 72, state: "OPEN", versions: ["2.1.335"] }] }),
-    { kind: "test", candidate: "2.1.335", pinned: "2.1.306" },
-  );
-  assert.deepEqual(
-    planSelection({ ...base, force: true, openPr: { number: 70, version: "2.1.335" } }),
-    { kind: "test", candidate: "2.1.335", pinned: "2.1.306" },
-  );
+  assert.deepEqual(planSelection({ ...base, issues: reportedOnSecond }), {
+    kind: "none",
+    reason: "failure-already-reported",
+    candidate: "2.1.335",
+    issue: 74,
+  });
+  assert.deepEqual(planSelection({ ...base, force: true, issues: reportedOnSecond }), {
+    kind: "test",
+    candidate: "2.1.335",
+    pinned: "2.1.306",
+  });
+  assert.deepEqual(planSelection({ ...base, force: true, openPr: { number: 70, version: "2.1.335" } }), {
+    kind: "test",
+    candidate: "2.1.335",
+    pinned: "2.1.306",
+  });
 });
 
 test("planPrAction refuses downgrade or already-pinned bumps before updating", () => {
@@ -243,39 +263,36 @@ test("planPrAction refuses downgrade or already-pinned bumps before updating", (
   });
 });
 
-test("planFailureAction opens one issue, comments on new failures, and deduplicates repeats", () => {
+test("planFailureAction opens one tracker, records new failures in its body, and never records one twice", () => {
   assert.deepEqual(planFailureAction({ candidate: "2.1.335", pinned: "2.1.306", issues: [] }), {
     kind: "open",
     candidate: "2.1.335",
     pinned: "2.1.306",
   });
+  const tracker: FailureIssue = { number: 72, body: "tracker body\n", versions: ["2.1.335"] };
+  assert.deepEqual(planFailureAction({ candidate: "2.1.337", pinned: "2.1.306", issues: [tracker] }), {
+    kind: "record",
+    issue: 72,
+    candidate: "2.1.337",
+    pinned: "2.1.306",
+    body: "tracker body\n<!-- claude-code-update-failure version=2.1.337 -->\n",
+  });
+  assert.deepEqual(planFailureAction({ candidate: "2.1.335", pinned: "2.1.306", issues: [tracker] }), {
+    kind: "none",
+    issue: 72,
+    candidate: "2.1.335",
+  });
+  const other: FailureIssue = { number: 70, body: "other", versions: ["2.1.330"] };
   assert.deepEqual(
-    planFailureAction({
-      candidate: "2.1.335",
-      pinned: "2.1.306",
-      issues: [{ number: 60, state: "CLOSED", versions: ["2.1.330"] }],
-    }),
-    { kind: "open", candidate: "2.1.335", pinned: "2.1.306" },
-  );
-  assert.deepEqual(
-    planFailureAction({
-      candidate: "2.1.337",
-      pinned: "2.1.306",
-      issues: [{ number: 72, state: "OPEN", versions: ["2.1.335"] }],
-    }),
-    { kind: "comment", issue: 72, candidate: "2.1.337", pinned: "2.1.306" },
-  );
-  assert.deepEqual(
-    planFailureAction({
-      candidate: "2.1.335",
-      pinned: "2.1.306",
-      issues: [{ number: 72, state: "OPEN", versions: ["2.1.335"] }],
-    }),
+    planFailureAction({ candidate: "2.1.335", pinned: "2.1.306", issues: [other, tracker] }),
     { kind: "none", issue: 72, candidate: "2.1.335" },
+    "a failure recorded on any open tracker is not recorded again",
   );
 });
 
-test("PR and failure issue bodies round-trip markers and include key metadata", () => {
+test("PR and failure bodies carry their markers, key metadata and the approval step", () => {
+  assert.equal(BASE_BRANCH, "main");
+  assert.equal(UPDATE_BRANCH, "chore/claude-code-update");
   const runUrl = "https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/actions/runs/99";
   assert.equal(prTitle("2.1.335"), "chore(simulation): bump Claude Code to 2.1.335");
   const body = prBody("2.1.335", "2.1.306", runUrl, ["0.16.2", "0.19.0"]);
@@ -283,18 +300,20 @@ test("PR and failure issue bodies round-trip markers and include key metadata", 
   assert.match(body, /releases\/tag\/v2\.1\.335/);
   assert.match(body, /0\.16\.2, 0\.19\.0/);
   assert.ok(body.includes(runUrl));
+  assert.match(body, /Approve workflows to run/);
+  assert.doesNotMatch(body, /re-run/i);
   assert.deepEqual(readTrackedPr({ number: 71, body: "Plain PR" }), { number: 71, version: null });
 
   assert.match(failureIssueTitle(), /Claude Code/);
   const issue = failureIssueBody("2.1.335", "2.1.306", runUrl, "maintainer");
-  const comment = failureCommentBody("2.1.337", "2.1.306", runUrl, undefined);
   assert.match(issue, /@maintainer/);
-  assert.doesNotMatch(comment, /@/);
   assert.ok(issue.includes(runUrl));
-  assert.deepEqual(readFailureIssue({ number: 72, state: "OPEN", texts: [issue, "note", comment] }), {
-    number: 72,
-    state: "OPEN",
-    versions: ["2.1.335", "2.1.337"],
-  });
-  assert.equal(readFailureIssue({ number: 73, state: "OPEN", texts: ["Manual issue"] }), null);
+  assert.deepEqual(readFailureIssue({ number: 72, body: issue }), { number: 72, body: issue, versions: ["2.1.335"] });
+  assert.equal(readFailureIssue({ number: 73, body: "Manual issue" }), null);
+
+  const comment = failureCommentBody("2.1.337", "2.1.306", runUrl, undefined);
+  assert.doesNotMatch(comment, /@/);
+  assert.doesNotMatch(comment, /<!--/, "a comment carries no marker");
+  assert.ok(comment.includes(runUrl));
+  assert.match(failureCommentBody("2.1.337", "2.1.306", runUrl, "maintainer"), /@maintainer/);
 });
