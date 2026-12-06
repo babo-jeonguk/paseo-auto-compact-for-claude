@@ -4,6 +4,8 @@
  * constants and error types directly.
  */
 
+import { execFile } from "node:child_process";
+
 // The npm registry answers a small `dist-tags` document in well under a second;
 // a stalled request should fail the run, which the next day's run repeats,
 // rather than hold the job until its own timeout.
@@ -53,18 +55,43 @@ export class RegistryError extends Error {
   }
 }
 
-export function gh(_args: string[], _input?: string): Promise<string> {
-  throw new TypeError("not implemented");
+export function gh(args: string[], input?: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile("gh", args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) reject(new GhCommandFailed(args, stderr, error));
+      else resolve(stdout);
+    });
+    child.stdin?.end(input ?? "");
+  });
 }
 
-export function runCommand(_command: string, _args: string[], _input?: string): Promise<string> {
-  throw new TypeError("not implemented");
+export function runCommand(command: string, args: string[], input?: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(command, args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) reject(new ExternalCommandFailed(command, args, stderr, error));
+      else resolve(stdout);
+    });
+    child.stdin?.end(input ?? "");
+  });
 }
 
-export function runNpm(_args: string[]): Promise<string> {
-  throw new TypeError("not implemented");
+export function runNpm(args: string[]): Promise<string> {
+  const execPath = process.env.npm_execpath;
+  if (execPath) return runCommand(process.execPath, [execPath, ...args]);
+  // On Windows npm is a `.cmd` shim that execFile cannot start directly, so
+  // cmd.exe resolves and runs it.
+  if (process.platform === "win32") return runCommand("cmd.exe", ["/d", "/c", "npm", ...args]);
+  return runCommand("npm", args);
 }
 
-export async function fetchRegistryJson(_url: string, _timeoutMs: number): Promise<unknown> {
-  throw new TypeError("not implemented");
+export async function fetchRegistryJson(url: string, timeoutMs: number): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) throw new RegistryError(url, response.status);
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+  }
 }
