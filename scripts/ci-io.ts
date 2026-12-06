@@ -5,6 +5,9 @@
  */
 
 import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { z } from "zod";
+import { parseBotIssues, parseGhJson, type BotIssue } from "./github-records";
 
 // The npm registry answers a small `dist-tags` document in well under a second;
 // a stalled request should fail the run, which the next day's run repeats,
@@ -55,33 +58,104 @@ export class RegistryError extends Error {
   }
 }
 
-export function gh(args: string[], input?: string): Promise<string> {
+// npm starts this script (`npm run …`) and names its own CLI in `npm_execpath`;
+// without it there is no npm executable this script may safely start.
+export class NotRunThroughNpm extends Error {
+  override readonly name = "NotRunThroughNpm";
+  constructor() {
+    super("run this script through npm, which names its own CLI in npm_execpath");
+  }
+}
+
+// `tests/simulation/package.json` is not JSON or lacks the dependencies record.
+export class InvalidSimulationManifest extends Error {
+  override readonly name = "InvalidSimulationManifest";
+  readonly field: string;
+  constructor(field: string) {
+    super(`invalid tests/simulation/package.json: ${field}`);
+    this.field = field;
+  }
+}
+
+// One child-process runner for `gh` and the other CLIs: the 4-argument
+// `execFile` call and `stdin.end` are the contract the fakes replace, and
+// `toError` builds the failure the caller classifies.
+function execText(
+  command: string,
+  args: string[],
+  input: string | undefined,
+  toError: (stderr: string, cause: Error) => Error,
+): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = execFile("gh", args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error) reject(new GhCommandFailed(args, stderr, error));
+    const child = execFile(command, args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) reject(toError(stderr, error));
       else resolve(stdout);
     });
     child.stdin?.end(input ?? "");
   });
+}
+
+export function gh(args: string[], input?: string): Promise<string> {
+  return execText("gh", args, input, (stderr, cause) => new GhCommandFailed(args, stderr, cause));
 }
 
 export function runCommand(command: string, args: string[], input?: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = execFile(command, args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error) reject(new ExternalCommandFailed(command, args, stderr, error));
-      else resolve(stdout);
-    });
-    child.stdin?.end(input ?? "");
-  });
+  return execText(command, args, input, (stderr, cause) => new ExternalCommandFailed(command, args, stderr, cause));
 }
 
+// npm is started only through the npm that runs this script, so every platform
+// gets the same executable without a `.cmd` shim.
 export function runNpm(args: string[]): Promise<string> {
   const execPath = process.env.npm_execpath;
-  if (execPath) return runCommand(process.execPath, [execPath, ...args]);
-  // On Windows npm is a `.cmd` shim that execFile cannot start directly, so
-  // cmd.exe resolves and runs it.
-  if (process.platform === "win32") return runCommand("cmd.exe", ["/d", "/c", "npm", ...args]);
-  return runCommand("npm", args);
+  if (!execPath) throw new NotRunThroughNpm();
+  return runCommand(process.execPath, [execPath, ...args]);
+}
+
+const simulationManifestSchema = z.object({
+  dependencies: z.record(z.string(), z.string()).optional(),
+});
+
+/** The simulation's dependency specs; an absent `dependencies` record is empty. */
+export async function readSimulationDependencies(): Promise<Record<string, string>> {
+  const url = new URL("../tests/simulation/package.json", import.meta.url);
+  const text = await readFile(url, "utf8");
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new InvalidSimulationManifest("json");
+    throw error;
+  }
+  const parsed = simulationManifestSchema.safeParse(raw);
+  if (!parsed.success) throw new InvalidSimulationManifest("dependencies");
+  return parsed.data.dependencies ?? {};
+}
+
+/** Creates or updates the label every automation record carries. */
+export function ensureLabel(name: string, color: string, description: string): Promise<string> {
+  return gh(["label", "create", name, "--color", color, "--description", description, "--force"]);
+}
+
+/** The bot-authored issues under `label`; closed ones are included with `"all"`. */
+export async function listBotIssues(label: string, state: "open" | "all"): Promise<BotIssue[]> {
+  const output = await gh([
+    "issue",
+    "list",
+    "--state",
+    state,
+    "--label",
+    label,
+    "--limit",
+    "200",
+    "--json",
+    "number,body,author",
+  ]);
+  return parseBotIssues(parseGhJson(output, "issue list"));
+}
+
+/** Rewrites an issue body from stdin, the read-modify-write a record appends to. */
+export function updateIssueBody(issue: number, body: string): Promise<string> {
+  return gh(["issue", "edit", String(issue), "--body-file", "-"], body);
 }
 
 export async function fetchRegistryJson(url: string, timeoutMs: number): Promise<unknown> {

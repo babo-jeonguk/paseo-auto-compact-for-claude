@@ -16,7 +16,7 @@ import { paseoPackages, requiredCapabilities } from './paseo-versions.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const plugin = resolve(here, '../..');
 if (process.argv.includes('--help')) {
-  console.log('npm run test:simulation:0.16.2 -- [--expect-platform linux|win32] [--claude /native/claude] [--tools /npm/prefix] [--report-dir /results]');
+  console.log('npm run test:simulation:0.16.2 -- [--expect-platform linux|win32] [--expect-claude <version>] [--claude /native/claude] [--tools /npm/prefix] [--report-dir /results]');
   process.exit(0);
 }
 const value = (name, fallback) => {
@@ -50,13 +50,14 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
   void stop().finally(() => { process.exitCode = 1; });
 });
 try {
-  const accepted = new Set(['--paseo', '--expect-platform', '--claude', '--tools', '--report-dir']);
+  const accepted = new Set(['--paseo', '--expect-platform', '--expect-claude', '--claude', '--tools', '--report-dir']);
   for (let i = 2; i < process.argv.length; i += 2) {
     assert(accepted.has(process.argv[i]), `Unknown simulation option: ${process.argv[i]}`);
     assert(process.argv[i + 1] && !process.argv[i + 1].startsWith('--'), `Missing value: ${process.argv[i]}`);
   }
   assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
   const expected = value('--expect-platform', process.platform);
+  const expectedClaude = value('--expect-claude');
   assert.equal(process.platform, expected, 'Native OS mismatch: run this using that OS\'s Node executable');
   releaseSlot = await acquireNativeSlot();
   const requireTools = createRequire(join(tools, 'package.json'));
@@ -95,6 +96,9 @@ try {
   }
   binary = resolve(binary); await access(binary);
   report.claude = (await promisify(execFile)(binary, ['--version'], { timeout: 30_000, windowsHide: true })).stdout.trim();
+  if (expectedClaude !== undefined)
+    assert.equal(report.claude.split(/\s+/)[0], expectedClaude,
+      `Claude Code version mismatch: found ${report.claude}, expected ${expectedClaude}`);
   console.log(`Native ${process.platform}/${process.arch}; Node ${process.version}; Paseo ${report.paseo}; Claude ${report.claude}`);
   for (const path of ['index.server.ts', 'server/cache.ts', 'server/observer.ts', 'server/observer-source.mjs',
     'server/observer-assets.generated.ts', 'server/gateway.ts', 'server/scheduler.ts', 'shared/settings.ts',

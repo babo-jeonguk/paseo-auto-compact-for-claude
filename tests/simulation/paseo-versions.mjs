@@ -8,9 +8,16 @@ export const paseoPackages = new Map([
   ['0.19.0', '@getpaseo/cli-0-19-0'],
 ]);
 
+// Stable versions among `versions`: those without a prerelease suffix. This
+// plain-ESM module cannot import the TypeScript version parser, so a `-` test
+// stands in for the parser's prerelease rule.
+export function stableVersions(versions) {
+  return [...versions].filter(version => !version.includes('-'));
+}
+
 // Stable pinned Paseo versions run by the local matrix and CI workflows.
 export function stablePaseoVersions() {
-  return [...paseoPackages.keys()].filter(version => !version.includes('-'));
+  return stableVersions(paseoPackages.keys());
 }
 
 export const timelineRewind = 'timeline rewind';

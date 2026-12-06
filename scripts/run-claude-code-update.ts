@@ -1,22 +1,38 @@
 /**
- * CLI runner for the weekly `Claude Code update` workflow:
+ * CLI runner for the weekly `Claude Code update` workflow; run it through npm,
+ * which names the npm CLI it starts:
  * - `select [--min-age-days <N>] [--force] [--github-output <path>]`
- * - `report --candidate <ver> --pinned <ver> --result <success|failure|cancelled|skipped> --run-url <url> [--dry-run]`
+ * - `report --candidate <ver> --pinned <ver> --result <success|failure|cancelled|skipped> --run-url <url> --paseo-versions <json> [--dry-run]`
+ *
+ * Both subcommands run only on `main`. Locally, set the ref the workflow sets:
+ * `GITHUB_REF=refs/heads/main npm run claude-code-update -- select`.
  */
 
-import { appendFile, readFile } from "node:fs/promises";
-import { PACKUMENT_TIMEOUT_MS, fetchRegistryJson, gh, runCommand, runNpm } from "./ci-io";
+import { appendFile } from "node:fs/promises";
+import { z } from "zod";
 import {
+  PACKUMENT_TIMEOUT_MS,
+  ensureLabel,
+  fetchRegistryJson,
+  gh,
+  listBotIssues,
+  readSimulationDependencies,
+  runCommand,
+  runNpm,
+  updateIssueBody,
+} from "./ci-io";
+import { parseGhJson } from "./github-records";
+import {
+  BASE_BRANCH,
   CLAUDE_CODE_PACKAGE,
   DAY_MS,
   DEFAULT_MIN_RELEASE_AGE_DAYS,
-  InvalidGhPayload,
   UPDATE_BRANCH,
   UPDATE_LABEL,
   failureCommentBody,
   failureIssueBody,
   failureIssueTitle,
-  parseFailureIssues,
+  failureIssues,
   parseOpenPrs,
   parsePackument,
   pinnedClaudeCode,
@@ -28,7 +44,7 @@ import {
   type FailureIssue,
   type TrackedPr,
 } from "./claude-code-update";
-import { compareVersions } from "./paseo-release";
+import { assertVersion, InvalidVersion } from "./paseo-release";
 import { stablePaseoVersions } from "../tests/simulation/paseo-versions.mjs";
 
 const PACKUMENT_URL = "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code";
@@ -78,6 +94,27 @@ export class InvalidSimulationResult extends Error {
   }
 }
 
+// `select` tests and `report` bumps the base branch's code, and the workflow
+// runs this script from that branch's checkout, so both refuse any other ref.
+export class NotOnBaseBranch extends Error {
+  override readonly name = "NotOnBaseBranch";
+  readonly ref: string | undefined;
+  constructor(ref: string | undefined) {
+    super(`run this script on ${BASE_BRANCH} (GITHUB_REF=refs/heads/${BASE_BRANCH}); GITHUB_REF is ${ref ?? "unset"}`);
+    this.ref = ref;
+  }
+}
+
+// `--paseo-versions` is not a JSON array of exact versions.
+export class InvalidPaseoVersions extends Error {
+  override readonly name = "InvalidPaseoVersions";
+  readonly value: string;
+  constructor(value: string) {
+    super(`invalid --paseo-versions value: ${value}`);
+    this.value = value;
+  }
+}
+
 type SimulationResult = "success" | "failure" | "cancelled" | "skipped";
 
 interface SelectOptions {
@@ -91,12 +128,13 @@ interface ReportOptions {
   pinned: string;
   result: SimulationResult;
   runUrl: string;
+  paseoVersions: string[];
   dryRun: boolean;
 }
 
 function flagValue(args: string[], index: number, flag: string): string {
   const value = args[index + 1];
-  if (value === undefined) throw new MissingArgument(flag);
+  if (value === undefined || value.startsWith("--")) throw new MissingArgument(flag);
   return value;
 }
 
@@ -116,6 +154,29 @@ function parseSimulationResult(value: string): SimulationResult {
     default:
       throw new InvalidSimulationResult(value);
   }
+}
+
+const paseoVersionsSchema = z.array(z.string());
+
+function parsePaseoVersions(value: string): string[] {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(value);
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new InvalidPaseoVersions(value);
+    throw error;
+  }
+  const parsed = paseoVersionsSchema.safeParse(raw);
+  if (!parsed.success) throw new InvalidPaseoVersions(value);
+  for (const version of parsed.data) {
+    try {
+      assertVersion(version);
+    } catch (error) {
+      if (error instanceof InvalidVersion) throw new InvalidPaseoVersions(value);
+      throw error;
+    }
+  }
+  return parsed.data;
 }
 
 function parseSelectArgs(args: string[]): SelectOptions {
@@ -144,6 +205,7 @@ function parseReportArgs(args: string[]): ReportOptions {
   let pinned: string | undefined;
   let result: SimulationResult | undefined;
   let runUrl: string | undefined;
+  let paseoVersions: string[] | undefined;
   let dryRun = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
@@ -164,6 +226,10 @@ function parseReportArgs(args: string[]): ReportOptions {
         runUrl = flagValue(args, index, arg);
         index += 1;
         break;
+      case "--paseo-versions":
+        paseoVersions = parsePaseoVersions(flagValue(args, index, arg));
+        index += 1;
+        break;
       case "--dry-run":
         dryRun = true;
         break;
@@ -175,61 +241,57 @@ function parseReportArgs(args: string[]): ReportOptions {
   if (pinned === undefined) throw new MissingArgument("--pinned");
   if (result === undefined) throw new MissingArgument("--result");
   if (runUrl === undefined) throw new MissingArgument("--run-url");
+  if (paseoVersions === undefined) throw new MissingArgument("--paseo-versions");
   // The versions reach `compareVersions` in the planners; validate them here so
   // a malformed argument names itself before any npm or gh call.
-  compareVersions(candidate, candidate);
-  compareVersions(pinned, pinned);
-  return { candidate, pinned, result, runUrl, dryRun };
+  assertVersion(candidate);
+  assertVersion(pinned);
+  return { candidate, pinned, result, runUrl, paseoVersions, dryRun };
+}
+
+function assertOnBaseBranch(): void {
+  const ref = process.env.GITHUB_REF;
+  if (ref !== `refs/heads/${BASE_BRANCH}`) throw new NotOnBaseBranch(ref);
 }
 
 async function readPinned(): Promise<string> {
-  const url = new URL("../tests/simulation/package.json", import.meta.url);
-  const pkg = JSON.parse(await readFile(url, "utf8")) as { dependencies?: Record<string, string> };
-  return pinnedClaudeCode(pkg.dependencies ?? {});
+  return pinnedClaudeCode(await readSimulationDependencies());
 }
 
-function parseGhJson(output: string, command: string): unknown {
-  try {
-    return JSON.parse(output);
-  } catch (error) {
-    if (error instanceof SyntaxError) throw new InvalidGhPayload(command, "json");
-    throw error;
-  }
-}
-
-async function readOpenPrs(): Promise<TrackedPr[]> {
-  const output = await gh(["pr", "list", "--state", "open", "--head", UPDATE_BRANCH, "--json", "number,body"]);
-  return parseOpenPrs(parseGhJson(output, "pr list"));
+// GitHub allows one open PR per head/base, so the first is the tracked bump PR;
+// a fork can reuse the head name and is dropped by `parseOpenPrs`.
+async function readOpenPrs(): Promise<TrackedPr | null> {
+  const output = await gh([
+    "pr",
+    "list",
+    "--state",
+    "open",
+    "--head",
+    UPDATE_BRANCH,
+    "--base",
+    BASE_BRANCH,
+    "--json",
+    "number,body,isCrossRepository",
+  ]);
+  return parseOpenPrs(parseGhJson(output, "pr list"))[0] ?? null;
 }
 
 async function readFailureIssues(): Promise<FailureIssue[]> {
-  const output = await gh([
-    "issue",
-    "list",
-    "--state",
-    "all",
-    "--label",
-    UPDATE_LABEL,
-    "--limit",
-    "200",
-    "--json",
-    "number,state,body,comments",
-  ]);
-  return parseFailureIssues(parseGhJson(output, "issue list"));
+  return failureIssues(await listBotIssues(UPDATE_LABEL, "open"));
 }
 
 async function runSelect(options: SelectOptions): Promise<void> {
   const pinned = await readPinned();
   const paseoVersions = stablePaseoVersions();
   const packument = parsePackument(await fetchRegistryJson(PACKUMENT_URL, PACKUMENT_TIMEOUT_MS), PACKUMENT_URL);
-  const openPrs = await readOpenPrs();
+  const openPr = await readOpenPrs();
   const issues = await readFailureIssues();
   const decision = planSelection({
     packument,
     pinned,
     nowMs: Date.now(),
     minAgeMs: options.minAgeDays * DAY_MS,
-    openPr: openPrs[0] ?? null,
+    openPr,
     issues,
     force: options.force,
   });
@@ -245,8 +307,8 @@ async function runSelect(options: SelectOptions): Promise<void> {
 
 async function reportSuccess(options: ReportOptions): Promise<void> {
   const currentPinned = await readPinned();
-  const openPrs = await readOpenPrs();
-  const action = planPrAction({ candidate: options.candidate, pinned: currentPinned, openPr: openPrs[0] ?? null });
+  const openPr = await readOpenPrs();
+  const action = planPrAction({ candidate: options.candidate, pinned: currentPinned, openPr });
   console.log(JSON.stringify({ action }));
   if (options.dryRun || action.kind === "none") return;
 
@@ -278,24 +340,15 @@ async function reportSuccess(options: ReportOptions): Promise<void> {
   await runCommand("git", ["add", "tests/simulation/package.json", "tests/simulation/package-lock.json"]);
   await runCommand("git", ["commit", "-m", prTitle(options.candidate)]);
   await runCommand("git", ["push", "--force", "origin", `HEAD:refs/heads/${UPDATE_BRANCH}`]);
-  await gh([
-    "label",
-    "create",
-    UPDATE_LABEL,
-    "--color",
-    "1d76db",
-    "--description",
-    "Claude Code simulation updates",
-    "--force",
-  ]);
-  const body = prBody(options.candidate, currentPinned, options.runUrl, stablePaseoVersions());
+  await ensureLabel(UPDATE_LABEL, "1d76db", "Claude Code simulation updates");
+  const body = prBody(options.candidate, currentPinned, options.runUrl, options.paseoVersions);
   switch (action.kind) {
     case "create":
       await gh([
         "pr",
         "create",
         "--base",
-        "main",
+        BASE_BRANCH,
         "--head",
         UPDATE_BRANCH,
         "--title",
@@ -323,22 +376,15 @@ async function reportFailure(options: ReportOptions): Promise<void> {
   const owner = process.env.GITHUB_REPOSITORY_OWNER || undefined;
   switch (action.kind) {
     case "open":
-      await gh([
-        "label",
-        "create",
-        UPDATE_LABEL,
-        "--color",
-        "1d76db",
-        "--description",
-        "Claude Code simulation updates",
-        "--force",
-      ]);
+      await ensureLabel(UPDATE_LABEL, "1d76db", "Claude Code simulation updates");
       await gh(
         ["issue", "create", "--title", failureIssueTitle(), "--label", UPDATE_LABEL, "--body-file", "-"],
         failureIssueBody(options.candidate, options.pinned, options.runUrl, owner),
       );
       return;
-    case "comment":
+    case "record":
+      // Record before notifying, so a failed step never repeats a notification.
+      await updateIssueBody(action.issue, action.body);
       await gh(
         ["issue", "comment", String(action.issue), "--body-file", "-"],
         failureCommentBody(options.candidate, options.pinned, options.runUrl, owner),
@@ -366,12 +412,18 @@ async function main(): Promise<void> {
   const [subcommand, ...rest] = process.argv.slice(2);
   if (subcommand === undefined) throw new MissingArgument("subcommand");
   switch (subcommand) {
-    case "select":
-      await runSelect(parseSelectArgs(rest));
+    case "select": {
+      const options = parseSelectArgs(rest);
+      assertOnBaseBranch();
+      await runSelect(options);
       return;
-    case "report":
-      await runReport(parseReportArgs(rest));
+    }
+    case "report": {
+      const options = parseReportArgs(rest);
+      assertOnBaseBranch();
+      await runReport(options);
       return;
+    }
     default:
       throw new UnknownSubcommand(subcommand);
   }

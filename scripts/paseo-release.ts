@@ -1,26 +1,44 @@
 /**
  * Decides which Paseo releases to announce: a new minor line's betas and its first release, never a
- * patch. Each line gets one issue; later versions of the line are comments on it. Pure; the CLI acts.
+ * patch. Each line gets one issue; later versions are recorded in the body and notified by a comment.
+ * Pure; the CLI acts.
  *
  * The baseline is the newest Paseo CLI the native simulation runs, not the SDK pin: the package stays
  * compiled against SDK 0.16.2 as its minimum contract, so the pin never moves when a line is supported.
  */
+
+import { z } from "zod";
+import { appendMarker } from "./github-records";
 
 export interface DistTags {
   latest?: string;
   beta?: string;
 }
 
-/** A watch issue, read back from the markers in its body and comments. */
+/** A watch issue, read back from the markers in its body only; comments only notify. */
 export interface WatchIssue {
   number: number;
   line: string;
   versions: string[];
+  body: string;
 }
 
 export type Action =
   | { kind: "open"; line: string; version: string }
-  | { kind: "comment"; issue: number; line: string; version: string };
+  | { kind: "comment"; issue: number; line: string; version: string; body: string };
+
+// The npm registry's dist-tags document: tag names to version strings.
+export const distTagsSchema = z.record(z.string(), z.string());
+
+// The npm registry's dist-tags document had the wrong shape; `url` is where it came from.
+export class InvalidDistTags extends Error {
+  override readonly name = "InvalidDistTags";
+  readonly url: string;
+  constructor(url: string) {
+    super(`invalid npm dist-tags from ${url}`);
+    this.url = url;
+  }
+}
 
 interface Version {
   core: [number, number, number];
@@ -64,6 +82,18 @@ function compareIdentifiers(left: string, right: string): number {
 /** Whether `version` carries a prerelease suffix; throws `InvalidVersion` when malformed. */
 export function isPrerelease(version: string): boolean {
   return parseVersion(version).pre.length > 0;
+}
+
+/** Asserts that `text` is an exact version, throwing `InvalidVersion` otherwise. */
+export function assertVersion(text: string): void {
+  parseVersion(text);
+}
+
+/** The registry's dist-tags document, validated at the read boundary. */
+export function parseDistTags(raw: unknown, url: string): Record<string, string> {
+  const parsed = distTagsSchema.safeParse(raw);
+  if (!parsed.success) throw new InvalidDistTags(url);
+  return parsed.data;
 }
 
 /** Semantic-version order: core first, then a prerelease below its release. */
@@ -118,22 +148,22 @@ export function planActions(tags: DistTags, tested: string, issues: WatchIssue[]
     const line = lineOf(version);
     const issue = issues.find((candidate) => candidate.line === line);
     if (!issue) actions.push({ kind: "open", line, version });
-    else if (!issue.versions.includes(version)) actions.push({ kind: "comment", issue: issue.number, line, version });
+    else if (!issue.versions.includes(version)) {
+      actions.push({ kind: "comment", issue: issue.number, line, version, body: appendMarker(issue.body, marker(version)) });
+    }
   }
   return actions;
 }
 
-/** `texts` are the issue body and its comments; an issue without a marker is not a watch issue. */
-export function readIssue(number: number, texts: string[]): WatchIssue | null {
+/** An issue is read back from the markers in its body; comments only notify. */
+export function readIssue(number: number, body: string): WatchIssue | null {
   let line: string | undefined;
   const versions: string[] = [];
-  for (const text of texts) {
-    for (const match of text.matchAll(MARKER)) {
-      line ??= match[1];
-      versions.push(match[2]);
-    }
+  for (const match of body.matchAll(MARKER)) {
+    line ??= match[1];
+    versions.push(match[2]);
   }
-  return line ? { number, line, versions } : null;
+  return line ? { number, line, versions, body } : null;
 }
 
 function marker(version: string): string {
@@ -171,8 +201,7 @@ export function commentBody(version: string, owner: string | undefined): string 
   const what = parseVersion(version).pre.length
     ? `Paseo **${version}** is on npm under the \`beta\` tag.`
     : `Paseo **${version}** is released under the \`latest\` tag. Recheck the pull request against it, then merge it.`;
-  return `${marker(version)}
-${mention(owner)}${what}
+  return `${mention(owner)}${what}
 
 Release notes: ${notes(version)}
 `;

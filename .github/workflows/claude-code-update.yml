@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       min_age_days:
-        description: 'Minimum release age in days before testing (0 to test latest immediately)'
+        description: 'Minimum release age in days before testing; empty uses the script default (three days), 0 tests latest immediately'
         required: false
-        default: '3'
+        default: ''
         type: string
       dry_run:
         description: 'Run selection and simulation without opening a PR or issue'
@@ -29,6 +29,11 @@ concurrency:
 
 jobs:
   select:
+    # Lists the open bump PR and failure issues to skip a candidate already handled.
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -46,14 +51,18 @@ jobs:
         name: Select mature Claude Code candidate
         env:
           GH_TOKEN: ${{ github.token }}
-          MIN_AGE_DAYS: ${{ inputs.min_age_days || '3' }}
+          MIN_AGE_DAYS: ${{ inputs.min_age_days }}
           FORCE_FLAG: ${{ github.event_name == 'workflow_dispatch' && '--force' || '' }}
+        # The script refuses any ref but its base branch; an empty age uses its default.
         run: |
-          args=(select --min-age-days "$MIN_AGE_DAYS" --github-output "$GITHUB_OUTPUT")
+          args=(select --github-output "$GITHUB_OUTPUT")
+          if [ -n "$MIN_AGE_DAYS" ]; then
+            args+=(--min-age-days "$MIN_AGE_DAYS")
+          fi
           if [ -n "$FORCE_FLAG" ]; then
             args+=("$FORCE_FLAG")
           fi
-          node --import tsx scripts/run-claude-code-update.ts "${args[@]}"
+          npm run claude-code-update -- "${args[@]}"
 
   simulate:
     needs: select
@@ -86,7 +95,12 @@ jobs:
         env:
           CANDIDATE: ${{ needs.select.outputs.candidate }}
         run: npm install --prefix tests/simulation --ignore-scripts --no-audit --no-fund --no-save --package-lock=false "@anthropic-ai/claude-code@${CANDIDATE}"
-      - run: node --no-maglev tests/simulation/run.mjs --paseo ${{ matrix.paseo }} --expect-platform ${{ matrix.platform }}
+      # The lane fails unless the native executable reports the candidate version.
+      - name: Run simulation against the candidate
+        shell: bash
+        env:
+          CANDIDATE: ${{ needs.select.outputs.candidate }}
+        run: node --no-maglev tests/simulation/run.mjs --paseo ${{ matrix.paseo }} --expect-platform ${{ matrix.platform }} --expect-claude "$CANDIDATE"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -104,7 +118,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      # An explicit ref fetches that branch's current tip rather than the commit
+      # the run started from, so the pin is re-read after the simulation and the
+      # bump is built on it; select already refused any ref but the base branch.
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -116,11 +135,12 @@ jobs:
           CANDIDATE: ${{ needs.select.outputs.candidate }}
           PINNED: ${{ needs.select.outputs.pinned }}
           SIMULATE_RESULT: ${{ needs.simulate.result }}
+          PASEO_VERSIONS: ${{ needs.select.outputs.paseo_versions }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           DRY_RUN_FLAG: ${{ inputs.dry_run && '--dry-run' || '' }}
         run: |
-          args=(report --candidate "$CANDIDATE" --pinned "$PINNED" --result "$SIMULATE_RESULT" --run-url "$RUN_URL")
+          args=(report --candidate "$CANDIDATE" --pinned "$PINNED" --result "$SIMULATE_RESULT" --run-url "$RUN_URL" --paseo-versions "$PASEO_VERSIONS")
           if [ -n "$DRY_RUN_FLAG" ]; then
             args+=("$DRY_RUN_FLAG")
           fi
-          node --import tsx scripts/run-claude-code-update.ts "${args[@]}"
+          npm run claude-code-update -- "${args[@]}"

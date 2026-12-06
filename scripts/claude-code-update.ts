@@ -5,10 +5,12 @@
  */
 
 import { z } from "zod";
-import { InvalidVersion, compareVersions, isPrerelease } from "./paseo-release";
+import { appendMarker, InvalidGhPayload, type BotIssue } from "./github-records";
+import { assertVersion, compareVersions, distTagsSchema, InvalidVersion, isPrerelease } from "./paseo-release";
 
 export const CLAUDE_CODE_PACKAGE = "@anthropic-ai/claude-code";
 export const UPDATE_BRANCH = "chore/claude-code-update";
+export const BASE_BRANCH = "main";
 export const UPDATE_LABEL = "claude-code-update";
 // One calendar day in milliseconds, used to express the release maturity window.
 export const DAY_MS = 24 * 60 * 60_000;
@@ -34,7 +36,7 @@ export interface TrackedPr {
 
 export interface FailureIssue {
   number: number;
-  state: "OPEN" | "CLOSED";
+  body: string;
   versions: string[];
 }
 
@@ -51,7 +53,7 @@ export type PrAction =
 
 export type FailureAction =
   | { kind: "open"; candidate: string; pinned: string }
-  | { kind: "comment"; issue: number; candidate: string; pinned: string }
+  | { kind: "record"; issue: number; candidate: string; pinned: string; body: string }
   | { kind: "none"; issue: number; candidate: string };
 
 // `tests/simulation/package.json` pins no `@anthropic-ai/claude-code` version.
@@ -74,18 +76,6 @@ export class InvalidPackument extends Error {
   }
 }
 
-// A `gh` JSON response did not match the expected schema.
-export class InvalidGhPayload extends Error {
-  override readonly name = "InvalidGhPayload";
-  readonly command: string;
-  readonly field: string;
-  constructor(command: string, field: string) {
-    super(`invalid gh payload for ${command}: ${field}`);
-    this.command = command;
-    this.field = field;
-  }
-}
-
 // External JSON is validated at the boundary; each field gets its own schema so
 // a malformed payload names the field that failed.
 const packumentVersionSchema = z.object({
@@ -100,23 +90,13 @@ const timeSchema = z
   .record(z.string(), z.string())
   .refine((time) => Object.keys(time).length > 0);
 
-const distTagsSchema = z.record(z.string(), z.string());
-
 const packumentRootSchema = z.record(z.string(), z.unknown());
 
 const openPrsSchema = z.array(
   z.object({
     number: z.number().int().positive(),
     body: z.string(),
-  }),
-);
-
-const failureIssuesSchema = z.array(
-  z.object({
-    number: z.number().int().positive(),
-    state: z.enum(["OPEN", "CLOSED"]),
-    body: z.string(),
-    comments: z.array(z.object({ body: z.string() })),
+    isCrossRepository: z.boolean(),
   }),
 );
 
@@ -143,9 +123,8 @@ export function pinnedClaudeCode(dependencies: Record<string, string>): string {
   const pinned = dependencies[CLAUDE_CODE_PACKAGE];
   if (typeof pinned !== "string") throw new NoPinnedClaudeCodeVersion();
   const version = pinned.trim();
-  // An exact pin gives the same version twice; a range such as `^2.1.306`
-  // throws `InvalidVersion` from the parser.
-  compareVersions(version, version);
+  // A range such as `^2.1.306` throws `InvalidVersion` from the parser.
+  assertVersion(version);
   return version;
 }
 
@@ -169,21 +148,9 @@ export function parsePackument(raw: unknown, url: string): Packument {
 export function parseOpenPrs(raw: unknown): TrackedPr[] {
   const parsed = openPrsSchema.safeParse(raw);
   if (!parsed.success) throw new InvalidGhPayload("pr list", "root");
-  return parsed.data.map(readTrackedPr);
-}
-
-export function parseFailureIssues(raw: unknown): FailureIssue[] {
-  const parsed = failureIssuesSchema.safeParse(raw);
-  if (!parsed.success) throw new InvalidGhPayload("issue list", "root");
-  return parsed.data
-    .map((issue) =>
-      readFailureIssue({
-        number: issue.number,
-        state: issue.state,
-        texts: [issue.body, ...issue.comments.map((comment) => comment.body)],
-      }),
-    )
-    .filter((issue): issue is FailureIssue => issue !== null);
+  // A fork may use the same head branch name; only a same-repository PR can be
+  // the bump branch this repository owns.
+  return parsed.data.filter((pr) => !pr.isCrossRepository).map(readTrackedPr);
 }
 
 export function selectMatureCandidate(
@@ -193,9 +160,9 @@ export function selectMatureCandidate(
   minAgeMs: number,
 ): string | null {
   // Throws `InvalidVersion` when the pin or `dist-tags.latest` is not an exact version.
-  compareVersions(pinned, pinned);
+  assertVersion(pinned);
   const latest = packument.distTags.latest;
-  if (latest !== undefined) compareVersions(latest, latest);
+  if (latest !== undefined) assertVersion(latest);
   const candidates: string[] = [];
   for (const [version, meta] of Object.entries(packument.versions)) {
     if (meta.deprecated) continue;
@@ -222,12 +189,31 @@ export function readTrackedPr(pr: { number: number; body: string }): TrackedPr {
   return { number: pr.number, version: match?.[1] ?? null };
 }
 
-export function readFailureIssue(issue: { number: number; state: "OPEN" | "CLOSED"; texts: string[] }): FailureIssue | null {
-  const versions: string[] = [];
-  for (const text of issue.texts) {
-    for (const match of text.matchAll(FAILURE_MARKER)) versions.push(match[1]);
-  }
-  return versions.length > 0 ? { number: issue.number, state: issue.state, versions } : null;
+export function readFailureIssue(issue: { number: number; body: string }): FailureIssue | null {
+  const versions = [...issue.body.matchAll(FAILURE_MARKER)].map((match) => match[1]);
+  return versions.length > 0 ? { number: issue.number, body: issue.body, versions } : null;
+}
+
+/** The bot-authored issues under the update label that carry a failure marker. */
+export function failureIssues(issues: BotIssue[]): FailureIssue[] {
+  return issues
+    .map((issue) => readFailureIssue({ number: issue.number, body: issue.body }))
+    .filter((issue): issue is FailureIssue => issue !== null);
+}
+
+/**
+ * Whether a candidate is already reported on any open tracker, must be recorded
+ * on the first one, or needs a tracker of its own.
+ */
+export function failureTracker(
+  issues: FailureIssue[],
+  candidate: string,
+): { kind: "reported"; issue: number } | { kind: "record"; issue: FailureIssue } | { kind: "open" } {
+  const reported = issues.find((issue) => issue.versions.includes(candidate));
+  if (reported) return { kind: "reported", issue: reported.number };
+  const first = issues[0];
+  if (first) return { kind: "record", issue: first };
+  return { kind: "open" };
 }
 
 export function planSelection(input: {
@@ -246,9 +232,9 @@ export function planSelection(input: {
     return { kind: "none", reason: "pr-already-open", candidate, pr: openPr.number };
   }
   if (!force) {
-    const reported = issues.find((issue) => issue.state === "OPEN" && issue.versions.includes(candidate));
-    if (reported) {
-      return { kind: "none", reason: "failure-already-reported", candidate, issue: reported.number };
+    const tracker = failureTracker(issues, candidate);
+    if (tracker.kind === "reported") {
+      return { kind: "none", reason: "failure-already-reported", candidate, issue: tracker.issue };
     }
   }
   return { kind: "test", candidate, pinned };
@@ -273,10 +259,21 @@ export function planFailureAction(input: {
   issues: FailureIssue[];
 }): FailureAction {
   const { candidate, pinned, issues } = input;
-  const open = issues.find((issue) => issue.state === "OPEN");
-  if (!open) return { kind: "open", candidate, pinned };
-  if (open.versions.includes(candidate)) return { kind: "none", issue: open.number, candidate };
-  return { kind: "comment", issue: open.number, candidate, pinned };
+  const tracker = failureTracker(issues, candidate);
+  switch (tracker.kind) {
+    case "reported":
+      return { kind: "none", issue: tracker.issue, candidate };
+    case "record":
+      return {
+        kind: "record",
+        issue: tracker.issue.number,
+        candidate,
+        pinned,
+        body: appendMarker(tracker.issue.body, failureMarker(candidate)),
+      };
+    case "open":
+      return { kind: "open", candidate, pinned };
+  }
 }
 
 export function prTitle(candidate: string): string {
@@ -293,7 +290,8 @@ Bumps the simulation pin for \`${CLAUDE_CODE_PACKAGE}\` from \`${pinned}\` to \`
 - Simulation run: ${runUrl}
 - Release notes: ${releaseNotes(candidate)}
 
-Pull requests created with \`GITHUB_TOKEN\` do not trigger \`check.yml\` automatically; re-run it or push with a token that starts workflows.`;
+Pull requests created with \`GITHUB_TOKEN\` start their checks in an approval-required state; a maintainer selects
+**Approve workflows to run** on the pull request.`;
 }
 
 export function failureIssueTitle(): string {
@@ -323,8 +321,7 @@ export function failureCommentBody(
   runUrl: string,
   owner: string | undefined,
 ): string {
-  return `${failureMarker(candidate)}
-${mention(owner)}Claude Code **${candidate}** also failed the simulation compatibility check while the plugin pins **${pinned}**.
+  return `${mention(owner)}Claude Code **${candidate}** also failed the simulation compatibility check while the plugin pins **${pinned}**.
 
 - Simulation run: ${runUrl}
 - Release notes: ${releaseNotes(candidate)}`;

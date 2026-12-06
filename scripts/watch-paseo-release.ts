@@ -2,42 +2,45 @@
  * Announces new Paseo releases as issues on this repository: see `paseo-release.ts` for which ones.
  * `--dry-run` reads npm and the issues but only prints what it would post.
  */
-import { readFile } from "node:fs/promises";
-import { REGISTRY_TIMEOUT_MS, fetchRegistryJson, gh } from "./ci-io";
+import {
+  REGISTRY_TIMEOUT_MS,
+  ensureLabel,
+  fetchRegistryJson,
+  gh,
+  listBotIssues,
+  readSimulationDependencies,
+  updateIssueBody,
+} from "./ci-io";
 import {
   commentBody,
   issueBody,
   issueTitle,
   newestTested,
+  parseDistTags,
   planActions,
   readIssue,
   type DistTags,
   type WatchIssue,
 } from "./paseo-release";
 
-export { GhCommandFailed, RegistryError } from "./ci-io";
-
 const TAGS_URL = "https://registry.npmjs.org/-/package/@getpaseo%2Fcli/dist-tags";
 const LABEL = "paseo-release";
 
 async function fetchTags(): Promise<DistTags> {
-  const body = (await fetchRegistryJson(TAGS_URL, REGISTRY_TIMEOUT_MS)) as Record<string, unknown>;
-  const tag = (name: string) => (typeof body[name] === "string" ? body[name] : undefined);
-  return { latest: tag("latest"), beta: tag("beta") };
+  const tags = parseDistTags(await fetchRegistryJson(TAGS_URL, REGISTRY_TIMEOUT_MS), TAGS_URL);
+  return { latest: tags.latest, beta: tags.beta };
 }
 
 async function readTested(): Promise<string> {
-  const url = new URL("../tests/simulation/package.json", import.meta.url);
-  const pkg = JSON.parse(await readFile(url, "utf8")) as { dependencies?: Record<string, string> };
-  return newestTested(pkg.dependencies ?? {});
+  return newestTested(await readSimulationDependencies());
 }
 
+// Closed issues still stop a line from being announced again; there is about
+// one issue per Paseo line, so 200 is ample.
 async function readIssues(): Promise<WatchIssue[]> {
-  const listed = JSON.parse(
-    await gh(["issue", "list", "--state", "all", "--label", LABEL, "--limit", "200", "--json", "number,body,comments"]),
-  ) as Array<{ number: number; body: string; comments: Array<{ body: string }> }>;
-  return listed.flatMap((issue) => {
-    const read = readIssue(issue.number, [issue.body, ...issue.comments.map((comment) => comment.body)]);
+  const issues = await listBotIssues(LABEL, "all");
+  return issues.flatMap((issue) => {
+    const read = readIssue(issue.number, issue.body);
     return read ? [read] : [];
   });
 }
@@ -51,10 +54,12 @@ async function main(): Promise<void> {
   if (dryRun) return;
   for (const action of actions) {
     if (action.kind === "open") {
-      await gh(["label", "create", LABEL, "--color", "0366d6", "--description", "New Paseo releases", "--force"]);
+      await ensureLabel(LABEL, "0366d6", "New Paseo releases");
       const body = issueBody(action.line, action.version, tested, owner);
       console.log(await gh(["issue", "create", "--title", issueTitle(action.line), "--label", LABEL, "--body-file", "-"], body));
     } else {
+      // Record before notifying, so a failed step never repeats a notification.
+      await updateIssueBody(action.issue, action.body);
       console.log(await gh(["issue", "comment", String(action.issue), "--body-file", "-"], commentBody(action.version, owner)));
     }
   }
