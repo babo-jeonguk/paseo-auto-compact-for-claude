@@ -167,6 +167,11 @@ test("selectMatureCandidate chooses the newest mature stable version up to dist-
   const exactNow = Date.parse("2026-12-05T17:10:04.750Z") + DEFAULT_MIN_RELEASE_AGE_MS;
   assert.equal(selectMatureCandidate(packument, "2.1.335", exactNow, DEFAULT_MIN_RELEASE_AGE_MS), "2.1.337");
   assert.equal(selectMatureCandidate(packument, "2.1.335", exactNow - 1, DEFAULT_MIN_RELEASE_AGE_MS), null);
+  // Malformed dist-tags.latest fails closed instead of silently skipping all candidates.
+  assert.throws(
+    () => selectMatureCandidate({ ...packument, distTags: { latest: "bad-tag" } }, "2.1.306", NOW_MS, 0),
+    sameAs(anInstanceOf(InvalidVersion, { name: "InvalidVersion", text: "bad-tag" })),
+  );
 });
 
 test("planSelection skips redundant runs unless forced, and retests newer candidates or closed issues", () => {
