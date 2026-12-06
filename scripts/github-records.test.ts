@@ -1,39 +1,81 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { anInstanceOf, sameAs } from "../tests/support/same";
-import { BOT_LOGIN, InvalidGhPayload, appendMarker, parseBotIssues, parseGhJson } from "./github-records";
+import {
+  BOT_LOGIN,
+  BOT_TYPE,
+  InvalidGhPayload,
+  parseCommentPages,
+  parseGhJson,
+  parseIssuePages,
+  parsePullPages,
+} from "./github-records";
 
-test("gh output that is not JSON fails as a gh payload error naming the command", () => {
-  assert.deepEqual(parseGhJson('[{"number":1}]', "issue list"), [{ number: 1 }]);
+const BOT = { login: "github-actions[bot]", type: "Bot" };
+
+test("gh output that is not JSON fails as a gh payload error naming the read", () => {
+  assert.deepEqual(parseGhJson('[[{"number":1}]]', "issues"), [[{ number: 1 }]]);
   assert.throws(
-    () => parseGhJson("not json", "issue list"),
-    sameAs(anInstanceOf(InvalidGhPayload, { name: "InvalidGhPayload", command: "issue list", field: "json" })),
+    () => parseGhJson("not json", "issues"),
+    sameAs(anInstanceOf(InvalidGhPayload, { name: "InvalidGhPayload", command: "issues", field: "json" })),
   );
 });
 
-test("only issues the Actions bot opened are automation records; anyone else's are ignored", () => {
-  assert.equal(BOT_LOGIN, "app/github-actions", "the author form gh --json prints for the Actions bot");
-  const issues = parseBotIssues([
-    { number: 1, body: "bot body", author: { login: "app/github-actions", is_bot: true } },
-    { number: 2, body: "human body", author: { login: "someone", is_bot: false } },
-    { number: 3, body: "another app", author: { login: "app/renovate", is_bot: true } },
-    { number: 4, body: "user named like the bot", author: { login: "app/github-actions", is_bot: false } },
+test("only issues the Actions bot opened are records; pull requests and anyone else's issues are not", () => {
+  assert.equal(BOT_LOGIN, "github-actions[bot]", "the REST login of the Actions bot");
+  assert.equal(BOT_TYPE, "Bot");
+  const issues = parseIssuePages([
+    [
+      { number: 1, body: "bot body", user: BOT },
+      { number: 2, body: null, user: BOT },
+      { number: 3, body: "bump PR", user: BOT, pull_request: { url: "https://example.test/pulls/3" } },
+    ],
+    [
+      { number: 4, body: "human", user: { login: "someone", type: "User" } },
+      { number: 5, body: "named like the bot", user: { login: "github-actions[bot]", type: "User" } },
+      { number: 6, body: "another app", user: { login: "renovate[bot]", type: "Bot" } },
+    ],
+    [],
   ]);
-  assert.deepEqual(issues, [{ number: 1, body: "bot body" }]);
+  assert.deepEqual(issues, [
+    { number: 1, body: "bot body" },
+    { number: 2, body: "" },
+  ]);
 });
 
-test("an issue list of the wrong shape fails as a gh payload error", () => {
-  assert.throws(
-    () => parseBotIssues({ not: "an array" }),
-    sameAs(anInstanceOf(InvalidGhPayload, { name: "InvalidGhPayload", command: "issue list", field: "root" })),
-  );
-  assert.throws(
-    () => parseBotIssues([{ number: 1, body: "b" }]),
-    sameAs(anInstanceOf(InvalidGhPayload, { name: "InvalidGhPayload", command: "issue list", field: "root" })),
-  );
+test("only comments the Actions bot posted are records, in order across pages", () => {
+  const comments = parseCommentPages([
+    [
+      { body: "first", user: BOT },
+      { body: "forged", user: { login: "someone", type: "User" } },
+    ],
+    [
+      { body: null, user: BOT },
+      { body: "second", user: BOT },
+    ],
+  ]);
+  assert.deepEqual(comments, ["first", "", "second"]);
 });
 
-test("a marker is appended to a record body on its own line", () => {
-  assert.equal(appendMarker("first\n<!-- m1 -->\n\n", "<!-- m2 -->"), "first\n<!-- m1 -->\n<!-- m2 -->\n");
-  assert.equal(appendMarker("", "<!-- m1 -->"), "<!-- m1 -->\n");
+test("pull requests are read across pages with an absent body read as empty", () => {
+  assert.deepEqual(parsePullPages([[{ number: 90, body: null }], [{ number: 91, body: "b" }]]), [
+    { number: 90, body: "" },
+    { number: 91, body: "b" },
+  ]);
+  assert.deepEqual(parsePullPages([[]]), []);
+});
+
+test("REST pages of the wrong shape fail as a gh payload error naming the read", () => {
+  const cases: Array<[(raw: unknown) => unknown, string, unknown]> = [
+    [parseIssuePages, "issues", [{ number: 1, body: "b", user: BOT }]],
+    [parseIssuePages, "issues", [[{ number: 1, body: "b" }]]],
+    [parseCommentPages, "comments", [[{ body: "b", user: { login: "x" } }]]],
+    [parsePullPages, "pulls", { not: "pages" }],
+  ];
+  for (const [parse, command, raw] of cases) {
+    assert.throws(
+      () => parse(raw),
+      sameAs(anInstanceOf(InvalidGhPayload, { name: "InvalidGhPayload", command, field: "root" })),
+    );
+  }
 });

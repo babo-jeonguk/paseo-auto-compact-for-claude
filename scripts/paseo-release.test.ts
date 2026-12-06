@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { anInstanceOf, sameAs } from "../tests/support/same";
-import { appendMarker } from "./github-records";
 import {
   assertVersion,
   commentBody,
@@ -73,42 +72,36 @@ test("the first watched version of a line opens its issue", () => {
 });
 
 test("later versions of the line are recorded once on its issue, open or closed", () => {
-  const body = issueBody("0.17", "0.17.0-beta.1", "0.16.0", undefined);
-  const issue: WatchIssue = { number: 41, line: "0.17", versions: ["0.17.0-beta.1"], body };
-  const recorded = (version: string) =>
-    appendMarker(body, `<!-- paseo-release-watch line=0.17 version=${version} -->`);
+  const issue: WatchIssue = { number: 41, line: "0.17", versions: ["0.17.0-beta.1"] };
   assert.deepEqual(planActions({ latest: "0.16.1", beta: "0.17.0-beta.2" }, "0.16.0", [issue]), [
-    { kind: "comment", issue: 41, line: "0.17", version: "0.17.0-beta.2", body: recorded("0.17.0-beta.2") },
+    { kind: "comment", issue: 41, line: "0.17", version: "0.17.0-beta.2" },
   ]);
   assert.deepEqual(planActions({ latest: "0.17.0", beta: "0.17.0" }, "0.16.0", [issue]), [
-    { kind: "comment", issue: 41, line: "0.17", version: "0.17.0", body: recorded("0.17.0") },
+    { kind: "comment", issue: 41, line: "0.17", version: "0.17.0" },
   ]);
   assert.deepEqual(planActions({ latest: "0.16.1", beta: "0.17.0-beta.1" }, "0.16.0", [issue]), [], "already recorded");
-  const other: WatchIssue = { number: 40, line: "0.16", versions: ["0.16.0-beta.1", "0.16.0"], body: "" };
+  const other: WatchIssue = { number: 40, line: "0.16", versions: ["0.16.0-beta.1", "0.16.0"] };
   assert.deepEqual(planActions({ latest: "0.16.1", beta: "0.17.0-beta.1" }, "0.16.0", [other]), [
     { kind: "open", line: "0.17", version: "0.17.0-beta.1" },
   ]);
 });
 
-test("an issue is read back from the markers in its body only; comments only notify", () => {
+test("an issue is read back from the markers its own posts carry, each post being one record", () => {
   const owner = "maintainer";
   const body = issueBody("0.17", "0.17.0-beta.1", "0.16.0", owner);
   assert.match(body, /@maintainer/);
   assert.match(body, /releases\/tag\/v0\.17\.0-beta\.1/);
   assert.match(body, /test:simulation:0\.17/);
   assert.match(issueTitle("0.17"), /0\.17/);
-  const comment = commentBody("0.17.0-beta.2", owner);
-  assert.match(comment, /@maintainer/);
-  assert.doesNotMatch(comment, /<!--/, "a comment carries no marker");
-  assert.doesNotMatch(commentBody("0.17.0", undefined), /@/);
-  const recorded = appendMarker(body, "<!-- paseo-release-watch line=0.17 version=0.17.0-beta.2 -->");
-  assert.deepEqual(readIssue(41, recorded), {
+  const comments = [commentBody("0.17.0-beta.2", owner), commentBody("0.17.0", undefined)];
+  assert.match(comments[0], /@maintainer/);
+  assert.doesNotMatch(comments[1], /@/);
+  assert.deepEqual(readIssue(41, [body, ...comments]), {
     number: 41,
     line: "0.17",
-    versions: ["0.17.0-beta.1", "0.17.0-beta.2"],
-    body: recorded,
+    versions: ["0.17.0-beta.1", "0.17.0-beta.2", "0.17.0"],
   });
-  assert.equal(readIssue(42, "An issue someone wrote by hand."), null);
+  assert.equal(readIssue(42, ["An issue someone wrote by hand."]), null);
 });
 
 test("an exact version is asserted by name; anything else is not a version", () => {

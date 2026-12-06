@@ -18,11 +18,13 @@ const GH_STDERR = 'gh: authentication required';
 // A dry run with both dependencies faked ends within a second or two (most of
 // it loading tsx); this bounds only a hung child.
 const WATCH_MS = 30_000;
-const ISSUE_LIST = ['gh', 'issue', 'list', '--state', 'all', '--label', 'paseo-release', '--limit', '200',
-  '--json', 'number,body,author'];
-const BOT = { login: 'app/github-actions', is_bot: true };
+const API = ['gh', 'api', '--paginate', '--slurp'];
+const ISSUES = [...API, 'repos/{owner}/{repo}/issues?labels=paseo-release&state=all&per_page=100'];
+const COMMENTS = number => [...API, `repos/{owner}/{repo}/issues/${number}/comments?per_page=100`];
+const BOT = { login: 'github-actions[bot]', type: 'Bot' };
+const SOMEONE = { login: 'someone', type: 'User' };
+const pages = (...items) => JSON.stringify([items]);
 const LINE = '999.1';
-const marker = version => `<!-- paseo-release-watch line=${LINE} version=${version} -->`;
 
 // Runs the watch with its dependencies faked; resolves with its exit code,
 // output and the exact commands it issued.
@@ -49,7 +51,7 @@ test('a failed gh call fails the watch with its own type, naming the command and
   const logged = await failedRun(t, 'gh');
   assert.ok(logged.includes('GhCommandFailed: '), logged);
   assert.ok(logged.includes(`stderr: ${inspect(`${GH_STDERR}\n`)}`), logged);
-  assert.ok(logged.includes("'issue',") && logged.includes("'list',"), logged);
+  assert.ok(logged.includes('GhCommandFailed: gh api --paginate --slurp repos/{owner}/{repo}/issues?labels=paseo-release'), logged);
 });
 
 test('a registry that answers with an error status fails the watch with its own type, naming the status and URL', async (t) => {
@@ -65,45 +67,65 @@ test('dist-tags of the wrong shape fail the watch with their own type, naming th
   assert.ok(logged.includes(`url: ${inspect(TAGS_URL)}`), logged);
 });
 
-test('only markers in the body of an issue the bot opened count as announced', async (t) => {
+test('only the bot\'s issues and comments count as announced; anyone else\'s markers are ignored', async (t) => {
   const { paseo } = await assertFixturesAhead();
-  const earlier = '999.1.0-beta.0';
-  // The bot's issue for the line records only the earlier beta; a marker for
-  // the new beta in a comment does not count, so the new beta is still recorded.
-  const botIssue = { number: 41, body: issueBody(LINE, earlier, paseo, undefined), author: BOT,
-    comments: [{ body: marker(PASEO_BETA) }] };
-  const recorded = await watch(t, ['--dry-run'], { WATCH_ISSUES: JSON.stringify([botIssue]) });
-  assert.equal(recorded.code, 0, recorded.stderr);
-  assert.deepEqual(JSON.parse(recorded.stdout).actions,
-    [{ kind: 'comment', issue: 41, line: LINE, version: PASEO_BETA, body: `${botIssue.body.trimEnd()}\n${marker(PASEO_BETA)}\n` }]);
-  assert.deepEqual(recorded.argvs, [ISSUE_LIST]);
+  const body = issueBody(LINE, '999.1.0-beta.0', paseo, undefined);
+  const announced = commentBody(PASEO_BETA, undefined);
 
-  // Someone else's issue carrying the line's marker in its body is not the line's issue.
-  const forged = { number: 42, body: issueBody(LINE, PASEO_BETA, paseo, undefined), author: { login: 'someone', is_bot: false } };
-  const opened = await watch(t, ['--dry-run'], { WATCH_ISSUES: JSON.stringify([forged]) });
-  assert.equal(opened.code, 0, opened.stderr);
-  assert.deepEqual(JSON.parse(opened.stdout).actions, [{ kind: 'open', line: LINE, version: PASEO_BETA }]);
+  const forgedComment = await watch(t, ['--dry-run'], {
+    WATCH_ISSUES: pages({ number: 41, body, user: BOT }),
+    WATCH_COMMENTS: JSON.stringify({ 41: [[{ body: announced, user: SOMEONE }]] }),
+  });
+  assert.equal(forgedComment.code, 0, forgedComment.stderr);
+  assert.deepEqual(JSON.parse(forgedComment.stdout).actions, [{ kind: 'comment', issue: 41, line: LINE, version: PASEO_BETA }]);
+  assert.deepEqual(forgedComment.argvs, [ISSUES, COMMENTS(41)]);
+
+  const botComment = await watch(t, ['--dry-run'], {
+    WATCH_ISSUES: pages({ number: 41, body, user: BOT }),
+    WATCH_COMMENTS: JSON.stringify({ 41: [[{ body: announced, user: BOT }]] }),
+  });
+  assert.equal(botComment.code, 0, botComment.stderr);
+  assert.deepEqual(JSON.parse(botComment.stdout).actions, []);
+  assert.deepEqual(botComment.argvs, [ISSUES, COMMENTS(41)]);
+
+  const forgedIssue = await watch(t, ['--dry-run'], {
+    WATCH_ISSUES: pages({ number: 42, body: issueBody(LINE, PASEO_BETA, paseo, undefined), user: SOMEONE }),
+  });
+  assert.equal(forgedIssue.code, 0, forgedIssue.stderr);
+  assert.deepEqual(JSON.parse(forgedIssue.stdout).actions, [{ kind: 'open', line: LINE, version: PASEO_BETA }]);
+  assert.deepEqual(forgedIssue.argvs, [ISSUES]);
 });
 
-test('a new line opens one labelled issue; a later version is recorded in the body before the notifying comment', async (t) => {
+test('a new line opens one labelled issue, and the next run reads it back instead of announcing again', async (t) => {
   const { paseo } = await assertFixturesAhead();
   const opened = await watch(t, []);
   assert.equal(opened.code, 0, opened.stderr);
   assert.deepEqual(opened.argvs, [
-    ISSUE_LIST,
+    ISSUES,
     ['gh', 'label', 'create', 'paseo-release', '--color', '0366d6', '--description', 'New Paseo releases', '--force'],
     ['gh', 'issue', 'create', '--title', `Support Paseo ${LINE}`, '--label', 'paseo-release', '--body-file', '-'],
   ]);
-  assert.equal(opened.calls.at(-1).input, issueBody(LINE, PASEO_BETA, paseo, undefined));
+  const created = opened.calls.at(-1).input;
+  assert.equal(created, issueBody(LINE, PASEO_BETA, paseo, undefined));
 
-  const body = issueBody(LINE, '999.1.0-beta.0', paseo, undefined);
-  const recorded = await watch(t, [], { WATCH_ISSUES: JSON.stringify([{ number: 41, body, author: BOT }]) });
+  const again = await watch(t, [], { WATCH_ISSUES: pages({ number: 41, body: created, user: BOT }) });
+  assert.equal(again.code, 0, again.stderr);
+  assert.deepEqual(again.argvs, [ISSUES, COMMENTS(41)]);
+});
+
+test('a later version is one bot comment on the line\'s issue, and the next run reads it back', async (t) => {
+  const { paseo } = await assertFixturesAhead();
+  const issue = pages({ number: 41, body: issueBody(LINE, '999.1.0-beta.0', paseo, undefined), user: BOT });
+  const recorded = await watch(t, [], { WATCH_ISSUES: issue });
   assert.equal(recorded.code, 0, recorded.stderr);
-  assert.deepEqual(recorded.argvs, [
-    ISSUE_LIST,
-    ['gh', 'issue', 'edit', '41', '--body-file', '-'],
-    ['gh', 'issue', 'comment', '41', '--body-file', '-'],
-  ]);
-  assert.equal(recorded.calls[1].input, `${body.trimEnd()}\n${marker(PASEO_BETA)}\n`);
-  assert.equal(recorded.calls[2].input, commentBody(PASEO_BETA, undefined));
+  assert.deepEqual(recorded.argvs, [ISSUES, COMMENTS(41), ['gh', 'issue', 'comment', '41', '--body-file', '-']]);
+  const posted = recorded.calls.at(-1).input;
+  assert.equal(posted, commentBody(PASEO_BETA, undefined));
+
+  const again = await watch(t, [], {
+    WATCH_ISSUES: issue,
+    WATCH_COMMENTS: JSON.stringify({ 41: [[{ body: posted, user: BOT }]] }),
+  });
+  assert.equal(again.code, 0, again.stderr);
+  assert.deepEqual(again.argvs, [ISSUES, COMMENTS(41)]);
 });

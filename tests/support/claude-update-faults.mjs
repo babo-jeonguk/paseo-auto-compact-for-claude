@@ -4,29 +4,35 @@
 // planning and the exact commands issued without contacting GitHub or npm.
 // CLAUDE_UPDATE_FAULT: "gh" fails every gh call printing CLAUDE_UPDATE_GH_STDERR,
 // "registry" answers 503, "packument" answers a packument without `time`.
-// CLAUDE_UPDATE_OPEN_PRS / CLAUDE_UPDATE_ISSUES are the JSON gh lists;
-// CLAUDE_UPDATE_GIT_STATUS is what `git status --porcelain` prints.
-import { installFakeExec } from './fake-exec.mjs';
+// CLAUDE_UPDATE_ISSUES / CLAUDE_UPDATE_PULLS are the slurped REST pages the
+// issues and pulls reads print, CLAUDE_UPDATE_COMMENTS maps an issue number to
+// its comment pages, and CLAUDE_UPDATE_GIT_STATUS is what
+// `git status --porcelain` prints.
+import { apiRead, installFakeExec, restPages } from './fake-exec.mjs';
 import { CLAUDE_IMMATURE, CLAUDE_MATURE } from './update-fixtures.mjs';
 
 const fault = process.env.CLAUDE_UPDATE_FAULT ?? 'ok';
 const ghStderr = process.env.CLAUDE_UPDATE_GH_STDERR ?? '';
-const openPrs = process.env.CLAUDE_UPDATE_OPEN_PRS ?? '[]';
-const issues = process.env.CLAUDE_UPDATE_ISSUES ?? '[]';
+const fixtures = {
+  issues: process.env.CLAUDE_UPDATE_ISSUES ?? '[[]]',
+  comments: process.env.CLAUDE_UPDATE_COMMENTS ?? '{}',
+  pulls: process.env.CLAUDE_UPDATE_PULLS ?? '[[]]',
+};
 const gitStatus = process.env.CLAUDE_UPDATE_GIT_STATUS ?? ' M tests/simulation/package.json\n';
 const npm = process.env.npm_execpath;
 
-const writes = new Set(['label create', 'issue create', 'issue edit', 'issue comment', 'pr create', 'pr edit']);
+const writes = new Set(['label create', 'issue create', 'issue comment', 'pr create', 'pr edit']);
 const gitWrites = new Set(['config', 'checkout', 'add', 'commit', 'push']);
 
 installFakeExec((file, args) => {
   if (file === 'gh') {
     if (fault === 'gh') return { code: 4, stderr: `${ghStderr}\n` };
-    const command = `${args[0]} ${args[1]}`;
-    if (command === 'pr list') return { stdout: openPrs };
-    if (command === 'issue list') return { stdout: issues };
-    if (writes.has(command)) return { stdout: '' };
-    return undefined;
+    const endpoint = apiRead(args);
+    if (endpoint !== undefined) {
+      const pages = restPages(endpoint, fixtures);
+      return pages === undefined ? undefined : { stdout: pages };
+    }
+    return writes.has(`${args[0]} ${args[1]}`) ? { stdout: '' } : undefined;
   }
   if (file === 'git') {
     if (args[0] === 'status') return { stdout: gitStatus };

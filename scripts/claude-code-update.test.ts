@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { anInstanceOf, sameAs } from "../tests/support/same";
-import { InvalidGhPayload, appendMarker } from "./github-records";
 import { InvalidVersion, isPrerelease } from "./paseo-release";
 import {
   BASE_BRANCH,
@@ -17,7 +16,6 @@ import {
   failureIssueTitle,
   failureIssues,
   failureTracker,
-  parseOpenPrs,
   parsePackument,
   pinnedClaudeCode,
   planFailureAction,
@@ -125,38 +123,15 @@ test("parsePackument validates required registry fields and fails closed on malf
   );
 });
 
-test("only same-repository pull requests count as the tracked bump PR", () => {
-  const body = prBody("2.1.335", "2.1.306", "https://example.test/runs/1", ["0.16.2", "0.19.0"]);
-  assert.deepEqual(
-    parseOpenPrs([
-      { number: 69, body, isCrossRepository: true },
-      { number: 70, body, isCrossRepository: false },
-      { number: 71, body: "Manual PR without marker", isCrossRepository: false },
-    ]),
-    [
-      { number: 70, version: "2.1.335" },
-      { number: 71, version: null },
-    ],
-  );
-  assert.throws(
-    () => parseOpenPrs({ not: "an-array" }),
-    sameAs(anInstanceOf(InvalidGhPayload, { name: "InvalidGhPayload", command: "pr list", field: "root" })),
-  );
-  assert.throws(
-    () => parseOpenPrs([{ number: 70, body }]),
-    sameAs(anInstanceOf(InvalidGhPayload, { name: "InvalidGhPayload", command: "pr list", field: "root" })),
-  );
-});
-
-test("failure trackers are read from the markers in bot issue bodies only", () => {
+test("failure trackers are read from the markers in their trusted texts", () => {
   const body = failureIssueBody("2.1.335", "2.1.306", "https://example.test/runs/2", "maintainer");
-  const recorded = appendMarker(body, "<!-- claude-code-update-failure version=2.1.337 -->");
+  const comment = failureCommentBody("2.1.337", "2.1.306", "https://example.test/runs/3", undefined);
   assert.deepEqual(
     failureIssues([
-      { number: 72, body: recorded },
-      { number: 73, body: "Hand-written issue under the label" },
+      { number: 72, texts: [body, comment] },
+      { number: 73, texts: ["Hand-written issue under the label"] },
     ]),
-    [{ number: 72, body: recorded, versions: ["2.1.335", "2.1.337"] }],
+    [{ number: 72, versions: ["2.1.335", "2.1.337"] }],
   );
 });
 
@@ -183,10 +158,10 @@ test("selectMatureCandidate chooses the newest mature stable version up to dist-
 });
 
 test("one tracker lookup decides whether a candidate is already reported, recorded on a tracker, or needs one", () => {
-  const first: FailureIssue = { number: 72, body: "b72", versions: ["2.1.330"] };
-  const second: FailureIssue = { number: 74, body: "b74", versions: ["2.1.335"] };
+  const first: FailureIssue = { number: 72, versions: ["2.1.330"] };
+  const second: FailureIssue = { number: 74, versions: ["2.1.335"] };
   assert.deepEqual(failureTracker([first, second], "2.1.335"), { kind: "reported", issue: 74 });
-  assert.deepEqual(failureTracker([first, second], "2.1.337"), { kind: "record", issue: first });
+  assert.deepEqual(failureTracker([first, second], "2.1.337"), { kind: "record", issue: 72 });
   assert.deepEqual(failureTracker([], "2.1.337"), { kind: "open" });
 });
 
@@ -202,8 +177,8 @@ test("planSelection skips redundant runs unless forced", () => {
     force: false,
   };
   const reportedOnSecond = [
-    { number: 72, body: "b72", versions: ["2.1.330"] },
-    { number: 74, body: "b74", versions: ["2.1.335"] },
+    { number: 72, versions: ["2.1.330"] },
+    { number: 74, versions: ["2.1.335"] },
   ];
 
   assert.deepEqual(planSelection(base), { kind: "test", candidate: "2.1.335", pinned: "2.1.306" });
@@ -263,26 +238,25 @@ test("planPrAction refuses downgrade or already-pinned bumps before updating", (
   });
 });
 
-test("planFailureAction opens one tracker, records new failures in its body, and never records one twice", () => {
+test("planFailureAction opens one tracker, records new failures on it, and never records one twice", () => {
   assert.deepEqual(planFailureAction({ candidate: "2.1.335", pinned: "2.1.306", issues: [] }), {
     kind: "open",
     candidate: "2.1.335",
     pinned: "2.1.306",
   });
-  const tracker: FailureIssue = { number: 72, body: "tracker body\n", versions: ["2.1.335"] };
+  const tracker: FailureIssue = { number: 72, versions: ["2.1.335"] };
   assert.deepEqual(planFailureAction({ candidate: "2.1.337", pinned: "2.1.306", issues: [tracker] }), {
     kind: "record",
     issue: 72,
     candidate: "2.1.337",
     pinned: "2.1.306",
-    body: "tracker body\n<!-- claude-code-update-failure version=2.1.337 -->\n",
   });
   assert.deepEqual(planFailureAction({ candidate: "2.1.335", pinned: "2.1.306", issues: [tracker] }), {
     kind: "none",
     issue: 72,
     candidate: "2.1.335",
   });
-  const other: FailureIssue = { number: 70, body: "other", versions: ["2.1.330"] };
+  const other: FailureIssue = { number: 70, versions: ["2.1.330"] };
   assert.deepEqual(
     planFailureAction({ candidate: "2.1.335", pinned: "2.1.306", issues: [other, tracker] }),
     { kind: "none", issue: 72, candidate: "2.1.335" },
@@ -308,12 +282,13 @@ test("PR and failure bodies carry their markers, key metadata and the approval s
   const issue = failureIssueBody("2.1.335", "2.1.306", runUrl, "maintainer");
   assert.match(issue, /@maintainer/);
   assert.ok(issue.includes(runUrl));
-  assert.deepEqual(readFailureIssue({ number: 72, body: issue }), { number: 72, body: issue, versions: ["2.1.335"] });
-  assert.equal(readFailureIssue({ number: 73, body: "Manual issue" }), null);
-
   const comment = failureCommentBody("2.1.337", "2.1.306", runUrl, undefined);
+  assert.deepEqual(readFailureIssue({ number: 72, texts: [issue, "note", comment] }), {
+    number: 72,
+    versions: ["2.1.335", "2.1.337"],
+  });
+  assert.equal(readFailureIssue({ number: 73, texts: ["Manual issue"] }), null);
   assert.doesNotMatch(comment, /@/);
-  assert.doesNotMatch(comment, /<!--/, "a comment carries no marker");
   assert.ok(comment.includes(runUrl));
   assert.match(failureCommentBody("2.1.337", "2.1.306", runUrl, "maintainer"), /@maintainer/);
 });
