@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { PreflightMismatch, requireClaudeVersion } from './simulation/execution.mjs';
+import { anInstanceOf, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 
 test('simulation cannot report another operating system as tested or count unrun cases as passed', async (t) => {
@@ -42,4 +44,10 @@ test('simulation fails a lane whose native Claude Code is not the expected versi
   assert.deepEqual(report.mismatch, { check: 'claude', found: process.version, expected: '999.0.0' });
   assert(report.checks.every(check => check.result === 'not-run'));
   assert.deepEqual(report.requests, []);
+});
+
+test('the native version check reads the version from Claude Code\'s own `--version` output', () => {
+  assert.equal(requireClaudeVersion('999.0.0 (Claude Code)\n', '999.0.0'), '999.0.0');
+  assert.throws(() => requireClaudeVersion('999.0.1 (Claude Code)\n', '999.0.0'),
+    sameAs(anInstanceOf(PreflightMismatch, { name: 'PreflightMismatch', check: 'claude', found: '999.0.1', expected: '999.0.0' })));
 });
