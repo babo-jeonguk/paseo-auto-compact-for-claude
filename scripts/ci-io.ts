@@ -175,24 +175,26 @@ export function ensureLabel(name: string, color: string, description: string): P
   return gh(["label", "create", name, "--color", color, "--description", description, "--force"]);
 }
 
+// Every REST read goes through here so pagination (`--paginate --slurp` wraps
+// each page's array in one outer array) and JSON handling are stated once.
+export async function readRestPages(endpoint: string, read: string): Promise<unknown> {
+  return parseGhJson(await gh(["api", "--paginate", "--slurp", endpoint]), read);
+}
+
 /** The bot's records under `label`: each issue's body, then the bot's comments on it. */
 export async function listBotRecords(label: string, state: "open" | "all"): Promise<BotRecord[]> {
-  const issuesOutput = await gh([
-    "api",
-    "--paginate",
-    "--slurp",
+  const issuesPages = await readRestPages(
     `repos/{owner}/{repo}/issues?labels=${encodeURIComponent(label)}&state=${state}&per_page=100`,
-  ]);
-  const issues = parseIssuePages(parseGhJson(issuesOutput, "issues"));
+    "issues",
+  );
+  const issues = parseIssuePages(issuesPages);
   const records: BotRecord[] = [];
   for (const issue of issues) {
-    const commentsOutput = await gh([
-      "api",
-      "--paginate",
-      "--slurp",
+    const commentsPages = await readRestPages(
       `repos/{owner}/{repo}/issues/${issue.number}/comments?per_page=100`,
-    ]);
-    const comments = parseCommentPages(parseGhJson(commentsOutput, "comments"));
+      "comments",
+    );
+    const comments = parseCommentPages(commentsPages);
     records.push({ number: issue.number, texts: [issue.body, ...comments] });
   }
   return records;

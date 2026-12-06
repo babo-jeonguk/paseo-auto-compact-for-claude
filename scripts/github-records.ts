@@ -36,9 +36,10 @@ export const BOT_TYPE = "Bot";
 
 const userSchema = z.object({ login: z.string(), type: z.string() });
 
-// The only author rule: the Actions bot, not any bot and not a user reusing its name.
-function isBot(user: z.infer<typeof userSchema>): boolean {
-  return user.login === BOT_LOGIN && user.type === BOT_TYPE;
+// The only author rule: the Actions bot, not any bot and not a user reusing its
+// name; a missing author (a deleted account) is not the bot.
+function isBot(user: z.infer<typeof userSchema> | null): boolean {
+  return user !== null && user.login === BOT_LOGIN && user.type === BOT_TYPE;
 }
 
 // `gh api --paginate --slurp` wraps each page's array in one outer array.
@@ -46,17 +47,17 @@ const issuePagesSchema = z.array(
   z.array(
     z.object({
       number: z.number().int().positive(),
-      body: z.string().nullable(),
-      user: userSchema,
+      body: z.string().nullish(),
+      user: userSchema.nullable(),
       pull_request: z.unknown().optional(),
     }),
   ),
 );
 
-const commentPagesSchema = z.array(z.array(z.object({ body: z.string().nullable(), user: userSchema })));
+const commentPagesSchema = z.array(z.array(z.object({ body: z.string().nullish(), user: userSchema.nullable() })));
 
 const pullPagesSchema = z.array(
-  z.array(z.object({ number: z.number().int().positive(), body: z.string().nullable() })),
+  z.array(z.object({ number: z.number().int().positive(), body: z.string().nullish() })),
 );
 
 /** The issues the Actions bot opened, in order; pull requests and anyone else's issues are not records. */

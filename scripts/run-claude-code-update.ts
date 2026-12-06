@@ -16,11 +16,12 @@ import {
   fetchRegistryJson,
   gh,
   listBotRecords,
+  readRestPages,
   readSimulationDependencies,
   runCommand,
   runNpm,
 } from "./ci-io";
-import { parseGhJson, parsePullPages } from "./github-records";
+import { parsePullPages } from "./github-records";
 import {
   BASE_BRANCH,
   CLAUDE_CODE_PACKAGE,
@@ -260,13 +261,11 @@ async function readPinned(): Promise<string> {
 // The owner-qualified head names this repository's bot branch exactly: a fork's
 // same-named branch is excluded by the query, and there is no page cap.
 async function readOpenPr(): Promise<TrackedPr | null> {
-  const output = await gh([
-    "api",
-    "--paginate",
-    "--slurp",
+  const pages = await readRestPages(
     `repos/{owner}/{repo}/pulls?state=open&head={owner}:${UPDATE_BRANCH}&base=${BASE_BRANCH}&per_page=100`,
-  ]);
-  const pr = parsePullPages(parseGhJson(output, "pulls"))[0];
+    "pulls",
+  );
+  const pr = parsePullPages(pages)[0];
   return pr ? readTrackedPr(pr) : null;
 }
 
