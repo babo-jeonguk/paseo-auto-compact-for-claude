@@ -62,11 +62,10 @@ test("only comments the Actions bot posted are records, in order across pages", 
   assert.deepEqual(comments, ["first", "", "", "second"]);
 });
 
-test("pull requests are read across pages with an absent body read as empty", () => {
-  assert.deepEqual(parsePullPages([[{ number: 90, body: null }], [{ number: 91, body: "b" }, { number: 92 }]]), [
+test("pull requests are read across pages with a null body read as empty", () => {
+  assert.deepEqual(parsePullPages([[{ number: 90, body: null }], [{ number: 91, body: "b" }]]), [
     { number: 90, body: "" },
     { number: 91, body: "b" },
-    { number: 92, body: "" },
   ]);
   assert.deepEqual(parsePullPages([[]]), []);
 });
@@ -78,6 +77,8 @@ test("REST pages of the wrong shape fail as a gh payload error naming the read",
     [parseCommentPages, "comments", [[{ body: "b", user: { login: "x" } }]]],
     [parseCommentPages, "comments", [[{ body: 42, user: BOT }]]],
     [parsePullPages, "pulls", { not: "pages" }],
+    // The pulls endpoint always sends `body`; a row without it is not a pull request read.
+    [parsePullPages, "pulls", [[{ number: 92 }]]],
   ];
   for (const [parse, command, raw] of cases) {
     assert.throws(

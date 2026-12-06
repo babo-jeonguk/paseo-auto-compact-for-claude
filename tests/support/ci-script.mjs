@@ -20,7 +20,8 @@ export async function runCiScript(t, { script, preload, args, values = {}, code,
   const home = await scope.folder('ci-script-home-');
   const log = join(home, 'exec.jsonl');
   // A value given as undefined leaves that variable out of the child's environment.
-  const env = Object.fromEntries(Object.entries(isolatedEnv(home, { FAKE_EXEC_LOG: log, ...values }))
+  // The helper owns the call log: a test value cannot point it elsewhere and read back no calls.
+  const env = Object.fromEntries(Object.entries(isolatedEnv(home, { ...values, FAKE_EXEC_LOG: log }))
     .filter(([, value]) => value !== undefined));
   const outcome = await scope.run(process.execPath, ['--import', 'tsx', '--import', preload, script, ...args],
     { cwd: root, timeout: RUN_MS, env }).then(output => ({ code: 0, ...output }), error => error);
