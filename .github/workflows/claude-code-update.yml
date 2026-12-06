@@ -1,0 +1,126 @@
+name: Claude Code update
+
+# Weekly check for a mature @anthropic-ai/claude-code release newer than the
+# simulation pin: runs the full native simulation matrix against it, then opens
+# or updates a bump PR if all lanes pass or reports the failure on an issue.
+on:
+  schedule:
+    # Every Monday at 18:00 KST; GitHub may start it late.
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+    inputs:
+      min_age_days:
+        description: 'Minimum release age in days before testing (0 to test latest immediately)'
+        required: false
+        default: '3'
+        type: string
+      dry_run:
+        description: 'Run selection and simulation without opening a PR or issue'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# A manual run and a scheduled one never push the update branch or file issues at the same time.
+concurrency:
+  group: claude-code-update
+
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      candidate: ${{ steps.select.outputs.candidate }}
+      pinned: ${{ steps.select.outputs.pinned }}
+      paseo_versions: ${{ steps.select.outputs.paseo_versions }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - id: select
+        name: Select mature Claude Code candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MIN_AGE_DAYS: ${{ inputs.min_age_days || '3' }}
+          FORCE_FLAG: ${{ github.event_name == 'workflow_dispatch' && '--force' || '' }}
+        run: |
+          args=(select --min-age-days "$MIN_AGE_DAYS" --github-output "$GITHUB_OUTPUT")
+          if [ -n "$FORCE_FLAG" ]; then
+            args+=("$FORCE_FLAG")
+          fi
+          node --import tsx scripts/run-claude-code-update.ts "${args[@]}"
+
+  simulate:
+    needs: select
+    if: needs.select.outputs.candidate != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        paseo: ${{ fromJson(needs.select.outputs.paseo_versions) }}
+        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: windows-latest
+            platform: win32
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            tests/simulation/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm ci --prefix tests/simulation --ignore-scripts --no-audit --no-fund
+      - name: Install candidate Claude Code
+        shell: bash
+        env:
+          CANDIDATE: ${{ needs.select.outputs.candidate }}
+        run: npm install --prefix tests/simulation --ignore-scripts --no-audit --no-fund --no-save --package-lock=false "@anthropic-ai/claude-code@${CANDIDATE}"
+      - run: node --no-maglev tests/simulation/run.mjs --paseo ${{ matrix.paseo }} --expect-platform ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: claude-code-update-${{ needs.select.outputs.candidate }}-${{ matrix.platform }}-paseo-${{ matrix.paseo }}
+          path: test-results/
+          if-no-files-found: error
+
+  report:
+    needs: [select, simulate]
+    if: always() && needs.select.outputs.candidate != ''
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Report simulation outcome
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ needs.select.outputs.candidate }}
+          PINNED: ${{ needs.select.outputs.pinned }}
+          SIMULATE_RESULT: ${{ needs.simulate.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DRY_RUN_FLAG: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: |
+          args=(report --candidate "$CANDIDATE" --pinned "$PINNED" --result "$SIMULATE_RESULT" --run-url "$RUN_URL")
+          if [ -n "$DRY_RUN_FLAG" ]; then
+            args+=("$DRY_RUN_FLAG")
+          fi
+          node --import tsx scripts/run-claude-code-update.ts "${args[@]}"
