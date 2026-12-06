@@ -61,6 +61,11 @@ function compareIdentifiers(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
+/** Whether `version` carries a prerelease suffix; throws `InvalidVersion` when malformed. */
+export function isPrerelease(_version: string): boolean {
+  throw new TypeError("not implemented");
+}
+
 /** Semantic-version order: core first, then a prerelease below its release. */
 export function compareVersions(left: string, right: string): number {
   const a = parseVersion(left);
