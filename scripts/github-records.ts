@@ -42,22 +42,23 @@ function isBot(user: z.infer<typeof userSchema> | null): boolean {
   return user !== null && user.login === BOT_LOGIN && user.type === BOT_TYPE;
 }
 
+// A body GitHub leaves out or sends as `null` reads as no text.
+const asText = (body: string | null | undefined): string => body ?? "";
+
+// Issues and comments carry an author and a body. REST allows a deleted author
+// (`user: null`, never the bot) and an omitted body.
+const authoredFields = { body: z.string().nullish().transform(asText), user: userSchema.nullable() };
+
 // `gh api --paginate --slurp` wraps each page's array in one outer array.
 const issuePagesSchema = z.array(
-  z.array(
-    z.object({
-      number: z.number().int().positive(),
-      body: z.string().nullish(),
-      user: userSchema.nullable(),
-      pull_request: z.unknown().optional(),
-    }),
-  ),
+  z.array(z.object({ number: z.number().int().positive(), ...authoredFields, pull_request: z.unknown().optional() })),
 );
 
-const commentPagesSchema = z.array(z.array(z.object({ body: z.string().nullish(), user: userSchema.nullable() })));
+const commentPagesSchema = z.array(z.array(z.object(authoredFields)));
 
+// The pulls endpoint always sends `body`, `null` when the description is empty.
 const pullPagesSchema = z.array(
-  z.array(z.object({ number: z.number().int().positive(), body: z.string().nullish() })),
+  z.array(z.object({ number: z.number().int().positive(), body: z.string().nullable().transform(asText) })),
 );
 
 /** The issues the Actions bot opened, in order; pull requests and anyone else's issues are not records. */
@@ -67,7 +68,7 @@ export function parseIssuePages(raw: unknown): Array<{ number: number; body: str
   return parsed.data
     .flat()
     .filter((item) => item.pull_request === undefined && isBot(item.user))
-    .map(({ number, body }) => ({ number, body: body ?? "" }));
+    .map(({ number, body }) => ({ number, body }));
 }
 
 /** The bodies of the comments the Actions bot posted, in order across pages. */
@@ -77,14 +78,14 @@ export function parseCommentPages(raw: unknown): string[] {
   return parsed.data
     .flat()
     .filter((item) => isBot(item.user))
-    .map((item) => item.body ?? "");
+    .map((item) => item.body);
 }
 
-/** Pull requests, in order, with an absent body read as empty. */
+/** Pull requests, in order. */
 export function parsePullPages(raw: unknown): Array<{ number: number; body: string }> {
   const parsed = pullPagesSchema.safeParse(raw);
   if (!parsed.success) throw new InvalidGhPayload("pulls", "root");
-  return parsed.data.flat().map(({ number, body }) => ({ number, body: body ?? "" }));
+  return parsed.data.flat();
 }
 
 /** One record: an issue's body first, then the bot's comments on it. */
