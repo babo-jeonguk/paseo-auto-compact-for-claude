@@ -16,7 +16,7 @@ test('simulation cannot report another operating system as tested or count unrun
   const report = JSON.parse(await readFile(join(reportDir, 'paseo-0.16.2', 'report.json'), 'utf8'));
   assert.equal(report.platform, process.platform);
   assert.equal(report.result, 'failed');
-  assert.match(report.error, /Native OS mismatch/);
+  assert.deepEqual(report.mismatch, { check: 'platform', found: process.platform, expected });
   assert(report.checks.every(check => check.result === 'not-run'));
   assert.deepEqual(report.requests, []);
   assert.match(await readFile(join(reportDir, 'paseo-0.16.2', 'junit.xml'), 'utf8'), /<failure>/);
@@ -39,7 +39,7 @@ test('simulation fails a lane whose native Claude Code is not the expected versi
   const report = JSON.parse(await readFile(join(reportDir, 'paseo-0.16.2', 'report.json'), 'utf8'));
   assert.equal(report.result, 'failed');
   assert.equal(report.claude, process.version);
-  assert.match(report.error, /Claude Code version mismatch/);
+  assert.deepEqual(report.mismatch, { check: 'claude', found: process.version, expected: '999.0.0' });
   assert(report.checks.every(check => check.result === 'not-run'));
   assert.deepEqual(report.requests, []);
 });
