@@ -6,6 +6,7 @@ import { PACKUMENT_TIMEOUT_MS, REGISTRY_TIMEOUT_MS } from '../scripts/ci-io.ts';
 import { failureCommentBody, failureIssueBody, prBody } from '../scripts/claude-code-update.ts';
 import { stablePaseoVersions, stableVersions } from './simulation/paseo-versions.mjs';
 import { runCiEntry, runCiScript } from './support/ci-script.mjs';
+import { anInstanceOf, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 import { CLAUDE_MATURE, assertFixturesAhead } from './support/update-fixtures.mjs';
 
@@ -119,6 +120,11 @@ test('select and report run only from the base branch, before any command', asyn
       { GITHUB_REF: 'refs/heads/feature' });
   }
   await failed(t, ['select'], [], { from: CLI, type: 'NotOnBaseBranch', fields: { ref: undefined } }, { GITHUB_REF: undefined });
+});
+
+test('a failure must carry every field the test names: a field it lacks is not read as undefined', async (t) => {
+  await assert.rejects(failed(t, ['deploy'], [], { from: CLI, type: 'UnknownSubcommand', fields: { subcommand: 'deploy', ref: undefined } }),
+    sameAs(anInstanceOf(assert.AssertionError, { actual: { outcome: 'rejected', type: 'UnknownSubcommand', fields: { subcommand: 'deploy' } } })));
 });
 
 test('select classifies gh, registry, packument, and CLI flag failures by type and fields', async (t) => {
