@@ -40,7 +40,6 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
   // put in place, with when it started and ended.
   const recorded: Call[] = [];
   const record = recorder(clock, recorded);
-  const startsOf = (name: string) => recorded.filter(call => call.name === name).map(call => call.startedAt);
   const clockStep = options.clockStep ?? 0;
   const observations: Record<string, Observation> = {};
   for (const id of options.agents ?? ["a"]) {
@@ -108,8 +107,9 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
   // The first transaction whose change makes the state match `when` is held
   // before it is committed, or after when `after`, or fails with `error` instead.
   let committing: { when: (next: State) => boolean; held?: Gate; after?: boolean; error?: Error } | null = null;
-  const update = <T>(change: (state: State) => T): Promise<T> => {
-    const result = queue.run(async () => {
+  // Each transaction is recorded as `update`, from when the worker asks for it
+  // to when the worker gets its result.
+  const transaction = record("update", (change: (state: State) => unknown) => queue.run(async () => {
       await holding(true);
       const next = structuredClone(state);
       const value = change(next);
@@ -125,7 +125,10 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
       if (commit?.after) await commit.held?.pass();
       await holding(false);
       return value;
-    });
+    }));
+  const update = <T>(change: (state: State) => T): Promise<T> => {
+    // The very promise the worker awaits, so a hook acts on what it gets.
+    const result = transaction(change) as Promise<T>;
     updated?.(result);
     return result;
   };
@@ -166,19 +169,9 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
     own: { compact, refresh, inspect },
     clock,
     recorded,
-    // When each recorded call named `name` started, on the clock's elapsed time.
-    startsOf,
-    // When the `nth` recorded call named `name` started, once it has.
-    started: async (name: string, nth = 0) => {
-      await clock.until(() => startsOf(name).length > nth);
-      return startsOf(name)[nth];
-    },
-    // The next recorded call named `name`, watched as a work that settles when
-    // it starts, so a test checks the time it starts at with `clock.endsAt`.
-    nextStart: (name: string) => {
-      const nth = startsOf(name).length;
-      return clock.watch(clock.until(() => startsOf(name).length > nth));
-    },
+    startsOf: record.startsOf,
+    started: record.started,
+    nextStart: record.nextStart,
     // Waits until the condition holds after a stored state, recorded event or call, or report.
     until: clock.until,
     record: note,
@@ -563,9 +556,35 @@ test("the worker wakes itself for a retry instead of waiting for the next tick",
   // before the next 10-second scheduler tick.
   assert.equal(savedAt, 1_087);
   f.use("compact", compact);
+  const readsBefore = f.startsOf("read").length;
   await f.clock.endsAt(f.nextStart("send a"), savedAt, "the retry's attempt, at its saved time, with no tick");
+  assert.equal(f.startsOf("read")[readsBefore], savedAt, "the wake-up's scan reads the state at the saved time, none before");
   await f.until(() => f.operation.state === "succeeded");
   assert.equal(f.sends, 1);
+});
+
+test("a retry due in the send deadline's last millisecond is attempted, and the request expires at the deadline with no attempt", async (t) => {
+  const f = fixture(t), worker = f.make();
+  cleanupScope(t).defer(() => worker.stop());
+  const preparation = new Error("observer preparation timed out");
+  f.use("compact", async () => { throw preparation; });
+  f.operation.sendBy = f.time + 10_000;
+  f.operation.nextAttemptAt = f.time + 9_999;
+  await f.clock.to(9_999);
+  await worker.reconcile();
+  assert.deepEqual(f.startsOf("send a"), [9_999], "attempted a millisecond before the send deadline");
+  assert.equal(f.operation.state, "requested", "still retryable");
+  assert.equal(f.clock.elapsedAt(present(f.operation.nextAttemptAt, "the retry's time")), 10_000,
+    "the retry waits no later than the send deadline");
+  // The last millisecond is a tick, which runs only what is due by then: an
+  // attempt at the deadline that re-arms its wake-up fails the checks below
+  // instead of running on.
+  await f.clock.tick(1);
+  await f.clock.drained();
+  assert.equal(f.operation.state, "expired", "the wake-up at the send deadline expires the request");
+  assert.equal(f.operation.result?.code, "expired_before_dispatch");
+  assert.deepEqual(f.startsOf("send a"), [9_999], "no attempt starts at the send deadline");
+  f.reporter.assertReports([ofOperationA(preparation)], "the fault that ended the request is reported once");
 });
 
 type Held = { reached: Promise<void>; release(): void };
@@ -883,32 +902,40 @@ test("checkpointed evidence can finish recovery before host attachment", async (
   assert.equal(f.sends, 0);
 });
 
-test("a send late in its window is observed until exactly 3 minutes after its dispatch marker", async (t) => {
-  const f = fixture(t);
-  f.operation.sendBy = 1000 + 10_000; // e.g. the end of an automatic delivery window
-  const sending = gate(f.scope);
-  f.use("compact", async (_id, _expected, execution) => {
-    await sending.pass();
-    await execution.dispatch({}, unabandoned);
-    return { status: "unknown", detail: "send unconfirmed" };
-  });
-  const worker = f.make();
-  const first = worker.reconcile();
-  await sending.reached;
-  // The send reaches its dispatch marker 9 seconds in, a second before its send deadline.
-  await f.clock.to(9_000);
-  sending.release();
-  await first;
-  const dispatchedAt = present(f.operation.evidence?.dispatchStartedAt, "the dispatch marker");
-  assert.equal(dispatchedAt, 10_000);
-  await f.clock.to(f.clock.elapsedAt(dispatchedAt + 179_999));
-  await worker.reconcile();
-  assert.equal(f.operation.state, "observing", "past the send deadline, still within 3 minutes of the marker");
-  await f.clock.to(f.clock.elapsedAt(dispatchedAt + 180_000));
-  await worker.reconcile();
-  assert.equal(f.operation.state, "unknown", "observation ends 3 minutes after the marker");
+test("a send late in its window is observed until exactly 3 minutes after its dispatch marker, and evidence until then completes it", async (t) => {
+  for (const evidence of [false, true]) {
+    const f = fixture(t);
+    f.operation.sendBy = 1000 + 10_000; // e.g. the end of an automatic delivery window
+    const sending = gate(f.scope);
+    f.use("compact", async (_id, _expected, execution) => {
+      await sending.pass();
+      await execution.dispatch({}, unabandoned);
+      return { status: "unknown", detail: "send unconfirmed" };
+    });
+    const worker = f.make();
+    const first = worker.reconcile();
+    await sending.reached;
+    // The send reaches its dispatch marker 9 seconds in, a second before its send deadline.
+    await f.clock.to(9_000);
+    sending.release();
+    await first;
+    const dispatchedAt = present(f.operation.evidence?.dispatchStartedAt, "the dispatch marker");
+    assert.equal(dispatchedAt, 10_000);
+    await f.clock.to(f.clock.elapsedAt(dispatchedAt + 179_999));
+    await worker.reconcile();
+    assert.equal(f.operation.state, "observing", "past the send deadline, still within 3 minutes of the marker");
+    if (evidence) {
+      // Matching evidence in the last millisecond of observation, long after the send deadline.
+      f.evidence = { status: "completed", detail: "matching native receipt" };
+      await worker.reconcile();
+      assert.equal(f.operation.state, "succeeded", "evidence after the send deadline still completes the send");
+      continue;
+    }
+    await f.clock.to(f.clock.elapsedAt(dispatchedAt + 180_000));
+    await worker.reconcile();
+    assert.equal(f.operation.state, "unknown", "observation ends 3 minutes after the marker");
+  }
 });
-
 
 test("observation ends unknown a fixed time after the dispatch marker", async (t) => {
   const f = fixture(t);
@@ -1573,8 +1600,10 @@ test("a dispatch read that fulfills with an observer fault after its bound still
   f.reporter.assertReports([ofOperationA(eacces)], "the late fault is the work's own failure, handed over as it arrives");
 });
 
-test("a dispatch read waits at most 5 seconds, or what is left before the send deadline when that is less", async (t) => {
-  for (const heldRead of ["refresh a", "settings"] as const) for (const left of [3_000, 60_000]) {
+// One test per held read and time left, so each fails on its own.
+for (const heldRead of ["refresh a", "settings"] as const) for (const left of [3_000, 60_000]) {
+  const bound = left === 3_000 ? "the 3 seconds left before the send deadline" : "5 seconds";
+  test(`a dispatch read (${heldRead}) with ${left} ms left before the send deadline waits at most ${bound}`, async (t) => {
     const f = fixture(t);
     f.operation.sendBy = f.time + left;
     // One read is held; the other answers, so the run's end is the held read's bound alone.
@@ -1585,12 +1614,12 @@ test("a dispatch read waits at most 5 seconds, or what is left before the send d
     const run = f.clock.watch(worker.reconcile());
     await step.reached;
     const readAt = await f.started(heldRead);
-    await f.clock.endsAt(run, readAt + (left === 3_000 ? 3_000 : 5_000), `${heldRead} with ${left} ms left before the send deadline`);
+    await f.clock.endsAt(run, readAt + (left === 3_000 ? 3_000 : 5_000), `the run, at the ${heldRead} read's bound`);
     worker.stop();
     f.reporter.assertReports([ofOperationA(anInstanceOf(DeadlineExceeded))],
-      `${heldRead} with ${left} ms left: the read's timeout is the request's cause, reported as the worker stops`);
-  }
-});
+      "the read's timeout is the request's cause, reported as the worker stops");
+  });
+}
 
 test("a finished operation's release that fails after its run ended is still reported under its operation", async (t) => {
   const scope = cleanupScope(t);
