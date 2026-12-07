@@ -91,10 +91,12 @@ function testClock(pollMs: number) {
   // millisecond is its own step, after which the work has settled, at `at`.
   // A work that would settle later fails here at once instead of at the
   // runner's bound.
-  async function endsAt<T>(work: Watched<T>, at: number, what: string): Promise<T> {
+  // `lastMoment` checks what else must still hold a millisecond before `at`.
+  async function endsAt<T>(work: Watched<T>, at: number, what: string, lastMoment = () => {}): Promise<T> {
     await to(at - 1);
     await drained();
     assert.equal(work.settled, false, `${what}: still pending a millisecond before ${at}`);
+    lastMoment();
     await to(at);
     await drained();
     assert.equal(work.settled, true, `${what}: settled by ${at}`);
@@ -244,7 +246,11 @@ function fixture(
   const recordedRef = {
     timeline: {
       refetch: recorded("refetch", () => ref.timeline.refetch()),
+      // Subscribing answers at once; its readiness is waited on from then.
       subscribe: (listener: (message: unknown) => void) => {
+        const at = clock.timers.now();
+        calls.push({ name: "subscribe", startedAt: at, endedAt: at, failure: null });
+        clock.changed();
         const subscription = ref.timeline.subscribe(listener);
         return { ready: subscription.ready, release: recorded("release", async () => subscription.release()) };
       },
@@ -885,10 +891,7 @@ test("every external gateway wait is bounded, including send and release", async
   for (const stalled of ["send", "subscribe", "refresh", "release"] as const) {
     const host = fixture(scope, [{ type: "compaction", status: "completed", trigger: "manual" }],
       undefined, false, undefined, { timeoutMs: 50, dispatchTimeoutMs: 5, cleanupTimeoutMs: 5 });
-    // The stalled call is reached before the wait on it is armed.
-    let reached = false;
-    const never = () => { reached = true; return new Promise<never>(() => {}); };
-    const bound = (ms: number) => host.clock.until(() => reached && host.clock.timers.pendingWithin(ms) > 0);
+    const never = () => new Promise<never>(() => {});
     if (stalled === "send") host.ref.send = never;
     if (stalled === "refresh") host.ref.refresh = never;
     if (stalled === "subscribe" || stalled === "release") {
@@ -901,29 +904,51 @@ test("every external gateway wait is bounded, including send and release", async
       };
     }
     // A wait that expires before sending is a fault for the worker to retry.
+    // Its bound is what is left of the send deadline, 50 ms, from the start of
+    // the stalled call.
     if (stalled === "subscribe" || stalled === "refresh") {
-      const attempt = host.gateway.compact("a", undefined, { id: "stalled", sendBy: host.clock.now() + 50,
-        dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault });
-      // The stalled call's wait ends at the send deadline, not before.
-      await bound(50);
-      await host.clock.tick(49);
-      assert.equal(host.clock.timers.pending, 1, `${stalled}: still waiting a moment before the deadline`);
-      await host.clock.tick(1);
-      await assert.rejects(attempt, DeadlineExceeded, stalled);
+      const attempt = host.clock.watch(host.gateway.compact("a", undefined, { id: "stalled", sendBy: host.clock.now() + 50,
+        dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault }));
+      const startedAt = await host.startOf(stalled);
+      await assert.rejects(host.clock.endsAt(attempt, startedAt + 50, stalled), DeadlineExceeded, stalled);
       assert.equal(host.sendCount(), 0, stalled);
-      assert.equal(host.clock.timers.pending, 0, `${stalled}: nothing is left armed`);
+      assert.equal(host.clock.timers.pending, 0, `${stalled}: nothing is left armed once the attempt ended`);
       continue;
     }
-    const attempt = host.gateway.compact("a");
-    // The send is bounded by its own timeout and the release by the cleanup's.
-    await bound(5);
-    await host.clock.tick(5);
-    const result = await host.clock.settle(attempt);
-    assert.equal(result.status, stalled === "release" ? "completed" : "unknown", stalled);
+    const attempt = host.clock.watch(host.gateway.compact("a"));
+    if (stalled === "send") {
+      // The send is waited on for its own 5 ms, then observation polls until
+      // the live budget ends.
+      const sentAt = await host.startOf("send");
+      await host.clock.to(sentAt + 4);
+      assert.deepEqual(host.starts("receipt"), [], "send: still waiting on the send");
+      await host.clock.to(sentAt + 5);
+      assert.deepEqual(host.starts("receipt"), [sentAt + 5], "send: observed once the send's wait ends");
+      assert.equal((await host.clock.endsAt(attempt, sentAt + 50, stalled)).status, "unknown", stalled);
+    } else {
+      // The release is waited on for the cleanup's own 5 ms.
+      const releasedAt = await host.startOf("release");
+      assert.equal((await host.clock.endsAt(attempt, releasedAt + 5, stalled)).status, "completed", stalled);
+    }
     assert.equal(host.ownTurn("a", "compact-1"), false);
-    assert.equal(host.clock.timers.pending, 0, `${stalled}: nothing is left armed`);
+    assert.equal(host.clock.timers.pending, 0, `${stalled}: nothing is left armed once the attempt ended`);
     host.stop();
   }
+});
+
+test("by default, an attempt's cleanup is waited on for one second", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, [{ type: "compaction", status: "completed", trigger: "manual" }],
+    undefined, false, undefined, { cleanupTimeoutMs: undefined });
+  const subscribe = host.ref.timeline.subscribe;
+  host.ref.timeline.subscribe = listener => {
+    const result = subscribe(listener);
+    result.release = () => new Promise<never>(() => {});
+    return result;
+  };
+  const attempt = host.clock.watch(host.gateway.compact("a"));
+  const releasedAt = await host.startOf("release");
+  assert.equal((await host.clock.endsAt(attempt, releasedAt + 1_000, "the default cleanup bound")).status, "completed");
 });
 
 test("stopping the gateway ends a waiting attempt at once and leaves none of its timers armed", async (t) => {
@@ -972,20 +997,16 @@ test("an attempt that gave up on its preparation still has it retired, as unsent
       async () => { await landing.pass(); return { ...native.operation, id }; },
       async (sent, prepared) => { retired = `${prepared?.id}:${sent}`; seen.changed(); });
     const host = fixture(scope, [], undefined, false, [], { observer: native });
-    const attempt = host.gateway.automatic((await observation(host.gateway, "a")), undefined, {
+    const attempt = host.clock.watch(host.gateway.automatic((await observation(host.gateway, "a")), undefined, {
       id: `late-${ending}`, sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
-    });
-    const ended = attempt.then(() => null, (error: unknown) => error);
+    }));
     await landing.reached;
-    if (ending === "stop") host.stop();
-    else {
-      // The read gives up at its deadline, then cleanup at its own.
-      await host.clock.armed(INSPECT_TIMEOUT_MS);
-      await host.clock.tick(INSPECT_TIMEOUT_MS);
-      await host.clock.armed(1_000);
-      await host.clock.tick(1_000);
-    }
-    assert.ok(await ended instanceof (ending === "stop" ? Stopped : DeadlineExceeded), `${ending}: the attempt fails`);
+    const preparingAt = host.clock.timers.now();
+    // The read gives up 5 s after the preparation started, then the cleanup's
+    // wait on its retirement, which queues behind it, one second later.
+    const ended = ending === "stop" ? (host.stop(), attempt.outcome)
+      : host.clock.endsAt(attempt, preparingAt + 6_000, "the preparation's read, then its cleanup");
+    await assert.rejects(ended, ending === "stop" ? Stopped : DeadlineExceeded, `${ending}: the attempt fails`);
     // The preparation lands only after the attempt has ended.
     landing.release();
     await seen.until(() => retired !== null);
@@ -1017,15 +1038,13 @@ function stalledPreparation(scope: CleanupScope) {
 // An attempt that gives up on its stalled preparation at the read deadline,
 // and then on its cleanup.
 async function abandonedPreparation(host: ReturnType<typeof fixture>, reached: Promise<void>, id: string) {
-  const attempt = host.gateway.automatic((await observation(host.gateway, "a")), undefined, {
+  const attempt = host.clock.watch(host.gateway.automatic((await observation(host.gateway, "a")), undefined, {
     id, sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
-  }).then(() => null, (error: unknown) => error);
+  }));
   await reached;
-  await host.clock.armed(INSPECT_TIMEOUT_MS);
-  await host.clock.tick(INSPECT_TIMEOUT_MS);
-  await host.clock.armed(1_000);
-  await host.clock.tick(1_000);
-  assert.ok(await attempt instanceof DeadlineExceeded, "the attempt gives up on its preparation");
+  // Five seconds of its read, then one of its cleanup's wait.
+  await assert.rejects(host.clock.endsAt(attempt, host.clock.timers.now() + 6_000, "the abandoned preparation"),
+    DeadlineExceeded, "the attempt gives up on its preparation");
 }
 
 test("a retry prepares a conversation's native request only after an earlier attempt's late writes to it end", async (t) => {
@@ -1037,14 +1056,16 @@ test("a retry prepares a conversation's native request only after an earlier att
   const execution = () => ({ id: "retried", sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault });
   // While that preparation is still being written, a retry waits for it as a
   // read before sending, and gives up at the read deadline.
-  const waiting = host.gateway.automatic(agent, undefined, execution()).then(() => null, (error: unknown) => error);
-  await host.clock.armed(INSPECT_TIMEOUT_MS);
-  await host.clock.tick(INSPECT_TIMEOUT_MS);
-  assert.ok(await waiting instanceof DeadlineExceeded, "the retry fails before sending, for the worker to retry");
+  // Its wait for the conversation's turn starts with the call itself.
+  const calledAt = host.clock.timers.now();
+  const waiting = host.clock.watch(host.gateway.automatic(agent, undefined, execution()));
+  await assert.rejects(host.clock.endsAt(waiting, calledAt + 5_000, "the retry's wait for the earlier attempt's writes"),
+    DeadlineExceeded, "the retry fails before sending, for the worker to retry");
+  assert.deepEqual(writes, [], "nothing is written while the earlier preparation is held, the retry's included");
   // The next retry prepares once the earlier preparation has landed and been retired.
   const next = host.gateway.automatic(agent, undefined, execution());
   land();
-  assert.equal((await host.clock.settle(next)).status, "unknown");
+  assert.equal((await host.clock.finish(next, 40)).status, "unknown");
   assert.deepEqual(writes, ["prepare 1", "retire 1", "prepare 2", "retire 2"]);
   assert.equal(host.sendCount(), 1);
 });
@@ -1112,7 +1133,6 @@ test("readiness a subscription loses because the attempt's cleanup released it i
   const scope = cleanupScope(t);
   const host = fixture(scope, [{ type: "compaction", status: "completed", trigger: "manual" }],
     undefined, false, undefined, { timeoutMs: 50, cleanupTimeoutMs: 5 });
-  let subscribed = false;
   const subscribe = host.ref.timeline.subscribe;
   host.ref.timeline.subscribe = listener => {
     const result = subscribe(listener);
@@ -1122,14 +1142,13 @@ test("readiness a subscription loses because the attempt's cleanup released it i
     result.ready = readiness.promise;
     const release = result.release;
     result.release = async () => { readiness.reject(new Error("Subscription released")); return release(); };
-    subscribed = true;
     return result;
   };
-  const attempt = host.gateway.compact("a", undefined, { id: "released", sendBy: host.clock.now() + 50,
-    dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault });
-  await host.clock.until(() => subscribed && host.clock.timers.pendingWithin(50) > 0);
-  await host.clock.tick(50);
-  await assert.rejects(attempt, DeadlineExceeded);
+  const attempt = host.clock.watch(host.gateway.compact("a", undefined, { id: "released", sendBy: host.clock.now() + 50,
+    dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault }));
+  // Readiness is waited on for what is left of the send deadline from the subscription.
+  const subscribedAt = await host.startOf("subscribe");
+  await assert.rejects(host.clock.endsAt(attempt, subscribedAt + 50, "readiness"), DeadlineExceeded);
   assert.deepEqual(host.faults, [], "the deadline that ended the wait is the attempt's fault");
 });
 
@@ -1151,13 +1170,12 @@ test("a retirement or subscription release that fails after the cleanup wait sti
     result.release = () => { releaseAsked = true; return releasing.promise; };
     return result;
   };
-  const attempt = host.gateway.automatic((await observation(host.gateway, "a")));
-  // Both cleanup steps have started and their waits are armed once nothing else is left to run.
-  await host.clock.armed(5);
-  await drained();
+  const attempt = host.clock.watch(host.gateway.automatic((await observation(host.gateway, "a"))));
+  // Both cleanup steps start together, and are waited on for the cleanup's 5 ms.
+  const releasedAt = await host.startOf("release");
   assert.ok(retirementAsked && releaseAsked, "both cleanup steps were asked for");
-  await host.clock.tick(5);
-  assert.equal((await attempt).status, "completed", "the cleanup wait ended; the attempt's outcome is kept");
+  assert.equal((await host.clock.endsAt(attempt, releasedAt + 5, "the cleanup wait")).status, "completed",
+    "the cleanup wait ended; the attempt's outcome is kept");
   assert.deepEqual(host.cleanups, [], "nothing has failed yet");
   const retirement = new Error("EIO: retiring the request"), release = new Error("EIO: releasing the subscription");
   retiring.reject(retirement);
@@ -1227,10 +1245,11 @@ test("a marker save that outlasts the send deadline but not its own bound is sti
     // The worker's own rule: until the send deadline, then for the observation after the marker.
     current: at => at < (admittedAt === null ? sendBy : admittedAt + OBSERVATION_MS),
   });
-  await saving.reached;
-  await host.clock.tick(MARKER_SAVE_TIMEOUT_MS - 1);
+  // The save lands in the last millisecond of its 30-second bound, long after the send deadline.
+  const askedAt = await host.startOf("dispatch");
+  await host.clock.to(askedAt + 29_999);
   saving.release();
-  assert.equal((await host.clock.settle(attempt)).status, "completed", "an admitted marker is followed by the send");
+  assert.equal((await host.clock.finish(attempt, 1_000)).status, "completed", "an admitted marker is followed by the send");
   assert.equal(host.sendCount(), 1);
 });
 
@@ -1328,18 +1347,17 @@ test("a marker save that outlasts its bound is abandoned, and the attempt ends a
   const admission: { signal?: AbortSignal } = {}, asked = gate(scope);
   // The agreed bound on the marker's save: 30 seconds of elapsed time.
   const EXPECTED_MARKER_SAVE_TIMEOUT_MS = 30_000;
-  const attempt = host.gateway.compact("a", undefined, {
+  const attempt = host.clock.watch(host.gateway.compact("a", undefined, {
     id: "stuck-marker", sendBy: host.clock.now() + EXPECTED_MARKER_SAVE_TIMEOUT_MS * 2,
     fault: host.fault, cleanupFault: host.cleanupFault, checkpoint: async () => {}, current: () => true,
     dispatch: async (_evidence, signal) => { admission.signal = signal; await asked.pass(); },
-  });
-  // The wait on the admission is armed as soon as it is asked for.
+  }));
+  // The save is waited on from when the attempt asks for it.
+  const askedAt = await host.startOf("dispatch");
   await asked.reached;
-  await host.clock.tick(EXPECTED_MARKER_SAVE_TIMEOUT_MS - 1);
-  assert.equal(admission.signal?.aborted, false, "waited on until its bound");
-  await host.clock.tick(1);
-  const ended = await attempt.then(() => null, (error: unknown) => error);
-  assert.ok(ended instanceof DeadlineExceeded, `the attempt ends with the marker save's deadline, not ${String(ended)}`);
+  await assert.rejects(host.clock.endsAt(attempt, askedAt + EXPECTED_MARKER_SAVE_TIMEOUT_MS, "the marker save's bound",
+    () => assert.equal(admission.signal?.aborted, false, "waited on until its bound")),
+  DeadlineExceeded, "the attempt ends with the marker save's deadline");
   assert.equal(admission.signal?.aborted, true, "the admission is abandoned, so a queued one is refused");
   assert.equal(host.sendCount(), 0);
 });
@@ -1359,11 +1377,10 @@ test("failed marker persistence never sends and late send rejection is consumed"
   assert.equal(host.sendCount(), 0);
   const sending = held<never>(scope);
   host.ref.send = async () => sending.promise;
-  const attempt = host.gateway.compact("a");
-  // The send's wait ends with the observation budget.
-  await host.clock.armed(40);
-  await host.clock.tick(40);
-  assert.equal((await host.clock.settle(attempt)).status, "unknown");
+  const attempt = host.clock.watch(host.gateway.compact("a"));
+  // The send's wait ends with the live budget, and the attempt with it.
+  const sentAt = await host.startOf("send");
+  assert.equal((await host.clock.endsAt(attempt, sentAt + 40, "the live budget")).status, "unknown");
   sending.reject(new Error("late rejection"));
   // An unhandled rejection would be reported while the test still runs.
   await drained();
@@ -2772,10 +2789,7 @@ test("a send the host rejects is handed to the attempt's owner once, and the out
   const host = fixture(scope, []);
   const rejected = new Error("host rejected the send");
   host.ref.send = async () => { throw rejected; };
-  const attempt = host.gateway.compact("a");
-  await host.clock.armed(40);
-  await host.clock.tick(40);
-  assert.equal((await attempt).status, "unknown", "a rejection may still mean delivery");
+  assert.equal((await host.clock.finish(host.gateway.compact("a"), 40)).status, "unknown", "a rejection may still mean delivery");
   assertSame(host.faults, [rejected], "the host's rejection is visible, once");
 });
 
