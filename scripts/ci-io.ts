@@ -211,3 +211,13 @@ export async function fetchRegistryJson(url: string, timeoutMs: number): Promise
     clearTimeout(timer);
   }
 }
+
+// The one top-level owner of a CI script's failure: runs `main` with the
+// script's arguments and, if it fails, prints the error (type, fields, stack)
+// and exits nonzero.
+export function runCli(main: (argv: string[]) => Promise<void>): void {
+  main(process.argv.slice(2)).catch((error: unknown) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}
