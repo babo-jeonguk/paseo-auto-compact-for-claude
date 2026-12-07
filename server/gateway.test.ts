@@ -1611,15 +1611,20 @@ test("a scan whose later listing page fails stays single-flight until reads star
   const scope = cleanupScope(t);
   const pageFailure = new Error("page failed");
   const readA = held<void>(scope);
+  // Set as the second listing page fails.
+  let pageFailed = false;
   const dir = directory(scope, 1, {
     holdRead: id => id === "a" ? readA.promise : undefined,
-    holdPage: start => { if (start === 1) throw pageFailure; },
+    holdPage: start => { if (start === 1) { pageFailed = true; throw pageFailure; } },
   });
   const { scheduler, drained } = directoryScheduler(scope, dir);
   await scheduler.ready;
   // The failed scan still delivers what a's read, started on the first page, meets.
   const scan = scheduler.observe({ kind: "full" }).then(() => null, (error: unknown) => error);
   await drained();
+  // The race this test decides: the page has already failed while a's read,
+  // started on the first page, is still held.
+  assert.equal(pageFailed, true, "the second listing page failed while a's read is held");
   const from = dir.calls.length;
   const next = scheduler.observe({ kind: "agent", agentId: "b" });
   await drained();
@@ -1951,7 +1956,9 @@ test("an attempt that ends unknown after a lost live view stays open for reconci
 
 test("live rewind retiring the command in the same session prevents completion without resending", async (t) => {
   const scope = cleanupScope(t);
-  for (const when of ["during-poll", "during-refresh"] as const) {
+  // The rewind arrives as the send is delivered, or with the first
+  // conversation read after it.
+  for (const when of ["during-send", "during-refresh"] as const) {
     // A live budget long enough for the rewind's history to be read again.
     const host = fixture(scope, [], undefined, false, [BOUNDARY_ITEM], {
       observer: observer({ status: "completed", detail: "Native PostCompact" }),
@@ -1966,7 +1973,7 @@ test("live rewind retiring the command in the same session prevents completion w
     host.ref.send = async (text, options) => {
       await send(text, options);
       sent = true;
-      if (when === "during-poll") emitRewind();
+      if (when === "during-send") emitRewind();
     };
     const refresh = host.ref.refresh;
     host.ref.refresh = async () => {
@@ -2016,7 +2023,7 @@ test("established failures take precedence over a rewind: forked session and fai
     assert.equal(result.status, "failed");
     assert.equal(host.sendCount(), 1);
   }
-  // Turn failure recorded before rewind during polling: clearing proof().turnId cannot hide it.
+  // A turn failure and then a rewind, both as the send is delivered: clearing proof().turnId cannot hide it.
   {
     const host = fixture(scope, [], { kind: "canceled" }, false, [], { observer: observer(null), timeoutMs: 80 });
     const send = host.ref.send;
@@ -2031,7 +2038,8 @@ test("established failures take precedence over a rewind: forked session and fai
     assert.equal(result.status, "failed");
     assert.equal(host.sendCount(), 1);
   }
-  // Turn failure + rewind arriving while a checkpoint is held past the live deadline still fails.
+  // A turn failure as the send is delivered, then a rewind while a checkpoint is held past the live
+  // deadline, still fails.
   {
     const host = fixture(scope, [], { kind: "canceled" }, false, [], { observer: observer(null), timeoutMs: 40 });
     const hold = gate(scope);
