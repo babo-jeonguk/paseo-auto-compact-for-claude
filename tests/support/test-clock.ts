@@ -116,6 +116,11 @@ export function recorder(clock: TestClock, calls: Call[]) {
       (error: unknown) => { end(); throw error; });
   };
   return Object.assign(record, {
+    // Records each call of `fake` under `name` and the conversation its first
+    // argument names (`send a`), so calls about two conversations stay apart.
+    per<A extends unknown[], R>(name: string, fake: (agentId: string, ...rest: A) => Promise<R>) {
+      return (agentId: string, ...rest: A) => record(`${name} ${agentId}`, fake)(agentId, ...rest);
+    },
     event(name: string) {
       const at = clock.timers.now();
       calls.push({ name, startedAt: at, endedAt: at });

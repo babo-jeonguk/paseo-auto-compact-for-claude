@@ -6,6 +6,7 @@ import { waitAll } from "./group";
 import { dueAt } from "./policy";
 import { changes } from "../tests/support/changes";
 import { recorder, testClock, type Call } from "../tests/support/test-clock";
+import { retrySaves, type RetrySave } from "../tests/support/retry-saves";
 import { cleanupScope, type ScopeContext } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
 import { anInstanceOf, assertSame } from "../tests/support/same";
@@ -14,7 +15,7 @@ import { gate, held, type Gate } from "../tests/support/gate";
 import { present } from "../tests/support/present";
 import { DEFAULT_SETTINGS, type Settings } from "../shared/settings";
 import { DeadlineExceeded, Stopped } from "./deadline";
-import { Refusal, type CompactOutcome, type ExecutionContext, type Gateway, type Observation,
+import { ObserverFileFault, Refusal, type CompactOutcome, type ExecutionContext, type Gateway, type Observation,
   type State, type StoredOperation } from "./model";
 
 type Evidence = CompactOutcome | null | ((operation: StoredOperation) => CompactOutcome | null);
@@ -69,9 +70,8 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
   // The test's cleanup scope, which holds the steps the fixture holds.
   const scope = cleanupScope(t);
   const reporter = testReporter(scope, clock.changed);
-  // Records each call of `fake` under `name` and the conversation it concerns.
-  const recordFor = <A extends unknown[], R>(name: string, fake: (agentId: string, ...rest: A) => Promise<R>) =>
-    (agentId: string, ...rest: A) => record(`${name} ${agentId}`, fake)(agentId, ...rest);
+  // Each retry the worker saves, noted as the state it lands commits.
+  const retries = retrySaves(clock, recorded);
   const refresh: Gateway["refresh"] = async id => observations[id] ?? null;
   const compact: Gateway["compact"] = async (id, _expected, execution) => {
       calls.push(id);
@@ -89,8 +89,8 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
   const inspect: NonNullable<Gateway["inspect"]> = async operation => typeof evidence === "function" ? evidence(operation) : evidence;
   const gateway: Gateway = {
     list: async (observe) => Object.values(observations).forEach(observation => observe(observation.agentId, Promise.resolve(observation))),
-    refresh: recordFor("refresh", refresh),
-    compact: recordFor("send", compact),
+    refresh: record.per("refresh", refresh),
+    compact: record.per("send", compact),
     inspect: (operation, read) => record(`inspect ${operation.id}`, inspect)(operation, read),
   };
   // The scheduler's state queue, as the worker gets it.
@@ -120,6 +120,7 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
         if (!commit.after) await commit.held?.pass();
       }
       if (writesFail && next.operations[0].state === "succeeded") throw terminalFailure;
+      retries.note(state, next);
       state = next;
       clock.changed();
       if (commit?.after) await commit.held?.pass();
@@ -136,7 +137,10 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
   let updated: ((result: Promise<unknown>) => void) | null = null;
   // The next state read waits for its release before it reads.
   let readHold: ReturnType<typeof gate> | null = null;
-  const make = (settings = async (): Promise<Settings | null> => ({ ...DEFAULT_SETTINGS })) => createOperationWorker({ gateway,
+  // Each worker a test makes stops when the test ends, however it ends, so no
+  // timer it armed runs on into the next test.
+  const make = (settings = async (): Promise<Settings | null> => ({ ...DEFAULT_SETTINGS })) => {
+    const worker = createOperationWorker({ gateway,
     store: { read: record("read", async () => {
         const hold = readHold;
         readHold = null;
@@ -144,9 +148,12 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
         if (readsFail > 0) { readsFail--; throw readFailure; }
         if (stale) { const value = stale; stale = null; return structuredClone(value); }
         return structuredClone(state);
-      }), write: record("write", async (next: State) => { state = next; clock.changed(); }) },
+      }), write: record("write", async (next: State) => { retries.note(state, next); state = next; clock.changed(); }) },
     update, settings: record("settings", settings),
     now: () => { const at = clock.now(); clock.stepWall(clockStep); return at; }, timers: clock.timers, reporter });
+    scope.defer(() => worker.stop());
+    return worker;
+  };
   return { scope, make, get errors() { return reporter.errors; }, reporter, calls, events,
     // Read-only: a test replaces a fake through `use`.
     gateway: gateway as Readonly<Gateway>,
@@ -154,8 +161,8 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
     // own fakes are; only the function given is wrapped, so an optional
     // capability is present exactly when the fixture or a test supplies it.
     use<K extends Replaceable>(name: K, fake: NonNullable<Gateway[K]>) {
-      const replaced: Partial<Gateway> = name === "compact" ? { compact: recordFor("send", fake as Gateway["compact"]) }
-        : name === "refresh" ? { refresh: recordFor("refresh", fake as Gateway["refresh"]) }
+      const replaced: Partial<Gateway> = name === "compact" ? { compact: record.per("send", fake as Gateway["compact"]) }
+        : name === "refresh" ? { refresh: record.per("refresh", fake as Gateway["refresh"]) }
         : name === "inspect" ? { inspect: (operation, read) =>
           record(`inspect ${operation.id}`, fake as NonNullable<Gateway["inspect"]>)(operation, read) }
         : name === "release" ? { release: operation =>
@@ -172,6 +179,12 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
     startsOf: record.startsOf,
     started: record.started,
     nextStart: record.nextStart,
+    // Operation `id`'s `nth` retry save, once it has committed.
+    retrySaved: (id = "operation-a", nth = 0) => retries.saved(id, nth),
+    // A retry's wake-up from its save: the worker's pass reads the state once
+    // before an attempt (its claim is a transaction of its own), and nothing
+    // else reads it in that turn.
+    wakesAt: (save: RetrySave, attempt: string) => retries.wakesAt(save, attempt, 1, 1),
     // Waits until the condition holds after a stored state, recorded event or call, or report.
     until: clock.until,
     record: note,
@@ -242,28 +255,31 @@ test("a retry's backoff is the same for one request and attempt, doubles within 
 
 test("a retry decision saves one time for its wake-up and its update, the backoff after it", async (t) => {
   const f = fixture(t, { clockStep: 1 });
-  await f.make(async () => null).reconcile();
+  const worker = f.make(async () => null);
+  await worker.reconcile();
   assert.equal(f.operation.state, "requested");
   const { nextAttemptAt, updatedAt } = f.operation;
   // operation-a's first backoff: the 1-second base plus its 87 ms jitter.
   assert.equal((nextAttemptAt ?? 0) - updatedAt, 1_087);
+  worker.stop();
+  f.reporter.assertReports([ofOperationA(anInstanceOf(SettingsUnavailable))],
+    "the request's cause is reported when the worker stops before it expires");
 });
 
 test("a retry whose save is held wakes at the time it was saved for, not a backoff after the save", async (t) => {
   const f = fixture(t), worker = f.make(async () => null);
-  cleanupScope(t).defer(() => worker.stop());
   const held = f.holdCommit(retrying);
   const run = worker.reconcile();
   await held.reached;
+  const atHold = f.recorded.length;
   // The save takes 400 ms.
   await f.clock.to(400);
+  assert.deepEqual(f.recorded.slice(atHold).filter(call => call.name === "read"), [], "no pass reads the state while the save is held");
   held.release();
   await run;
   // operation-a's first backoff: the 1-second base plus its 87 ms jitter.
   assert.equal(f.operation.nextAttemptAt, 1000 + 1_087, "saved for the decision's time plus the backoff");
-  const readsBefore = f.startsOf("read").length;
-  await f.clock.endsAt(f.nextStart("settings"), 1_087, "the retry's attempt, at the saved time");
-  assert.equal(f.startsOf("read")[readsBefore], 1_087, "the wake-up's scan reads the state at the saved time, none before");
+  await f.wakesAt(await f.retrySaved(), "settings");
   worker.stop();
   f.reporter.assertReports([ofOperationA(anInstanceOf(SettingsUnavailable))],
     "the request's cause is reported when the worker stops before it expires");
@@ -271,21 +287,18 @@ test("a retry whose save is held wakes at the time it was saved for, not a backo
 
 test("a retry whose save lands after it was due wakes at once", async (t) => {
   const f = fixture(t), worker = f.make(async () => null);
-  cleanupScope(t).defer(() => worker.stop());
   const held = f.holdCommit(retrying);
   const run = worker.reconcile();
   await held.reached;
+  const atHold = f.recorded.length;
   // The save takes 100 ms longer than operation-a's first backoff (1_087 ms).
   await f.clock.to(1_187);
-  const retried = f.nextStart("settings");
+  assert.deepEqual(f.recorded.slice(atHold).filter(call => call.name === "read"), [], "no pass reads the state while the save is held");
   held.release();
   await run;
   assert.equal(f.operation.nextAttemptAt, 1000 + 1_087);
-  const readsBefore = f.startsOf("read").length;
-  // Running only what is due now, at the unchanged clock.
-  await f.clock.to(1_187);
-  assert.equal(f.startsOf("read")[readsBefore], 1_187, "the wake-up's scan reads the state at once");
-  assert.equal(retried.at, 1_187, "the retry's attempt runs at once");
+  // The wake-up runs at once, at the unchanged clock 1_187.
+  await f.wakesAt(await f.retrySaved(), "settings");
   worker.stop();
   f.reporter.assertReports([ofOperationA(anInstanceOf(SettingsUnavailable))],
     "the request's cause is reported when the worker stops before it expires");
@@ -337,7 +350,6 @@ test("the dispatch marker and its save carry the one time the worker admitted it
 
 test("a dispatch marker abandoned while its admission waits in the queue is refused as a wait its caller ended", async (t) => {
   const f = fixture(t), worker = f.make();
-  cleanupScope(t).defer(() => worker.stop());
   // The deadline that ended the gateway's wait on the admission.
   const reason = new DeadlineExceeded();
   let refused: unknown;
@@ -460,7 +472,6 @@ test("a recovery read started late in the shared inspection window gets only wha
     });
   });
   const worker = f.make();
-  f.scope.defer(worker.stop);
   const inspection = f.clock.watch(worker.reconcile());
   await firstRead.reached;
   const inspectAt = await f.started("inspect operation-a");
@@ -550,26 +561,22 @@ test("a fault that clears before the send deadline still sends, however many att
 
 test("the worker wakes itself for a retry instead of waiting for the next tick", async (t) => {
   const f = fixture(t), worker = f.make();
-  cleanupScope(t).defer(() => worker.stop());
   const compact = f.own.compact;
   f.use("compact", async () => { throw new Error("observer preparation timed out"); });
   await worker.reconcile();
   assert.equal(f.operation.state, "requested");
-  const savedAt = f.clock.elapsedAt(present(f.operation.nextAttemptAt, "the retry's time"));
+  const save = await f.retrySaved();
   // operation-a's first backoff: the 1-second base plus its 87 ms jitter,
   // before the next 10-second scheduler tick.
-  assert.equal(savedAt, 1_087);
+  assert.equal(save.at, 1_087);
   f.use("compact", compact);
-  const readsBefore = f.startsOf("read").length;
-  await f.clock.endsAt(f.nextStart("send a"), savedAt, "the retry's attempt, at its saved time, with no tick");
-  assert.equal(f.startsOf("read")[readsBefore], savedAt, "the wake-up's scan reads the state at the saved time, none before");
+  await f.wakesAt(save, "send a");
   await f.until(() => f.operation.state === "succeeded");
   assert.equal(f.sends, 1);
 });
 
 test("a retry due in the send deadline's last millisecond is attempted, and the request expires at the deadline with no attempt", async (t) => {
   const f = fixture(t), worker = f.make();
-  cleanupScope(t).defer(() => worker.stop());
   const preparation = new Error("observer preparation timed out");
   f.use("compact", async () => { throw preparation; });
   f.operation.sendBy = f.time + 10_000;
@@ -741,12 +748,10 @@ const stopPoints: Record<string, (f: Fixture) => { worker: ReturnType<Fixture["m
 // on its own.
 for (const [at, stopAt] of Object.entries(stopPoints)) {
   test(`a worker stopped at ${at} ends the run at once, writes, sends, releases and arms nothing, and reports only a fault met before`, async (t) => {
-    const scope = cleanupScope(t);
     const f = fixture(t);
     const drained = drainer();
     f.use("release", async operation => { f.record(`${operation.id}:released`); });
     const { worker, held, met } = stopAt(f);
-    scope.defer(() => worker.stop());
     const run = worker.reconcile();
     await held.reached;
     // Taken before stop(), so what stop() itself did counts too.
@@ -959,11 +964,15 @@ test("an unreadable observer or settings is retried, never read as a changed ses
   for (const fault of ["observer", "settings"] as const) {
     const f = fixture(t);
     if (fault === "observer") f.use("refresh", async () => ({ ...f.agent, activityKey: null, observer: { kind: "torn", directory: "/unused" } }));
-    await (fault === "settings" ? f.make(async () => null) : f.make()).reconcile();
+    const worker = fault === "settings" ? f.make(async () => null) : f.make();
+    await worker.reconcile();
     assert.equal(f.operation.state, "requested", fault);
     assert.equal(f.operation.attempt, 1, fault);
     assert.equal(f.operation.result, null, fault);
     assert.equal(f.sends, 0, fault);
+    worker.stop();
+    f.reporter.assertReports([ofOperationA(fault === "settings" ? anInstanceOf(SettingsUnavailable)
+      : anInstanceOf(ObserverFileFault, { code: "mid_write" }))], `${fault}: the request's cause is reported when the worker stops`);
   }
 });
 
@@ -1058,13 +1067,12 @@ test("a fault in one conversation is retried without delaying another conversati
   assert.equal(f.operationById("operation-a").evidence?.dispatchStartedAt, undefined, "A sent nothing before its marker");
   assert.equal(f.sends, 1, "only B was sent");
   const retryAt = present(f.operationById("operation-a").nextAttemptAt, "A's retry time");
+  const save = await f.retrySaved("operation-a");
   // operation-a's first backoff: the 1-second base plus its 87 ms jitter.
-  assert.equal(f.clock.elapsedAt(retryAt), 1_087);
+  assert.equal(save.at, 1_087);
   f.hook("a", null);
-  const readsBefore = f.startsOf("read").length;
   // A's retry wakes itself at its saved time.
-  await f.clock.endsAt(f.nextStart("send a"), 1_087, "A's retry, at its saved time, with no tick");
-  assert.equal(f.startsOf("read")[readsBefore], 1_087, "the wake-up's scan reads the state at the saved time, none before");
+  await f.wakesAt(save, "send a");
   await f.until(() => f.operationById("operation-a").state === "succeeded");
   assert.equal(f.operationById("operation-a").evidence?.dispatchStartedAt, retryAt, "sent on its retry, at the saved time");
   assert.equal(f.sends, 2, "A is sent once on its retry");
@@ -1510,7 +1518,6 @@ test("a pre-send read that fails after its sibling already failed still reaches 
   f.use("refresh", async () => { throw host; });
   const settings = gate(scope);
   const worker = f.make(async () => { await settings.pass(); throw late; });
-  cleanupScope(t).defer(() => worker.stop());
   const run = worker.reconcile();
   await settings.reached;
   settings.release();
@@ -1530,7 +1537,6 @@ test("a refusal grouped with a sibling's failure still ends the attempt at once,
     const first = gate(scope);
     f.use("refresh", async () => { if (order === "failure first") await first.pass(); throw refusal; });
     const worker = f.make(async () => { if (order === "refusal first") await first.pass(); throw failure; });
-    cleanupScope(t).defer(() => worker.stop());
     const run = worker.reconcile();
     await first.reached;
     first.release();
@@ -1606,6 +1612,9 @@ test("a dispatch read that fulfills with an observer fault after its bound still
   held.release();
   await f.until(() => f.errors.includes(eacces));
   f.reporter.assertReports([ofOperationA(eacces)], "the late fault is the work's own failure, handed over as it arrives");
+  worker.stop();
+  f.reporter.assertReports([ofOperationA(eacces), ofOperationA(anInstanceOf(DeadlineExceeded))],
+    "the run's own cause, its read's deadline, is reported when the worker stops");
 });
 
 // One test per held read and time left, so each fails on its own.
@@ -1618,7 +1627,6 @@ for (const heldRead of ["refresh a", "settings"] as const) for (const left of [3
     const step = gate(f.scope);
     if (heldRead === "refresh a") f.use("refresh", async id => { await step.pass(); return f.own.refresh(id); });
     const worker = f.make(heldRead === "settings" ? async () => { await step.pass(); return { ...DEFAULT_SETTINGS }; } : undefined);
-    f.scope.defer(() => worker.stop());
     const run = f.clock.watch(worker.reconcile());
     await step.reached;
     const readAt = await f.started(heldRead);

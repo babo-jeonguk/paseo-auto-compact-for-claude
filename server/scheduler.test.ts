@@ -11,11 +11,12 @@ import { DeadlineExceeded, Stopped, type Timers } from "./deadline";
 import { dueAt } from "./policy";
 import { causesOf as everyCause, SubjectFailure } from "./report";
 import { HISTORY_RETENTION_MS, type OperationReceipts } from "./retention";
-import { failuresOf } from "../tests/support/failures";
+import { failuresBySubject, failuresOf } from "../tests/support/failures";
 import { anInstanceOf, assertSame, sameAs } from "../tests/support/same";
 import { undefinedHandleTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
 import { recorder, testClock, type Call } from "../tests/support/test-clock";
+import { retrySaves, type RetrySave } from "../tests/support/retry-saves";
 import { gate, held, type Gate } from "../tests/support/gate";
 import { present } from "../tests/support/present";
 import { cleanupScope, type ScopeContext } from "../tests/support/scope";
@@ -50,9 +51,8 @@ function fixture(t: ScopeContext, automatic = true) {
   // test put in place, with when it started and ended.
   const recorded: Call[] = [];
   const record = recorder(clock, recorded);
-  // Records each call of `fake` under `name` and the conversation it concerns.
-  const recordFor = <A extends unknown[], R>(name: string, fake: (agentId: string, ...rest: A) => Promise<R>) =>
-    (agentId: string, ...rest: A) => record(`${name} ${agentId}`, fake)(agentId, ...rest);
+  // Each retry the scheduler's worker saves, noted as the state it lands is written.
+  const retries = retrySaves(clock, recorded);
   let config: Settings | null = { ...DEFAULT_SETTINGS };
   let state: State = { version: 1, disabled: [], jobs: [], operations: [] };
   let calls = 0;
@@ -116,6 +116,7 @@ function fixture(t: ScopeContext, automatic = true) {
       counts.writes++;
       const hold = writeHold;
       if (hold) { writeHold = null; hold.carries = structuredClone(next); await hold.held.pass(); }
+      retries.note(state, next);
       state = structuredClone(next);
       clock.changed();
     },
@@ -183,8 +184,8 @@ function fixture(t: ScopeContext, automatic = true) {
     compact(expected.agentId, expected, execution);
   const gateway: Gateway = {
     list: recordList(list),
-    refresh: recordFor("refresh", refresh),
-    compact: recordFor("send", compact),
+    refresh: record.per("refresh", refresh),
+    compact: record.per("send", compact),
     ...(automatic ? { automatic: (expected: Observation, guard: DispatchGuard | undefined, execution: ExecutionContext) =>
       record(`automatic ${expected.agentId}`, ownAutomatic)(expected, guard, execution) } : {}),
   };
@@ -215,8 +216,10 @@ function fixture(t: ScopeContext, automatic = true) {
   // `clockStep` steps the wall clock on by that much each time the scheduler
   // reads it, with no elapsed time, so a decision that reads it twice gives its
   // fields two times.
-  const make = (options: { receipts?: boolean; launches?: boolean; timers?: Timers; clockStep?: number } = {}) =>
-    createScheduler({
+  // Each scheduler a test makes stops when the test ends, however it ends, so no
+  // timer it armed runs on into the next test.
+  const make = (options: { receipts?: boolean; launches?: boolean; timers?: Timers; clockStep?: number } = {}) => {
+    const scheduler = createScheduler({
       store,
       reporter,
       ...options.receipts ? { receipts } : {},
@@ -235,6 +238,9 @@ function fixture(t: ScopeContext, automatic = true) {
       now: () => { const at = clock.now(); clock.stepWall(options.clockStep ?? 0); return at; },
       timers: options.timers ?? clock.timers,
     });
+    scope.defer(() => scheduler.stop());
+    return scheduler;
+  };
   const addAgent = (id = "b") => {
     const agent = { ...agents[0], agentId: id, title: `Session ${id}`, sessionId: `native-${id}` };
     agents.push(agent);
@@ -252,8 +258,8 @@ function fixture(t: ScopeContext, automatic = true) {
       fake: K extends StoreFunction ? StateStore[K] : NonNullable<Gateway[K & Replaceable]>) {
       if (name === "read" || name === "write") { Object.assign(storeInUse, { [name]: fake }); return; }
       const replaced: Partial<Gateway> = name === "list" ? { list: recordList(fake as Gateway["list"]) }
-        : name === "refresh" ? { refresh: recordFor("refresh", fake as Gateway["refresh"]) }
-        : name === "compact" ? { compact: recordFor("send", fake as Gateway["compact"]) }
+        : name === "refresh" ? { refresh: record.per("refresh", fake as Gateway["refresh"]) }
+        : name === "compact" ? { compact: record.per("send", fake as Gateway["compact"]) }
         : { automatic: (expected, guard, execution) =>
           record(`automatic ${expected.agentId}`, fake as NonNullable<Gateway["automatic"]>)(expected, guard, execution) };
       Object.assign(gateway, replaced);
@@ -266,6 +272,12 @@ function fixture(t: ScopeContext, automatic = true) {
     startsOf: record.startsOf,
     started: record.started,
     nextStart: record.nextStart,
+    // Operation `id`'s `nth` retry save, once it has been written.
+    retrySaved: (id: string, nth = 0) => retries.saved(id, nth),
+    // A retry's wake-up from its save: the scheduler's pass reads the state
+    // once, and its claim, a transaction, reads it again before the attempt; a
+    // failed attempt's own classification reads it after, in the same turn.
+    wakesAt: (save: RetrySave, attempt: string) => retries.wakesAt(save, attempt, 2),
     // Read-only: a test replaces a store function through `use`.
     store: store as Readonly<StateStore>,
     make,
@@ -451,6 +463,7 @@ test("session off survives disappearing rows and scheduler restart", async (t) =
   await s.toggle("a", false);
   f.agents[0].tokens = 100;
   assert.equal((await s.list()).length, 0);
+  s.stop();
   s = f.make();
   await s.ready;
   f.agents[0].tokens = 210_000;
@@ -761,10 +774,12 @@ test("restart preserves future schedules but expires already-due ones", async (t
   await s.ready;
   await s.observedTurn(f.agents[0]);
   await f.clock.jump(60_000);
+  s.stop();
   s = f.make();
   await s.ready;
   assert.equal(f.state.jobs[0].status, "scheduled");
   await f.clock.jump(54 * 60_000);
+  s.stop();
   s = f.make();
   await s.ready;
   await s.tick();
@@ -1031,7 +1046,6 @@ test("unreadable settings and stopped plugin never send", async (t) => {
 test("stopping the plugin while its worker reads the settings before sending leaves no wait armed", async (t) => {
   const f = fixture(t);
   const s = f.make();
-  cleanupScope(t).defer(() => s.stop());
   await s.ready;
   const step = gate(f.scope);
   // Compact now reads the settings once before it saves the request; the worker's read is the next.
@@ -1483,13 +1497,10 @@ test("a Compact now that cannot be prepared retries at its saved time and expire
   // The first attempt fails and saves its retry before the clock moves.
   const firstAt = await f.started("send a");
   assert.equal(firstAt, acceptedAt, "the first attempt starts at once");
-  await f.until(() => f.state.operations[0]?.nextAttemptAt !== undefined);
-  const savedAt = f.clock.elapsedAt(present(f.state.operations[0].nextAttemptAt, "the saved retry"));
+  const save = await f.retrySaved("request-a");
   // request-a's first backoff: the 1-second base plus its 96 ms jitter.
-  assert.equal(savedAt, firstAt + 1_096, "the retry is saved for one backoff after the failed attempt");
-  const readsBefore = f.startsOf("read").length;
-  await f.clock.endsAt(f.nextStart("send a"), savedAt, "the retry's attempt, at its saved time, with no tick");
-  assert.equal(f.startsOf("read")[readsBefore], savedAt, "the wake-up's scan reads the state at the saved time, none before");
+  assert.equal(save.at, firstAt + 1_096, "the retry is saved for one backoff after the failed attempt");
+  await f.wakesAt(save, "send a");
   // Later retries come before the deadline; the pass at the deadline expires
   // the request instead of sending it. The last millisecond is a tick, which
   // runs only what is due by then: a pass that attempted at the deadline and
@@ -2744,10 +2755,8 @@ const schedulerStopPoints: Record<string, (f: ReturnType<typeof fixture>) => Pro
 // on its own.
 for (const [at, stopAt] of Object.entries(schedulerStopPoints)) {
   test(`a scheduler stopped at ${at} ends the call at once, and reads, writes, submits, removes and reports nothing`, async (t) => {
-    const scope = cleanupScope(t);
     const f = fixture(t);
     const { s, run, held, lands, queued } = await stopAt(f);
-    scope.defer(() => s.stop());
     // Its outcome is checked once it settles; a rejection is not left unhandled meanwhile.
     const settled = run.then(() => null, (error: unknown) => error);
     // A queued call is checked the same way: it ends with the stop.
@@ -2834,8 +2843,8 @@ test("an observation pass delivers every failure it met, not only the first", as
   const first = new Error("EIO: a"), second = new Error("EIO: b");
   f.use("list", async observe => { observe("a", Promise.reject(first)); observe("b", Promise.reject(second)); });
   const failure = await failureOf(s.observe({ kind: "full" }));
-  assertSame(failuresOf(failure), [["conversation a", first], ["conversation b", second]],
-    "each under the conversation it belongs to");
+  assertSame(failuresBySubject(failure), [["conversation a", first], ["conversation b", second]],
+    "each once, under the conversation it belongs to");
   f.reporter.assertReports([], "on-time failures go to the caller, not also to the owner");
 });
 
@@ -2864,15 +2873,18 @@ test("a listing or observation that fails after the pass stopped waiting on it r
   // Each wait's own time is checked where it ends alone; here, that both
   // ended within their bound and what arrives later.
   const outcome = failureOf(s.observe({ kind: "full" }));
-  assertSame(failuresOf(await f.clock.finish(outcome, 5_000)),
+  assertSame(failuresBySubject(await f.clock.finish(outcome, 5_000)),
     [["conversation a", anInstanceOf(DeadlineExceeded)], [null, anInstanceOf(DeadlineExceeded)]], "both waits timed out");
   f.reporter.assertReports([]);
   const listing = new Error("EIO: listing page"), read = new Error("EIO: ledger read");
+  // Each late failure is handed to the owner as it arrives.
   listingStep.reject(listing);
+  await f.drained();
+  f.reporter.assertReports([{ subject: "observation", error: listing }], "the listing's, under the observation");
   readStep.reject(read);
   await f.drained();
   f.reporter.assertReports([{ subject: "observation", error: listing }, { subject: "conversation a", error: read }],
-    "each late failure is handed to the owner as it arrives, the read's under its conversation");
+    "then the read's, under its conversation");
 });
 
 test("an observation that starts and fails after its pass completed reaches the error owner", async (t) => {
@@ -2906,8 +2918,7 @@ test("a full scan whose listing page fails records nothing, and still delivers t
   });
   const failure = await failureOf(s.observe({ kind: "full" }));
   // In whichever order the page's and the read's failures arrived.
-  const bySubject = failuresOf(failure).sort(([left], [right]) => String(left).localeCompare(String(right)));
-  assertSame(bySubject, [["conversation b", read], [null, page]], "each failure is delivered once, and neither hides the other");
+  assertSame(failuresBySubject(failure), [["conversation b", read], [null, page]], "each failure is delivered once, and neither hides the other");
   assert.deepEqual(reserved(f), [], "a partial full scan records nothing");
 });
 
@@ -3028,7 +3039,6 @@ test("a status, list, skip, undo or Compact now request delivers every read that
   for (const [name, request] of requests) {
     const f = fixture(t);
     const s = f.make();
-    cleanupScope(t).defer(() => s.stop());
     await s.ready;
     const host = new Error(`EIO: ${name} host read`), settings = new Error(`EACCES: ${name} settings`);
     // The host read fails at once; the settings read fails only after it.
