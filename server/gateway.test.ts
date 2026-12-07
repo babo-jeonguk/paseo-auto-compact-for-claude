@@ -1611,7 +1611,6 @@ test("a scan whose later listing page fails stays single-flight until reads star
   const scope = cleanupScope(t);
   const pageFailure = new Error("page failed");
   const readA = held<void>(scope);
-  // Set as the second listing page fails.
   let pageFailed = false;
   const dir = directory(scope, 1, {
     holdRead: id => id === "a" ? readA.promise : undefined,
