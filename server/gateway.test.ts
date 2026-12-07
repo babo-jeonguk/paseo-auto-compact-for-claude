@@ -1180,10 +1180,14 @@ test("stopping the gateway also ends the wait on an attempt's cleanup", async (t
       return result;
     };
     const attempt = host.clock.watch(host.gateway.compact("a"));
-    // Stopped once the release is asked for, or once the send has ended and
-    // the attempt observes, before cleanup starts.
+    // Stopped once the release is asked for, or once the attempt has read
+    // Claude's receipt and waits for its next poll, before cleanup starts.
     if (at === "cleanup") await host.startOf("release");
-    else await host.clock.until(() => host.ends("send").length === 1);
+    else {
+      await host.startOf("receipt");
+      await host.clock.drained();
+      assert.deepEqual(host.starts("release"), [], "observation: cleanup has not started");
+    }
     host.stop();
     // With no time moved: the stop itself ends the wait.
     await host.clock.drained();
