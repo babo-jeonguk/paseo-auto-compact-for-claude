@@ -16,7 +16,7 @@ on:
         default: ''
         type: string
       dry_run:
-        description: 'Run selection and simulation without opening a PR or issue'
+        description: 'Preview the report: print what it would do and write nothing'
         required: false
         default: false
         type: boolean
