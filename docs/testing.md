@@ -18,7 +18,7 @@ The update command runs observer consistency, type checks, the fast regression s
 
 ## What is real and what is simulated
 
-Each simulation starts the selected stock **Paseo** version, native **Claude Code 2.1.306**, and this checkout's actual plugin. The client handshake uses the selected toolchain's real version. Only model responses come from a synthetic loopback HTTP server. Native transcript creation, Mod loading, public RPC, settings persistence, process restart and automatic timers run normally. The fixture reports a 500k context to a 1M model so the real 400k threshold can be exercised without sending a huge prompt.
+Each simulation starts the selected stock **Paseo** version, by default the native **Claude Code** version pinned in `tests/simulation/package.json` (the options below can select another executable; the weekly [Claude Code update](#ci) installs a candidate release instead and passes `--expect-claude`, so a lane fails unless the native executable reports that version), and this checkout's actual plugin. The client handshake uses the selected toolchain's real version. Only model responses come from a synthetic loopback HTTP server. Native transcript creation, Mod loading, public RPC, settings persistence, process restart and automatic timers run normally. The fixture reports a 500k context to a 1M model so the real 400k threshold can be exercised without sending a huge prompt.
 
 Each run uses temporary HOME/USERPROFILE, Claude settings, Paseo configuration, agents and ports. The native process receives a synthetic API key and a local model URL. Existing Paseo and Claude sessions/settings are not used. Successful runs stop their process trees and delete the temporary home. Failed runs retain the temporary path in `report.json` for diagnosis.
 
@@ -120,11 +120,11 @@ node --no-maglev tests/simulation/lifecycle.mjs cleanup
 
 Results are written under `test-results/<platform>-<arch>/paseo-<version>/`:
 
-- `report.json`: OS/version/source fingerprints, per-scenario pass/fail/duration, model-request metadata, failure state and retained temporary path.
+- `report.json`: OS/version/source fingerprints, per-scenario pass/fail/duration, model-request metadata, failure state, retained temporary path and, for an OS or Claude Code version mismatch, `mismatch` with the failed check and the found and expected values.
 - `junit.xml`: CI-compatible failures and explicit not-run cases.
 - `daemon-1.log`, `daemon-2.log`: initial daemon and restart diagnostics.
 
-The command exits nonzero for failed setup, a failed scenario, OS mismatch or failed cleanup. It never turns missing tools or unsupported native execution into a pass. Report files are ignored by Git and excluded from npm packages. Save a run's directory elsewhere if you want to compare multiple runs locally.
+The command exits nonzero for failed setup, a failed scenario, an OS or Claude Code version mismatch or failed cleanup. It never turns missing tools or unsupported native execution into a pass. Report files are ignored by Git and excluded from npm packages. Save a run's directory elsewhere if you want to compare multiple runs locally.
 
 ## Options and version updates
 
@@ -138,13 +138,15 @@ npm run test:simulation:0.18 -- --expect-platform linux
 npm run test:simulation:0.19 -- --expect-platform linux
 ```
 
-The first command runs the stable pins in `tests/simulation/paseo-versions.mjs`: 0.16.2, 0.17.6, 0.18.2 and 0.19.0. 0.17.0-beta.1 stays pinned and runs through its own script. The version-specific commands accept `--claude /absolute/native/claude`, `--tools /npm/prefix`, or `--report-dir /results`. A custom tools prefix may contain the matching ordinary `@getpaseo/cli` package or the versioned aliases used by this repository. Overrides still use an isolated home and the local model server. `npm run test:simulation:0.16.2 -- --help` lists the options.
+The first command runs the stable pins in `tests/simulation/paseo-versions.mjs`: 0.16.2, 0.17.6, 0.18.2 and 0.19.0. 0.17.0-beta.1 stays pinned and runs through its own script. The version-specific commands accept `--claude /absolute/native/claude`, `--expect-claude <version>`, `--tools /npm/prefix`, or `--report-dir /results`. A custom tools prefix may contain the matching ordinary `@getpaseo/cli` package or the versioned aliases used by this repository. Overrides still use an isolated home and the local model server. `npm run test:simulation:0.16.2 -- --help` lists the options.
 
-To change a tested Claude/Paseo version, edit its exact alias in `tests/simulation/package.json` and its entry in `tests/simulation/paseo-versions.mjs`, update both CI version lists in `.github/workflows/check.yml`, regenerate the lockfile with `npm install --prefix tests/simulation --ignore-scripts`, and run the full suite on both OSes. Commit both package and lockfile. Keep the declared minimum, 0.16.2, in the matrix. Do not infer native compatibility from the unit suite alone.
+To change a tested Paseo version, edit its exact alias in `tests/simulation/package.json` and its entry in `tests/simulation/paseo-versions.mjs`, update both CI version lists in `.github/workflows/check.yml`, regenerate the lockfile with `npm install --prefix tests/simulation --ignore-scripts`, and run the full suite on both OSes. To change the pinned Claude Code version by hand, update `@anthropic-ai/claude-code` in `tests/simulation/package.json`, regenerate `tests/simulation/package-lock.json` with `npm install --prefix tests/simulation --ignore-scripts`, and run the simulation on both OSes. Commit both package and lockfile. Keep the declared minimum, 0.16.2, in the matrix. Do not infer native compatibility from the unit suite alone.
 
 ## CI
 
 [Check workflow](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/blob/main/.github/workflows/check.yml) has native simulation jobs for Paseo 0.16.2, 0.17.6, 0.18.2 and 0.19.0 on **ubuntu-latest** and **windows-latest**, in addition to fast SDK checks for the same versions on Linux, macOS and Windows. Pull requests, main-branch pushes and manual workflow dispatch run them and upload their reports/logs even when a test fails. No API secret is needed. [View workflow runs](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/actions/workflows/check.yml). Native macOS execution is not covered by the fast macOS checks.
+
+[Claude Code update workflow](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/blob/main/.github/workflows/claude-code-update.yml) runs weekly (and on manual dispatch from `main`) to test a newer `@anthropic-ai/claude-code` release across the full Linux and Windows simulation matrix, each lane checking that the native executable reports the candidate version. A pass can become a pull request bumping `tests/simulation/package.json` and its lockfile, and a failure a record on a `claude-code-update` issue; which release it picks and when it writes are described once in [development](development.md).
 
 ## Fast feedback and isolated runs
 

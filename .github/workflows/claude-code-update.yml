@@ -1,0 +1,147 @@
+name: Claude Code update
+
+# Weekly check for a newer @anthropic-ai/claude-code release: runs the full
+# native simulation matrix against it, then proposes the bump in a PR or records
+# the failure on an issue. Which release it picks and when it writes:
+# docs/development.md.
+on:
+  schedule:
+    # Every Monday at 18:00 KST; GitHub may start it late.
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+    inputs:
+      min_age_days:
+        description: 'Minimum release age in days before testing; empty uses the script default (three days), 0 makes it zero days'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Preview the report: print what it would do and write nothing'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# A manual run and a scheduled one never push the update branch or file issues at the same time.
+concurrency:
+  group: claude-code-update
+
+jobs:
+  select:
+    # Lists the open bump PR and failure issues to skip a candidate already handled.
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      candidate: ${{ steps.select.outputs.candidate }}
+      pinned: ${{ steps.select.outputs.pinned }}
+      paseo_versions: ${{ steps.select.outputs.paseo_versions }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - id: select
+        name: Select mature Claude Code candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MIN_AGE_DAYS: ${{ inputs.min_age_days }}
+          FORCE_FLAG: ${{ github.event_name == 'workflow_dispatch' && '--force' || '' }}
+        # The script refuses any ref but its base branch; an empty age uses its default.
+        run: |
+          args=(select --github-output "$GITHUB_OUTPUT")
+          if [ -n "$MIN_AGE_DAYS" ]; then
+            args+=(--min-age-days "$MIN_AGE_DAYS")
+          fi
+          if [ -n "$FORCE_FLAG" ]; then
+            args+=("$FORCE_FLAG")
+          fi
+          npm run claude-code-update -- "${args[@]}"
+
+  simulate:
+    needs: select
+    if: needs.select.outputs.candidate != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        paseo: ${{ fromJson(needs.select.outputs.paseo_versions) }}
+        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: windows-latest
+            platform: win32
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            tests/simulation/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm ci --prefix tests/simulation --ignore-scripts --no-audit --no-fund
+      - name: Install candidate Claude Code
+        shell: bash
+        env:
+          CANDIDATE: ${{ needs.select.outputs.candidate }}
+        run: npm install --prefix tests/simulation --ignore-scripts --no-audit --no-fund --no-save --package-lock=false "@anthropic-ai/claude-code@${CANDIDATE}"
+      # The lane fails unless the native executable reports the candidate version.
+      - name: Run simulation against the candidate
+        shell: bash
+        env:
+          CANDIDATE: ${{ needs.select.outputs.candidate }}
+        run: node --no-maglev tests/simulation/run.mjs --paseo ${{ matrix.paseo }} --expect-platform ${{ matrix.platform }} --expect-claude "$CANDIDATE"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: claude-code-update-${{ needs.select.outputs.candidate }}-${{ matrix.platform }}-paseo-${{ matrix.paseo }}
+          path: test-results/
+          if-no-files-found: error
+
+  report:
+    needs: [select, simulate]
+    if: always() && needs.select.outputs.candidate != ''
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # An explicit ref fetches that branch's current tip rather than the commit
+      # the run started from, so the pin is re-read after the simulation and the
+      # bump is built on it; select already refused any ref but the base branch.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Report simulation outcome
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ needs.select.outputs.candidate }}
+          PINNED: ${{ needs.select.outputs.pinned }}
+          SIMULATE_RESULT: ${{ needs.simulate.result }}
+          PASEO_VERSIONS: ${{ needs.select.outputs.paseo_versions }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DRY_RUN_FLAG: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: |
+          args=(report --candidate "$CANDIDATE" --pinned "$PINNED" --result "$SIMULATE_RESULT" --run-url "$RUN_URL" --paseo-versions "$PASEO_VERSIONS")
+          if [ -n "$DRY_RUN_FLAG" ]; then
+            args+=("$DRY_RUN_FLAG")
+          fi
+          npm run claude-code-update -- "${args[@]}"

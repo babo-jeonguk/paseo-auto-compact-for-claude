@@ -48,13 +48,20 @@ test('the published package leaves out every unit test file, wherever it lives',
   const scope = cleanupScope(t);
   const root = await scope.folder('compact-pack-');
   await copyFile(join(plugin, 'package.json'), join(root, 'package.json'));
-  await files(root, ['client/real.tsx', 'server/real.ts', 'scripts/real.mjs', 'client/nested/a.test.tsx',
-    'client/b.test.ts', 'scripts/nested/c.test.mjs', 'server/d.test.ts', 'shared/nested/e.test.ts', 'scripts/f.test.mjs']);
+  // Every TypeScript module under scripts/ is a CI script, today's and any added later.
+  const ciScripts = [...globSync('scripts/*.ts', { cwd: plugin }).map(path => path.replaceAll('\\', '/'))
+    .filter(path => !path.endsWith('.test.ts')), 'scripts/added-later.ts'];
+  assert.ok(ciScripts.includes('scripts/run-claude-code-update.ts'), 'the real CI scripts are found');
+  await files(root, ['client/real.tsx', 'server/real.ts', 'scripts/real.mjs', ...ciScripts,
+    'client/nested/a.test.tsx', 'client/b.test.ts', 'scripts/nested/c.test.mjs',
+    'server/d.test.ts', 'shared/nested/e.test.ts', 'scripts/f.test.mjs']);
   const { stdout } = await scope.run(process.execPath,
     [process.env.npm_execpath, 'pack', '--dry-run', '--json', '--ignore-scripts'],
     { cwd: root, timeout: PACK_MS, env: { ...process.env, npm_config_cache: join(root, '.npm') } });
   const packed = JSON.parse(stdout)[0].files.map(file => file.path).sort();
   assert.deepEqual(packed.filter(path => /\.test\.(ts|tsx|mjs)$/.test(path)), [], 'no unit test file is packed');
+  assert.deepEqual(packed.filter(path => path.startsWith('scripts/') && path.endsWith('.ts')), [],
+    'no CI script is packed');
   for (const path of ['client/real.tsx', 'server/real.ts', 'scripts/real.mjs'])
     assert.ok(packed.includes(path), `${path} is packed`);
 });
