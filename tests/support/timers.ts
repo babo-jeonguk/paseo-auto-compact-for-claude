@@ -1,8 +1,10 @@
 // Timers the code under test schedules through its injected `timers`, and the
 // time it reads from them (`now()`, for code such as the client clock that
 // takes both together). Nothing runs until the test moves them on with `tick`
-// or `jump`, and arming one calls `onArm`, so a test can wait for a timer to be
-// set (with `changes()`) instead of guessing when the code reached it.
+// or `jump`, by an amount the test names. Arming one calls `onArm`, which a
+// test may wire to its change signal; a test waits on the work under test (a
+// fake recording a call, a held step reached), not on which timers are armed,
+// since a timer does not say which work armed it.
 export function fakeTimers(onArm: () => void = () => {}, start = 0) {
   type Timer = { at: number; callback: () => void };
   const pending = new Map<object, Timer>();
