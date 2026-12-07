@@ -69,11 +69,78 @@ function testClock(pollMs: number) {
     if (outcome === null || "error" in outcome) throw outcome?.error;
     return outcome.value;
   }
-  return { now: () => START + timers.now(), timers, tick, jump: (ms: number) => timers.jump(ms), pollUntil, settle,
-    // Resolves once `done` holds when a timer is armed, or at once.
-    until: signal.until,
+  // Moves the time to `at` on the timers' own clock, running each timer due by
+  // then at its due time, as `jump` does. A test names the time it moves to.
+  async function to(at: number) {
+    assert.ok(at >= timers.now(), `the clock moves on, not back from ${timers.now()} to ${at}`);
+    await timers.jump(at - timers.now());
+  }
+  // Keeps when `work` settles, on the timers' own clock, and wakes the change
+  // signal then. Its outcome is held for the test, so a rejection the test
+  // awaits later is never unhandled.
+  function watch<T>(work: Promise<T>): Watched<T> {
+    let at: number | null = null, failure: { error: unknown } | null = null;
+    const end = () => { at = timers.now(); signal.changed(); };
+    work.then(end, (error: unknown) => { failure = { error }; end(); });
+    return { outcome: work, get settled() { return at !== null; }, get at() { return at; }, get failure() { return failure; } };
+  }
+  // Nothing is left to run but what the test holds; see tests/support/drained.ts.
+  const drained = drainer();
+  // A time limit, as the Tests standard asks: the timers due up to a
+  // millisecond before `at` run and the work is still pending; the last
+  // millisecond is its own step, after which the work has settled, at `at`.
+  // A work that would settle later fails here at once instead of at the
+  // runner's bound.
+  async function endsAt<T>(work: Watched<T>, at: number, what: string): Promise<T> {
+    await to(at - 1);
+    await drained();
+    assert.equal(work.settled, false, `${what}: still pending a millisecond before ${at}`);
+    await to(at);
+    await drained();
+    assert.equal(work.settled, true, `${what}: settled by ${at}`);
+    assert.equal(work.at, at, `${what}: settled at ${at}`);
+    return work.outcome;
+  }
+  // A work whose outcome, not its time, is what the test checks: the time moves
+  // on by `ms`, the most the test lets it take, through every timer due on the
+  // way, and the work must have settled by then.
+  async function finish<T>(work: Promise<T>, ms: number): Promise<T> {
+    const watched = watch(work);
+    await timers.jump(ms);
+    await drained();
+    assert.equal(watched.settled, true, `settled within ${ms} ms`);
+    return work;
+  }
+  return { now: () => START + timers.now(), timers, tick, jump: (ms: number) => timers.jump(ms), to, watch, drained,
+    endsAt, finish, pollUntil, settle,
+    // Resolves once `done` holds when a fake records a call or a watched work
+    // settles, or at once.
+    until: signal.until, changed: signal.changed,
     // Resolves once a timer that `tick(ms)` would run is armed.
     armed: (ms: number) => signal.until(() => timers.pendingWithin(ms) > 0) };
+}
+// A work the test started, and when it settled on the timers' own clock.
+// A rejection is kept as `failure`, so the test reads it without awaiting.
+type Watched<T> = { outcome: Promise<T>; readonly settled: boolean; readonly at: number | null;
+  readonly failure: { error: unknown } | null };
+
+// A call the gateway made to one of the fixture's fakes: when it started and,
+// once it has, when it ended, on the timers' own clock.
+type Call = { name: string; startedAt: number; endedAt: number | null; failure: { error: unknown } | null };
+// Records each call `fake` receives under `name` in `calls`, at its start and
+// its end, and wakes the clock's change signal at both, so a test waits on and
+// measures the gateway's own work.
+function recorder(clock: ReturnType<typeof testClock>, calls: Call[]) {
+  return <A extends unknown[], R>(name: string, fake: (...args: A) => Promise<R>) => (...args: A): Promise<R> => {
+    const call: Call = { name, startedAt: clock.timers.now(), endedAt: null, failure: null };
+    calls.push(call);
+    clock.changed();
+    const end = () => { call.endedAt = clock.timers.now(); clock.changed(); };
+    // The gateway gets the call's own value or rejection, on a promise only it
+    // holds, so a rejection it never handles is still reported as unhandled.
+    return fake(...args).then(value => { end(); return value; },
+      (error: unknown) => { call.failure = { error }; end(); throw error; });
+  };
 }
 
 // What the gateway observes of a conversation a test made known to it.
@@ -92,12 +159,17 @@ function fixture(
   options: Omit<Parameters<typeof createGateway>[0], "answered" | "now" | "timers" | "observer"> &
     { now?: () => number; timers?: Timers; observer?: Observer } = {}
 ) {
-  const pollMs = options.pollMs ?? 1;
-  const clock = testClock(pollMs);
+  const clock = testClock(options.pollMs ?? 1);
+  // Every call the gateway makes to the fixture's host, observer and worker
+  // fakes, whichever fake a test put in place, as `recorder` keeps them.
+  const calls: Call[] = [];
+  const recorded = recorder(clock, calls);
   // Host calls that answered, as the gateway reports them.
   let answers = 0;
-  const host = createGateway({ timeoutMs: 40, now: clock.now, timers: clock.timers,
-    observer: observer({ status: "completed", detail: "Native PostCompact" }), ...options, pollMs,
+  // A short live budget and a poll every millisecond unless the test gives its
+  // own; a test that passes `undefined` gets the gateway's own default.
+  const host = createGateway({ timeoutMs: 40, pollMs: 1, now: clock.now, timers: clock.timers, ...options,
+    observer: recordingObserver(options.observer ?? observer({ status: "completed", detail: "Native PostCompact" }), recorded),
     answered: () => { answers++; } });
   // An attempt a test leaves polling waits on its timer, so the gateway stops
   // when the test ends, before anything it was given is released.
@@ -168,11 +240,27 @@ function fixture(
       } as PluginHookEvents["agent.turn.after"]);
     },
   };
+  // What the gateway calls: the current fakes on `ref`, recorded.
+  const recordedRef = {
+    timeline: {
+      refetch: recorded("refetch", () => ref.timeline.refetch()),
+      subscribe: (listener: (message: unknown) => void) => {
+        const subscription = ref.timeline.subscribe(listener);
+        return { ready: subscription.ready, release: recorded("release", async () => subscription.release()) };
+      },
+    },
+    refresh: recorded("refresh", () => ref.refresh()),
+    send: recorded("send", (text: string, options: { messageId: string }) => ref.send(text, options)),
+  };
   host.attach({
     config: { get: async () => ({ config: { providers: {} } }) },
-    agents: { ref: () => ref },
+    agents: { ref: () => recordedRef },
   } as unknown as PluginHandlerContext["paseo"]);
-  return { ...host, ...attempts(host, clock.now), ref, clock, sendCount: () => sends, answers: () => answers,
+  return { ...host, ...attempts(host, clock.now, recorded), ref, clock, calls, sendCount: () => sends, answers: () => answers,
+    // When each call named `name` started, in order.
+    starts: (name: string) => calls.filter(call => call.name === name).map(call => call.startedAt),
+    // When each call named `name` that has ended ended, in the order they started.
+    ends: (name: string) => calls.flatMap(call => call.name === name && call.endedAt !== null ? [call.endedAt] : []),
     inspect: (operation: StoredOperation) => host.gateway.inspect(operation, work => work()),
     setAgent: (patch: Record<string, unknown>) => Object.assign(agent, patch),
     // Sends a message on the live timeline the attempt subscribed to last.
@@ -182,7 +270,9 @@ function fixture(
 // The worker's part in an attempt a test starts without one: a fresh
 // identity, the send deadline the worker gives a new request of that kind, and
 // an owner that keeps the faults the attempt hands it (`faults`).
-function attempts(host: ReturnType<typeof createGateway>, now: () => number) {
+// The marker's admission and each checkpoint the attempt asks of it are
+// recorded as `dispatch` and `checkpoint` calls.
+function attempts(host: ReturnType<typeof createGateway>, now: () => number, recorded: ReturnType<typeof recorder>) {
   const faults: unknown[] = [], cleanups: unknown[] = [];
   const fault = (error: unknown) => { faults.push(error); };
   const cleanupFault = (error: unknown) => { cleanups.push(error); };
@@ -190,12 +280,14 @@ function attempts(host: ReturnType<typeof createGateway>, now: () => number) {
     id: randomUUID(), sendBy: now() + SEND_DEADLINE_MS[kind], dispatch: admit, checkpoint: async () => {}, current: () => true,
     fault, cleanupFault,
   });
+  const record = (execution: ExecutionContext): ExecutionContext => ({ ...execution,
+    dispatch: recorded("dispatch", execution.dispatch), checkpoint: recorded("checkpoint", execution.checkpoint) });
   const { compact, automatic } = host.gateway;
   return { faults, fault, cleanups, cleanupFault, gateway: { ...host.gateway,
     compact: (id: string, expected?: Parameters<typeof compact>[1], given?: ExecutionContext) =>
-      compact(id, expected, given ?? execution("manual")),
+      compact(id, expected, record(given ?? execution("manual"))),
     automatic: (expected: Parameters<typeof automatic>[0], guard?: Parameters<typeof automatic>[1],
-      given?: ExecutionContext) => automatic(expected, guard, given ?? execution("automatic")),
+      given?: ExecutionContext) => automatic(expected, guard, record(given ?? execution("automatic"))),
   } };
 }
 
@@ -325,6 +417,18 @@ function observer(result: Receipt | null) {
   return Object.assign(native, { preparation, operation });
 }
 type Observer = NonNullable<Parameters<typeof createGateway>[0]>['observer'] & {};
+// The observer the gateway reads through, `base` as it is at each call, with
+// its receipt and result reads recorded as `receipt` and `result` calls.
+function recordingObserver(base: Observer, recorded: ReturnType<typeof recorder>): Observer {
+  return new Proxy(base, {
+    get(target, key) {
+      const value: unknown = Reflect.get(target, key);
+      if (typeof value !== "function") return value;
+      const call = (...args: unknown[]): unknown => Reflect.apply(value, target, args);
+      return key === "receipt" || key === "result" ? recorded(key, async (...args: unknown[]) => call(...args)) : call;
+    },
+  });
+}
 type Prepared = Awaited<ReturnType<Observer['prepare']>['ready']>;
 
 test('automatic public dispatch requires both its own boundary and matching native completion', async (t) => {
