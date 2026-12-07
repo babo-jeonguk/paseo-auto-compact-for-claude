@@ -1,13 +1,14 @@
 /**
  * Pure helpers for the records the Actions bot keeps on GitHub: the JSON a `gh`
- * call prints, and the REST pages of issues, comments and pulls. A record is the
- * body of an issue the Actions bot opened and the comments it posted on that
- * issue; each record is one write, and the author decides trust. No I/O.
+ * call prints, and the REST pages of issues, comments and pulls. The trusted
+ * texts are the body of an issue the Actions bot opened and the comments it
+ * posted on that issue; each version marker is written in one post (the issue
+ * or one comment), and the author decides trust. No I/O.
  */
 
 import { z } from "zod";
 
-// A `gh` JSON response did not match the expected schema.
+// A `gh` read printed something that is not JSON or does not match the expected schema.
 export class InvalidGhPayload extends Error {
   override readonly name = "InvalidGhPayload";
   readonly command: string;
@@ -89,7 +90,7 @@ export function parsePullPages(raw: unknown): Array<{ number: number; body: stri
   return parsed.data.flat();
 }
 
-/** One record: an issue's body first, then the bot's comments on it. */
+/** The trusted texts of one bot issue, read together: its body first, then the bot's comments on it. */
 export interface BotRecord {
   number: number;
   texts: string[];

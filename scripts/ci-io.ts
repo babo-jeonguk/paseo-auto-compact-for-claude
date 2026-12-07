@@ -25,8 +25,9 @@ export const REGISTRY_TIMEOUT_MS = 15_000;
 // promptly on a stalled registry connection.
 export const PACKUMENT_TIMEOUT_MS = 30_000;
 
-// A gh CLI call that exited with an error: `args` is what was run, `stderr`
-// what gh printed, and `cause` the failure the CLI reported.
+// A gh CLI call that failed: it exited with an error, or its input could not be
+// written even if it then exited 0. `args` is what was run, `stderr` what gh
+// printed, and `cause` the failure (the exit or the write error).
 export class GhCommandFailed extends Error {
   override readonly name = "GhCommandFailed";
   readonly args: string[];
@@ -38,7 +39,8 @@ export class GhCommandFailed extends Error {
   }
 }
 
-// An external CLI command (`git`, `npm`) that exited with an error.
+// An external CLI command (`git`, `npm`) that failed: it exited with an error,
+// or its input could not be written even if it then exited 0.
 export class ExternalCommandFailed extends Error {
   override readonly name = "ExternalCommandFailed";
   readonly command: string;
@@ -73,7 +75,8 @@ export class NotRunThroughNpm extends Error {
   }
 }
 
-// `tests/simulation/package.json` is not JSON or lacks the dependencies record.
+// `tests/simulation/package.json` is not JSON (`field: "json"`) or its `dependencies`
+// is not a record of strings (`field: "dependencies"`); an absent record reads as empty.
 export class InvalidSimulationManifest extends Error {
   override readonly name = "InvalidSimulationManifest";
   readonly field: string;
