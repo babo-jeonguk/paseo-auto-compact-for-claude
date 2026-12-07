@@ -2,11 +2,10 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { inspect } from 'node:util';
 import { PACKUMENT_TIMEOUT_MS, REGISTRY_TIMEOUT_MS } from '../scripts/ci-io.ts';
 import { failureCommentBody, failureIssueBody, prBody } from '../scripts/claude-code-update.ts';
 import { stablePaseoVersions, stableVersions } from './simulation/paseo-versions.mjs';
-import { runCiScript } from './support/ci-script.mjs';
+import { runCiEntry, runCiScript } from './support/ci-script.mjs';
 import { cleanupScope } from './support/scope.ts';
 import { CLAUDE_MATURE, assertFixturesAhead } from './support/update-fixtures.mjs';
 
@@ -32,11 +31,18 @@ const pages = (...items) => JSON.stringify([items]);
 // The bump PR also carries the label, so the issues read returns it; it is never a failure tracker.
 const BUMP_PR_ITEM = { number: 80, body: null, user: BOT, pull_request: { url: 'https://example.test/pulls/80' } };
 
-// Runs the CLI with its fakes from main; `calls` is the exact command list the run must issue.
-const run = (t, args, code, calls, values = {}) => runCiScript(t,
-  { script: 'scripts/run-claude-code-update.ts', preload: faults, args, values: { GITHUB_REF: MAIN, ...values }, code, calls });
-const ok = (t, args, calls, values) => run(t, args, 0, calls, values);
-const failed = (t, args, calls, values) => run(t, args, 1, calls, values);
+// The modules a failure's type is exported from.
+const CLI = 'scripts/claude-code-update-cli.ts';
+const CI_IO = 'scripts/ci-io.ts';
+const UPDATE = 'scripts/claude-code-update.ts';
+const RECORDS = 'scripts/github-records.ts';
+
+// Runs the CLI with its fakes from main; `calls` is the exact command list the
+// run must issue, and `error` the type and fields a failing run ends with.
+const run = (t, args, calls, values = {}, error = undefined) => runCiScript(t,
+  { module: CLI, preload: faults, args, values: { GITHUB_REF: MAIN, ...values }, calls, error });
+const ok = (t, args, calls, values) => run(t, args, calls, values);
+const failed = (t, args, calls, error, values) => run(t, args, calls, values, error);
 
 async function pinned() {
   return (await assertFixturesAhead()).claude;
@@ -109,42 +115,26 @@ test('select skips a failure the bot recorded in its issue or its comment, but n
 
 test('select and report run only from the base branch, before any command', async (t) => {
   for (const args of [['select'], report('failure')]) {
-    const run = await failed(t, args, [], { GITHUB_REF: 'refs/heads/feature' });
-    assert.ok(run.stderr.includes('NotOnBaseBranch: '), run.stderr);
-    assert.ok(run.stderr.includes(`ref: ${inspect('refs/heads/feature')}`), run.stderr);
-    }
-  const unset = await failed(t, ['select'], [], { GITHUB_REF: undefined });
-  assert.ok(unset.stderr.includes('NotOnBaseBranch: '), unset.stderr);
+    await failed(t, args, [], { from: CLI, type: 'NotOnBaseBranch', fields: { ref: 'refs/heads/feature' } },
+      { GITHUB_REF: 'refs/heads/feature' });
+  }
+  await failed(t, ['select'], [], { from: CLI, type: 'NotOnBaseBranch', fields: { ref: undefined } }, { GITHUB_REF: undefined });
 });
 
 test('select classifies gh, registry, packument, and CLI flag failures by type and fields', async (t) => {
-  const gh = await failed(t, ['select'], [PULLS], { CLAUDE_UPDATE_FAULT: 'gh', CLAUDE_UPDATE_GH_STDERR: GH_STDERR });
-  assert.ok(gh.stderr.includes('GhCommandFailed: gh api --paginate --slurp repos/{owner}/{repo}/pulls?'), gh.stderr);
-  assert.ok(gh.stderr.includes(`stderr: ${inspect(`${GH_STDERR}\n`)}`), gh.stderr);
-
-  const registry = await failed(t, ['select'], [], { CLAUDE_UPDATE_FAULT: 'registry' });
-  assert.ok(registry.stderr.includes('RegistryError: '), registry.stderr);
-  assert.ok(registry.stderr.includes('status: 503'), registry.stderr);
-  assert.ok(registry.stderr.includes(`url: ${inspect(PACKUMENT_URL)}`), registry.stderr);
-
-  const packument = await failed(t, ['select'], [], { CLAUDE_UPDATE_FAULT: 'packument' });
-  assert.ok(packument.stderr.includes('InvalidPackument: '), packument.stderr);
-  assert.ok(packument.stderr.includes("field: 'time'"), packument.stderr);
-
-  const payload = await failed(t, ['select'], [PULLS, ISSUES], { CLAUDE_UPDATE_ISSUES: JSON.stringify([{ number: 1 }]) });
-  assert.ok(payload.stderr.includes('InvalidGhPayload: '), payload.stderr);
-  assert.ok(payload.stderr.includes("command: 'issues'"), payload.stderr);
-
-  const age = await failed(t, ['select', '--min-age-days', '-1'], []);
-  assert.ok(age.stderr.includes('InvalidMinAgeDays: '), age.stderr);
-
-  const option = await failed(t, ['select', '--dryrun'], []);
-  assert.ok(option.stderr.includes('UnknownOption: '), option.stderr);
-  assert.ok(option.stderr.includes("option: '--dryrun'"), option.stderr);
-
-  const swallowed = await failed(t, ['select', '--github-output', '--force'], []);
-  assert.ok(swallowed.stderr.includes('MissingArgument: '), swallowed.stderr);
-  assert.ok(swallowed.stderr.includes("argument: '--github-output'"), swallowed.stderr);
+  await failed(t, ['select'], [PULLS],
+    { from: CI_IO, type: 'GhCommandFailed', fields: { args: PULLS.slice(1), stderr: `${GH_STDERR}\n` } },
+    { CLAUDE_UPDATE_FAULT: 'gh', CLAUDE_UPDATE_GH_STDERR: GH_STDERR });
+  await failed(t, ['select'], [], { from: CI_IO, type: 'RegistryError', fields: { status: 503, url: PACKUMENT_URL } },
+    { CLAUDE_UPDATE_FAULT: 'registry' });
+  await failed(t, ['select'], [], { from: UPDATE, type: 'InvalidPackument', fields: { url: PACKUMENT_URL, field: 'time' } },
+    { CLAUDE_UPDATE_FAULT: 'packument' });
+  await failed(t, ['select'], [PULLS, ISSUES], { from: RECORDS, type: 'InvalidGhPayload', fields: { command: 'issues', field: 'root' } },
+    { CLAUDE_UPDATE_ISSUES: JSON.stringify([{ number: 1 }]) });
+  await failed(t, ['select', '--min-age-days', '-1'], [], { from: CLI, type: 'InvalidMinAgeDays', fields: { value: '-1' } });
+  await failed(t, ['select', '--dryrun'], [], { from: CLI, type: 'UnknownOption', fields: { option: '--dryrun' } });
+  await failed(t, ['select', '--github-output', '--force'], [],
+    { from: CLI, type: 'MissingArgument', fields: { argument: '--github-output' } });
 });
 
 test('a cancelled or skipped simulation reports nothing', async (t) => {
@@ -208,8 +198,7 @@ test('a passing candidate updates the open bump PR, and an unchanged lockfile st
 });
 
 test('npm is started only through the npm that runs the script', async (t) => {
-  const run = await failed(t, report('success'), [PULLS]);
-  assert.ok(run.stderr.includes('NotRunThroughNpm: '), run.stderr);
+  await failed(t, report('success'), [PULLS], { from: CI_IO, type: 'NotRunThroughNpm', fields: {} });
 });
 
 test('a failing candidate opens one tracker, and the next run reads the record back instead of reporting again', async (t) => {
@@ -237,19 +226,23 @@ test('a later failure is one bot comment on the open tracker, and the next run r
 });
 
 test('report validates its arguments before any command', async (t) => {
-  const badResult = await failed(t, ['report', '--candidate', CLAUDE_MATURE, '--pinned', '0.0.1', '--result', 'bogus',
-    '--run-url', RUN_URL, '--paseo-versions', PASEO_VERSIONS], []);
-  assert.ok(badResult.stderr.includes('InvalidSimulationResult: '), badResult.stderr);
+  await failed(t, ['report', '--candidate', CLAUDE_MATURE, '--pinned', '0.0.1', '--result', 'bogus',
+    '--run-url', RUN_URL, '--paseo-versions', PASEO_VERSIONS], [],
+    { from: CLI, type: 'InvalidSimulationResult', fields: { value: 'bogus' } });
 
   for (const versions of ['not json', '{}', '["0.16"]']) {
-    const bad = await failed(t, ['report', '--candidate', CLAUDE_MATURE, '--pinned', '0.0.1', '--result', 'failure',
-      '--run-url', RUN_URL, '--paseo-versions', versions], []);
-    assert.ok(bad.stderr.includes('InvalidPaseoVersions: '), bad.stderr);
+    await failed(t, ['report', '--candidate', CLAUDE_MATURE, '--pinned', '0.0.1', '--result', 'failure',
+      '--run-url', RUN_URL, '--paseo-versions', versions], [],
+      { from: CLI, type: 'InvalidPaseoVersions', fields: { value: versions } });
   }
 
-  const missing = await failed(t, ['report', '--candidate', CLAUDE_MATURE], []);
-  assert.ok(missing.stderr.includes('MissingArgument: '), missing.stderr);
+  await failed(t, ['report', '--candidate', CLAUDE_MATURE], [], { from: CLI, type: 'MissingArgument', fields: { argument: '--pinned' } });
+  await failed(t, ['deploy'], [], { from: CLI, type: 'UnknownSubcommand', fields: { subcommand: 'deploy' } });
+});
 
-  const unknown = await failed(t, ['deploy'], []);
-  assert.ok(unknown.stderr.includes('UnknownSubcommand: '), unknown.stderr);
+test('the workflow entry runs the CLI and exits nonzero on a failure', async (t) => {
+  const entry = { entry: 'scripts/run-claude-code-update.ts', preload: faults };
+  await runCiEntry(t, { ...entry, args: ['select'], values: { GITHUB_REF: MAIN, CLAUDE_UPDATE_ISSUES: pages(BUMP_PR_ITEM) },
+    code: 0, calls: [PULLS, ISSUES] });
+  await runCiEntry(t, { ...entry, args: ['deploy'], values: { GITHUB_REF: MAIN }, code: 1, calls: [] });
 });

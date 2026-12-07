@@ -21,29 +21,30 @@ async function settle(t, code, preload, values = {}) {
   return JSON.parse(stdout);
 }
 
+// The child names the failure by type: `expected` is the class it must be an instance of.
 const report = `
   try { await run(); console.log(JSON.stringify({ settled: 'resolved' })); }
   catch (error) {
-    console.log(JSON.stringify({ name: error.name, stderr: error.stderr, cause: error.cause?.code ?? null }));
+    console.log(JSON.stringify({ expected: error instanceof expected, stderr: error.stderr, cause: error.cause?.code ?? null }));
   }`;
 
 test('a command that exits before reading its input fails as that command, not as an unhandled pipe error', async (t) => {
   // Far more than a pipe buffer holds, so writing it to a child that exits
   // without reading fails the write (EPIPE) while the child's exit is reported.
   const code = `
-    import { runCommand } from './scripts/ci-io.ts';
+    import { ExternalCommandFailed as expected, runCommand } from './scripts/ci-io.ts';
     const run = () => runCommand(process.execPath, ['-e', "process.stderr.write('refused'); process.exit(3)"], 'x'.repeat(4 * 1024 * 1024));
     ${report}`;
-  assert.deepEqual(await settle(t, code, []), { name: 'ExternalCommandFailed', stderr: 'refused', cause: 3 });
+  assert.deepEqual(await settle(t, code, []), { expected: true, stderr: 'refused', cause: 3 });
 });
 
 test('a command whose input could not be written fails even when it exits 0', async (t) => {
   const code = `
-    import { gh } from './scripts/ci-io.ts';
+    import { GhCommandFailed as expected, gh } from './scripts/ci-io.ts';
     const run = () => gh(['issue', 'comment', '1', '--body-file', '-'], 'body');
     ${report}`;
   assert.deepEqual(await settle(t, code, ['--import', faults], { FAKE_EXEC_STDIN_ERROR: 'issue comment' }), {
-    name: 'GhCommandFailed',
+    expected: true,
     stderr: '',
     cause: 'EPIPE',
   });
