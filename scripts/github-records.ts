@@ -19,7 +19,8 @@ export class InvalidGhPayload extends Error {
   }
 }
 
-// `gh … --json` printed something that is not JSON; `command` is the gh call.
+// A `gh api` read printed something that is not JSON; `command` names the read
+// (`issues`, `comments` or `pulls`) the error reports.
 export function parseGhJson(output: string, command: string): unknown {
   try {
     return JSON.parse(output);
