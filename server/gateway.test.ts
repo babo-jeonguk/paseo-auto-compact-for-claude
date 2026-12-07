@@ -19,6 +19,7 @@ import { anInstanceOf, assertSame, sameAs } from "../tests/support/same";
 import { present } from "../tests/support/present";
 import { fakeTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
+import { recorder, testClock, type Call, type Watched } from "../tests/support/test-clock";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
 import { SubjectFailure } from "./report";
@@ -31,96 +32,12 @@ import type {
   PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
 
-// A gateway test's clock and timers. Time moves only when the test moves it,
-// by an amount or to a time the test names, and the clock reads the shared fake
-// timers' own time (from START), so there is one time: `tick` moves it on by
-// `ms` at once and runs what came due; `jump` and `to` move it to each timer's
-// due time in turn. No helper decides when to move time from which fake timers
-// are pending: a test waits on what the gateway did to the fixture's fakes (the
-// change signal `until`) and on works it `watch`es, and checks a time limit
-// with `endsAt`. Arming a timer wakes no wait, so a wait the work under test
-// never signals fails at the runner's bound instead of passing on a timer.
+// The wall clock's start, which every gateway test's clock (`testClock(START)`) reads from.
 const START = 1_000_000;
 
 // The worker's admission of the dispatch marker, for an attempt whose test does
 // not look at it: admitted at once.
 const admit = async () => {};
-function testClock() {
-  const signal = changes();
-  const timers = fakeTimers();
-  const tick = (ms: number) => timers.tick(ms);
-  // Nothing is left to run but what the test holds; see tests/support/drained.ts.
-  const drained = drainer();
-  // Moves the time to `at` on the timers' own clock, running each timer due by
-  // then at its due time, as `jump` does, and then everything that work started
-  // (`drained()`), so what the test reads next is the state at `at`. A test
-  // names the time it moves to.
-  async function to(at: number) {
-    assert.ok(at >= timers.now(), `the clock moves on, not back from ${timers.now()} to ${at}`);
-    await timers.jump(at - timers.now());
-    await drained();
-  }
-  // Keeps when `work` settles, on the timers' own clock, and wakes the change
-  // signal then. Its outcome is held for the test, so a rejection the test
-  // awaits later is never unhandled.
-  function watch<T>(work: Promise<T>): Watched<T> {
-    let at: number | null = null;
-    const end = () => { at = timers.now(); signal.changed(); };
-    work.then(end, end);
-    return { outcome: work, get settled() { return at !== null; }, get at() { return at; } };
-  }
-  // A time limit, as the Tests standard asks: the timers due up to a
-  // millisecond before `at` run and the work is still pending; the last
-  // millisecond is its own step, after which the work has settled, at `at`.
-  // A work that would settle later fails here at once instead of at the
-  // runner's bound.
-  // `lastMoment` checks what else must still hold a millisecond before `at`.
-  async function endsAt<T>(work: Watched<T>, at: number, what: string, lastMoment = () => {}): Promise<T> {
-    await to(at - 1);
-    assert.equal(work.settled, false, `${what}: still pending a millisecond before ${at}`);
-    lastMoment();
-    await to(at);
-    assert.equal(work.settled, true, `${what}: settled by ${at}`);
-    assert.equal(work.at, at, `${what}: settled at ${at}`);
-    return work.outcome;
-  }
-  // A work whose outcome, not its time, is what the test checks: the time moves
-  // on by `ms`, the most the test lets it take, through every timer due on the
-  // way, and the work must have settled by then.
-  async function finish<T>(work: Promise<T>, ms: number): Promise<T> {
-    const watched = watch(work);
-    await timers.jump(ms);
-    await drained();
-    assert.equal(watched.settled, true, `settled within ${ms} ms`);
-    return work;
-  }
-  return { now: () => START + timers.now(), timers, tick, jump: (ms: number) => timers.jump(ms), to, watch, drained,
-    endsAt, finish,
-    // Resolves once `done` holds when a fake records a call or a watched work
-    // settles, or at once.
-    until: signal.until, changed: signal.changed };
-}
-// A work the test started, and when it settled on the timers' own clock.
-type Watched<T> = { outcome: Promise<T>; readonly settled: boolean; readonly at: number | null };
-
-// A call the gateway made to one of the fixture's fakes: when it started and,
-// once it has, when it ended, on the timers' own clock.
-type Call = { name: string; startedAt: number; endedAt: number | null };
-// Records each call `fake` receives under `name` in `calls`, at its start and
-// its end, and wakes the clock's change signal at both, so a test waits on and
-// measures the gateway's own work.
-function recorder(clock: ReturnType<typeof testClock>, calls: Call[]) {
-  return <A extends unknown[], R>(name: string, fake: (...args: A) => Promise<R>) => (...args: A): Promise<R> => {
-    const call: Call = { name, startedAt: clock.timers.now(), endedAt: null };
-    calls.push(call);
-    clock.changed();
-    const end = () => { call.endedAt = clock.timers.now(); clock.changed(); };
-    // The gateway gets the call's own value or rejection, on a promise only it
-    // holds, so a rejection it never handles is still reported as unhandled.
-    return fake(...args).then(value => { end(); return value; },
-      (error: unknown) => { end(); throw error; });
-  };
-}
 
 // What the gateway observes of a conversation a test made known to it.
 async function observation(gateway: { refresh(agentId: string): Promise<Observation | null> }, agentId: string) {
@@ -138,7 +55,7 @@ function fixture(
   options: Omit<Parameters<typeof createGateway>[0], "answered" | "now" | "timers" | "observer"> &
     { now?: () => number; timers?: Timers; observer?: Observer } = {}
 ) {
-  const clock = testClock();
+  const clock = testClock(START);
   // Every call the gateway makes to the fixture's host, observer and worker
   // fakes, whichever fake a test put in place, as `recorder` keeps them.
   const calls: Call[] = [];
@@ -2230,7 +2147,7 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
     "changed-session-no-receipt", "changed-session-unknown-receipt", "unknown-receipt",
     "startup-attaches", "startup-attaches-no-receipt"] as const) {
     const retirements = mode === "empty-retirements" || mode === "startup-attaches" ? [] : [{ seq: 4, retireFromSeq: 2 }];
-    const clock = testClock();
+    const clock = testClock(START);
     const attachesDuringReceipt = mode.startsWith("startup-attaches");
     const changed = mode.startsWith("changed-session") || mode === "startup-attaches-no-receipt";
     const receipt: Receipt | null = mode.endsWith("no-receipt") ? null : {
@@ -2324,7 +2241,7 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
 test("a host that attaches while recovery reads the receipt is read within the inspection's five seconds, and not at their end", async (t) => {
   const scope = cleanupScope(t);
   for (const side of ["inside", "at the end"] as const) {
-    const clock = testClock();
+    const clock = testClock(START);
     const native = observer({ status: "completed", detail: "receipt" });
     const receiptRead = gate(scope);
     const receipt = native.receipt;

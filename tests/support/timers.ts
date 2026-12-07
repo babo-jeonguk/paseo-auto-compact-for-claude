@@ -1,11 +1,12 @@
 // Timers the code under test schedules through its injected `timers`, and the
 // time it reads from them (`now()`, for code such as the client clock that
-// takes both together). Nothing runs until the test moves them on with `tick`
-// or `jump`, by an amount the test names. Arming one calls `onArm`. A test
-// waits on the work under test (a fake recording a call, a held step reached),
-// not on which timers are armed, since a timer does not say which work armed
-// it; a change signal woken by `onArm` would end a wait no work signalled.
-export function fakeTimers(onArm: () => void = () => {}, start = 0) {
+// takes both together), from `start`. Nothing runs until the test moves time
+// with `tick()` or `jump()`, by an amount the test names. A test waits on an
+// event the fixture records, such as a fake receiving a call or a held step
+// being reached, never on a timer being armed: a timer does not say which
+// work armed it. Server tests drive these through the shared test clock
+// (tests/support/test-clock.ts).
+export function fakeTimers(start = 0) {
   type Timer = { at: number; callback: () => void };
   const pending = new Map<object, Timer>();
   let time = start;
@@ -32,7 +33,6 @@ export function fakeTimers(onArm: () => void = () => {}, start = 0) {
     setTimeout(callback: () => void, ms: number): unknown {
       const handle = {};
       pending.set(handle, { at: time + Math.max(0, ms), callback });
-      onArm();
       return handle;
     },
     clearTimeout(handle: unknown) {
@@ -41,8 +41,6 @@ export function fakeTimers(onArm: () => void = () => {}, start = 0) {
     get pending() { return pending.size; },
     // When each pending timer comes due on the timers' own time, earliest first.
     get dueTimes() { return [...pending.values()].map(timer => timer.at).sort((a, b) => a - b); },
-    // How many pending timers `tick(ms)` would run.
-    pendingWithin(ms: number) { return [...pending.values()].filter(timer => timer.at <= time + ms).length; },
     // Moves the time on by `ms` at once, as a busy event loop finds it when it
     // gets to its timers, and runs the timers pending now that came due,
     // earliest first, each on a later turn and each seeing the new time. A

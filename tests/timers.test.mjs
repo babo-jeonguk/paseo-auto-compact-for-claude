@@ -7,17 +7,15 @@ import { fakeTimers, reusedHandleTimers, undefinedHandleTimers } from './support
 // stood in for that turn would come after the first few.
 const chain = (steps) => Array.from({ length: steps }).reduce(step => step.then(() => {}), Promise.resolve());
 
-test('fake timers run only when moved on, earliest first, and report each one armed', async () => {
-  let armed = 0;
-  const timers = fakeTimers(() => { armed++; });
+test('fake timers run only when moved on, earliest first', async () => {
+  const timers = fakeTimers();
   const ran = [];
   timers.setTimeout(() => ran.push('late'), 300);
   timers.setTimeout(() => ran.push('early'), 100);
   const cleared = timers.setTimeout(() => ran.push('cleared'), 100);
   timers.clearTimeout(cleared);
-  assert.equal(armed, 3);
   assert.equal(timers.pending, 2);
-  assert.equal(timers.pendingWithin(100), 1);
+  assert.deepEqual(timers.dueTimes, [100, 300]);
   await timers.tick(99);
   assert.deepEqual(ran, []);
   await timers.tick(201);
@@ -77,7 +75,7 @@ test('microtasks a due callback queued run before the next due callback', async 
 });
 
 test('the time moves with each tick, at once, so callbacks that run late all see where the tick ended', async () => {
-  const timers = fakeTimers(undefined, 5_000);
+  const timers = fakeTimers(5_000);
   const seen = [];
   timers.setTimeout(() => seen.push(timers.now()), 100);
   timers.setTimeout(() => seen.push(timers.now()), 300);

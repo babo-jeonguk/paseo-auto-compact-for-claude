@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
-import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
+import { HISTORY_RETENTION_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
 import { createScheduler } from "./scheduler";
 import { createStore } from "./store";
 import { createDurableWrites } from "./durable";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import type { Gateway, Observation, State, StoredOperation } from "./model";
-import { changes } from "../tests/support/changes";
 import { fakeTimers } from "../tests/support/timers";
+import { recorder, testClock, type Call } from "../tests/support/test-clock";
 import { assertSame } from "../tests/support/same";
 import { testReporter } from "../tests/support/report";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
@@ -88,56 +88,57 @@ async function fixture(scope: CleanupScope) {
   state.jobs.push({ agentId: "a", revision: old.revision, endedAt: 500, status: "completed", detail: "old outcome",
     attemptedAt: 500, operationId: old.id, sessionId: "native-a", activityKey: "generation:1" });
   await disk.write(state);
-  let time = now, failCommit = false, failRemoval = false, sends = 0, sweeps = 0;
+  let failCommit = false, failRemoval = false, sends = 0, sweeps = 0;
   const commitFailure = new Error("disk full"), removalFailure = new Error("receipt busy");
   const removed: string[] = [];
   const agent: Observation = { agentId: "a", title: null, workspace: "/work", provider: "claude", revision: old.revision,
     tokens: 500_000, idle: true, eligible: true, sessionId: "native-a", activityKey: "generation:1" };
   const gateway: Gateway = { list: async (observe) => { observe(agent.agentId, Promise.resolve(agent)); }, refresh: async () => agent,
     compact: async () => { sends++; return { status: "completed", detail: "completed" }; } };
-  // Background work is awaited by the state it commits, not by elapsed time.
-  const signal = changes();
-  // The scheduler's timers run only when a test moves them on.
-  const timers = fakeTimers(signal.changed);
+  // The scheduler's clock and timers, which move only when a test moves them;
+  // the wall clock starts at `now`. Background work is awaited by the state it
+  // commits or the call it makes, not by elapsed time.
+  const clock = testClock(now);
+  // Receipt sweeps as the scheduler makes them, with when each started.
+  const calls: Call[] = [];
+  const record = recorder(clock, calls);
   let stored = state;
   const store = { read: disk.read, write: async (next: State) => {
     if (failCommit && !next.operations.some(op => op.id === "old")) throw commitFailure;
     await disk.write(next);
     stored = structuredClone(next);
-    signal.changed();
+    clock.changed();
   } };
-  const committed = (done: (state: State) => boolean) => signal.until(() => done(stored));
+  const committed = (done: (state: State) => boolean) => clock.until(() => done(stored));
   const receipts: OperationReceipts = {
     remove: async (_agent, id) => {
       assert((await disk.read()).operations.some(op => op.id === id), "receipt must be removed before its record");
       if (failRemoval) throw removalFailure;
       removed.push(id);
     },
-    sweep: async retained => {
+    sweep: record("sweep", async retained => {
       assert.deepEqual(retained, (await disk.read()).operations, "orphan protection uses committed state");
       sweeps++;
-    },
+    }),
   };
   return { agent, disk, removed, reporter, get errors() { return reporter.errors; }, committed,
     commitFailure, removalFailure,
-    // Each scheduler's timers run only when a test moves them on; it stops
-    // when the test ends, before the folder its store writes to is removed.
-    timers,
+    // Each scheduler's clock moves only when a test moves it; it stops when
+    // the test ends, before the folder its store writes to is removed.
+    clock,
+    // When each receipt sweep started, on the clock's elapsed time.
+    get sweptAt() { return record.startsOf("sweep"); },
     make() {
       // Registered first, so a test body still running after its test ended
       // cannot start a scheduler the scope would not stop.
       let scheduler: ReturnType<typeof createScheduler> | undefined;
       scope.defer(() => scheduler?.stop());
-      scheduler = createScheduler({ store, gateway, receipts, now: () => time, timers,
+      scheduler = createScheduler({ store, gateway, receipts, now: clock.now, timers: clock.timers,
         settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }), reporter });
       return scheduler;
     },
     get sends() { return sends; }, get sweeps() { return sweeps; },
     failCommit(value: boolean) { failCommit = value; }, failRemoval(value: boolean) { failRemoval = value; },
-    // Moves the wall clock only, as a clock step does.
-    advance(ms: number) { time += ms; },
-    // Moves the wall clock and elapsed time on together.
-    async elapse(ms: number) { time += ms; await timers.tick(ms); },
   };
 }
 
@@ -165,13 +166,27 @@ test("offline ticks retry removal failures; successful sweeps run hourly in elap
   f.reporter.assertReports([{ subject: "cleanup", error: f.removalFailure }], "the failed removal is reported");
   f.failRemoval(false); await s.tick(false);
   assert.equal(await s.operation("old"), null);
-  const sweeps = f.sweeps;
-  await s.tick(false); assert.equal(f.sweeps, sweeps);
-  await f.elapse(HISTORY_SWEEP_INTERVAL_MS); await s.tick(false); assert.equal(f.sweeps, sweeps + 1);
-  f.advance(-2 * HISTORY_SWEEP_INTERVAL_MS); await s.tick(false);
-  assert.equal(f.sweeps, sweeps + 1, "a wall clock stepping back brings no sweep before an elapsed hour");
-  await f.timers.tick(HISTORY_SWEEP_INTERVAL_MS); await s.tick(false);
-  assert.equal(f.sweeps, sweeps + 2, "and delays none");
+  assert.deepEqual(f.sweptAt, [0, 0], "the startup pass sweeps though its removal failed, and the retry, still due, again");
+  // Each pass checks at the clock the test moved to whether an hour of elapsed
+  // time has passed since the last sweep: not a millisecond before, and at it.
+  const passAt = async (at: number) => { await f.clock.to(at); await s.tick(false); };
+  await passAt(3_599_999);
+  assert.deepEqual(f.sweptAt, [0, 0], "no sweep a millisecond before the hour");
+  await passAt(3_600_000);
+  assert.deepEqual(f.sweptAt, [0, 0, 3_600_000], "a sweep at the hour");
+  // A clock correction steps the wall clock back two hours: the sweep's pace is
+  // elapsed time, so it brings no sweep early and delays none.
+  f.clock.stepWall(-7_200_000);
+  await passAt(7_199_999);
+  assert.deepEqual(f.sweptAt, [0, 0, 3_600_000], "a wall clock stepping back brings no sweep before an elapsed hour");
+  await passAt(7_200_000);
+  assert.deepEqual(f.sweptAt, [0, 0, 3_600_000, 7_200_000], "and delays none");
+  // A sleep steps the wall clock forward two hours: no sweep before the hour either.
+  f.clock.stepWall(7_200_000);
+  await passAt(10_799_999);
+  assert.deepEqual(f.sweptAt, [0, 0, 3_600_000, 7_200_000], "a wall clock stepping forward brings no sweep early");
+  await passAt(10_800_000);
+  assert.deepEqual(f.sweptAt, [0, 0, 3_600_000, 7_200_000, 10_800_000]);
   s.stop();
 });
 
