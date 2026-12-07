@@ -1,7 +1,7 @@
 /**
  * Pure decision logic for weekly `@anthropic-ai/claude-code` simulation checks:
  * selects a mature release, parses GitHub PR/issue markers, and plans bump PRs
- * or failure reports. I/O lives in `run-claude-code-update.ts`.
+ * or failure reports. The CLI that does the I/O is `claude-code-update-cli.ts`.
  */
 
 import { z } from "zod";
