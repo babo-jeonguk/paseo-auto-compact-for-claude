@@ -21,6 +21,7 @@ import { fakeTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
+import { SubjectFailure } from "./report";
 import { gate, held } from "../tests/support/gate";
 import { paseoHome, pluginHost } from "../tests/support/plugin-host";
 import { waitAll } from "./group";
@@ -1417,8 +1418,11 @@ test("recovery requires both the native receipt and the exact message's command 
   evidence.invalidated = true;
   assert.equal((await host.inspect(operation))?.status, "unknown");
   evidence.invalidated = false;
-  // Observation runs a fixed time from the marker; a receipt after that never counts.
-  native.receipt = async () => ({ status: "completed", detail: "late receipt", observedAt: 1 + OBSERVATION_MS + 1 });
+  // Observation runs three minutes from the marker: a receipt Claude
+  // observed at that deadline still counts, one observed after it never does.
+  native.receipt = async () => ({ status: "completed", detail: "receipt at the deadline", observedAt: 1 + 180_000 });
+  assert.equal((await host.inspect(operation))?.status, "completed", "a receipt at the observation deadline counts");
+  native.receipt = async () => ({ status: "completed", detail: "late receipt", observedAt: 1 + 180_000 + 1 });
   assert.equal(await host.inspect(operation), null, "late completion cannot extend the observation deadline");
 });
 
@@ -1608,7 +1612,7 @@ function directoryScheduler(scope: CleanupScope, dir: ReturnType<typeof director
     reporter: testReporter(scope),
   });
   scope.defer(() => scheduler.stop());
-  return { scheduler, timers, drained, until: signal.until, listing: () => listing,
+  return { scheduler, timers, drained, listing: () => listing,
     reserved: () => state.jobs.filter(job => job.status === "scheduled").map(job => job.agentId).sort() };
 }
 
@@ -1651,29 +1655,34 @@ test("a listed conversation's read is bounded from when it starts, not from when
     holdRead: id => { if (id === "a") { readingA = true; seen.changed(); return new Promise<never>(() => {}); } },
     holdPage: start => start === 1 ? page.promise : undefined,
   });
-  const { scheduler, timers, until, listing, reserved, drained } = directoryScheduler(scope, dir);
+  const { scheduler, timers, listing, reserved, drained } = directoryScheduler(scope, dir);
   await scheduler.ready;
-  let settled: unknown = "pending";
+  // How the scan ended and when, on the timers' own clock.
+  let settled: { error: unknown } | "resolved" | "pending" = "pending", settledAt: number | null = null;
   // Read through a call: an assertion must not narrow it for later checks.
   const outcome = () => settled;
   const scan = scheduler.observe({ kind: "full" });
-  const ended = scan.then(() => { settled = "resolved"; }, error => { settled = error; });
+  const ended = scan.then(() => { settled = "resolved"; }, (error: unknown) => { settled = { error }; })
+    .then(() => { settledAt = timers.now(); });
   await seen.until(() => readingA);
+  const readAt = timers.now();
   assert.deepEqual(dir.reads, ["a"], "a's read starts with the first page");
-  await until(() => timers.pendingWithin(5_000) > 0);
   // Paging takes four of the five seconds; a's read never ends.
   await timers.tick(4_000);
   page.resolve();
   await listing();
   // The scan's wait on the listing ends with the callbacks the listing queued.
   await drained();
-  // The deadline itself, not the scan's outcome: a rejection the 4 s tick
-  // fired might not have reached the scan yet.
-  assert.deepEqual([timers.pendingWithin(999), timers.pendingWithin(1_000)], [0, 1],
-    "a's read is not timed out when paging ends, and times out one second later");
-  await timers.tick(1_000);
+  // Each side of the read's five seconds is its own step.
+  await timers.tick(999);
+  await drained();
+  assert.equal(outcome(), "pending", "a's read has not timed out a millisecond before five seconds from its start");
+  await timers.tick(1);
+  await drained();
+  assertSame(outcome(), { error: anInstanceOf(SubjectFailure, { subject: "conversation a", cause: anInstanceOf(DeadlineExceeded) }) },
+    "a's read timed out five seconds after it started, and the scan with it");
   await ended;
-  assert.ok(outcome() instanceof Error, "a's read timed out five seconds after it started");
+  assert.equal(settledAt, readAt + 5_000, "the scan saw the read time out five seconds after it started");
   assert.deepEqual(reserved(), ["b", "c"], "every other listed reply is still reserved");
 });
 
@@ -2239,7 +2248,8 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
       observer: native, now: clock.now, timers: clock.timers, timeoutMs: 40, answered: () => {},
     });
     scope.defer(() => gatewayHost.stop());
-    const start = clock.now();
+    // The marker's time on the wall clock, and on the timers' own.
+    const start = clock.now(), dispatchedAt = clock.timers.now();
     let state: State = { version: 1, disabled: [], jobs: [], operations: [{
       id: `recover-rewind-${mode}`, agentId: "a", revision: "rev",
       target: { sessionId: "native-a", activityKey: null },
@@ -2262,7 +2272,7 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
     if (attachesDuringReceipt) await clock.tick(OBSERVATION_MS);
     const startup = worker.reconcile(false);
     if (attachesDuringReceipt) await receiptRead.reached;
-    else await clock.settle(startup);
+    else await startup;
     assert.equal(state.operations[0].state, "observing", "offline startup does not complete from stale boundary");
     // A rewind-capable host advertises the capability even when its retirement list is empty.
     let reads = 0;
@@ -2287,13 +2297,13 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
     } as unknown as PluginHandlerContext["paseo"]);
     if (attachesDuringReceipt) {
       receiptRead.release();
-      await clock.settle(startup);
+      await startup;
       assert.equal(reads, 1, "the in-flight startup inspection uses the newly attached host");
       assert.equal(state.operations[0].result?.code, changed ? "failed_after_dispatch" : "completed");
       reporter.assertReports([]);
       continue;
     }
-    await clock.settle(worker.reconcile(true));
+    await worker.reconcile(true);
     assert.equal(reads, receipt?.status === "completed" ? 2 : 1,
       "attached recovery checks for a session change and verifies an available completion receipt");
     if (changed) {
@@ -2302,9 +2312,75 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
       continue;
     }
     assert.equal(state.operations[0].state, "observing", `retirements=${JSON.stringify(retirements)}: stale boundary rejected`);
+    // The request is observed for three minutes from its marker, and no longer.
+    await clock.to(dispatchedAt + 179_999);
+    await worker.reconcile(true);
+    assert.equal(state.operations[0].state, "observing", `retirements=${JSON.stringify(retirements)}: still observed a millisecond before its deadline`);
+    await clock.to(dispatchedAt + 180_000);
+    await worker.reconcile(true);
+    assert.equal(state.operations[0].state, "unknown", `retirements=${JSON.stringify(retirements)}: ends unknown at its observation deadline`);
+    reporter.assertReports([]);
+  }
+});
+
+test("a host that attaches while recovery reads the receipt is read within the inspection's five seconds, and not at their end", async (t) => {
+  const scope = cleanupScope(t);
+  for (const side of ["inside", "at the end"] as const) {
+    const clock = testClock(1);
+    const native = observer({ status: "completed", detail: "receipt" });
+    const receiptRead = gate(scope);
+    const receipt = native.receipt;
+    native.receipt = async (...args) => { await receiptRead.pass(); return receipt(...args); };
+    const gatewayHost = createGateway({ observer: native, now: clock.now, timers: clock.timers, timeoutMs: 40, answered: () => {} });
+    scope.defer(() => gatewayHost.stop());
+    const start = clock.now(), id = `late-attach-${side === "inside" ? "inside" : "end"}`;
+    let state: State = { version: 1, disabled: [], jobs: [], operations: [{
+      id, agentId: "a", revision: "rev", target: { sessionId: "native-a", activityKey: null },
+      kind: "manual", state: "observing", createdAt: start, updatedAt: start, result: null, inputFingerprint: null,
+      evidence: { dispatchStartedAt: start, turnId: "compact-1", boundary: true,
+        native: { id, launchId: "launch", generation: "gen", sessionId: "native-a", revision: 1 } },
+    }] };
+    const queue = createQueue();
+    const reporter = testReporter(scope);
+    const worker = createOperationWorker({
+      store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
+      update: change => queue.run(async () => { const next = structuredClone(state); const value = change(next); state = next; return value; }),
+      gateway: gatewayHost.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: clock.now, timers: clock.timers, reporter,
+    });
+    scope.defer(() => worker.stop());
+    // Past the observation deadline, so a recovery the host cannot prove ends
+    // unknown, while one it proves completes.
     await clock.tick(OBSERVATION_MS);
-    await clock.settle(worker.reconcile(true));
-    assert.equal(state.operations[0].state, "unknown", `retirements=${JSON.stringify(retirements)}: ends unknown at observation deadline`);
+    const startup = clock.watch(worker.reconcile(false));
+    await receiptRead.reached;
+    const readAt = clock.timers.now();
+    let reads = 0;
+    gatewayHost.attach({
+      config: { get: async () => ({ config: { providers: {} } }) },
+      agents: { ref: () => ({ timeline: { refetch: async () => {
+        reads++;
+        return { entries: [{ turnId: "compact-1", item: { type: "user_message", clientMessageId: id } },
+          { turnId: "compact-1", item: BOUNDARY_ITEM }], retirements: [], agent: { persistence: { sessionId: "native-a" } } };
+      } } }) },
+    } as unknown as PluginHandlerContext["paseo"]);
+    if (side === "inside") {
+      // The receipt answers in the window's last millisecond: the attached host
+      // is read, and its history proves the command's boundary.
+      await clock.to(readAt + 4_999);
+      await clock.drained();
+      assert.equal(startup.settled, false, "still reading the receipt");
+      receiptRead.release();
+      await clock.drained();
+      assert.equal(startup.settled, true, "recovery ends once the receipt and history are read");
+      await startup.outcome;
+      assert.equal(reads, 1, "the host that attached in time is read");
+      assert.equal(state.operations[0].result?.code, "completed");
+    } else {
+      // The window ends with the receipt still unread: nothing more is read.
+      await clock.endsAt(startup, readAt + 5_000, "the inspection's window");
+      assert.equal(reads, 0, "no host read once the window has ended");
+      assert.equal(state.operations[0].state, "unknown", "unproven past its deadline");
+    }
     reporter.assertReports([]);
   }
 });
@@ -2313,7 +2389,6 @@ test("recovery settles established failures independently of evidence read fault
   for (const mode of ["receipt-fault", "receipt-timeout", "host-timeout", "both-faults"] as const) {
     await t.test(mode, async t => {
       const scope = cleanupScope(t);
-      const drained = drainer();
       const nativeFailure = { status: "failed", detail: "Claude query restarted before compaction ran" } as const;
       const native = observer(mode === "host-timeout" ? nativeFailure : null);
       const host = fixture(scope, [], undefined, false, [], { observer: native });
@@ -2353,15 +2428,16 @@ test("recovery settles established failures independently of evidence read fault
       });
       scope.defer(worker.stop);
       await clock.tick(OBSERVATION_MS);
-      const recovery = worker.reconcile();
+      const recovery = clock.watch(worker.reconcile());
       if (mode === "receipt-timeout") {
+        // The inspection's one window, five seconds from the receipt read,
+        // which starts with it, ends the held receipt's read.
         await stalledRead.until(() => waiting);
-        await clock.armed(INSPECT_TIMEOUT_MS);
+        const readAt = clock.timers.now();
         assert.equal(reads, 1, "the timeline read starts inside the same window as the held receipt");
-        await drained();
-        await clock.tick(INSPECT_TIMEOUT_MS);
+        await clock.endsAt(recovery, readAt + 5_000, "the held receipt's read");
       }
-      await recovery;
+      await recovery.outcome;
       assert.equal(host.sendCount(), 0, "reconciliation never sends /compact");
       if (mode === "host-timeout") {
         assert.equal(state.operations[0].result?.message, nativeFailure.detail, "native failure needs no host response");
@@ -2727,7 +2803,7 @@ test("recovery accepts a confirmed query-restart refusal within the deadline and
   await obs.writeReceipt(native.id, {
     id: native.id, launchId: obs.launchId, generation: "gen-2", sessionId: "native-a", revision: 0,
     status: "failed", reason: "Claude query restarted before compaction ran",
-    observedAt: 1_000_000 + OBSERVATION_MS + 1, refusal: QUERY_RESTARTED_REFUSAL, prepared,
+    observedAt: 1_000_000 + 180_000 + 1, refusal: QUERY_RESTARTED_REFUSAL, prepared,
   });
   assert.equal(await host.inspect(operation), null);
 
