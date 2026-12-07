@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       min_age_days:
-        description: 'Minimum release age in days before testing; empty uses the script default (three days), 0 tests latest immediately'
+        description: 'Minimum release age in days before testing; empty uses the script default (three days), 0 waives the age check only'
         required: false
         default: ''
         type: string
