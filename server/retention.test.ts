@@ -127,7 +127,7 @@ async function fixture(scope: CleanupScope) {
     // the test ends, before the folder its store writes to is removed.
     clock,
     // When each receipt sweep started, on the clock's elapsed time.
-    get sweptAt() { return calls.filter(call => call.name === "sweep").map(call => call.startedAt); },
+    get sweptAt() { return record.startsOf("sweep"); },
     make() {
       // Registered first, so a test body still running after its test ended
       // cannot start a scheduler the scope would not stop.

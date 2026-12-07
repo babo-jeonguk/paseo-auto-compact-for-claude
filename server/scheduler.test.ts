@@ -2576,8 +2576,9 @@ async function retired(f: ReturnType<typeof fixture>) {
       target: { sessionId: "native-a", activityKey: null }, kind: "manual", state: "succeeded",
       createdAt: f.time - HISTORY_RETENTION_MS, updatedAt: f.time - HISTORY_RETENTION_MS, inputFingerprint: null,
       result: { code: "completed", message: "done" } });
-  // An hour of elapsed time, when the next history sweep is due.
-  await f.clock.tick(3_600_000);
+  // Well past the hour, so the next history sweep is due whatever its exact
+  // pace; the hour itself is timed by the sweep's cadence tests.
+  await f.clock.tick(3_600_000 + 10_000);
   return s;
 }
 // Each await of a pass, held: what the scheduler reaches while the test holds it.

@@ -261,7 +261,9 @@ test("a retry whose save is held wakes at the time it was saved for, not a backo
   await run;
   // operation-a's first backoff: the 1-second base plus its 87 ms jitter.
   assert.equal(f.operation.nextAttemptAt, 1000 + 1_087, "saved for the decision's time plus the backoff");
-  await f.clock.endsAt(f.nextStart("settings"), f.clock.elapsedAt(1000 + 1_087), "the retry's attempt, at the saved time");
+  const readsBefore = f.startsOf("read").length;
+  await f.clock.endsAt(f.nextStart("settings"), 1_087, "the retry's attempt, at the saved time");
+  assert.equal(f.startsOf("read")[readsBefore], 1_087, "the wake-up's scan reads the state at the saved time, none before");
   worker.stop();
   f.reporter.assertReports([ofOperationA(anInstanceOf(SettingsUnavailable))],
     "the request's cause is reported when the worker stops before it expires");
@@ -279,8 +281,10 @@ test("a retry whose save lands after it was due wakes at once", async (t) => {
   held.release();
   await run;
   assert.equal(f.operation.nextAttemptAt, 1000 + 1_087);
+  const readsBefore = f.startsOf("read").length;
   // Running only what is due now, at the unchanged clock.
   await f.clock.to(1_187);
+  assert.equal(f.startsOf("read")[readsBefore], 1_187, "the wake-up's scan reads the state at once");
   assert.equal(retried.at, 1_187, "the retry's attempt runs at once");
   worker.stop();
   f.reporter.assertReports([ofOperationA(anInstanceOf(SettingsUnavailable))],
@@ -1054,9 +1058,13 @@ test("a fault in one conversation is retried without delaying another conversati
   assert.equal(f.operationById("operation-a").evidence?.dispatchStartedAt, undefined, "A sent nothing before its marker");
   assert.equal(f.sends, 1, "only B was sent");
   const retryAt = present(f.operationById("operation-a").nextAttemptAt, "A's retry time");
+  // operation-a's first backoff: the 1-second base plus its 87 ms jitter.
+  assert.equal(f.clock.elapsedAt(retryAt), 1_087);
   f.hook("a", null);
+  const readsBefore = f.startsOf("read").length;
   // A's retry wakes itself at its saved time.
-  await f.clock.jump(2000);
+  await f.clock.endsAt(f.nextStart("send a"), 1_087, "A's retry, at its saved time, with no tick");
+  assert.equal(f.startsOf("read")[readsBefore], 1_087, "the wake-up's scan reads the state at the saved time, none before");
   await f.until(() => f.operationById("operation-a").state === "succeeded");
   assert.equal(f.operationById("operation-a").evidence?.dispatchStartedAt, retryAt, "sent on its retry, at the saved time");
   assert.equal(f.sends, 2, "A is sent once on its retry");
