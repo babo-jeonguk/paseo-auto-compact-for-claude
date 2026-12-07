@@ -140,7 +140,11 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
   // Each worker a test makes stops when the test ends, however it ends, so no
   // timer it armed runs on into the next test.
   const make = (settings = async (): Promise<Settings | null> => ({ ...DEFAULT_SETTINGS })) => {
-    const worker = createOperationWorker({ gateway,
+    // Registered first, so a test body still running after its test ended
+    // cannot start a worker the scope would not stop.
+    let worker: ReturnType<typeof createOperationWorker> | undefined;
+    scope.defer(() => worker?.stop());
+    worker = createOperationWorker({ gateway,
     store: { read: record("read", async () => {
         const hold = readHold;
         readHold = null;
@@ -151,7 +155,6 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
       }), write: record("write", async (next: State) => { retries.note(state, next); state = next; clock.changed(); }) },
     update, settings: record("settings", settings),
     now: () => { const at = clock.now(); clock.stepWall(clockStep); return at; }, timers: clock.timers, reporter });
-    scope.defer(() => worker.stop());
     return worker;
   };
   return { scope, make, get errors() { return reporter.errors; }, reporter, calls, events,
@@ -184,7 +187,7 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
     // A retry's wake-up from its save: the worker's pass reads the state once
     // before an attempt (its claim is a transaction of its own), and nothing
     // else reads it in that turn.
-    wakesAt: (save: RetrySave, attempt: string) => retries.wakesAt(save, attempt, 1, 1),
+    wakesAt: (save: RetrySave, attempt: string) => retries.wakesAt(save, attempt, { beforeAttempt: 1, inTurn: 1 }),
     // Waits until the condition holds after a stored state, recorded event or call, or report.
     until: clock.until,
     record: note,

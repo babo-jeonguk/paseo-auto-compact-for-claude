@@ -219,7 +219,11 @@ function fixture(t: ScopeContext, automatic = true) {
   // Each scheduler a test makes stops when the test ends, however it ends, so no
   // timer it armed runs on into the next test.
   const make = (options: { receipts?: boolean; launches?: boolean; timers?: Timers; clockStep?: number } = {}) => {
-    const scheduler = createScheduler({
+    // Registered first, so a test body still running after its test ended
+    // cannot start a scheduler the scope would not stop.
+    let scheduler: ReturnType<typeof createScheduler> | undefined;
+    scope.defer(() => scheduler?.stop());
+    scheduler = createScheduler({
       store,
       reporter,
       ...options.receipts ? { receipts } : {},
@@ -238,7 +242,6 @@ function fixture(t: ScopeContext, automatic = true) {
       now: () => { const at = clock.now(); clock.stepWall(options.clockStep ?? 0); return at; },
       timers: options.timers ?? clock.timers,
     });
-    scope.defer(() => scheduler.stop());
     return scheduler;
   };
   const addAgent = (id = "b") => {
@@ -277,7 +280,7 @@ function fixture(t: ScopeContext, automatic = true) {
     // A retry's wake-up from its save: the scheduler's pass reads the state
     // once, and its claim, a transaction, reads it again before the attempt; a
     // failed attempt's own classification reads it after, in the same turn.
-    wakesAt: (save: RetrySave, attempt: string) => retries.wakesAt(save, attempt, 2),
+    wakesAt: (save: RetrySave, attempt: string) => retries.wakesAt(save, attempt, { beforeAttempt: 2, inTurn: 3 }),
     // Read-only: a test replaces a store function through `use`.
     store: store as Readonly<StateStore>,
     make,

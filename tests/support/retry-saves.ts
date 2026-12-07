@@ -32,12 +32,12 @@ export function retrySaves(clock: TestClock, calls: Call[]) {
     // A retry's wake-up, from its save. The first `attempt` call recorded after
     // the save starts at the saved time, checked a millisecond before and at
     // it, or at once at the unchanged clock when the save committed after that
-    // time. The state reads (`read`) recorded between the save and that attempt
-    // are the wake-up pass's own (`readsBeforeAttempt`, a fixture's fact), all
-    // then, so a scan before the saved time or a second one at it fails; with
-    // `readsInTurn`, so are all the reads since the save once that moment's work
-    // has run, for a fixture whose attempt reads nothing more in that turn.
-    async wakesAt(save: RetrySave, attempt: string, readsBeforeAttempt: number, readsInTurn?: number) {
+    // time. The state reads (`read`) the wake-up's own work makes are a
+    // fixture's fact: `reads.beforeAttempt` between the save and that attempt,
+    // and `reads.inTurn` in all once that moment's work has run. Every one is
+    // at the saved time, so a scan before it, a second scan at it, or one
+    // queued after the attempt fails.
+    async wakesAt(save: RetrySave, attempt: string, reads: { beforeAttempt: number; inTurn: number }) {
       const due = Math.max(save.at, save.committedAt);
       const since = () => calls.slice(save.anchor);
       const attempted = clock.watch(clock.until(() => since().some(call => call.name === attempt)));
@@ -47,11 +47,10 @@ export function retrySaves(clock: TestClock, calls: Call[]) {
         assert.equal(attempted.at, due, `the retry's attempt, at once at ${due}, the save having landed after its time`);
       }
       const after = since();
-      const reads = (until: number) => after.slice(0, until).filter(call => call.name === "read").map(call => call.startedAt);
-      assert.deepEqual(reads(after.findIndex(call => call.name === attempt)), Array(readsBeforeAttempt).fill(due),
+      const readsUntil = (until: number) => after.slice(0, until).filter(call => call.name === "read").map(call => call.startedAt);
+      assert.deepEqual(readsUntil(after.findIndex(call => call.name === attempt)), Array(reads.beforeAttempt).fill(due),
         "the wake-up's pass reads the state at the retry's time, none earlier and no other pass");
-      if (readsInTurn !== undefined)
-        assert.deepEqual(reads(after.length), Array(readsInTurn).fill(due), "no other pass reads the state in that turn");
+      assert.deepEqual(readsUntil(after.length), Array(reads.inTurn).fill(due), "no other pass reads the state in that turn");
     },
   };
 }
