@@ -38,7 +38,8 @@ import type {
 // due time in turn. No helper decides when to move time from which fake timers
 // are pending: a test waits on what the gateway did to the fixture's fakes (the
 // change signal `until`) and on works it `watch`es, and checks a time limit
-// with `endsAt`.
+// with `endsAt`. Arming a timer wakes no wait, so a wait the work under test
+// never signals fails at the runner's bound instead of passing on a timer.
 const START = 1_000_000;
 
 // The worker's admission of the dispatch marker, for an attempt whose test does
@@ -46,25 +47,28 @@ const START = 1_000_000;
 const admit = async () => {};
 function testClock() {
   const signal = changes();
-  const timers = fakeTimers(() => signal.changed());
+  const timers = fakeTimers();
   const tick = (ms: number) => timers.tick(ms);
+  // Nothing is left to run but what the test holds; see tests/support/drained.ts.
+  const drained = drainer();
   // Moves the time to `at` on the timers' own clock, running each timer due by
-  // then at its due time, as `jump` does. A test names the time it moves to.
+  // then at its due time, as `jump` does, and then everything that work started
+  // (`drained()`), so what the test reads next is the state at `at`. A test
+  // names the time it moves to.
   async function to(at: number) {
     assert.ok(at >= timers.now(), `the clock moves on, not back from ${timers.now()} to ${at}`);
     await timers.jump(at - timers.now());
+    await drained();
   }
   // Keeps when `work` settles, on the timers' own clock, and wakes the change
   // signal then. Its outcome is held for the test, so a rejection the test
   // awaits later is never unhandled.
   function watch<T>(work: Promise<T>): Watched<T> {
-    let at: number | null = null, failure: { error: unknown } | null = null;
+    let at: number | null = null;
     const end = () => { at = timers.now(); signal.changed(); };
-    work.then(end, (error: unknown) => { failure = { error }; end(); });
-    return { outcome: work, get settled() { return at !== null; }, get at() { return at; }, get failure() { return failure; } };
+    work.then(end, end);
+    return { outcome: work, get settled() { return at !== null; }, get at() { return at; } };
   }
-  // Nothing is left to run but what the test holds; see tests/support/drained.ts.
-  const drained = drainer();
   // A time limit, as the Tests standard asks: the timers due up to a
   // millisecond before `at` run and the work is still pending; the last
   // millisecond is its own step, after which the work has settled, at `at`.
@@ -73,11 +77,9 @@ function testClock() {
   // `lastMoment` checks what else must still hold a millisecond before `at`.
   async function endsAt<T>(work: Watched<T>, at: number, what: string, lastMoment = () => {}): Promise<T> {
     await to(at - 1);
-    await drained();
     assert.equal(work.settled, false, `${what}: still pending a millisecond before ${at}`);
     lastMoment();
     await to(at);
-    await drained();
     assert.equal(work.settled, true, `${what}: settled by ${at}`);
     assert.equal(work.at, at, `${what}: settled at ${at}`);
     return work.outcome;
@@ -99,26 +101,24 @@ function testClock() {
     until: signal.until, changed: signal.changed };
 }
 // A work the test started, and when it settled on the timers' own clock.
-// A rejection is kept as `failure`, so the test reads it without awaiting.
-type Watched<T> = { outcome: Promise<T>; readonly settled: boolean; readonly at: number | null;
-  readonly failure: { error: unknown } | null };
+type Watched<T> = { outcome: Promise<T>; readonly settled: boolean; readonly at: number | null };
 
 // A call the gateway made to one of the fixture's fakes: when it started and,
 // once it has, when it ended, on the timers' own clock.
-type Call = { name: string; startedAt: number; endedAt: number | null; failure: { error: unknown } | null };
+type Call = { name: string; startedAt: number; endedAt: number | null };
 // Records each call `fake` receives under `name` in `calls`, at its start and
 // its end, and wakes the clock's change signal at both, so a test waits on and
 // measures the gateway's own work.
 function recorder(clock: ReturnType<typeof testClock>, calls: Call[]) {
   return <A extends unknown[], R>(name: string, fake: (...args: A) => Promise<R>) => (...args: A): Promise<R> => {
-    const call: Call = { name, startedAt: clock.timers.now(), endedAt: null, failure: null };
+    const call: Call = { name, startedAt: clock.timers.now(), endedAt: null };
     calls.push(call);
     clock.changed();
     const end = () => { call.endedAt = clock.timers.now(); clock.changed(); };
     // The gateway gets the call's own value or rejection, on a promise only it
     // holds, so a rejection it never handles is still reported as unhandled.
     return fake(...args).then(value => { end(); return value; },
-      (error: unknown) => { call.failure = { error }; end(); throw error; });
+      (error: unknown) => { end(); throw error; });
   };
 }
 
@@ -226,7 +226,7 @@ function fixture(
       // Subscribing answers at once; its readiness is waited on from then.
       subscribe: (listener: (message: unknown) => void) => {
         const at = clock.timers.now();
-        calls.push({ name: "subscribe", startedAt: at, endedAt: at, failure: null });
+        calls.push({ name: "subscribe", startedAt: at, endedAt: at });
         clock.changed();
         const subscription = ref.timeline.subscribe(listener);
         return { ready: subscription.ready, release: recorded("release", async () => subscription.release()) };
@@ -239,7 +239,7 @@ function fixture(
     config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => recordedRef },
   } as unknown as PluginHandlerContext["paseo"]);
-  return { ...host, ...attempts(host, clock.now, recorded), ref, clock, calls, sendCount: () => sends, answers: () => answers,
+  return { ...host, ...attempts(host, clock.now, recorded), ref, clock, sendCount: () => sends, answers: () => answers,
     // When each call named `name` started, in order.
     starts: (name: string) => calls.filter(call => call.name === name).map(call => call.startedAt),
     // When each call named `name` that has ended ended, in the order they started.
@@ -613,7 +613,8 @@ test('Claude admits the compaction for as long as it can be observed, not only u
   const sendBy = host.clock.now() + 1_000;
   await host.clock.finish(host.gateway.automatic((await observation(host.gateway, "a")), { expiresAt: host.clock.now() + 500, allowed: async () => true },
     { id: 'late-admission', sendBy, dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault }), 40);
-  assert.equal(admitted, sendBy + OBSERVATION_MS);
+  // The agreed observation window: 180 seconds from the send deadline.
+  assert.equal(admitted, sendBy + 180_000);
   assert.equal(host.sendCount(), 1);
 });
 
@@ -733,7 +734,7 @@ test("unchanged evidence is saved again only once its interval has passed in ela
   }
 });
 
-test('a send that starts just before its deadline is still observed in full', async (t) => {
+test('a send that starts before its deadline and ends after it is still observed to completion', async (t) => {
   const scope = cleanupScope(t);
   // A live budget longer than the send deadline, as in production (120 s vs. what is left).
   let time = 1_000_000;
@@ -1127,6 +1128,8 @@ test("readiness a subscription loses because the attempt's cleanup released it i
   // Readiness is waited on for what is left of the send deadline from the subscription.
   const subscribedAt = await host.startOf("subscribe");
   await assert.rejects(host.clock.endsAt(attempt, subscribedAt + 50, "readiness"), DeadlineExceeded);
+  // The cleanup's release rejected the readiness the gateway still held.
+  assert.deepEqual(host.ends("release"), [subscribedAt + 50], "the release delivered the readiness's rejection");
   assert.deepEqual(host.faults, [], "the deadline that ended the wait is the attempt's fault");
 });
 
@@ -1170,19 +1173,23 @@ test("stopping the gateway also ends the wait on an attempt's cleanup", async (t
     const items = at === "cleanup" ? [{ type: "compaction", status: "completed", trigger: "manual" }] : [];
     const host = fixture(scope, items, undefined, false, undefined, { timeoutMs: 120_000 });
     // Releasing the subscription never ends.
-    let releasing = false;
     const subscribe = host.ref.timeline.subscribe;
     host.ref.timeline.subscribe = listener => {
       const result = subscribe(listener);
-      result.release = () => { releasing = true; return new Promise<never>(() => {}); };
+      result.release = () => new Promise<never>(() => {});
       return result;
     };
-    const attempt = host.gateway.compact("a");
-    // Stopped while waiting on the release, or while observing, before cleanup starts.
-    await host.clock.until(() => at === "cleanup" ? releasing : host.sendCount() === 1);
+    const attempt = host.clock.watch(host.gateway.compact("a"));
+    // Stopped once the release is asked for, or once the send has ended and
+    // the attempt observes, before cleanup starts.
+    if (at === "cleanup") await host.startOf("release");
+    else await host.clock.until(() => host.ends("send").length === 1);
     host.stop();
-    assert.equal((await attempt).status, at === "cleanup" ? "completed" : "unknown", at);
-    assert.equal(releasing, true, `${at}: the release is still asked for`);
+    // With no time moved: the stop itself ends the wait.
+    await host.clock.drained();
+    assert.equal(attempt.settled, true, `${at}: the stop ended the attempt`);
+    assert.equal((await attempt.outcome).status, at === "cleanup" ? "completed" : "unknown", at);
+    assert.equal(host.starts("release").length, 1, `${at}: the release is still asked for`);
     assert.equal(host.clock.timers.pending, 0, `${at}: nothing is left armed`);
   }
 });
@@ -1262,7 +1269,7 @@ for (const phase of ["queued", "applied"] as const) {
       host.ref.timeline.subscribe = listener => { ahead = queue.run(() => held.pass()); return subscribe(listener); };
     }
     const update = <T>(change: (state: State) => T) => {
-      if (admissionAsked) { classificationAsked = true; seen.changed(); }
+      if (admissionAsked) classificationAsked = true;
       else if (phase === "queued" && admitting) { admissionAsked = true; seen.changed(); }
       return queue.run(async () => {
         const next = structuredClone(state);
@@ -1288,10 +1295,14 @@ for (const phase of ["queued", "applied"] as const) {
     const run = worker.reconcile();
     // The gateway's wait on the admission is armed once it has asked for it.
     await seen.until(() => admissionAsked);
+    // The wait's whole bound, and everything its end starts: the worker has
+    // asked to classify the attempt by then. When the bound ends is the marker
+    // bound's own test; a later end fails here at once.
     await host.clock.tick(MARKER_SAVE_TIMEOUT_MS);
+    await host.clock.drained();
+    assert.equal(classificationAsked, true, "the gateway gave up on the admission within its bound");
     // Released only once the worker has asked to classify the attempt, so its
     // classification decides on the marker its own transaction finds.
-    await seen.until(() => classificationAsked);
     held.release();
     await host.clock.finish(run, 0);
     await ahead;
@@ -1566,7 +1577,7 @@ test("each listed agent's observation settles on its own, so a slow or failing o
 
 // A scheduler over the real gateway, with state kept in memory. `listing()` is
 // the scheduler's latest agent listing, so a test can wait for paging to end.
-// Its timers run only when a test moves them on, and arming one wakes `until`.
+// Its timers run only when a test moves them on.
 // Each listed observation is recorded in `dir.calls` as it is fulfilled, before the scheduler sees it.
 // `drained()` resolves once nothing is left to run but what the test holds.
 function directoryScheduler(scope: CleanupScope, dir: ReturnType<typeof directory>) {
@@ -1574,8 +1585,7 @@ function directoryScheduler(scope: CleanupScope, dir: ReturnType<typeof director
   const drained = drainer();
   let state: import("./model").State = { version: 1, disabled: [], jobs: [], operations: [] };
   let listing: Promise<void> | undefined;
-  const signal = changes();
-  const timers = fakeTimers(signal.changed);
+  const timers = fakeTimers();
   const scheduler = createScheduler({
     store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
     // The scheduler handles each observation as it is handed over; recording a
@@ -2175,7 +2185,8 @@ test("rewind during a gated checkpoint clears stored boundary proof before recon
     host.emit({ agentId: "a", event: { type: "rewind", epoch: "epoch-1", seq: 4, retireFromSeq: 2 }, subscriptionId: "s" });
     // Advance past the 40 ms live observation budget while keeping the 3-minute observation deadline open.
     await host.clock.tick(60);
-    // The run ends once its cleanup's one-second wait on the revocation does.
+    // The run ends within its cleanup's wait on the revocation; when, exactly,
+    // is the cleanup bound's own test.
     if (late) {
       await host.clock.finish(running, 1_000);
       assert.equal(inFlight, 2, `${mode}: a revocation remains queued behind the held write`);
@@ -2196,7 +2207,7 @@ test("rewind during a gated checkpoint clears stored boundary proof before recon
     assert.equal(state.operations[0].state, "observing", `${mode}: retired history cannot complete reconciliation`);
     await host.clock.tick(OBSERVATION_MS);
     await host.clock.finish(worker.reconcile(), 0);
-    assert.equal(state.operations[0].state, "unknown", `${mode}: ends unknown at observation deadline`);
+    assert.equal(state.operations[0].state, "unknown", `${mode}: ends unknown once the observation deadline has passed`);
     assert.equal(host.sendCount(), 1, `${mode}: /compact is never sent twice`);
     reporter.assertReports([]);
   }
@@ -2755,14 +2766,15 @@ test("recovery accepts a confirmed query-restart refusal within the deadline and
   const prepared = { launchId: native.launchId, generation: native.generation, sessionId: native.sessionId, revision: native.revision };
   await obs.writeReceipt(native.id, {
     id: native.id, launchId: obs.launchId, generation: "gen-2", sessionId: "native-a", revision: 0,
-    status: "failed", reason: "Claude query restarted before compaction ran", observedAt: 1_000_500,
+    // At the observation deadline itself, 180 seconds after the marker.
+    status: "failed", reason: "Claude query restarted before compaction ran", observedAt: 1_000_000 + 180_000,
     refusal: QUERY_RESTARTED_REFUSAL, prepared,
   });
   const recovered = await host.inspect(operation);
-  assert.equal(recovered?.status, "failed");
+  assert.equal(recovered?.status, "failed", "a refusal observed at the deadline is accepted");
   assert.match(recovered.detail, /query restarted/i);
 
-  // Late receipt past the observation deadline is ignored.
+  // A receipt a millisecond past the observation deadline is ignored.
   await obs.writeReceipt(native.id, {
     id: native.id, launchId: obs.launchId, generation: "gen-2", sessionId: "native-a", revision: 0,
     status: "failed", reason: "Claude query restarted before compaction ran",
@@ -2899,7 +2911,10 @@ test("history reads that fail after a lost live view hand over only their last f
   });
   // The first read follows the loss at once, the next a second later.
   const firstAt = await host.startOf("refetch");
+  await host.clock.to(firstAt + 999);
+  assert.deepEqual(host.starts("refetch"), [firstAt], "no second read before a second has passed");
   await host.clock.to(firstAt + 1_000);
+  assert.deepEqual(host.starts("refetch"), [firstAt, firstAt + 1_000], "history is read again once a second has passed");
   assert.equal(failures.length, 2, "history was read twice");
   // The rest of the live budget at once: the poll it runs finds it spent.
   await host.clock.tick(120_000);
