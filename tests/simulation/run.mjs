@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { startFixture } from './fixture.mjs';
 import { startModel } from './model.mjs';
 import { scenarios } from './scenarios.mjs';
-import { acquireNativeSlot } from './execution.mjs';
+import { PreflightMismatch, acquireNativeSlot, requireClaudeVersion, requireMatch } from './execution.mjs';
 import { paseoPackages, requiredCapabilities } from './paseo-versions.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -24,18 +24,6 @@ const value = (name, fallback) => {
   if (at < 0) return fallback;
   if (!process.argv[at + 1] || process.argv[at + 1].startsWith('--')) throw new Error(`Missing value: ${name}`);
   return process.argv[at + 1];
-};
-// The lane runs on another OS or another native Claude Code than the job asked for;
-// the report keeps which check failed and both values, not only the message.
-class PreflightMismatch extends Error {
-  name = 'PreflightMismatch';
-  constructor(check, found, expected, hint) {
-    super(`${check} mismatch: found ${found}, expected ${expected}${hint ? `; ${hint}` : ''}`);
-    Object.assign(this, { check, found, expected });
-  }
-}
-const requireMatch = (check, found, expected, hint) => {
-  if (found !== expected) throw new PreflightMismatch(check, found, expected, hint);
 };
 const paseoRequested = value('--paseo', '0.16.2');
 assert(paseoPackages.has(paseoRequested), `Unsupported Paseo simulation version: ${paseoRequested}`);
@@ -108,7 +96,7 @@ try {
   }
   binary = resolve(binary); await access(binary);
   report.claude = (await promisify(execFile)(binary, ['--version'], { timeout: 30_000, windowsHide: true })).stdout.trim();
-  if (expectedClaude !== undefined) requireMatch('claude', report.claude.split(/\s+/)[0], expectedClaude);
+  if (expectedClaude !== undefined) requireClaudeVersion(report.claude, expectedClaude);
   console.log(`Native ${process.platform}/${process.arch}; Node ${process.version}; Paseo ${report.paseo}; Claude ${report.claude}`);
   for (const path of ['index.server.ts', 'server/cache.ts', 'server/observer.ts', 'server/observer-source.mjs',
     'server/observer-assets.generated.ts', 'server/gateway.ts', 'server/scheduler.ts', 'shared/settings.ts',

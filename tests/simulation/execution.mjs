@@ -13,6 +13,29 @@ export class NativeSlotOwned extends Error {
   }
 }
 
+// The lane runs on another OS or another native Claude Code than the job asked
+// for; the report keeps which check failed and both values, not only the message.
+export class PreflightMismatch extends Error {
+  name = 'PreflightMismatch';
+  constructor(check, found, expected, hint) {
+    super(`${check} mismatch: found ${found}, expected ${expected}${hint ? `; ${hint}` : ''}`);
+    this.check = check;
+    this.found = found;
+    this.expected = expected;
+  }
+}
+
+export function requireMatch(check, found, expected, hint) {
+  if (found !== expected) throw new PreflightMismatch(check, found, expected, hint);
+}
+
+// `claude --version` prints `<version> (Claude Code)`; returns the version once it is the expected one.
+export function requireClaudeVersion(output, expected) {
+  const version = output.trim().split(/\s+/)[0];
+  requireMatch('claude', version, expected);
+  return version;
+}
+
 // All checkouts share one native-test slot on this machine. Do not wait for
 // capacity while a daemon/emulator from another run competes for resources.
 export async function acquireNativeSlot(directory = join(tmpdir(), 'auto-compact-native-test.lock')) {
