@@ -22,7 +22,10 @@ import { fakeTimers } from "./timers";
 // of passing on a timer.
 export function testClock(start = 1_000_000) {
   const signal = changes();
-  const timers = fakeTimers();
+  // Without `stepClock`, which moves the time `timers.now()` reads and so the
+  // elapsed time the code under test measures by; a wall-only move is
+  // `stepWall`.
+  const timers: Omit<ReturnType<typeof fakeTimers>, "stepClock"> = fakeTimers();
   // How far `stepWall` has moved the wall clock from start plus elapsed time.
   let stepped = 0;
   // Nothing is left to run but what the test holds; see tests/support/drained.ts.
@@ -76,6 +79,10 @@ export function testClock(start = 1_000_000) {
     // clock correction or a sleep does: the elapsed time the timers run on, and
     // every bound and interval measured on it, stays where it is.
     stepWall(ms: number) { stepped += ms; },
+    // The elapsed time at which the wall clock reads (or read) `wall`, with the
+    // wall steps so far, so a time the code under test saved from `now()` is
+    // compared with a recorded call's time on one clock.
+    elapsedAt: (wall: number) => wall - start - stepped,
     // Resolves once `done` holds when a fake records a call or a watched work
     // settles, or at once.
     until: signal.until, changed: signal.changed };

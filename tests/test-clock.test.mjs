@@ -12,6 +12,7 @@ test('the wall clock reads the start plus the elapsed time, and a wall step move
   assert.deepEqual([clock.now(), clock.timers.now()], [5_300, 300]);
   clock.stepWall(-1_000);
   assert.deepEqual([clock.now(), clock.timers.now()], [4_300, 300], 'a clock stepping back leaves the elapsed time');
+  assert.equal(clock.elapsedAt(4_300), 300, 'a wall time maps to the elapsed time at which the clock reads it');
   const ran = [];
   clock.timers.setTimeout(() => ran.push(clock.timers.now()), 100);
   clock.stepWall(10_000);
