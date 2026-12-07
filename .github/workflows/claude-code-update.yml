@@ -1,8 +1,9 @@
 name: Claude Code update
 
-# Weekly check for a mature @anthropic-ai/claude-code release newer than the
-# simulation pin: runs the full native simulation matrix against it, then opens
-# or updates a bump PR if all lanes pass or reports the failure on an issue.
+# Weekly check for a newer @anthropic-ai/claude-code release: runs the full
+# native simulation matrix against it, then proposes the bump in a PR or records
+# the failure on an issue. Which release it picks and when it writes:
+# docs/development.md.
 on:
   schedule:
     # Every Monday at 18:00 KST; GitHub may start it late.
@@ -10,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       min_age_days:
-        description: 'Minimum release age in days before testing; empty uses the script default (three days), 0 waives the age check only'
+        description: 'Minimum release age in days before testing; empty uses the script default (three days), 0 makes it zero days'
         required: false
         default: ''
         type: string

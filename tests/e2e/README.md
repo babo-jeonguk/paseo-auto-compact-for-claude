@@ -7,7 +7,7 @@ Installs the released plugin from GitHub into an isolated Paseo daemon, updates 
 Real:
 - The Paseo daemon and the `paseo` CLI, with their own home and port per run.
 - The plugin install and update from GitHub: `paseo plugin install git:… --ref` and `paseo plugin update --ref`.
-- The native Claude Code version pinned in `tests/simulation/package.json`, its transcripts and the observer Mod.
+- Native Claude Code (by default the version pinned in `tests/simulation/package.json`; `--claude` names another), its transcripts and the observer Mod.
 - The plugin's timers, RPCs, settings, `state.json` and observer receipts.
 
 Fake:
