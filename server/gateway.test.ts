@@ -32,7 +32,7 @@ import type {
   PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
 
-// The wall clock's start: a gateway test's clock (`testClock()`) reads it from here.
+// The wall clock's start, which every gateway test's clock (`testClock(START)`) reads from.
 const START = 1_000_000;
 
 // The worker's admission of the dispatch marker, for an attempt whose test does
@@ -55,7 +55,7 @@ function fixture(
   options: Omit<Parameters<typeof createGateway>[0], "answered" | "now" | "timers" | "observer"> &
     { now?: () => number; timers?: Timers; observer?: Observer } = {}
 ) {
-  const clock = testClock();
+  const clock = testClock(START);
   // Every call the gateway makes to the fixture's host, observer and worker
   // fakes, whichever fake a test put in place, as `recorder` keeps them.
   const calls: Call[] = [];
@@ -2147,7 +2147,7 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
     "changed-session-no-receipt", "changed-session-unknown-receipt", "unknown-receipt",
     "startup-attaches", "startup-attaches-no-receipt"] as const) {
     const retirements = mode === "empty-retirements" || mode === "startup-attaches" ? [] : [{ seq: 4, retireFromSeq: 2 }];
-    const clock = testClock();
+    const clock = testClock(START);
     const attachesDuringReceipt = mode.startsWith("startup-attaches");
     const changed = mode.startsWith("changed-session") || mode === "startup-attaches-no-receipt";
     const receipt: Receipt | null = mode.endsWith("no-receipt") ? null : {
@@ -2241,7 +2241,7 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
 test("a host that attaches while recovery reads the receipt is read within the inspection's five seconds, and not at their end", async (t) => {
   const scope = cleanupScope(t);
   for (const side of ["inside", "at the end"] as const) {
-    const clock = testClock();
+    const clock = testClock(START);
     const native = observer({ status: "completed", detail: "receipt" });
     const receiptRead = gate(scope);
     const receipt = native.receipt;

@@ -22,10 +22,13 @@ import { fakeTimers } from "./timers";
 // of passing on a timer.
 export function testClock(start = 1_000_000) {
   const signal = changes();
-  // Without `stepClock`, which moves the time `timers.now()` reads and so the
-  // elapsed time the code under test measures by; a wall-only move is
-  // `stepWall`.
-  const timers: Omit<ReturnType<typeof fakeTimers>, "stepClock"> = fakeTimers();
+  const timers = fakeTimers();
+  // What the code under test schedules on and a test reads (`now`, `pending`,
+  // `dueTimes`): without `stepClock`, which moves the time `timers.now()` reads
+  // and so the elapsed time the code under test measures by (a wall-only move
+  // is `stepWall`), and without `tick` and `jump`, so every move of time goes
+  // through the clock's own.
+  const scheduled: Omit<typeof timers, "stepClock" | "tick" | "jump"> = timers;
   // How far `stepWall` has moved the wall clock from start plus elapsed time.
   let stepped = 0;
   // Nothing is left to run but what the test holds; see tests/support/drained.ts.
@@ -73,7 +76,7 @@ export function testClock(start = 1_000_000) {
     assert.equal(watched.settled, true, `settled within ${ms} ms`);
     return work;
   }
-  return { now: () => start + timers.now() + stepped, timers, tick: (ms: number) => timers.tick(ms),
+  return { now: () => start + timers.now() + stepped, timers: scheduled, tick: (ms: number) => timers.tick(ms),
     jump: (ms: number) => timers.jump(ms), to, watch, drained, endsAt, finish,
     // Moves the wall clock `now()` alone by `ms` (back when negative), as a
     // clock correction or a sleep does: the elapsed time the timers run on, and
@@ -97,8 +100,11 @@ export type Call = { name: string; startedAt: number; endedAt: number | null };
 // Records each call `fake` receives under `name` in `calls`, at its start and
 // its end, and wakes the clock's change signal at both, so a test waits on and
 // measures the code's own work. `event(name)` records a moment, such as a
-// listing handing a conversation over, that starts and ends at once.
+// listing handing a conversation over, that starts and ends at once; the
+// queries read `calls` as a test needs them, one way for every fixture.
 export function recorder(clock: TestClock, calls: Call[]) {
+  // When each recorded call named `name` started, on the clock's elapsed time.
+  const startsOf = (name: string) => calls.filter(call => call.name === name).map(call => call.startedAt);
   const record = <A extends unknown[], R>(name: string, fake: (...args: A) => Promise<R>) => (...args: A): Promise<R> => {
     const call: Call = { name, startedAt: clock.timers.now(), endedAt: null };
     calls.push(call);
@@ -114,6 +120,18 @@ export function recorder(clock: TestClock, calls: Call[]) {
       const at = clock.timers.now();
       calls.push({ name, startedAt: at, endedAt: at });
       clock.changed();
+    },
+    startsOf,
+    // When the `nth` recorded call named `name` started, once it has.
+    async started(name: string, nth = 0) {
+      await clock.until(() => startsOf(name).length > nth);
+      return startsOf(name)[nth];
+    },
+    // The next recorded call named `name`, watched as a work that settles when
+    // it starts, so a test checks the time it starts at with `clock.endsAt`.
+    nextStart(name: string) {
+      const nth = startsOf(name).length;
+      return clock.watch(clock.until(() => startsOf(name).length > nth));
     },
   });
 }

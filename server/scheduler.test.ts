@@ -39,6 +39,8 @@ async function sessionOf(s: ReturnType<typeof createScheduler>, agentId: string)
 // The fakes of the gateway a test may replace through the fixture (`use`), so
 // the scheduler's calls to them are recorded as the fixture's own are.
 type Replaceable = "list" | "refresh" | "compact" | "automatic";
+// The state store's functions a test may replace through the fixture (`use`).
+type StoreFunction = keyof StateStore;
 function fixture(t: ScopeContext, automatic = true) {
   // The scheduler's and its worker's clock and timers, which move only when a
   // test moves them; stored states, recorded calls and reports wake the tests
@@ -48,7 +50,6 @@ function fixture(t: ScopeContext, automatic = true) {
   // test put in place, with when it started and ended.
   const recorded: Call[] = [];
   const record = recorder(clock, recorded);
-  const startsOf = (name: string) => recorded.filter(call => call.name === name).map(call => call.startedAt);
   // Records each call of `fake` under `name` and the conversation it concerns.
   const recordFor = <A extends unknown[], R>(name: string, fake: (agentId: string, ...rest: A) => Promise<R>) =>
     (agentId: string, ...rest: A) => record(`${name} ${agentId}`, fake)(agentId, ...rest);
@@ -102,20 +103,27 @@ function fixture(t: ScopeContext, automatic = true) {
       sessionId: "native-a",
     },
   ];
-  const store: StateStore = {
-    read: record("read", async () => {
+  // The fixture's own state store, unrecorded; the scheduler gets it through
+  // `store`, which records each call to whichever store function is in place.
+  const ownStore: StateStore = {
+    read: async () => {
       counts.reads++;
       const hold = readHold;
       if (hold?.when()) { readHold = null; await hold.held.pass(); }
       return structuredClone(state);
-    }),
-    write: record("write", async (next: State) => {
+    },
+    write: async (next: State) => {
       counts.writes++;
       const hold = writeHold;
       if (hold) { writeHold = null; hold.carries = structuredClone(next); await hold.held.pass(); }
       state = structuredClone(next);
       clock.changed();
-    }),
+    },
+  };
+  const storeInUse: StateStore = { ...ownStore };
+  const store: StateStore = {
+    read: record("read", () => storeInUse.read()),
+    write: record("write", (next: State) => storeInUse.write(next)),
   };
   const compact: Gateway["compact"] = async (agentId) => {
     calls++;
@@ -237,10 +245,12 @@ function fixture(t: ScopeContext, automatic = true) {
     agents,
     // Read-only but for readiness: a test replaces a fake through `use`.
     gateway: gateway as Readonly<Omit<Gateway, "readiness">> & Pick<Gateway, "readiness">,
-    // Puts `fake` in place of the gateway's `name`, recorded as the fixture's
-    // own fakes are; only the function given is wrapped, so an optional
-    // capability stays present or absent as before.
-    use<K extends Replaceable>(name: K, fake: NonNullable<Gateway[K]>) {
+    // Puts `fake` in place of the gateway's or the state store's `name`,
+    // recorded as the fixture's own fakes are; only the function given is
+    // wrapped, so an optional capability stays present or absent as before.
+    use<K extends Replaceable | StoreFunction>(name: K,
+      fake: K extends StoreFunction ? StateStore[K] : NonNullable<Gateway[K & Replaceable]>) {
+      if (name === "read" || name === "write") { Object.assign(storeInUse, { [name]: fake }); return; }
       const replaced: Partial<Gateway> = name === "list" ? { list: recordList(fake as Gateway["list"]) }
         : name === "refresh" ? { refresh: recordFor("refresh", fake as Gateway["refresh"]) }
         : name === "compact" ? { compact: recordFor("send", fake as Gateway["compact"]) }
@@ -250,23 +260,14 @@ function fixture(t: ScopeContext, automatic = true) {
     },
     // The fixture's own fakes, unrecorded, for a replacement that delegates to
     // them, so one call is recorded once.
-    own: { list, refresh, compact, automatic: ownAutomatic },
+    own: { list, refresh, compact, automatic: ownAutomatic, read: ownStore.read, write: ownStore.write },
     clock,
     recorded,
-    // When each recorded call named `name` started, on the clock's elapsed time.
-    startsOf,
-    // When the `nth` recorded call named `name` started, once it has.
-    started: async (name: string, nth = 0) => {
-      await clock.until(() => startsOf(name).length > nth);
-      return startsOf(name)[nth];
-    },
-    // The next recorded call named `name`, watched as a work that settles when
-    // it starts, so a test checks the time it starts at with `clock.endsAt`.
-    nextStart: (name: string) => {
-      const nth = startsOf(name).length;
-      return clock.watch(clock.until(() => startsOf(name).length > nth));
-    },
-    store,
+    startsOf: record.startsOf,
+    started: record.started,
+    nextStart: record.nextStart,
+    // Read-only: a test replaces a store function through `use`.
+    store: store as Readonly<StateStore>,
     make,
     addAgent,
     holdCompact(agentId: string, hold: () => Promise<void>) {
@@ -746,8 +747,9 @@ test("sleep past delivery window expires instead of replaying", async (t) => {
   const s = f.make();
   await s.ready;
   await s.observedTurn(f.agents[0]);
-  // Past the 55-minute delay and its 5-minute delivery window.
-  await f.clock.jump(55 * 60_000 + 5 * 60_000 + 1);
+  // A sleep steps the wall clock past the 55-minute delay and its 5-minute
+  // delivery window, with no elapsed time.
+  f.clock.stepWall(55 * 60_000 + 5 * 60_000 + 1);
   await s.tick();
   assert.equal(f.calls, 0);
   assert.equal(f.state.jobs[0].status, "expired");
@@ -1277,13 +1279,12 @@ test("operation completion survives reservation replacement and remains queryabl
 
 test("failed acceptance persistence never sends and the same submission can be retried", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
-  const write = f.store.write;
   const diskFull = new Error("disk full");
-  f.store.write = async () => { throw diskFull; };
+  f.use("write", async () => { throw diskFull; });
   await assert.rejects(s.compactNow("a", f.agents[0].revision, "request-a"), error => error === diskFull);
   assert.equal(f.calls, 0);
   assert.equal(f.state.operations.length, 0);
-  f.store.write = write;
+  f.use("write", f.own.write);
   assert.equal((await s.compactNow("a", f.agents[0].revision, "request-a")).code, "accepted");
   await waitForStatus(f, "completed");
   assert.equal(f.calls, 1);
@@ -1418,14 +1419,14 @@ test("an unreadable observer keeps an automatic reservation instead of cancellin
 test("a Compact now request arriving during a worker pass starts without waiting for the next tick", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
   // A pass already in progress read the state just before the request was saved.
-  const read = f.store.read;
+  const read = f.own.read;
   const step = gate(f.scope);
   let gated = false;
-  f.store.read = async () => {
+  f.use("read", async () => {
     const value = await read();
     if (!gated) { gated = true; await step.pass(); }
     return value;
-  };
+  });
   const pass = s.reconcile();
   await step.reached;
   assert.equal((await s.compactNow("a", f.agents[0].revision, "request-a")).code, "accepted");
@@ -1486,11 +1487,22 @@ test("a Compact now that cannot be prepared retries at its saved time and expire
   const savedAt = f.clock.elapsedAt(present(f.state.operations[0].nextAttemptAt, "the saved retry"));
   // request-a's first backoff: the 1-second base plus its 96 ms jitter.
   assert.equal(savedAt, firstAt + 1_096, "the retry is saved for one backoff after the failed attempt");
+  const readsBefore = f.startsOf("read").length;
   await f.clock.endsAt(f.nextStart("send a"), savedAt, "the retry's attempt, at its saved time, with no tick");
+  assert.equal(f.startsOf("read")[readsBefore], savedAt, "the wake-up's scan reads the state at the saved time, none before");
   // Later retries come before the deadline; the pass at the deadline expires
-  // the request instead of sending it.
+  // the request instead of sending it. The last millisecond is a tick, which
+  // runs only what is due by then: a pass that attempted at the deadline and
+  // re-armed its wake-up fails the checks below instead of running on.
+  const deadline = f.clock.elapsedAt(present(sendBy, "the send deadline"));
   const expired = f.clock.watch(f.until(() => f.state.operations[0]?.state === "expired"));
-  await f.clock.endsAt(expired, f.clock.elapsedAt(present(sendBy, "the send deadline")), "the request's expiry, at its send deadline");
+  await f.clock.to(deadline - 1);
+  assert.equal(expired.settled, false, "still retryable a millisecond before its send deadline");
+  const sendsBefore = f.startsOf("send a").length;
+  await f.clock.tick(1);
+  await f.drained();
+  assert.equal(expired.at, deadline, "the request's expiry, at its send deadline");
+  assert.deepEqual(f.startsOf("send a").slice(sendsBefore), [], "no attempt starts at the send deadline");
   const operation = await s.operation("request-a");
   assert.equal(operation?.state, "expired");
   assert.equal(operation?.result?.code, "expired_before_dispatch");
@@ -1600,9 +1612,12 @@ test("periodic observation scans every agent first, then only agents holding a r
   await s.observe({ kind: "periodic" });
   assert.equal(f.counts.lists, 0, "nothing to watch: no listing at all");
   assert.deepEqual(f.counts.refreshes, [], "nothing to watch: no read at all");
-  await f.clock.tick(40_000);
+  await f.clock.tick(39_999);
   await s.observe({ kind: "periodic" });
-  assert.equal(f.counts.lists, 1, "a full safety scan every minute");
+  assert.deepEqual(f.startsOf("list"), [0], "no full scan a millisecond before a minute has passed");
+  await f.clock.tick(1);
+  await s.observe({ kind: "periodic" });
+  assert.deepEqual(f.startsOf("list"), [0, 60_000], "a full safety scan every minute");
 });
 
 // The wall clock is the time stored state is compared with; how long a pass
@@ -1616,10 +1631,10 @@ test("a wall clock stepping back does not delay the next safety scan", async (t)
   assert.equal(f.counts.lists, 1, "the first periodic pass scans every agent");
   // A clock correction steps the wall clock back an hour.
   f.clock.stepWall(-60 * 60_000);
-  await f.timers.tick(59_999);
+  await f.clock.tick(59_999);
   await s.observe({ kind: "periodic" });
   assert.equal(f.counts.lists, 1, "no scan a moment before a minute has elapsed");
-  await f.timers.tick(1);
+  await f.clock.tick(1);
   await s.observe({ kind: "periodic" });
   assert.equal(f.counts.lists, 2, "a minute of elapsed time later, whatever the wall clock says");
 });
@@ -1692,9 +1707,13 @@ test("the full safety scan still finds activity no event announced", async (t) =
   await f.clock.tick(10_000);
   await s.observe({ kind: "periodic" });
   assert.deepEqual(reserved(f), [], "the targeted pass does not look at unwatched conversations");
-  await f.clock.tick(50_000);
+  await f.clock.tick(49_999);
   await s.observe({ kind: "periodic" });
-  assert.deepEqual(reserved(f), ["missed"]);
+  assert.deepEqual(reserved(f), [], "not yet a millisecond before the next full scan");
+  await f.clock.tick(1);
+  await s.observe({ kind: "periodic" });
+  assert.deepEqual(reserved(f), ["missed"], "found by the full scan a minute after the last");
+  assert.deepEqual(f.startsOf("list"), [0, 60_000]);
 });
 
 test("periodic observation also watches a conversation with a pending operation", async (t) => {
@@ -1721,21 +1740,26 @@ test("periodic observation also watches a conversation with a pending operation"
   assert.equal(f.state.operations[0]?.state, "succeeded");
 });
 
-test("over a minute of ten-second passes with one reservation held, the directory is listed once", async (t) => {
+test("ten-second passes with one reservation held read only it, and list the directory only at the start and a minute later", async (t) => {
   const f = fixture(t);
   // b has no observed reply, so only a holds a reservation.
   f.agents.splice(0, 1, nativeAgent(f, "a"), { ...nativeAgent(f, "b"), activityKey: null, observedEndedAt: null });
   const s = f.make();
   await s.ready;
   f.counts.reset();
-  for (let pass = 0; pass < 6; pass++) {
+  // Passes every ten seconds, to 50 seconds, and then in the last millisecond
+  // before the minute and at it.
+  for (const at of [0, 10_000, 20_000, 30_000, 40_000, 50_000, 59_999]) {
+    await f.clock.to(at);
     await s.observe({ kind: "periodic" });
-    await f.clock.jump(10_000);
   }
   assert.deepEqual(reserved(f), ["a"]);
-  assert.equal(f.counts.lists, 1, "only the full scan lists the directory");
-  assert.deepEqual(f.counts.refreshes, ["a", "a", "a", "a", "a"],
+  assert.deepEqual(f.startsOf("list"), [0], "only the first full scan lists the directory within the minute");
+  assert.deepEqual(f.counts.refreshes, ["a", "a", "a", "a", "a", "a"],
     "each attention pass reads only the conversation needing attention");
+  await f.clock.to(60_000);
+  await s.observe({ kind: "periodic" });
+  assert.deepEqual(f.startsOf("list"), [0, 60_000], "the next full scan, a minute after the first");
 });
 
 test("an attention pass applies one conversation's newer reply although another's read times out", async (t) => {
@@ -2020,6 +2044,8 @@ test("a pass asked for in the hold's last millisecond waits for its end; one ask
       sameAs(anInstanceOf(DeadlineExceeded)));
     await f.clock.to(listedAt + askedAfter);
     const next = s.observe({ kind: "agent", agentId: "a" });
+    // What the pass starts at this time, without moving the clock.
+    await f.drained();
     if (askedAfter === 60_000) assert.deepEqual(f.startsOf("refresh a"), [listedAt + 60_000], "started at once at the hold's end");
     else {
       assert.deepEqual(f.startsOf("refresh a"), [], "held in the hold's last millisecond");
@@ -2276,15 +2302,15 @@ test("a reservation that becomes late during a tick's inspection expires instead
   const f = fixture(t), s = f.make(); await s.ready;
   await s.observedTurn(f.agents[0]);
   await f.clock.jump(55 * 60_000);
-  const read = f.store.read;
+  const read = f.own.read;
   let reads = 0;
   // Phase C reads after inspection; the window closing there is the race this checks.
-  f.store.read = async () => {
+  f.use("read", async () => {
     // The read's wait outlasts what was left of the delivery window on the
     // wall clock the decision reads, within the read's own elapsed bound.
     if (++reads === 3) f.clock.stepWall(5 * 60_000 + 1);
     return read();
-  };
+  });
   await s.tick();
   assert.equal(f.calls, 0);
   assert.equal(f.state.operations.length, 0);
@@ -2296,13 +2322,13 @@ test("a reservation whose session changed during inspection is not applied", asy
   const f = fixture(t), s = f.make(); await s.ready;
   await s.observedTurn(f.agents[0]);
   await f.clock.jump(55 * 60_000);
-  const read = f.store.read;
+  const read = f.own.read;
   let reads = 0;
   // Phase C reads fresh state; a different session there is not this reservation.
-  f.store.read = async () => {
+  f.use("read", async () => {
     if (++reads === 3) f.state.jobs[0].sessionId = "other-session";
     return read();
-  };
+  });
   await s.tick();
   assert.equal(f.calls, 0);
   assert.equal(f.state.operations.length, 0);
@@ -2910,7 +2936,7 @@ test("the settings list fails with the failures of the conversations it could no
   }
 });
 
-test("a settings list that outlasts its bound reports an observation's failure as itself, once", async (t) => {
+test("a settings list whose conversation read outlasts its one deadline fails at it, and reports the read's own failure once", async (t) => {
   const scope = cleanupScope(t);
   const f = fixture(t);
   const s = f.make();
@@ -2925,14 +2951,29 @@ test("a settings list that outlasts its bound reports an observation's failure a
   const outcome = f.clock.watch(failureOf(s.list()));
   await page.reached;
   const listedAt = await f.started("list");
-  assertSame(failuresOf(await f.clock.endsAt(outcome, listedAt + 5_000, "the list, at its one deadline")),
-    [["conversation b", anInstanceOf(DeadlineExceeded)], [null, anInstanceOf(DeadlineExceeded)]],
-    "the listing and the conversation's read both reach the list's deadline, so the screen offers Retry");
-  failing.reject(observation);
+  // The page ends at once, so the list's end is the conversation read's bound alone.
   page.release();
+  assertSame(failuresOf(await f.clock.endsAt(outcome, listedAt + 5_000, "the list, at its conversation read's bound")),
+    [["conversation b", anInstanceOf(DeadlineExceeded)]], "the conversation's read reaches the list's deadline, so the screen offers Retry");
+  failing.reject(observation);
   await f.drained();
   f.reporter.assertReports([{ subject: "conversation b", error: observation }],
     "only the observation's own failure is reported, under its conversation, not the list's");
+});
+
+test("a settings list whose listing page outlasts its one deadline fails at it", async (t) => {
+  const scope = cleanupScope(t);
+  const f = fixture(t);
+  const s = f.make();
+  await s.ready;
+  const page = gate(scope);
+  f.use("list", async () => { await page.pass(); });
+  const outcome = f.clock.watch(failureOf(s.list()));
+  await page.reached;
+  const listedAt = await f.started("list");
+  assertSame(failuresOf(await f.clock.endsAt(outcome, listedAt + 5_000, "the list, at its listing page's bound")),
+    [[null, anInstanceOf(DeadlineExceeded)]], "the listing reaches the list's deadline, so the screen offers Retry");
+  page.release();
 });
 
 test("an incomplete settings list fails at its state read's bound when that read is held", async (t) => {
@@ -3010,10 +3051,10 @@ test("a tick delivers its reconcile's failure while its reservation pass still s
   await s.observedTurn(f.agents[0]);
   await f.clock.jump(55 * 60_000);
   // The reconcile's state read is the tick's first; it fails.
-  const read = f.store.read;
+  const read = f.own.read;
   const failure = new Error("EBUSY: state");
   let failed = false;
-  f.store.read = async () => { if (!failed) { failed = true; throw failure; } return read(); };
+  f.use("read", async () => { if (!failed) { failed = true; throw failure; } return read(); });
   const outcome = failureOf(s.tick());
   assert.equal(await outcome, failure, "the tick rejects with the reconcile's failure, which is no longer lost");
   await waitForStatus(f, "completed");
@@ -3226,10 +3267,12 @@ test("launch folders are pruned at startup and then hourly, outside the state qu
   assert.equal(await s.toggle("a", false), true, "a held pruning holds no state change");
   held.release();
   await s.tick();
-  assert.equal(f.launchPrunes, 1, "not again within the hour");
-  await f.clock.tick(3_600_000);
+  await f.clock.tick(3_599_999);
   await s.tick();
-  await f.until(() => f.launchPrunes === 2);
+  assert.deepEqual(f.startsOf("prune"), [0], "not again a millisecond before the hour");
+  await f.clock.tick(1);
+  await s.tick();
+  assert.deepEqual(f.startsOf("prune"), [0, 3_600_000], "again an hour after startup");
 });
 
 test("a held history sweep holds no launch pruning, at startup or in an hourly tick", async (t) => {
@@ -3240,7 +3283,8 @@ test("a held history sweep holds no launch pruning, at startup or in an hourly t
   await f.until(() => f.launchPrunes === 1);
   startup.release();
   await s.ready;
-  await f.clock.tick(3_600_000);
+  // Well past the hour, so only the order of the two is checked here.
+  await f.clock.tick(3_600_000 + 10_000);
   const hourly = f.holdReceipts("sweep");
   const tick = s.tick();
   await hourly.reached;
@@ -3258,11 +3302,13 @@ test("a launch pruning that fails is reported under its subject and waits for th
   await f.until(() => f.reporter.reports.length > 0);
   f.reporter.assertReports([{ subject: "launch pruning", error: denied }]);
   await s.tick();
-  assert.equal(f.launchPrunes, 1, "a failure does not bring the next pruning forward");
-  await f.clock.tick(3_600_000);
+  await f.clock.tick(3_599_999);
+  await s.tick();
+  assert.deepEqual(f.startsOf("prune"), [0], "a failure does not bring the next pruning forward");
+  await f.clock.tick(1);
   // The tick waits for the pruning it starts.
   await s.tick();
-  assert.equal(f.launchPrunes, 2);
+  assert.deepEqual(f.startsOf("prune"), [0, 3_600_000], "the next hourly cleanup, an hour after the failed one");
 });
 
 test("a status read whose settings read fails after the read's bound reports it under the settings read", async (t) => {

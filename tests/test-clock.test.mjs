@@ -73,14 +73,47 @@ test('the recorder keeps when each call started and ended, and wakes the waits a
   const record = recorder(clock, calls);
   const failure = new Error('refused');
   const read = record('read', () => settlesAfter(clock, 10).then(() => 'value'));
-  const refused = record('refused', async () => { throw failure; });
+  const refused = record('refused', () => settlesAfter(clock, 5).then(() => { throw failure; }));
+  // Each wait is registered before its event, so only the recorder's own
+  // signal can end it.
+  const started = clock.watch(clock.until(() => calls.length === 1));
   const reading = read();
-  await clock.until(() => calls.length === 1);
+  await clock.drained();
+  assert.equal(started.settled, true, 'woken as the call starts');
   assert.deepEqual(calls, [{ name: 'read', startedAt: 0, endedAt: null }]);
+  const ended = clock.watch(clock.until(() => calls[0].endedAt !== null));
+  await clock.to(9);
+  assert.equal(ended.settled, false);
   await clock.to(10);
+  assert.equal(ended.at, 10, 'woken as the call ends');
   assert.equal(await reading, 'value');
-  await assert.rejects(refused(), error => error === failure);
+  const rejectedEnd = clock.watch(clock.until(() => calls[1]?.endedAt != null));
+  const refusing = assert.rejects(refused(), error => error === failure);
+  await clock.to(15);
+  assert.equal(rejectedEnd.at, 15, 'woken as a rejected call ends');
+  await refusing;
+  const handed = clock.watch(clock.until(() => calls.length === 3));
   record.event('handover a');
-  assert.deepEqual(calls, [{ name: 'read', startedAt: 0, endedAt: 10 }, { name: 'refused', startedAt: 10, endedAt: 10 },
-    { name: 'handover a', startedAt: 10, endedAt: 10 }]);
+  await clock.drained();
+  assert.equal(handed.settled, true, 'woken by an event');
+  assert.deepEqual(calls, [{ name: 'read', startedAt: 0, endedAt: 10 }, { name: 'refused', startedAt: 10, endedAt: 15 },
+    { name: 'handover a', startedAt: 15, endedAt: 15 }]);
+});
+
+test("the recorder's queries read the calls of one name: their starts, the nth start once it happens, the next start as a work", async () => {
+  const clock = testClock();
+  const record = recorder(clock, []);
+  const send = record('send', async () => {});
+  await send();
+  assert.deepEqual(record.startsOf('send'), [0]);
+  assert.deepEqual(record.startsOf('read'), []);
+  const second = record.started('send', 1);
+  const next = record.nextStart('send');
+  await clock.to(20);
+  assert.equal(next.settled, false, 'the next start is pending until a call starts');
+  await send();
+  assert.equal(await second, 20);
+  await clock.drained();
+  assert.equal(next.at, 20);
+  assert.deepEqual(record.startsOf('send'), [0, 20]);
 });
