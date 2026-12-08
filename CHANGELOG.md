@@ -2,6 +2,18 @@
 
 All notable user-facing changes to Auto Compact for Claude are documented in this file.
 
+## 1.3.1 - 2026-12-09
+
+### Changed
+
+- Changed a Claude conversation that Paseo reopens or rechecks to keep the observer it already runs when the plugin's observer is unchanged, so restarting or updating the plugin on Paseo 0.17 or later no longer makes Paseo restart the open Claude process (#75)
+- Changed the status of a conversation waiting after a plugin restart or update to say that it waits for the session to pick up the plugin, and that after an update Paseo reopens the session once Claude’s background work ends (#75)
+
+### Fixed
+
+- Fixed automatic compaction stopping, with the status "Claude observer did not load", for a Claude conversation that stayed open while the plugin restarted, updated or recovered from a crash on Paseo 0.20 (#75)
+- Fixed the conversation panel being cut off at short window heights on Paseo 0.20, hiding Confirm/Cancel, Compact now and Settings; the panel body now scrolls (#75)
+
 ## 1.3.0 - 2026-12-05
 
 ### Added
