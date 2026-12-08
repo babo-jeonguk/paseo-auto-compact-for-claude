@@ -104,9 +104,17 @@ function matchNativeRecord(record: NativeRecord, operation: NativeOperation) {
   }
   return null;
 }
-// `preparedAt` is absent from launches prepared by earlier releases.
+// `preparedAt` is absent from launches prepared by earlier releases; `previous`
+// and `preparedOver` from releases before the observer followed the running
+// Claude process. `previous` names the launch a new one was opened over,
+// `preparedOver` the generation the newest ledger carried at publication.
 const ManifestSchema = z.object({ launchId: z.uuid(), build: z.string(),
-  preparedAt: z.number().optional() });
+  preparedAt: z.number().optional(),
+  previous: z.object({ launchId: z.uuid(), build: z.string() }).optional(),
+  preparedOver: z.string().nullable().optional() });
+// A ledger of any build: it tells only absent, placeholder, torn and written
+// apart, so a newer format is never validated against this release's schema.
+const RawLedgerSchema = z.object({});
 // Ledgers and receipts are small; anything larger is not one of ours.
 const MAX_FILE_BYTES = 32_768;
 // A running observer refreshes its ledger every few seconds, so a launch left
@@ -215,6 +223,13 @@ async function readObserverFile<S extends z.ZodType>(path: string, schema: S,
   if (!parsed.success) throw unreadable(parsed.error, modifiedAt);
   return { kind: 'value', value: parsed.data, modifiedAt };
 }
+// The one reader of a conversation's current.json. It returns the manifest or
+// nothing when there is none; a fault is thrown, never read as absence.
+async function readManifest(parent: string): Promise<z.infer<typeof ManifestSchema> | null> {
+  const file = await readObserverFile(join(parent, 'current.json'), ManifestSchema,
+    { inPlace: false, placeholder: false });
+  return file.kind === 'value' ? file.value : null;
+}
 
 export function createObserver(options: { home?: string; now: () => number; writes?: DurableWrites }) {
   const base = join(options.home ?? process.env.PASEO_HOME ?? join(homedir(), '.paseo'),
@@ -294,6 +309,26 @@ export function createObserver(options: { home?: string; now: () => number; writ
     } catch (error) { failures.push(error); }
     return { status: consumed ? 'settled' : 'cancelled', failures };
   }
+  // The launch a new one was opened over, while it is still the running one. A
+  // build this release cannot read is never reached; a fault is thrown, as any
+  // observer read fault is, and anything not live falls through to the caller.
+  async function readPrevious(parent: string, manifest: z.infer<typeof ManifestSchema>,
+    at: number): Promise<ObserverRead | null> {
+    const previous = manifest.previous;
+    if (!previous || !compatibleBuilds.has(previous.build)) return null;
+    const directory = join(parent, previous.launchId);
+    const file = await readObserverFile(join(directory, 'ledger.json'), LedgerSchema,
+      { inPlace: true, placeholder: true });
+    if (file.kind === 'torn') return { kind: 'torn', directory };
+    if (file.kind !== 'value') return null;
+    const ledger = file.value;
+    if (ledger.launchId !== previous.launchId || ledger.closed ||
+        at < ledger.updatedAt - CLOCK_STEP_TOLERANCE_MS || at - ledger.updatedAt > LEDGER_STALE_MS)
+      return null;
+    const cache = await cacheWindow(ledger.cacheRequest, ledger.transcriptPath,
+      ledger.sessionId ?? '', ledger.ordinaryEndedAt, at);
+    return { kind: 'ledger', directory, ledger: { ...ledger, cache, cacheDeadline: cache?.deadline ?? null } };
+  }
   // What reading a conversation's observer found. `none` means there is no
   // usable observer: none launched, an incompatible, closed or unsafe launch,
   // or a heartbeat older than a minute. Failing to read one is different and is
@@ -304,21 +339,36 @@ export function createObserver(options: { home?: string; now: () => number; writ
     // still on disk.
     if (setupFailed.has(agentId)) return { kind: 'setup' };
     const parent = agentDirectory(agentId);
-    const manifest = await readObserverFile(join(parent, 'current.json'), ManifestSchema,
-      { inPlace: false, placeholder: false });
-    if (manifest.kind !== 'value' || !compatibleBuilds.has(manifest.value.build)) return { kind: 'none' };
-    const directory = join(parent, manifest.value.launchId);
+    const manifest = await readManifest(parent);
+    if (!manifest) return { kind: 'none' };
+    // One reading decides every launch considered, previous included.
+    const at = now();
+    const directory = join(parent, manifest.launchId);
+    // A build this release cannot read is told apart raw, never validated with
+    // its ledger format; only a launch that never wrote can defer to `previous`.
+    if (!compatibleBuilds.has(manifest.build)) {
+      const newest = await readObserverFile(join(directory, 'ledger.json'), RawLedgerSchema,
+        { inPlace: true, placeholder: true });
+      if (newest.kind !== 'placeholder') return { kind: 'none' };
+      return await readPrevious(parent, manifest, at) ?? { kind: 'none' as const };
+    }
     const ledgerFile = await readObserverFile(join(directory, 'ledger.json'), LedgerSchema,
       { inPlace: true, placeholder: true });
     if (ledgerFile.kind === 'absent') return { kind: 'none' };
-    if (ledgerFile.kind === 'placeholder')
-      // Launches from earlier releases recorded no preparation time; the
-      // placeholder is written then and never touched until the observer writes.
-      return { kind: 'placeholder', directory, preparedAt: manifest.value.preparedAt ?? ledgerFile.modifiedAt };
     if (ledgerFile.kind === 'torn') return { kind: 'torn', directory };
+    // Launches from earlier releases recorded no preparation time; the
+    // placeholder is written then and never touched until the observer writes.
+    const preparedAt = manifest.preparedAt ?? ledgerFile.modifiedAt;
+    const placeholder: ObserverRead = { kind: 'placeholder', directory, preparedAt };
+    if (ledgerFile.kind === 'placeholder')
+      return await readPrevious(parent, manifest, at) ?? placeholder;
     const ledger = ledgerFile.value;
-    const at = now();
-    if (ledger.launchId !== manifest.value.launchId || ledger.closed ||
+    // Prepared over a generation that has since closed, with no process writing
+    // here after: Paseo has not started this launch, so it reads as prepared.
+    if (ledger.launchId === manifest.launchId && ledger.closed &&
+        typeof manifest.preparedOver === 'string' && ledger.generation === manifest.preparedOver)
+      return placeholder;
+    if (ledger.launchId !== manifest.launchId || ledger.closed ||
         at < ledger.updatedAt - CLOCK_STEP_TOLERANCE_MS || at - ledger.updatedAt > LEDGER_STALE_MS)
       return { kind: 'none' };
     const cache = await cacheWindow(ledger.cacheRequest, ledger.transcriptPath,
@@ -415,6 +465,19 @@ export function createObserver(options: { home?: string; now: () => number; writ
       request.id === operation.id && samePreparation(request.preparation, operation.preparation)
         ? { sent } : null);
   }
+  // The launch a new one is opened over: the newest one once it has written,
+  // otherwise the launch that one was itself opened over, carried forward. The
+  // raw read only tells whether the newest launch ever ran.
+  async function previousOf(parent: string) {
+    const current = await readManifest(parent);
+    if (!current) return undefined;
+    const newest = await readObserverFile(join(parent, current.launchId, 'ledger.json'), RawLedgerSchema,
+      { inPlace: true, placeholder: true });
+    // A placeholder or absent ledger never ran; a torn one was being written.
+    return newest.kind === 'value' || newest.kind === 'torn'
+      ? { launchId: current.launchId, build: current.build }
+      : current.previous;
+  }
   return {
     read,
     async removeReceipt(agentId: string, operationId: string) {
@@ -492,9 +555,15 @@ export function createObserver(options: { home?: string; now: () => number; writ
             await writeFile(join(mod, 'hooks', 'hooks.json'), JSON.stringify({ modules: ['./register.mjs'] }), { mode: 0o600 });
             await writeFile(join(mod, 'hooks', 'register.mjs'), observerAsset.source + '\nexport function register(on) { registerObserver(on, ' +
               JSON.stringify(configuration) + '); }\n', { mode: 0o600 });
+            // What the newest launch remembers: a launch that never wrote did
+            // not run, so its own `previous` is carried forward; one that wrote
+            // is the launch this one is opened over.
+            const previous = await previousOf(parent);
             // The preparation time is durable so a restarted plugin reads a
             // placeholder ledger the same way (see placeholderReason).
-            await writes.replace(join(parent, 'current.json'), JSON.stringify({ launchId, build: observerAsset.version, preparedAt: now() }));
+            await writes.replace(join(parent, 'current.json'), JSON.stringify({
+              launchId, build: observerAsset.version, preparedAt: now(),
+              ...(previous ? { previous } : {}), preparedOver: null }));
             launchesStartedHere.set(request.agentId, launchId);
             const existing = request.env.CLAUDE_CODE_PLUGIN_DIRS?.split(delimiter)
               .filter(path => path && !path.startsWith(parent + sep));
@@ -536,21 +605,44 @@ export function createObserver(options: { home?: string; now: () => number; writ
           }
           if (!info.isDirectory() || info.isSymbolicLink()) return;
           // Not knowing the active launch would risk removing it.
-          const manifest = await readObserverFile(join(parent, 'current.json'), ManifestSchema,
-            { inPlace: false, placeholder: false });
-          const active = manifest.kind === 'value' ? manifest.value.launchId : null;
+          const manifest = await readManifest(parent);
+          const active = manifest?.launchId ?? null;
+          // The launch the newest one was opened over stays until the newest one
+          // has written. Its ledger is read only when the manifest names one.
+          let previous: string | null = null;
+          let unprotected: { launchId: string; newest: string } | null = null;
+          if (manifest?.previous) {
+            try {
+              const newest = await readObserverFile(join(parent, manifest.launchId, 'ledger.json'),
+                RawLedgerSchema, { inPlace: true, placeholder: true });
+              // A written newest ledger, in whatever format, means the newer
+              // launch has run and no longer needs the older one kept.
+              if (newest.kind === 'value')
+                unprotected = { launchId: manifest.previous.launchId, newest: manifest.launchId };
+              else previous = manifest.previous.launchId;
+            } catch (error) {
+              // Not knowing whether the newest launch ran keeps it.
+              failures.push(error);
+              previous = manifest.previous.launchId;
+            }
+          }
           for (const launch of await readdir(parent, { withFileTypes: true })) {
             if (!launch.isDirectory() || launch.name === 'receipts' || launch.name === active ||
-                openingLaunches.has(launch.name)) continue;
+                launch.name === previous || openingLaunches.has(launch.name)) continue;
             const directory = join(parent, launch.name);
             const decision = await dueForRemoval(directory);
             failures.push(...decision.failures);
             if (!decision.due) continue;
             // A launch published or prepared since the enumeration is active now.
             try {
-              const current = await readObserverFile(join(parent, 'current.json'), ManifestSchema,
-                { inPlace: false, placeholder: false });
-              if (current.kind === 'value' && current.value.launchId === launch.name) continue;
+              const current = await readManifest(parent);
+              if (current) {
+                if (current.launchId === launch.name) continue;
+                // Keep the launch the newest one was opened over, unless it was
+                // found outlived under that same newest launch above.
+                if (current.previous?.launchId === launch.name &&
+                    !(unprotected?.launchId === launch.name && unprotected.newest === current.launchId)) continue;
+              }
             } catch (error) { failures.push(error); continue; }
             if (openingLaunches.has(launch.name)) continue;
             try { await rm(directory, { recursive: true, force: true }); }
@@ -684,17 +776,23 @@ export function createObserver(options: { home?: string; now: () => number; writ
           // Never traverse a linked agent directory.
           const info = await lstat(parent);
           if (!info.isDirectory() || info.isSymbolicLink()) return;
-          const manifest = await readObserverFile(join(parent, 'current.json'), ManifestSchema,
-            { inPlace: false, placeholder: false });
-          if (manifest.kind !== 'value') return;
-          const directory = join(parent, manifest.value.launchId);
-          await retirePrepared(directory, request => {
-            // A request this instance prepared belongs to its own attempt and
-            // is left alone.
-            const own = issued.get(parent);
-            if (own?.directory === directory && own.preparation === request.preparation) return null;
-            return decide(request);
-          });
+          const manifest = await readManifest(parent);
+          if (!manifest) return;
+          // Leftovers are retired in the newest launch and in the launch it was
+          // opened over, which may still be the one that ran.
+          const launchIds = manifest.previous
+            ? [manifest.launchId, manifest.previous.launchId]
+            : [manifest.launchId];
+          await waitAll(launchIds.map(launchId => {
+            const directory = join(parent, launchId);
+            return retirePrepared(directory, request => {
+              // A request this instance prepared belongs to its own attempt and
+              // is left alone.
+              const own = issued.get(parent);
+              if (own?.directory === directory && own.preparation === request.preparation) return null;
+              return decide(request);
+            });
+          }));
         } catch (error) {
           // A missing manifest or launch is a conversation with nothing prepared.
           if (missing(error)) return;
