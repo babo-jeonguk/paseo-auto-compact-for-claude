@@ -22,8 +22,7 @@ async function sendMessages(url, messages) {
 
 test('synthetic model wraps compaction replies in analysis and summary tags, even past 4000 chars', async (t) => {
   const scope = cleanupScope(t);
-  const model = await startModel();
-  scope.defer(() => model.close());
+  const model = await startModel({ scope });
 
   const longPrompt = `${'x'.repeat(4200)}\nYour entire response must be plain text: an <analysis> block followed by a <summary> block.\n<summary>detail</summary>`;
   const reply = await sendMessages(model.url, [
@@ -34,8 +33,7 @@ test('synthetic model wraps compaction replies in analysis and summary tags, eve
 
 test('synthetic model keeps ordinary and task-notification replies plain without summary tags', async (t) => {
   const scope = cleanupScope(t);
-  const model = await startModel();
-  scope.defer(() => model.close());
+  const model = await startModel({ scope });
 
   const ordinary = await sendMessages(model.url, [{ role: 'user', content: 'BASELINE: reply without tools.' }]);
   assert.equal(ordinary, 'SIMULATION_REPLY_1: synthetic summary; no tools or files changed.');

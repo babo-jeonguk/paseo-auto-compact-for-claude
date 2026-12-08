@@ -96,15 +96,17 @@ function createDesktop() {
     await allowPluginInApp(page);
     await appReady();
   }
+  // Matches readyTimeoutMs: slow isolated hosts can take several minutes to boot Electron and its daemon.
+  const APP_STARTUP_TIMEOUT_MS = 240_000;
   // The app waits 30 seconds for the daemon it starts, then shows a startup error with Retry while
   // that daemon is still starting. A slow host reaches it; retry as a user would, and record it.
   async function appReady() {
     for (let attempt = 1; attempt <= 3; attempt++) {
       const ready = page.getByText('New workspace', { exact: true }).first();
       const error = page.getByText(/did not return a server id|Failed to start|failed to start/i).first();
-      // One combined wait avoids leaving a losing 240s waitFor polling in the background,
+      // One combined wait avoids leaving a losing waitFor polling in the background,
       // which otherwise races with Playwright's addLocatorHandler checkpoint on later actions.
-      await ready.or(error).waitFor({ timeout: 240_000 });
+      await ready.or(error).first().waitFor({ timeout: APP_STARTUP_TIMEOUT_MS });
       if (await ready.isVisible()) return;
       const message = (await page.locator('body').innerText()).split('\n').find(line => /server id|start/i.test(line));
       report.appStartupRetries.push({ launch: launches, attempt, message, at: new Date().toISOString() });

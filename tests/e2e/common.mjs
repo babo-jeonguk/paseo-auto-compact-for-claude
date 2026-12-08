@@ -60,8 +60,15 @@ export async function pluginStderr(paths) {
     .filter(entry => entry.pluginId === PLUGIN && entry.stream === 'stderr').map(entry => String(entry.message));
 }
 
+// The fixture stops a daemon by signalling its whole process group, so the plugin can exit before
+// Paseo delivers agent.close.after during that shutdown. That is the harness, not the plugin.
+export const shutdownNoise = line => /^Lifecycle hook agent\.close\.after failed: Plugin process exited/.test(line);
+
 const SIMULATION_DEFECT_HEADER = `[${PLUGIN}] client simulation `;
-const isLogHeader = line => line.startsWith(`[${PLUGIN}] `) || line.startsWith('Lifecycle hook ');
+// Every interior line of Node's `util.formatWithOptions` output for a multi-line ClientDefect
+// is either indented (stack frame, `code:`, `[cause]:`, nested `}`) or the closing `] {` of a
+// frames-only stack line. Anything else (including unprefixed or `[paseo]` errors) breaks the block.
+const isDefectContinuationLine = line => line.startsWith('  ') || line.endsWith('] {');
 
 // Consume only the exact deliberate `client-defect` reports logged by the simulation
 // scenario (single-line or multi-line Node `util.formatWithOptions` blocks), leaving
@@ -83,8 +90,8 @@ export function filterPluginStderr(lines, { ignore = [], expectedClientDefects =
       end = i;
     } else {
       for (let j = i + 1; j < split.length; j++) {
-        if (isLogHeader(split[j])) break;
         if (split[j] === '}') { end = j; break; }
+        if (!isDefectContinuationLine(split[j])) break;
       }
     }
     if (end < 0) {

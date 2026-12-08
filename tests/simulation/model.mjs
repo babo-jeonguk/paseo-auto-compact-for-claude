@@ -23,7 +23,7 @@ function isCompactionPrompt(messages) {
 
 // Only the external model is simulated. Paseo, Claude, the installed plugin,
 // native transcripts and the automatic timer remain real.
-export async function startModel() {
+export async function startModel({ scope } = {}) {
   let ttl = '1h', nextGate, nextAgentBatch = false, nextBackgroundShell = false, notificationStep = 0, count = 0;
   const held = new Set();
   const requests = [];
@@ -120,6 +120,12 @@ export async function startModel() {
       res.end(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''));
     } catch (error) { res.writeHead(500).end(String(error)); }
   });
+  const close = async () => {
+    for (const gate of held) gate.release();
+    server.closeAllConnections();
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+  };
+  scope?.defer(close);
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   return {
     url: `http://127.0.0.1:${server.address().port}`, requests,
@@ -135,10 +141,6 @@ export async function startModel() {
         wait: new Promise(resolve => { release = resolve; }), release, arrived, requestId: null };
       held.add(gate); nextGate = gate; return gate;
     },
-    async close() {
-      for (const gate of held) gate.release();
-      server.closeAllConnections();
-      if (server.listening) await new Promise(resolve => server.close(resolve));
-    },
+    close,
   };
 }

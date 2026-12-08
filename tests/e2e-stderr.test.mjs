@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { filterPluginStderr } from './e2e/common.mjs';
-
-const shutdownNoise = line => /^Lifecycle hook agent\.close\.after failed: Plugin process exited/.test(line);
+import { filterPluginStderr, shutdownNoise } from './e2e/common.mjs';
 
 const REAL_32_LINES = [
   '[auto-compact-for-claude] client simulation ClientDefect [TypeError]: simulation-defect-1111',
@@ -92,10 +90,17 @@ test('filterPluginStderr preserves real errors, duplicates, refused defects and 
     '  code: null',
     '}',
   ];
+  const interleaved = [
+    '[auto-compact-for-claude] client simulation [ClientDefect [Error]: simulation-defect-interleaved] {',
+    '[paseo] unexpected host stderr inside defect block',
+    '  code: null',
+    '}',
+  ];
   const expected = [
     { markers: ['simulation-defect-1111'] },
     { markers: ['simulation-defect-unclosed'] },
     { markers: ['simulation-defect-cause0', 'simulation-defect-cause1'] },
+    { markers: ['simulation-defect-interleaved'] },
   ];
   const input = [
     ...REAL_32_LINES.slice(0, 4),
@@ -104,11 +109,13 @@ test('filterPluginStderr preserves real errors, duplicates, refused defects and 
     ...refused,
     ...unclosed,
     ...missingCause,
+    ...interleaved,
   ];
   const result = filterPluginStderr(input, { ignore: [shutdownNoise], expectedClientDefects: expected });
-  assert.deepEqual(result.unexpected, [realError, ...duplicate, ...refused, ...unclosed, ...missingCause]);
+  assert.deepEqual(result.unexpected, [realError, ...duplicate, ...refused, ...unclosed, ...missingCause, ...interleaved]);
   assert.deepEqual(result.unmatched, [
     { markers: ['simulation-defect-unclosed'] },
     { markers: ['simulation-defect-cause0', 'simulation-defect-cause1'] },
+    { markers: ['simulation-defect-interleaved'] },
   ]);
 });

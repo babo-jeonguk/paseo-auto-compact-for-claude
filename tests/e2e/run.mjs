@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { scenarios } from '../simulation/scenarios.mjs';
-import { cliPackagePath, filterPluginStderr, installedPlugin, parseOptions, pluginStderr, PLUGIN, remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE } from './common.mjs';
+import { cliPackagePath, filterPluginStderr, installedPlugin, parseOptions, pluginStderr, PLUGIN, remoteRevision, revisionOf, shutdownNoise, SOURCE as DEFAULT_SOURCE } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
@@ -64,9 +64,6 @@ async function moveTo(ref, key) {
   return output;
 }
 const pluginLog = () => pluginStderr([1, 2, 3, 4].map(n => join(reportDir, `daemon-${n}.log`)));
-// The fixture stops a daemon by signalling its whole process group, so the plugin can exit before
-// Paseo delivers agent.close.after during that shutdown. That is the harness, not the plugin.
-const shutdownNoise = line => /^Lifecycle hook agent\.close\.after failed: Plugin process exited/.test(line);
 
 // ---- 1. install the release a user has ------------------------------------------------------------
 const legacy = {};
