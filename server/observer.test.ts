@@ -321,9 +321,11 @@ test('a launch still being opened is never pruned, even once it reads as closed'
 
 test('launch folders that cannot be removed are delivered once pruning has gone on with the rest', { skip: unreadable }, async (t) => {
   const f = await fixture(cleanupScope(t));
-  f.ledger.closed = true; await f.save();
+  // An ended launch in a's folder, beside its newest one.
+  const ended = join(f.parent, 'ended');
+  await mkdir(ended);
+  await writeFile(join(ended, 'ledger.json'), JSON.stringify({ ...f.ledger, launchId: 'ended', closed: true }));
   await f.observer.prepareSession({ ...f.request, agentId: 'b' }, true);
-  await f.observer.prepareSession(f.request, true);
   // b's folder can no longer have entries removed.
   const bParent = (await readdir(join(f.home, 'plugin-data/auto-compact-for-claude/observers')))
     .map(name => join(f.home, 'plugin-data/auto-compact-for-claude/observers', name)).find(path => path !== f.parent);
@@ -338,7 +340,7 @@ test('launch folders that cannot be removed are delivered once pruning has gone 
   assertSame(failuresOf(failure), [[`observer folder ${basename(bParent)}`,
     anInstanceOf(Error, { code: 'EACCES', syscall: 'rmdir', path: stale })]],
   'the removal failure comes back under b\'s folder, as the file system gave it');
-  assert(!(await readdir(f.parent)).includes(f.manifest.launchId), 'a\'s closed launch was still removed');
+  assert(!(await readdir(f.parent)).includes('ended'), 'a\'s closed launch was still removed');
   assert((await readdir(bParent)).includes(bLaunch));
 });
 
