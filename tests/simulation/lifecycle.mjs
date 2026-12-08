@@ -45,7 +45,7 @@ try {
  let receipt = null; try { receipt = await lifecycleFixture.receipt(id, operationId); } catch { /* no receipt is a valid outcome to report */ }
  const unchanged = await lifecycleFixture.ledger(id);
  console.log('reload refused', JSON.stringify({old,afterReload,unchanged,session,requestDelta:model.count-before,blocked,receipt,timeline}));
- assert.match(blocked.detail, /Session must resume after plugin reload; send a message before compacting/);
+ assert.match(blocked.detail, /Waiting for this session to pick up the plugin; send a message first/);
  assert.equal(model.count,before); assert.equal(receipt,null);
  assert.equal(timeline.filter(e=>e.item.type==='user_message' && e.item.clientMessageId===operationId).length,0);
  assert.equal(timeline.filter(e=>e.item.type==='compaction').length,0);
@@ -92,7 +92,7 @@ try {
    if (Date.now() < reserved.dueAt) return null;
    const state = JSON.parse(await readFile(statePath,'utf8'));
    const job = state.jobs.find(entry=>entry.agentId===id);
-   return job?.status === 'blocked' && /Session must resume after plugin reload/.test(job.detail) ? {job,state} : null;
+   return job?.status === 'blocked' && job.blockedReason === 'resume_required' ? {job,state} : null;
  }, 'automatic due tick blocks stale observer', 100_000);
  const row = await lifecycleFixture.row(id), timeline = await lifecycleFixture.timeline(id);
  const receiptDir = join(lifecycleFixture.home,'plugin-data/auto-compact-for-claude/observers',createHash('sha256').update(id).digest('hex'),'receipts');
@@ -100,7 +100,7 @@ try {
  assert.equal(model.count,before); assert.equal(persisted.state.operations.filter(op=>op.agentId===id).length,0);
  assert.equal(timeline.filter(e=>e.item.type==='user_message' && e.item.text==='/compact').length,0);
  assert.equal(timeline.filter(e=>e.item.type==='compaction').length,0); assert.deepEqual(receipts,[]);
- assert.equal(row.status,'blocked'); assert.match(row.detail,/Session must resume after plugin reload/);
+ assert.equal(row.status,'blocked'); assert.equal(row.blockedReason,'resume_required');
  console.log('automatic blocked', JSON.stringify({reserved,old,unchanged,job:persisted.job,row,requestDelta:model.count-before,receipts,timeline}));
  await lifecycleFixture.turn(id,'AUTOMATIC_AFTER_RELOAD: reply without tools.');
  const fresh = await scheduled(id), reopened = await lifecycleFixture.ledger(id);

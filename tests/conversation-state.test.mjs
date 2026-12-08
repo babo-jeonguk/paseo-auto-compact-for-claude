@@ -152,8 +152,8 @@ test("a Compact now reply and a polled operation use the same wording", () => {
       compactCompletionNotice({ ...report, operationId: "operation-a" }, "operation-a"), JSON.stringify(report));
   // When nothing was sent, the server's reason says what to do before trying again.
   assert.deepEqual(compactOutcomeNotice({ status: "failed", code: "failed_before_dispatch",
-    detail: "Session must resume after plugin reload; send a message before compacting" }),
-  { variant: "error", message: "Compaction didn’t start; nothing was sent. Session must resume after plugin reload; send a message before compacting." });
+    detail: "Waiting for this session to pick up the plugin; send a message first" }),
+  { variant: "error", message: "Compaction didn’t start; nothing was sent. Waiting for this session to pick up the plugin; send a message first." });
   assert.deepEqual(compactOutcomeNotice({ status: "failed", code: "failed_before_dispatch" }),
     { variant: "error", message: "Compaction didn’t start; nothing was sent. Try again." });
   assert.deepEqual(compactOutcomeNotice({ status: "failed", code: "failed_after_dispatch", detail: "Compact turn failed" }),
@@ -171,10 +171,11 @@ test("the row tells a failure that sent nothing, and a session awaiting resume, 
   assert.match(sessionPresentation(failed("failed_before_dispatch"), settings, 0).description, /nothing was sent/);
   assert.match(sessionPresentation(failed("failed_after_dispatch"), settings, 0).description, /Check the conversation/);
   assert.match(sessionPresentation(failed("failed_before_dispatch"), settings, 0).description, /nothing was sent\. reason\./);
-  // Whatever the earlier result, a session awaiting resume says to send a message.
+  // Whatever the earlier result, a session awaiting resume says to send a
+  // message, and that after an update Paseo may wait for Claude's background work.
   for (const status of ["blocked", "completed", "failed", "expired"])
     assert.match(sessionPresentation({ ...row, status, resumeRequired: true }, settings, 0).description,
-      /Send a message to resume/, status);
+      /Send a message to continue.*after a plugin update.*background work/, status);
 });
 
 test("the composer pill shortens labels that do not fit a 0.16 pill", () => {
