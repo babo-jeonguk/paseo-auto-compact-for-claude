@@ -1635,6 +1635,35 @@ test('a newest launch with a part of the wrong kind is not reused, and only that
   }
 });
 
+test('a never-run newest launch with a broken part keeps remembering the launch that last ran', async (t) => {
+  for (const part of LAUNCH_PARTS.filter(part => part !== '' && part !== 'ledger.json')) {
+    const f = await fixture(cleanupScope(t));
+    const newer = await openAfterUpdate(f);
+    const path = join(newer, part);
+    await rm(path, { recursive: true });
+    if (/\.(json|mjs)$/.test(part)) await mkdir(path);
+    else await writeFile(path, '{}');
+    const opened = await f.observer.prepareSession(f.request, true);
+    assertSame(opened.failures, [anInstanceOf(ObserverFileFault, { path })], part);
+    // Its ledger still says it never ran, so the launch it was opened over is carried.
+    assert.deepEqual((await manifestOf(f.parent)).previous, { launchId: f.manifest.launchId, build: OLDER_BUILD }, part);
+    assert.equal((await ledgerOf(f.observer)).launchId, f.manifest.launchId, `${part}: the running launch is still read`);
+  }
+});
+
+test('a newest launch whose folder cannot be searched is one fault, the same one reading it reports later', { skip: unreadable }, async (t) => {
+  const scope = cleanupScope(t);
+  const f = await fixture(scope);
+  await chmod(f.directory, 0o600);
+  scope.defer(() => chmod(f.directory, 0o700));
+  const ledger = join(f.directory, 'ledger.json');
+  const opened = await f.observer.prepareSession(f.request, true);
+  assertSame(opened.failures, [anInstanceOf(ObserverFileFault, { path: ledger })]);
+  assert.deepEqual((await manifestOf(f.parent)).previous, { launchId: f.manifest.launchId, build: observerAsset.version });
+  assertSame(await f.observer.read('a').then(() => null, (error: unknown) => error),
+    anInstanceOf(ObserverFileFault, { path: ledger }));
+});
+
 test('an unreadable manifest is reported with the open, which still sets up a new launch', async (t) => {
   const f = await fixture(cleanupScope(t));
   await writeFile(join(f.parent, 'current.json'), '{"launchId":');
