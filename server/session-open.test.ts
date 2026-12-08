@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as fs from "node:fs/promises";
 import { mkdir, rm, writeFile } from "node:fs/promises";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import type { PluginHookEvents, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import contribute, { RequestFailed } from "../index.server";
 import { cleanupScope } from "../tests/support/scope";
@@ -13,6 +13,7 @@ import { anInstanceOf, sameAs } from "../tests/support/same";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { operationRpc, sessionRpc, toggleRpc } from "../shared/rpc";
 import type { DurableFiles } from "./durable";
+import { ObserverFileFault } from "./model";
 
 type Before = (input: { request: PluginSessionOpenRequest }, context: unknown) => Promise<PluginSessionOpenRequest>;
 
@@ -221,4 +222,27 @@ test("a session whose observer could not be set up when it opened shows Check co
     ["cleanup", "conversation a", "launch pruning", "recovery"].map(subject => ({ subject, error: notADirectory })));
   const { row } = await handler<Session>(sessionRpc.name)({ agentId: "a" }, { paseo });
   assert.equal(row?.blockedReason, "observer_fault", "not the advice to start a new session");
+});
+
+test("a fault met while opening a session that still got its observer is reported once under the conversation", async (t) => {
+  const scope = cleanupScope(t);
+  const home = await paseoHome(scope, "compact-session-open-fault-");
+  const signal = changes();
+  const logged = testReporter(scope, signal.changed);
+  const { server, hook } = pluginHost();
+  scope.defer(contribute(server, { log: logged.log }));
+  const open = hook<Before>("agent.open.before");
+  const request = { agentId: "a", workspaceId: "w", provider: "claude",
+    purpose: "interactive", reason: "create", cwd: home, title: "Conversation",
+    labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {} } as PluginSessionOpenRequest;
+  const paseo = { config: { get: async () => ({ config: { providers: {} } }) } };
+  const first = await open({ request }, { paseo });
+  // The plugin directory is the launch's `mod`; the manifest sits beside the launch.
+  const manifest = join(dirname(dirname(first.env.CLAUDE_CODE_PLUGIN_DIRS)), "current.json");
+  await writeFile(manifest, "{ unreadable");
+  const second = await open({ request }, { paseo });
+  assert.match(second.env.CLAUDE_CODE_PLUGIN_DIRS ?? "", /observers.+mod$/, "the session still gets an observer");
+  assert.notEqual(second.env.CLAUDE_CODE_PLUGIN_DIRS, first.env.CLAUDE_CODE_PLUGIN_DIRS, "in a new launch");
+  await signal.until(() => logged.reports.length >= 1);
+  logged.assertReports([{ subject: "conversation a", error: anInstanceOf(ObserverFileFault, { path: manifest }) }]);
 });

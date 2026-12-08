@@ -529,8 +529,11 @@ export function createObserver(options: { home?: string; now: () => number; writ
       }
       if (failures.length) throw failureOf(failures);
     },
-    async prepareSession(request: PluginSessionOpenRequest, eligible: boolean): Promise<PluginSessionOpenRequest> {
-      if (!eligible || request.purpose !== 'interactive') return request;
+    // The session's request with this conversation's observer added, and the
+    // faults met on the way that did not stop it, for the caller to report.
+    async prepareSession(request: PluginSessionOpenRequest, eligible: boolean):
+      Promise<{ request: PluginSessionOpenRequest; failures: unknown[] }> {
+      if (!eligible || request.purpose !== 'interactive') return { request, failures: [] };
       const parent = agentDirectory(request.agentId);
       // One preparation of a conversation at a time, so its launches, and the
       // current.json publication of each, land in call order: a delayed earlier
@@ -575,7 +578,7 @@ export function createObserver(options: { home?: string; now: () => number; writ
         }));
         // A successful open forgets the failure: this session can load it now.
         setupFailed.delete(request.agentId);
-        return prepared;
+        return { request: prepared, failures: [] };
       } catch (error) {
         // The plugin's own stop refuses the work; it is not this session's
         // observer failing to set up.

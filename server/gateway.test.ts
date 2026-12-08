@@ -297,7 +297,7 @@ function observer(result: Receipt | null) {
       updatedAt: START, revision: 1, activeTurns: [], pendingInputs: 0, ordinaryEndedAt: 1000,
       ordinaryRevision: 1, cacheDeadline: START + 300000, compact: null, closed: false,
     } }),
-    prepareSession: async (request: never) => request,
+    prepareSession: async (request: never) => ({ request, failures: [] }),
     prepare: (_agent: unknown, _cache: boolean, _expires: number, id: string) =>
       preparation(async () => ({ ...operation, id })),
     readiness: () => null,
