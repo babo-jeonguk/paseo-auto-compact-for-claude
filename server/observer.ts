@@ -337,6 +337,18 @@ export function createObserver(options: { home?: string; now: () => number; writ
     } catch (error) { failures.push(error); }
     return { status: consumed ? 'settled' : 'cancelled', failures };
   }
+  // A ledger of the launch in `directory` whose process is running: written by
+  // that launch, not closed, and refreshed within the last minute. It is read
+  // with its cache window; anything else is null.
+  async function running(directory: string, launchId: string, ledger: z.output<typeof LedgerSchema>,
+    at: number): Promise<ObserverRead | null> {
+    if (ledger.launchId !== launchId || ledger.closed ||
+        at < ledger.updatedAt - CLOCK_STEP_TOLERANCE_MS || at - ledger.updatedAt > LEDGER_STALE_MS)
+      return null;
+    const cache = await cacheWindow(ledger.cacheRequest, ledger.transcriptPath,
+      ledger.sessionId ?? '', ledger.ordinaryEndedAt, at);
+    return { kind: 'ledger', directory, ledger: { ...ledger, cache, cacheDeadline: cache?.deadline ?? null } };
+  }
   // The launch a new one was opened over, while it is still the running one. A
   // build this release cannot read is never reached; a fault is thrown, as any
   // observer read fault is, and anything not live falls through to the caller.
@@ -348,14 +360,7 @@ export function createObserver(options: { home?: string; now: () => number; writ
     const file = await readObserverFile(join(directory, 'ledger.json'), LedgerSchema,
       { inPlace: true, placeholder: true });
     if (file.kind === 'torn') return { kind: 'torn', directory };
-    if (file.kind !== 'value') return null;
-    const ledger = file.value;
-    if (ledger.launchId !== previous.launchId || ledger.closed ||
-        at < ledger.updatedAt - CLOCK_STEP_TOLERANCE_MS || at - ledger.updatedAt > LEDGER_STALE_MS)
-      return null;
-    const cache = await cacheWindow(ledger.cacheRequest, ledger.transcriptPath,
-      ledger.sessionId ?? '', ledger.ordinaryEndedAt, at);
-    return { kind: 'ledger', directory, ledger: { ...ledger, cache, cacheDeadline: cache?.deadline ?? null } };
+    return file.kind === 'value' ? running(directory, previous.launchId, file.value, at) : null;
   }
   // What reading a conversation's observer found. `none` means there is no
   // usable observer: none launched, an incompatible, closed or unsafe launch,
@@ -373,8 +378,10 @@ export function createObserver(options: { home?: string; now: () => number; writ
     const at = now();
     const directory = join(parent, manifest.launchId);
     // A build this release cannot read is told apart raw, never validated with
-    // its ledger format; only a launch that never wrote can defer to `previous`.
+    // its ledger format; only a launch that never wrote can defer to `previous`,
+    // so without one its ledger is not read at all.
     if (!compatibleBuilds.has(manifest.build)) {
+      if (!manifest.previous || !compatibleBuilds.has(manifest.previous.build)) return { kind: 'none' };
       const newest = await readObserverFile(join(directory, 'ledger.json'), RawLedgerSchema,
         { inPlace: true, placeholder: true });
       if (newest.kind !== 'placeholder') return { kind: 'none' };
@@ -396,12 +403,7 @@ export function createObserver(options: { home?: string; now: () => number; writ
     if (ledger.launchId === manifest.launchId && ledger.closed &&
         typeof manifest.preparedOver === 'string' && ledger.generation === manifest.preparedOver)
       return placeholder;
-    if (ledger.launchId !== manifest.launchId || ledger.closed ||
-        at < ledger.updatedAt - CLOCK_STEP_TOLERANCE_MS || at - ledger.updatedAt > LEDGER_STALE_MS)
-      return { kind: 'none' };
-    const cache = await cacheWindow(ledger.cacheRequest, ledger.transcriptPath,
-      ledger.sessionId ?? '', ledger.ordinaryEndedAt, at);
-    return { kind: 'ledger', directory, ledger: { ...ledger, cache, cacheDeadline: cache?.deadline ?? null } };
+    return await running(directory, manifest.launchId, ledger, at) ?? { kind: 'none' };
   }
   // Whether a launch other than the active one is due for removal: closed, or
   // idle for a day by its ledger's file time. A ledger that cannot be read is
@@ -579,45 +581,53 @@ export function createObserver(options: { home?: string; now: () => number; writ
           let manifest: z.infer<typeof ManifestSchema> | null = null;
           try { manifest = await readManifest(parent); }
           catch (error) { failures.push(error); }
+          const directory = manifest ? join(parent, manifest.launchId) : null;
+          // An older build is never reused, so its components are not checked.
+          let intact = manifest?.build === observerAsset.version;
+          // Whether the launch folder itself is at fault: its ledger would fail
+          // on the same path, so it is not read.
+          let folderBroken = false;
+          if (directory && intact) {
+            // A part is checked after the folder holding it, and the first part
+            // that is not as required ends the check: anything below it would
+            // report the same broken path again.
+            for (const part of LAUNCH_PARTS) {
+              const path = part.name ? join(directory, part.name) : directory;
+              let fault: unknown = null;
+              try {
+                const info = await lstat(path);
+                const rightKind = part.kind === 'directory' ? info.isDirectory() : info.isFile();
+                if (rightKind && !info.isSymbolicLink()) continue;
+                fault = new ObserverFileFault(
+                  part.kind === 'directory' ? 'Claude observer launch folder is not a directory'
+                    : 'Claude observer launch file is not a regular file',
+                  path, { code: part.kind === 'directory' ? 'not_a_directory' : 'not_a_file' });
+              } catch (error) {
+                // A missing component is not reusable, not a fault.
+                if (!missing(error)) fault = error;
+              }
+              if (fault !== null) failures.push(fault);
+              intact = false;
+              folderBroken = part.name === '' && fault !== null;
+              break;
+            }
+          }
           let newest: ObserverFile<z.output<typeof RawLedgerSchema>> | null = null;
-          if (manifest) {
+          if (directory && !folderBroken) {
             try {
-              newest = await readObserverFile(join(parent, manifest.launchId, 'ledger.json'), RawLedgerSchema,
+              newest = await readObserverFile(join(directory, 'ledger.json'), RawLedgerSchema,
                 { inPlace: true, placeholder: true });
             } catch (error) { failures.push(error); }
           }
-          const directory = manifest ? join(parent, manifest.launchId) : null;
           // An absent ledger means the launch never wrote, so it is not reused.
-          let intact = newest !== null && newest.kind !== 'absent';
-          // An older build is never reused, so its components are not checked.
-          if (directory && manifest && manifest.build === observerAsset.version) {
-            for (const part of LAUNCH_PARTS) {
-              const path = part.name ? join(directory, part.name) : directory;
-              let info: Awaited<ReturnType<typeof lstat>>;
-              try { info = await lstat(path); }
-              catch (error) {
-                if (!missing(error)) failures.push(error);
-                // A missing component is not reusable, not a fault.
-                intact = false;
-                continue;
-              }
-              const rightKind = part.kind === 'directory' ? info.isDirectory() : info.isFile();
-              if (info.isSymbolicLink() || !rightKind) {
-                failures.push(new ObserverFileFault(
-                  part.kind === 'directory' ? 'Claude observer launch folder is not a directory'
-                    : 'Claude observer launch file is not a regular file',
-                  path, { code: part.kind === 'directory' ? 'not_a_directory' : 'not_a_file' }));
-                intact = false;
-              }
-            }
-          }
+          intact &&= newest !== null && newest.kind !== 'absent';
           const composed = (mod: string) => {
             const existing = request.env.CLAUDE_CODE_PLUGIN_DIRS?.split(delimiter)
               .filter(path => path && !path.startsWith(parent + sep));
             return { ...request, env: { ...request.env,
               CLAUDE_CODE_PLUGIN_DIRS: [...(existing ?? []), mod].join(delimiter) } };
           };
-          if (directory && manifest && manifest.build === observerAsset.version && intact) {
+          if (directory && manifest && intact) {
             // The newest launch still loads the same Mod, so Claude gets its
             // folder again and Paseo sees an unchanged launch. Only the
             // preparation is republished.
