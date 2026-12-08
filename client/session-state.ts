@@ -90,7 +90,7 @@ export function sessionPresentation(row: Row, settings: Settings, now: number): 
     return check("Compaction could not be confirmed. Check the conversation before trying again.");
   // Ahead of any earlier result: until the session resumes nothing is compacted there.
   if (row.resumeRequired)
-    return check("Paseo restarted this plugin. Send a message to resume the conversation; automatic compaction is scheduled again after the reply.");
+    return check("Paseo restarted this plugin. Send a message to continue; after a plugin update Paseo reopens the session once Claude’s background work ends, and the reply schedules compaction again.");
   if (row.status === "failed" && sentNothing(row.latestOperation?.result?.code)) {
     const reason = row.latestOperation?.result?.message;
     return check(`Compaction didn’t start; nothing was sent. ${reason ? `${reason}.` : "You can try again."}`);

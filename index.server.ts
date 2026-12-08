@@ -7,6 +7,7 @@ import { createObserver } from "./server/observer";
 import { createDurableWrites, type DurableFiles } from "./server/durable";
 import { createReporter, clientDefect, clientSubject, conversationSubject, logLine } from "./server/report";
 import { elapsedNow, systemTimers } from "./server/deadline";
+import { failureOf } from "./server/group";
 import { claudeProvider } from "./shared/providers";
 import {
   clientDefectRpc,
@@ -152,7 +153,11 @@ export default function contribute(server: PluginServerContext,
       }
       reporter.hostAnswered();
       try {
-        return await observer.prepareSession(request, claudeProvider(providers, request.provider));
+        const prepared = await observer.prepareSession(request, claudeProvider(providers, request.provider));
+        // Faults that did not stop the observer from being set up still reach
+        // the user, once, under the conversation.
+        if (prepared.failures.length) reporter.report(subject, failureOf(prepared.failures));
+        return prepared.request;
       } catch (error) {
         reporter.report(subject, error);
         return request;

@@ -14,7 +14,7 @@ npm run test:update
 
 In Windows PowerShell, `npm.cmd run test:update` also works when execution policy blocks `npm.ps1`. Run with **Windows Node** to test Windows; WSL Node tests Linux. The runner records `process.platform`, architecture, OS release, Node/Claude/Paseo versions and product source hashes.
 
-The update command runs observer consistency, type checks, the fast regression suite and lint. After committing, run `npm run test:release` for those checks and the full native matrix on an isolated snapshot with Paseo **0.16.2**, **0.17.6**, **0.18.2** and **0.19.0**. Install the pinned native tools once with `npm ci --prefix tests/simulation --ignore-scripts`. This needs network access and can take several minutes; later runs reuse them. Nothing is installed globally and no Claude login is required.
+The update command runs observer consistency, type checks, the fast regression suite and lint. After committing, run `npm run test:release` for those checks and the full native matrix on an isolated snapshot with Paseo **0.16.2**, **0.17.6**, **0.18.2**, **0.19.3** and **0.20.1**. Install the pinned native tools once with `npm ci --prefix tests/simulation --ignore-scripts`. This needs network access and can take several minutes; later runs reuse them. Nothing is installed globally and no Claude login is required.
 
 ## What is real and what is simulated
 
@@ -26,7 +26,7 @@ The automatic timer test first verifies real **55- and 50-minute reservation val
 
 ## Restart and browser reconnect checks
 
-The development SDK is the 0.16.2 minimum, and the SDK and native CI matrices test the versions listed under [CI](#ci). The focused restart/reconnect suite uses the 0.16.2 alias installed by the native tools above by default (`--paseo 0.19.0` selects that version), or a separate CLI directory:
+The development SDK is the 0.16.2 minimum, and the SDK and native CI matrices test the versions listed under [CI](#ci). The focused restart/reconnect suite uses the 0.16.2 alias installed by the native tools above by default (`--paseo 0.20.1` selects that version), or a separate CLI directory:
 
 ```sh
 npm install --prefix /tmp/auto-compact-paseo-0162 --ignore-scripts --no-audit --no-fund @getpaseo/cli@0.16.2
@@ -67,15 +67,15 @@ On a heavily loaded machine, `--minimal-builtins` omits the released server's li
 | Changing TTL | New 5m/mixed responses are re-detected; later 1h data restores scheduling |
 | Missing TTL | Labeled default retains 50/55-minute scheduling |
 | Configuration | Explicit settings work; environment takes priority over merged settings |
-| Reload | Settings, conversation OFF and session identity preserved without replay; an in-flight operation recovers through its native receipt and exact command boundary without a second model request |
+| Reload | Settings, conversation OFF and session identity preserved without replay; an in-flight operation recovers through its native receipt and exact command boundary without a second model request. After the plugin is disabled and enabled with a live Claude session, the session keeps its observer folder and the next reply gets a reservation; the report records whether Paseo reopened the session (a new observer generation) |
 | Leftover request | An expired request left prepared in a running launch refuses only the first manual `/compact`; the next two run as the user's own, each with its own boundary. After a plugin reload, a request left prepared by the previous instance is retired as unsent |
 | Concurrent conversations | Two conversations compact at the same time; each operation's receipt and completed command boundary stay with its own conversation, a second request for a held conversation returns the existing operation, and each native session is unchanged |
 | Downtime | An already-due reservation expires when the plugin returns |
 | Daemon recovery | OFF persists; reopening the same conversation supports a fresh reservation |
 | Timeline rewind | Paseo delivers a live rewind, removes the command and boundary from its timeline, and reports a changed Claude session when recovery reads the refetched snapshot. The plugin does not resend the command. |
-| Provider switching | Switching away from Claude invalidates its reservation and blocks a request for the current non-Claude conversation. Switching back mounts a fresh observer and allows a new compaction. |
+| Provider switching | Switching away from Claude invalidates its reservation and blocks a request for the current non-Claude conversation. Switching back starts a fresh observer, a new generation in the conversation's observer folder recording the new Claude session, and allows a new compaction. |
 
-Some rows are grouped into one scenario. The Paseo 0.19.0 lane requires timeline rewind and provider switching. Older hosts that lack either capability report the corresponding scenario as skipped in the console and test reports. The fast suite separately covers clock jumps/sleep, late delivery, permissions, model changes, corrupted state, UI status/countdown formatting and negative dispatch cases. It also distinguishes reports delivered into a main turn from queued SDK/user prompts, foreign or completed turns, explicit waiting, and aborted/error turns. A negative runner test verifies that Linux cannot be reported as a Windows execution and unrun scenarios cannot be counted as passed.
+Some rows are grouped into one scenario. The Paseo 0.19.3 and 0.20.1 lanes require timeline rewind and provider switching. Older hosts that lack either capability report the corresponding scenario as skipped in the console and test reports. The fast suite separately covers clock jumps/sleep, late delivery, permissions, model changes, corrupted state, UI status/countdown formatting and negative dispatch cases. It also distinguishes reports delivered into a main turn from queued SDK/user prompts, foreign or completed turns, explicit waiting, and aborted/error turns. A negative runner test verifies that Linux cannot be reported as a Windows execution and unrun scenarios cannot be counted as passed.
 
 The retention scenario deliberately edits only the isolated fixture state while the plugin is stopped; it verifies cleanup through actual startup/RPC and native receipt files, without waiting seven real days. The fast suite covers the exact seven-day boundary, pending protection, bounded batches, deletion/commit failures, restart, clock rollback, receipt directory links and unchanged-activity guards.
 
@@ -102,11 +102,11 @@ node --no-maglev tests/simulation/browser.mjs --paseo 0.16.2 \
   --report-dir /absolute/path/to/results
 ```
 
-Repeat with `--paseo 0.17.6`, `--paseo 0.18.2` or `--paseo 0.19.0`. Each run writes a browser report and completed-state screenshot under `browser-<version>/`. An unavailable Windows runtime or browser is an untested environment, not a passing result; WSL execution reports Linux.
+Repeat with `--paseo 0.17.6`, `--paseo 0.18.2`, `--paseo 0.19.3` or `--paseo 0.20.1`. Each run writes a browser report and completed-state screenshot under `browser-<version>/`. An unavailable Windows runtime or browser is an untested environment, not a passing result; WSL execution reports Linux.
 
 ## Session reopening and idle cleanup
 
-The focused lifecycle harness covers Paseo's deferred session reopening and idle-runtime cleanup separately from the default matrix. It runs Paseo 0.16.2 by default; `--paseo 0.19.0` selects that version:
+The focused lifecycle harness covers Paseo's deferred session reopening and idle-runtime cleanup separately from the default matrix. It runs Paseo 0.16.2 by default; `--paseo 0.20.1` selects that version:
 
 ```sh
 node --no-maglev tests/simulation/lifecycle.mjs reload
@@ -114,7 +114,7 @@ node --no-maglev tests/simulation/lifecycle.mjs automatic
 node --no-maglev tests/simulation/lifecycle.mjs cleanup
 ```
 
-`reload` verifies that Compact now sends nothing after a plugin reload until an ordinary message reopens the observer, and then succeeds once. `automatic` applies the same assertion to a real one-minute reservation and normal scheduler tick. `cleanup` runs Paseo's installed idle collector with only its clock and sweep interval accelerated, then verifies closure, reservation invalidation and ordinary-message resume. It does not establish the real one-hour wait, successful compaction before cleanup, input/background-work vetoes, or a cleanup/dispatch race. These diagnostics use native Claude and the loopback model, need localhost binding, and are not part of the cross-platform CI matrix.
+`reload` verifies that Compact now sends nothing after a plugin reload until an ordinary message has Paseo open the session for the new plugin instance, then succeeds once; the session keeps its observer folder, and the log records whether Paseo reopened it. `automatic` applies the same assertion to a real one-minute reservation and normal scheduler tick. `cleanup` runs Paseo's installed idle collector with only its clock and sweep interval accelerated, then verifies closure, reservation invalidation and ordinary-message resume with a new observer generation in the same folder. It does not establish the real one-hour wait, successful compaction before cleanup, input/background-work vetoes, or a cleanup/dispatch race. These diagnostics use native Claude and the loopback model, need localhost binding, and are not part of the cross-platform CI matrix.
 
 ## Reports and failure handling
 
@@ -136,15 +136,16 @@ npm run test:simulation:0.16.2 -- --expect-platform linux
 npm run test:simulation:0.17 -- --expect-platform win32
 npm run test:simulation:0.18 -- --expect-platform linux
 npm run test:simulation:0.19 -- --expect-platform linux
+npm run test:simulation:0.20 -- --expect-platform linux
 ```
 
-The first command runs the stable pins in `tests/simulation/paseo-versions.mjs`: 0.16.2, 0.17.6, 0.18.2 and 0.19.0. 0.17.0-beta.1 stays pinned and runs through its own script. The version-specific commands accept `--claude /absolute/native/claude`, `--expect-claude <version>`, `--tools /npm/prefix`, or `--report-dir /results`. A custom tools prefix may contain the matching ordinary `@getpaseo/cli` package or the versioned aliases used by this repository. Overrides still use an isolated home and the local model server. `npm run test:simulation:0.16.2 -- --help` lists the options.
+The first command runs the stable pins in `tests/simulation/paseo-versions.mjs`: 0.16.2, 0.17.6, 0.18.2, 0.19.3 and 0.20.1. 0.17.0-beta.1 stays pinned and runs through its own script. The version-specific commands accept `--claude /absolute/native/claude`, `--expect-claude <version>`, `--tools /npm/prefix`, or `--report-dir /results`. A custom tools prefix may contain the matching ordinary `@getpaseo/cli` package or the versioned aliases used by this repository. Overrides still use an isolated home and the local model server. `npm run test:simulation:0.16.2 -- --help` lists the options.
 
 To change a tested Paseo version, edit its exact alias in `tests/simulation/package.json` and its entry in `tests/simulation/paseo-versions.mjs`, update both CI version lists in `.github/workflows/check.yml`, regenerate the lockfile with `npm install --prefix tests/simulation --ignore-scripts`, and run the full suite on both OSes. To change the pinned Claude Code version by hand, update `@anthropic-ai/claude-code` in `tests/simulation/package.json`, regenerate `tests/simulation/package-lock.json` with `npm install --prefix tests/simulation --ignore-scripts`, and run the simulation on both OSes. Commit both package and lockfile. Keep the declared minimum, 0.16.2, in the matrix. Do not infer native compatibility from the unit suite alone.
 
 ## CI
 
-[Check workflow](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/blob/main/.github/workflows/check.yml) has native simulation jobs for Paseo 0.16.2, 0.17.6, 0.18.2 and 0.19.0 on **ubuntu-latest** and **windows-latest**, in addition to fast SDK checks for the same versions on Linux, macOS and Windows. Pull requests, main-branch pushes and manual workflow dispatch run them and upload their reports/logs even when a test fails. No API secret is needed. [View workflow runs](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/actions/workflows/check.yml). Native macOS execution is not covered by the fast macOS checks.
+[Check workflow](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/blob/main/.github/workflows/check.yml) has native simulation jobs for Paseo 0.16.2, 0.17.6, 0.18.2, 0.19.3 and 0.20.1 on **ubuntu-latest** and **windows-latest**, in addition to fast SDK checks for the same versions on Linux, macOS and Windows. Pull requests, main-branch pushes and manual workflow dispatch run them and upload their reports/logs even when a test fails. No API secret is needed. [View workflow runs](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/actions/workflows/check.yml). Native macOS execution is not covered by the fast macOS checks.
 
 [Claude Code update workflow](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/blob/main/.github/workflows/claude-code-update.yml) runs weekly (and on manual dispatch from `main`) to test a newer `@anthropic-ai/claude-code` release across the full Linux and Windows simulation matrix, each lane checking that the native executable reports the candidate version. A pass can become a pull request bumping `tests/simulation/package.json` and its lockfile, and a failure a record on a `claude-code-update` issue; which release it picks and when it writes are described once in [development](development.md).
 
