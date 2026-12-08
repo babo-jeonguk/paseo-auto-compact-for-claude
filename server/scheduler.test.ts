@@ -21,7 +21,7 @@ import { gate, held, type Gate } from "../tests/support/gate";
 import { present } from "../tests/support/present";
 import { cleanupScope, type ScopeContext } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
-import type { Blocked } from "../shared/rpc";
+import { SESSION_RESUME_REQUIRED, type Blocked } from "../shared/rpc";
 import { Refusal, type DispatchGuard, type ExecutionContext, type Gateway, type Observation, type State,
   type StateStore } from "./model";
 
@@ -1533,13 +1533,13 @@ test("a session awaiting resume is refused at once and holds its reservation, wi
   f.agents[0].resumeRequired = true;
   const refused = await s.compactNow("a", f.agents[0].revision, "request-a");
   assert.equal(refused.status, "blocked");
-  assert.match(refused.detail, /resume/i);
+  assert.equal(refused.detail, SESSION_RESUME_REQUIRED);
   assert.equal(refused.operation, null);
   assert.equal((await s.session("a"))?.status, "blocked");
   await f.clock.jump(55 * 60_000);
   await s.tick();
   assert.equal(f.state.jobs[0].status, "blocked");
-  assert.match(f.state.jobs[0].detail, /resume/i);
+  assert.equal(f.state.jobs[0].blockedReason, "resume_required");
   assert.equal(f.state.operations.length, 0);
   assert.equal(f.calls, 0);
 });
