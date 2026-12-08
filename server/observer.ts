@@ -114,7 +114,21 @@ const ManifestSchema = z.object({ launchId: z.uuid(), build: z.string(),
   preparedOver: z.string().nullable().optional() });
 // A ledger of any build: it tells only absent, placeholder, torn and written
 // apart, so a newer format is never validated against this release's schema.
-const RawLedgerSchema = z.object({});
+// Loose, so a written ledger still names its launch and generation for reuse.
+const RawLedgerSchema = z.looseObject({});
+// The launch-local folders and files a reused launch must still have: the
+// folders Claude loads and the request the observer reads. The ledger is read
+// raw in its own right, so it is not checked again here.
+const LAUNCH_PARTS: readonly { name: string; kind: 'directory' | 'file' }[] = [
+  { name: '', kind: 'directory' },
+  { name: 'mod', kind: 'directory' },
+  { name: 'mod/.claude-plugin', kind: 'directory' },
+  { name: 'mod/hooks', kind: 'directory' },
+  { name: 'mod/.claude-plugin/plugin.json', kind: 'file' },
+  { name: 'mod/hooks/hooks.json', kind: 'file' },
+  { name: 'mod/hooks/register.mjs', kind: 'file' },
+  { name: 'request.json', kind: 'file' },
+];
 // Ledgers and receipts are small; anything larger is not one of ours.
 const MAX_FILE_BYTES = 32_768;
 // A running observer refreshes its ledger every few seconds, so a launch left
@@ -229,6 +243,20 @@ async function readManifest(parent: string): Promise<z.infer<typeof ManifestSche
   const file = await readObserverFile(join(parent, 'current.json'), ManifestSchema,
     { inPlace: false, placeholder: false });
   return file.kind === 'value' ? file.value : null;
+}
+// Every file an error names, following its causes and aggregated errors. A
+// fault read on a path a later write also fails on is that same broken path,
+// so it is not delivered a second time.
+function namedPaths(error: unknown, paths = new Set<string>()): Set<string> {
+  if (typeof error !== 'object' || error === null) return paths;
+  for (const key of ['path', 'dest'] as const) {
+    const value = Reflect.get(error, key);
+    if (typeof value === 'string') paths.add(value);
+  }
+  if (error instanceof AggregateError) for (const nested of error.errors) namedPaths(nested, paths);
+  const cause = Reflect.get(error, 'cause');
+  if (cause !== undefined) namedPaths(cause, paths);
+  return paths;
 }
 
 export function createObserver(options: { home?: string; now: () => number; writes?: DurableWrites }) {
@@ -465,19 +493,6 @@ export function createObserver(options: { home?: string; now: () => number; writ
       request.id === operation.id && samePreparation(request.preparation, operation.preparation)
         ? { sent } : null);
   }
-  // The launch a new one is opened over: the newest one once it has written,
-  // otherwise the launch that one was itself opened over, carried forward. The
-  // raw read only tells whether the newest launch ever ran.
-  async function previousOf(parent: string) {
-    const current = await readManifest(parent);
-    if (!current) return undefined;
-    const newest = await readObserverFile(join(parent, current.launchId, 'ledger.json'), RawLedgerSchema,
-      { inPlace: true, placeholder: true });
-    // A placeholder or absent ledger never ran; a torn one was being written.
-    return newest.kind === 'value' || newest.kind === 'torn'
-      ? { launchId: current.launchId, build: current.build }
-      : current.previous;
-  }
   return {
     read,
     async removeReceipt(agentId: string, operationId: string) {
@@ -535,50 +550,136 @@ export function createObserver(options: { home?: string; now: () => number; writ
       Promise<{ request: PluginSessionOpenRequest; failures: unknown[] }> {
       if (!eligible || request.purpose !== 'interactive') return { request, failures: [] };
       const parent = agentDirectory(request.agentId);
+      // Faults met while looking for a launch to reuse; they travel back with
+      // the request when the open still sets an observer up.
+      const failures: unknown[] = [];
       // One preparation of a conversation at a time, so its launches, and the
       // current.json publication of each, land in call order: a delayed earlier
       // publication cannot replace a newer active launch.
       try {
         const prepared = await sessions.run(parent, () => writes.run(async () => {
+          // Before anything is created: a link here would make the observer
+          // write through it, so the open fails alone. A missing or non-folder
+          // path falls through to mkdir, whose failure is the open's alone.
+          for (const path of [base, parent, join(parent, 'receipts')]) {
+            try {
+              if ((await lstat(path)).isSymbolicLink())
+                throw new ObserverFileFault('Unsafe observer folder', path, { code: 'not_a_directory' });
+            } catch (error) {
+              if (error instanceof ObserverFileFault) throw error;
+              const code = typeof error === 'object' && error !== null ? Reflect.get(error, 'code') : undefined;
+              if (!missing(error) && code !== 'ENOTDIR') throw error;
+            }
+          }
+          const receipts = join(parent, 'receipts');
+          await mkdir(receipts, { recursive: true, mode: 0o700 });
+          // One reading of the newest launch decides reuse, the next launch's
+          // `previous`, and `preparedOver`. A manifest or ledger fault makes
+          // the launch unusable and is reported with the open that follows.
+          let manifest: z.infer<typeof ManifestSchema> | null = null;
+          try { manifest = await readManifest(parent); }
+          catch (error) { failures.push(error); }
+          let newest: ObserverFile<z.output<typeof RawLedgerSchema>> | null = null;
+          if (manifest) {
+            try {
+              newest = await readObserverFile(join(parent, manifest.launchId, 'ledger.json'), RawLedgerSchema,
+                { inPlace: true, placeholder: true });
+            } catch (error) { failures.push(error); }
+          }
+          const directory = manifest ? join(parent, manifest.launchId) : null;
+          // An absent ledger means the launch never wrote, so it is not reused.
+          let intact = newest !== null && newest.kind !== 'absent';
+          // An older build is never reused, so its components are not checked.
+          if (directory && manifest && manifest.build === observerAsset.version) {
+            for (const part of LAUNCH_PARTS) {
+              const path = part.name ? join(directory, part.name) : directory;
+              let info: Awaited<ReturnType<typeof lstat>>;
+              try { info = await lstat(path); }
+              catch (error) {
+                if (!missing(error)) failures.push(error);
+                // A missing component is not reusable, not a fault.
+                intact = false;
+                continue;
+              }
+              const rightKind = part.kind === 'directory' ? info.isDirectory() : info.isFile();
+              if (info.isSymbolicLink() || !rightKind) {
+                failures.push(new ObserverFileFault(
+                  part.kind === 'directory' ? 'Claude observer launch folder is not a directory'
+                    : 'Claude observer launch file is not a regular file',
+                  path, { code: part.kind === 'directory' ? 'not_a_directory' : 'not_a_file' }));
+                intact = false;
+              }
+            }
+          }
+          const composed = (mod: string) => {
+            const existing = request.env.CLAUDE_CODE_PLUGIN_DIRS?.split(delimiter)
+              .filter(path => path && !path.startsWith(parent + sep));
+            return { ...request, env: { ...request.env,
+              CLAUDE_CODE_PLUGIN_DIRS: [...(existing ?? []), mod].join(delimiter) } };
+          };
+          if (directory && manifest && manifest.build === observerAsset.version && intact) {
+            // The newest launch still loads the same Mod, so Claude gets its
+            // folder again and Paseo sees an unchanged launch. Only the
+            // preparation is republished.
+            const ledger = newest?.kind === 'value' ? newest.value : null;
+            const preparedOver = ledger && ledger.launchId === manifest.launchId &&
+              typeof ledger.generation === 'string' ? ledger.generation : null;
+            const keepPrevious = newest?.kind === 'placeholder' || newest?.kind === 'absent';
+            // The preparation time is durable so a restarted plugin reads a
+            // placeholder ledger the same way (see placeholderReason).
+            await writes.replace(join(parent, 'current.json'), JSON.stringify({
+              launchId: manifest.launchId, build: observerAsset.version, preparedAt: now(),
+              ...(keepPrevious && manifest.previous ? { previous: manifest.previous } : {}), preparedOver }));
+            launchesStartedHere.set(request.agentId, manifest.launchId);
+            return composed(join(directory, 'mod'));
+          }
+          // What the newest launch remembers: a launch that never wrote did
+          // not run, so its own `previous` is carried forward; one that wrote,
+          // or that could not be read, is the launch this one is opened over.
+          const previous = !manifest ? undefined
+            : newest && (newest.kind === 'placeholder' || newest.kind === 'absent')
+              ? manifest.previous
+              : { launchId: manifest.launchId, build: manifest.build };
           const launchId = randomUUID();
           // Pruning keeps this launch while its preparation is in flight, even
           // before the manifest names it.
           openingLaunches.add(launchId);
           try {
-            const directory = join(parent, launchId), mod = join(directory, 'mod');
-            await mkdir(join(mod, '.claude-plugin'), { recursive: true, mode: 0o700 });
-            await mkdir(join(mod, 'hooks'), { recursive: true, mode: 0o700 });
-            const receipts = join(parent, 'receipts');
-            await mkdir(receipts, { recursive: true, mode: 0o700 });
-            const configuration = { launchId, ledger: join(directory, 'ledger.json'), request: join(directory, 'request.json'), receipts };
-            await writeFile(configuration.ledger, '{}', { mode: 0o600, flag: 'wx' });
-            await writeFile(configuration.request, '{}', { mode: 0o600, flag: 'wx' });
-            await writeFile(join(mod, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'paseo-auto-compact-observer', version: '1.0.0',
-              description: 'Observe conversation activity and compaction for Paseo Auto Compact' }), { mode: 0o600 });
-            await writeFile(join(mod, 'hooks', 'hooks.json'), JSON.stringify({ modules: ['./register.mjs'] }), { mode: 0o600 });
-            await writeFile(join(mod, 'hooks', 'register.mjs'), observerAsset.source + '\nexport function register(on) { registerObserver(on, ' +
-              JSON.stringify(configuration) + '); }\n', { mode: 0o600 });
-            // What the newest launch remembers: a launch that never wrote did
-            // not run, so its own `previous` is carried forward; one that wrote
-            // is the launch this one is opened over.
-            const previous = await previousOf(parent);
-            // The preparation time is durable so a restarted plugin reads a
-            // placeholder ledger the same way (see placeholderReason).
-            await writes.replace(join(parent, 'current.json'), JSON.stringify({
-              launchId, build: observerAsset.version, preparedAt: now(),
-              ...(previous ? { previous } : {}), preparedOver: null }));
-            launchesStartedHere.set(request.agentId, launchId);
-            const existing = request.env.CLAUDE_CODE_PLUGIN_DIRS?.split(delimiter)
-              .filter(path => path && !path.startsWith(parent + sep));
-            return { ...request, env: { ...request.env,
-              CLAUDE_CODE_PLUGIN_DIRS: [...(existing ?? []), mod].join(delimiter) } };
+            const launch = join(parent, launchId), mod = join(launch, 'mod');
+            try {
+              await mkdir(join(mod, '.claude-plugin'), { recursive: true, mode: 0o700 });
+              await mkdir(join(mod, 'hooks'), { recursive: true, mode: 0o700 });
+              const configuration = { launchId, ledger: join(launch, 'ledger.json'), request: join(launch, 'request.json'), receipts };
+              await writeFile(configuration.ledger, '{}', { mode: 0o600, flag: 'wx' });
+              await writeFile(configuration.request, '{}', { mode: 0o600, flag: 'wx' });
+              await writeFile(join(mod, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'paseo-auto-compact-observer', version: '1.0.0',
+                description: 'Observe conversation activity and compaction for Paseo Auto Compact' }), { mode: 0o600 });
+              await writeFile(join(mod, 'hooks', 'hooks.json'), JSON.stringify({ modules: ['./register.mjs'] }), { mode: 0o600 });
+              await writeFile(join(mod, 'hooks', 'register.mjs'), observerAsset.source + '\nexport function register(on) { registerObserver(on, ' +
+                JSON.stringify(configuration) + '); }\n', { mode: 0o600 });
+              await writes.replace(join(parent, 'current.json'), JSON.stringify({
+                launchId, build: observerAsset.version, preparedAt: now(),
+                ...(previous ? { previous } : {}), preparedOver: null }));
+              launchesStartedHere.set(request.agentId, launchId);
+              return composed(mod);
+            } catch (error) {
+              if (error instanceof Stopped) throw error;
+              // A fault read on a path the failed write also concerns is the
+              // same broken path, so only the write's error is delivered.
+              const named = namedPaths(error);
+              const kept = failures.filter(failure => {
+                const path = typeof failure === 'object' && failure !== null ? Reflect.get(failure, 'path') : undefined;
+                return typeof path !== 'string' || !named.has(path);
+              });
+              throw failureOf([...kept, error]);
+            }
           } finally {
             openingLaunches.delete(launchId);
           }
         }));
         // A successful open forgets the failure: this session can load it now.
         setupFailed.delete(request.agentId);
-        return { request: prepared, failures: [] };
+        return { request: prepared, failures };
       } catch (error) {
         // The plugin's own stop refuses the work; it is not this session's
         // observer failing to set up.
