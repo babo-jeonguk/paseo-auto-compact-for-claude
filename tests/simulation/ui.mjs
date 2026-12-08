@@ -1,13 +1,22 @@
-import { waitFor } from './fixture.mjs';
+// Matches Playwright's default action timeout; bounds waiting for the modal to
+// close or advance after clicking Allow while letting page-close errors fail at once.
+const APPROVAL_TRANSITION_TIMEOUT_MS = 30_000;
+// Polling cadence while waiting for Paseo's modal fade-out or queue transition.
+const APPROVAL_POLL_MS = 100;
+
+const defaultPause = () => new Promise(resolve => setTimeout(resolve, APPROVAL_POLL_MS));
 
 function readApproval(page) {
   return page.evaluate(() => {
     const root = window.document.querySelector('[data-testid="plugin-execution-approval"]');
     if (!root || root.getClientRects().length === 0) return null;
     const text = id => window.document.querySelector(`[data-testid="${id}"]`)?.textContent ?? '';
+    // Paseo renders either the raw id or "<Display Name> (<id>)". Extracting the
+    // stable id keeps an async display-name update during fade-out from looking like a new prompt.
+    const stableId = value => value.match(/\(([^()]+)\)$/)?.[1] ?? value;
     return {
-      plugin: text('plugin-execution-approval-plugin'),
-      host: text('plugin-execution-approval-host'),
+      pluginId: stableId(text('plugin-execution-approval-plugin')),
+      hostId: stableId(text('plugin-execution-approval-host')),
       progress: text('plugin-execution-approval-progress'),
     };
   });
@@ -18,7 +27,7 @@ function readApproval(page) {
 // Playwright encounters it blocking an action or wait. Older caller-supplied
 // Playwright drivers without `addLocatorHandler` stay passive (0.16-0.18 never
 // show this modal; 0.19+ fails visibly at the blocked action).
-export async function allowPluginInApp(page) {
+export async function allowPluginInApp(page, { pause = defaultPause, now = Date.now } = {}) {
   if (typeof page.addLocatorHandler !== 'function') return;
   const modal = page.getByTestId('plugin-execution-approval');
   const allow = page.getByTestId('plugin-execution-approval-allow');
@@ -27,13 +36,18 @@ export async function allowPluginInApp(page) {
       const before = await readApproval(page);
       if (!before) break;
       await allow.click();
-      await waitFor(async () => {
+      const deadline = now() + APPROVAL_TRANSITION_TIMEOUT_MS;
+      for (;;) {
         const after = await readApproval(page);
-        return !after ||
-          after.plugin !== before.plugin ||
-          after.host !== before.host ||
-          after.progress !== before.progress;
-      }, 'plugin execution approval modal to close or advance');
+        if (!after ||
+          after.pluginId !== before.pluginId ||
+          after.hostId !== before.hostId ||
+          after.progress !== before.progress) break;
+        if (now() >= deadline) {
+          throw new Error(`Timed out waiting for plugin execution approval modal to close or advance (${before.pluginId})`);
+        }
+        await pause();
+      }
     }
   });
 }
