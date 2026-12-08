@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startFixture, waitFor } from './fixture.mjs';
 import { startModel } from './model.mjs';
+import { allowPluginInApp } from './ui.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
 const here=dirname(fileURLToPath(import.meta.url)), plugin=resolve(here,'../..');
 const value=(name, fallback)=>{const at=process.argv.indexOf(name); return at<0 ? fallback : process.argv[at+1];};
@@ -27,7 +28,7 @@ try {
    'server/cache.ts','server/observer.ts','server/observer-source.mjs','server/observer-assets.generated.ts',
    'server/gateway.ts','server/scheduler.ts','server/model.ts','server/store.ts','server/state-changes.ts','server/operations.ts',
    'server/retention.ts','server/deadline.ts','shared/rpc.ts','shared/providers.ts','shared/settings.ts',
-   'paseo-plugin.json','package.json','tests/simulation/fixture.mjs','tests/simulation/model.mjs','tests/simulation/paseo-versions.mjs','tests/simulation/browser.mjs']) {
+   'paseo-plugin.json','package.json','tests/simulation/fixture.mjs','tests/simulation/model.mjs','tests/simulation/paseo-versions.mjs','tests/simulation/ui.mjs','tests/simulation/browser.mjs']) {
    report.sources[path]=createHash('sha256').update(await readFile(join(plugin,path))).digest('hex');
  }
  fixture=await startFixture({root,plugin,cliPackage:req.resolve(`${alias}/package.json`),appVersion:version,binary:join(req.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`),process.platform === 'win32' ? '../claude.exe' : '../claude'),model,reportDir,webUi:true});
@@ -35,7 +36,7 @@ try {
  await waitFor(async()=> (await fixture.row(id)).status==='scheduled', 'UI reservation');
  browser=await chromium.launch({headless:true,executablePath:resolve(executablePath),args:['--no-sandbox']});
  report.chromium=browser.version();
- const page=await browser.newPage(); await page.goto('http://'+fixture.target,{waitUntil:'domcontentloaded'});
+ const page=await browser.newPage(); await allowPluginInApp(page); await page.goto('http://'+fixture.target,{waitUntil:'domcontentloaded'});
  await page.getByText('Auto Compact simulation',{exact:true}).first().click();
  await page.getByText('Compact 55m',{exact:true}).first().click();
  await page.getByText('Skip this time',{exact:true}).click();

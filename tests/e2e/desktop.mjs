@@ -16,6 +16,7 @@ import { tmpdir, release } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
+import { allowPluginInApp } from '../simulation/ui.mjs';
 import { cliPackagePath, installedPlugin, parseOptions, pluginStderr as stderrOf, remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -92,18 +93,19 @@ function createDesktop() {
     page = await waitFor(() => browser.contexts().flatMap(c => c.pages()).find(p => p.url().startsWith('paseo://')),
       'desktop app window', 120_000);
     await page.waitForLoadState('domcontentloaded');
+    await allowPluginInApp(page);
     await appReady();
   }
   // The app waits 30 seconds for the daemon it starts, then shows a startup error with Retry while
   // that daemon is still starting. A slow host reaches it; retry as a user would, and record it.
   async function appReady() {
     for (let attempt = 1; attempt <= 3; attempt++) {
+      const ready = page.getByText('New workspace', { exact: true }).first();
       const error = page.getByText(/did not return a server id|Failed to start|failed to start/i).first();
-      const ready = page.getByText('New workspace', { exact: true }).first().waitFor({ timeout: 240_000 }).then(() => 'ready');
-      const failed = error.waitFor({ timeout: 240_000 }).then(() => 'failed');
-      const outcome = await Promise.race([ready, failed]);
-      ready.catch(() => {}); failed.catch(() => {});
-      if (outcome === 'ready') return;
+      // One combined wait avoids leaving a losing 240s waitFor polling in the background,
+      // which otherwise races with Playwright's addLocatorHandler checkpoint on later actions.
+      await ready.or(error).waitFor({ timeout: 240_000 });
+      if (await ready.isVisible()) return;
       const message = (await page.locator('body').innerText()).split('\n').find(line => /server id|start/i.test(line));
       report.appStartupRetries.push({ launch: launches, attempt, message, at: new Date().toISOString() });
       await page.screenshot({ path: join(reportDir, `startup-error-${launches}-${attempt}.png`) }).catch(() => {});
