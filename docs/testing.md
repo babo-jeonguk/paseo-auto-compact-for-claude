@@ -67,7 +67,7 @@ On a heavily loaded machine, `--minimal-builtins` omits the released server's li
 | Changing TTL | New 5m/mixed responses are re-detected; later 1h data restores scheduling |
 | Missing TTL | Labeled default retains 50/55-minute scheduling |
 | Configuration | Explicit settings work; environment takes priority over merged settings |
-| Reload | Settings, conversation OFF and session identity preserved without replay; an in-flight operation recovers through its native receipt and exact command boundary without a second model request |
+| Reload | Settings, conversation OFF and session identity preserved without replay; an in-flight operation recovers through its native receipt and exact command boundary without a second model request. After the plugin is disabled and enabled with a live Claude session, the session keeps its observer folder and the next reply gets a reservation; the report records whether Paseo reopened the session (a new observer generation) |
 | Leftover request | An expired request left prepared in a running launch refuses only the first manual `/compact`; the next two run as the user's own, each with its own boundary. After a plugin reload, a request left prepared by the previous instance is retired as unsent |
 | Concurrent conversations | Two conversations compact at the same time; each operation's receipt and completed command boundary stay with its own conversation, a second request for a held conversation returns the existing operation, and each native session is unchanged |
 | Downtime | An already-due reservation expires when the plugin returns |
@@ -114,7 +114,7 @@ node --no-maglev tests/simulation/lifecycle.mjs automatic
 node --no-maglev tests/simulation/lifecycle.mjs cleanup
 ```
 
-`reload` verifies that Compact now sends nothing after a plugin reload until an ordinary message reopens the observer, and then succeeds once. `automatic` applies the same assertion to a real one-minute reservation and normal scheduler tick. `cleanup` runs Paseo's installed idle collector with only its clock and sweep interval accelerated, then verifies closure, reservation invalidation and ordinary-message resume. It does not establish the real one-hour wait, successful compaction before cleanup, input/background-work vetoes, or a cleanup/dispatch race. These diagnostics use native Claude and the loopback model, need localhost binding, and are not part of the cross-platform CI matrix.
+`reload` verifies that Compact now sends nothing after a plugin reload until an ordinary message has Paseo open the session for the new plugin instance, then succeeds once; the session keeps its observer folder, and the log records whether Paseo reopened it. `automatic` applies the same assertion to a real one-minute reservation and normal scheduler tick. `cleanup` runs Paseo's installed idle collector with only its clock and sweep interval accelerated, then verifies closure, reservation invalidation and ordinary-message resume with a new observer generation in the same folder. It does not establish the real one-hour wait, successful compaction before cleanup, input/background-work vetoes, or a cleanup/dispatch race. These diagnostics use native Claude and the loopback model, need localhost binding, and are not part of the cross-platform CI matrix.
 
 ## Reports and failure handling
 

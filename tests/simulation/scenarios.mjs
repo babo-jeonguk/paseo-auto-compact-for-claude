@@ -832,6 +832,33 @@ export const scenarios = [
     },
   },
   {
+    name: 'a plugin restart keeps observing a live Claude session, and its next reply is scheduled',
+    async run({ fixture: f }) {
+      const id = await f.agent();
+      const manifest = async () => JSON.parse(await readFile(join(f.home, 'plugin-data/auto-compact-for-claude/observers',
+        createHash('sha256').update(id).digest('hex'), 'current.json'), 'utf8'));
+      try {
+        await f.turn(id, 'RESTART_T1: reply without tools.');
+        const first = await scheduled(f, id);
+        const before = await f.ledger(id), launchId = (await manifest()).launchId;
+        await f.client.disablePlugin('auto-compact-for-claude');
+        assert.equal((await f.client.enablePlugin('auto-compact-for-claude')).status, 'running');
+        await f.turn(id, 'RESTART_T2: reply without tools.');
+        const next = await waitFor(async () => {
+          const row = await f.row(id);
+          return row.status === 'scheduled' && row.dueAt && row.revision !== first.revision ? row : null;
+        }, 'a reservation for the reply after the restart');
+        const after = await f.ledger(id);
+        assert.equal((await manifest()).launchId, launchId, 'the session keeps its observer folder');
+        assert.equal(after.launchId, before.launchId);
+        assert(next.dueAt > first.dueAt);
+        // Paseo 0.16.2 reopens every session after a plugin restart, which starts
+        // a new observer generation in the same folder; later hosts keep it.
+        return { reopened: after.generation !== before.generation };
+      } finally { await f.rpc('toggle', { agentId: id, enabled: false }); }
+    },
+  },
+  {
     name: 'an overdue reservation is expired after plugin downtime instead of replayed',
     async run({ fixture: f, model, id, fallbackId, settingsId, envId }) {
       for (const other of [id, fallbackId, settingsId, envId])

@@ -55,7 +55,8 @@ try {
  assert.equal(duplicate.status,'blocked'); assert.equal(model.count,before);
  await lifecycleFixture.turn(id,'AFTER_RELOAD: reply without tools.');
  const fresh = await scheduled(id), reopened = await lifecycleFixture.ledger(id);
- assert.notEqual(reopened.launchId,old.launchId); assert.notEqual(reopened.generation,old.generation);
+ // The session keeps its observer folder; whether Paseo reopened it (a new generation) is the host's choice.
+ assert.equal(reopened.launchId,old.launchId); console.log('reload generation', JSON.stringify({before:old.generation,after:reopened.generation}));
  assert.equal((await lifecycleFixture.refresh(id)).persistence.sessionId,session);
  assert.equal(model.count,before+1);
  const nextId = randomUUID(), preCompact = model.count;
@@ -104,7 +105,7 @@ try {
  console.log('automatic blocked', JSON.stringify({reserved,old,unchanged,job:persisted.job,row,requestDelta:model.count-before,receipts,timeline}));
  await lifecycleFixture.turn(id,'AUTOMATIC_AFTER_RELOAD: reply without tools.');
  const fresh = await scheduled(id), reopened = await lifecycleFixture.ledger(id);
- assert.notEqual(reopened.launchId,old.launchId); assert.notEqual(reopened.generation,old.generation);
+ assert.equal(reopened.launchId,old.launchId); console.log('automatic generation', JSON.stringify({before:old.generation,after:reopened.generation}));
  assert.equal((await lifecycleFixture.refresh(id)).persistence.sessionId,session);
  assert.notEqual(fresh.revision,reserved.revision); assert.equal(model.count,before+1);
  console.log('automatic resumed',JSON.stringify({fresh,reopened,session,requestDelta:model.count-before}));
@@ -127,7 +128,8 @@ try {
  await lifecycleFixture.turn(cleanupId,'AFTER_CLEANUP: reply without tools.');
  const fresh = await scheduled(cleanupId), reopened = await lifecycleFixture.ledger(cleanupId), reopenedAgent = await lifecycleFixture.refresh(cleanupId);
  console.log('cleanup resumed', JSON.stringify({fresh,reopened,reopenedAgent,requestDelta:model.count-requests}));
- assert.notEqual(reopened.launchId,oldCleanup.launchId); assert.notEqual(reopened.generation,oldCleanup.generation); assert.equal(reopenedAgent.persistence.sessionId,cleanupSession);
+ // The resumed process writes a new generation into the same observer folder.
+ assert.equal(reopened.launchId,oldCleanup.launchId); assert.notEqual(reopened.generation,oldCleanup.generation); assert.equal(reopenedAgent.persistence.sessionId,cleanupSession);
  assert.notEqual(fresh.revision,reservation.revision); assert.equal(model.count,requests+1);
  }
  console.log('PASS lifecycle');
