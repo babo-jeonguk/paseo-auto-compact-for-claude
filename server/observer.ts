@@ -116,11 +116,10 @@ const ManifestSchema = z.object({ launchId: z.uuid(), build: z.string(),
 // apart, so a newer format is never validated against this release's schema.
 // Loose, so a written ledger still names its launch and generation for reuse.
 const RawLedgerSchema = z.looseObject({});
-// The launch-local folders and files a reused launch must still have: the
-// folders Claude loads and the request the observer reads. The ledger is read
-// raw in its own right, so it is not checked again here.
+// What a reused launch must still have inside its folder: the folders and
+// files Claude loads and the request the observer reads, each after the folder
+// holding it. The launch folder and its ledger are checked before these.
 const LAUNCH_PARTS: readonly { name: string; kind: 'directory' | 'file' }[] = [
-  { name: '', kind: 'directory' },
   { name: 'mod', kind: 'directory' },
   { name: 'mod/.claude-plugin', kind: 'directory' },
   { name: 'mod/hooks', kind: 'directory' },
@@ -584,45 +583,48 @@ export function createObserver(options: { home?: string; now: () => number; writ
           try { manifest = await readManifest(parent); }
           catch (error) { failures.push(error); }
           const directory = manifest ? join(parent, manifest.launchId) : null;
-          // An older build is never reused, so its components are not checked.
-          let intact = manifest?.build === observerAsset.version;
-          // Whether the launch folder itself is at fault: its ledger would fail
-          // on the same path, so it is not read.
-          let folderBroken = false;
-          if (directory && intact) {
-            // A part is checked after the folder holding it, and the first part
-            // that is not as required ends the check: anything below it would
-            // report the same broken path again.
-            for (const part of LAUNCH_PARTS) {
-              const path = part.name ? join(directory, part.name) : directory;
-              let fault: unknown = null;
+          // An older build is never reused, so only its ledger is read.
+          const current = manifest?.build === observerAsset.version;
+          // Whether a part is as required. A missing one only makes the launch
+          // not reusable; any other problem is a fault, recorded here.
+          const check = async (path: string, kind: 'directory' | 'file'): Promise<'intact' | 'missing' | 'faulted'> => {
+            try {
+              const info = await lstat(path);
+              if ((kind === 'directory' ? info.isDirectory() : info.isFile()) && !info.isSymbolicLink()) return 'intact';
+              failures.push(new ObserverFileFault(
+                kind === 'directory' ? 'Claude observer launch folder is not a directory'
+                  : 'Claude observer launch file is not a regular file',
+                path, { code: kind === 'directory' ? 'not_a_directory' : 'not_a_file' }));
+            } catch (error) {
+              if (missing(error)) return 'missing';
+              failures.push(error);
+            }
+            return 'faulted';
+          };
+          // One check of the newest launch, which reports at most one fault:
+          // the first of any kind ends it, so one broken path is one fault. The
+          // folder comes first, then the ledger, which also tells whether the
+          // launch ran, then what Claude loads.
+          let found: 'intact' | 'missing' | 'faulted' = 'intact';
+          let newest: ObserverFile<z.output<typeof RawLedgerSchema>> | null = null;
+          if (directory) {
+            if (current) found = await check(directory, 'directory');
+            if (found !== 'faulted') {
               try {
-                const info = await lstat(path);
-                const rightKind = part.kind === 'directory' ? info.isDirectory() : info.isFile();
-                if (rightKind && !info.isSymbolicLink()) continue;
-                fault = new ObserverFileFault(
-                  part.kind === 'directory' ? 'Claude observer launch folder is not a directory'
-                    : 'Claude observer launch file is not a regular file',
-                  path, { code: part.kind === 'directory' ? 'not_a_directory' : 'not_a_file' });
+                newest = await readObserverFile(join(directory, 'ledger.json'), RawLedgerSchema,
+                  { inPlace: true, placeholder: true });
               } catch (error) {
-                // A missing component is not reusable, not a fault.
-                if (!missing(error)) fault = error;
+                failures.push(error);
+                found = 'faulted';
               }
-              if (fault !== null) failures.push(fault);
-              intact = false;
-              folderBroken = part.name === '' && fault !== null;
-              break;
+            }
+            for (const part of LAUNCH_PARTS) {
+              if (!current || found !== 'intact') break;
+              found = await check(join(directory, part.name), part.kind);
             }
           }
-          let newest: ObserverFile<z.output<typeof RawLedgerSchema>> | null = null;
-          if (directory && !folderBroken) {
-            try {
-              newest = await readObserverFile(join(directory, 'ledger.json'), RawLedgerSchema,
-                { inPlace: true, placeholder: true });
-            } catch (error) { failures.push(error); }
-          }
           // An absent ledger means the launch never wrote, so it is not reused.
-          intact &&= newest !== null && newest.kind !== 'absent';
+          const intact = current && found === 'intact' && newest !== null && newest.kind !== 'absent';
           const composed = (mod: string) => {
             const existing = request.env.CLAUDE_CODE_PLUGIN_DIRS?.split(delimiter)
               .filter(path => path && !path.startsWith(parent + sep));
