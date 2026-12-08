@@ -23,9 +23,10 @@ export interface Observation {
   // What reading the conversation's observer found, a real fault included (see
   // ObserverReading); absent where no observer is read.
   observer?: ObserverReading;
-  // The host reopens this session before its next prompt, because a plugin
-  // instance before this one started its observer. Until an ordinary message
-  // has done that, nothing is compacted there.
+  // The running observer is not the one this plugin instance last opened the
+  // session with: an earlier instance opened it, or an observer update awaits
+  // Paseo's reopen. Until a message has Paseo open the session for this
+  // instance, and any reopen is done, nothing is compacted there.
   resumeRequired?: boolean;
 }
 // Schemas are the one definition of stored records; the store validates with

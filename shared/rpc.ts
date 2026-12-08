@@ -57,8 +57,10 @@ export function operationRowStatus(operation: Pick<CompactOperation, "state">) {
 export const finishedState = (status: "completed" | "failed" | "unknown" | "expired") =>
   status === "completed" ? "succeeded" as const : status;
 
-// Why nothing is compacted in a session the host must reopen first.
-export const SESSION_RESUME_REQUIRED = "Session must resume after plugin reload; send a message before compacting";
+// Why nothing is compacted in a session whose running observer this plugin
+// instance has not opened: after a restart until a message has Paseo open the
+// session, and after an observer update until Paseo has reopened it.
+export const SESSION_RESUME_REQUIRED = "Waiting for this session to pick up the plugin; send a message first";
 
 // Why a row is blocked. The controls choose their explanation from this code
 // alone; `detail` is the human-readable reason and may be reworded freely.

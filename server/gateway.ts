@@ -90,10 +90,11 @@ export function createGateway(options: {
   // A host call that answers tells the reporter, which ends an outage it is
   // measuring. A rejection is not an answer and passes through.
   const answered = <T>(work: Promise<T>) => work.then(value => { options.answered(); return value; });
-  // Paseo reopens a stale plugin session immediately before its next prompt. A
-  // /compact prepared against the previous Mod launch would run in the new
-  // launch without its request ID, splitting native completion from the durable
-  // operation.
+  // A launch this instance did not last open the session with may be reopened
+  // at the next prompt: always on Paseo 0.16.2, and after an observer update on
+  // any version. A /compact sent there would meet that reopen: refused as a
+  // restarted query in the same launch, or run in a new launch without its
+  // request ID, splitting native completion from the durable operation.
   const staleLaunch = (agentId: string, launchId: string) =>
     !observer.startedHere(agentId, launchId);
   async function observation(agent: Agent, providers?: Record<string, unknown>): Promise<Observation> {
