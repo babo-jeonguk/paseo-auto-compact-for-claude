@@ -119,6 +119,8 @@ test('observer session preparation preserves provider environment and ignores hi
 // observer source fail the test below until its new build is added, and the
 // build it replaces then stays checked as readable.
 const READABLE_BUILDS = ['f8a02403e4f6c17e010ddda4d0385109fe8c480dfc379c9bb91d309671f87c7a',
+  // v1.0.1
+  '0b5ac1264243363bd6dddf6b942b2a166f952c69f2a7dd307e31d997b010bef2',
   '61a0e12639e417cd28f7a651c789c00e10606bf994d960276f1916914eb3e6d4',
   'af6c6639f8c3058a73d5e982e308b69f5572fc6439a0c8fea61c1ca629ef4239',
   '8a6c0217779bc4f83c7029c8170c35da8d2ed8028622019f4a09808491dff90f',
@@ -1275,12 +1277,21 @@ const OLDER_BUILD = '61b60834478e92325dc73fdb2b9235805997f990fe5ab8664bfef7ccc8f
 const manifestOf = async (parent: string) => JSON.parse(await readFile(join(parent, 'current.json'), 'utf8'));
 // The plugin updated: the conversation's newest launch runs the older build,
 // and the session opens once more. Returns the new launch's directory.
-async function openAfterUpdate(f: Awaited<ReturnType<typeof fixture>>) {
-  await writeFile(join(f.parent, 'current.json'), JSON.stringify({ ...await manifestOf(f.parent), build: OLDER_BUILD }));
+async function openAfterUpdate(f: Awaited<ReturnType<typeof fixture>>, build = OLDER_BUILD) {
+  await writeFile(join(f.parent, 'current.json'), JSON.stringify({ ...await manifestOf(f.parent), build }));
   f.advance(1_000);
   const { request: opened } = await f.observer.prepareSession(f.request, true);
   return join(f.parent, launchOf(opened.env));
 }
+
+test('a session still running any released observer is read while its newer launch waits for the reopen', async (t) => {
+  for (const build of READABLE_BUILDS.filter(build => build !== observerAsset.version)) {
+    const f = await fixture(cleanupScope(t));
+    await openAfterUpdate(f, build);
+    const current = await f.observer.read('a');
+    assert.equal(current.kind === 'ledger' && current.directory, f.directory, build);
+  }
+});
 
 test('a newer launch Paseo has not started yet reads the live launch it was opened over', async (t) => {
   const f = await fixture(cleanupScope(t));
