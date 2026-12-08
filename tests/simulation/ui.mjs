@@ -22,32 +22,63 @@ function readApproval(page) {
   });
 }
 
+function isPageClosed(page, error) {
+  return (typeof page.isClosed === 'function' && page.isClosed()) || error?.name === 'TargetClosedError';
+}
+
+function transitionTimeoutError(pluginId) {
+  return Object.assign(
+    new Error(`Timed out waiting for plugin execution approval modal to close or advance (${pluginId})`),
+    { code: 'approval_transition_timeout', pluginId },
+  );
+}
+
 // Paseo 0.19+ prompts once per (host, plugin) before mounting a plugin's client
 // bundle inside the desktop or web app. Approve any queued plugin modal whenever
 // Playwright encounters it blocking an action or wait. Older caller-supplied
 // Playwright drivers without `addLocatorHandler` stay passive (0.16-0.18 never
 // show this modal; 0.19+ fails visibly at the blocked action).
-export async function allowPluginInApp(page, { pause = defaultPause, now = Date.now } = {}) {
+//
+// Playwright dispatches locator-handler callbacks from an EventEmitter listener
+// without catching rejections, so the callback never rejects: closed-page errors
+// stop polling cleanly (the awaited foreground Playwright action rejects with
+// TargetClosedError), and any other failure is handed to `onError` so harness
+// cleanup and report writes still run.
+export async function allowPluginInApp(page, {
+  onError = error => { console.error(error); },
+  pause = defaultPause,
+  now = Date.now,
+} = {}) {
   if (typeof page.addLocatorHandler !== 'function') return;
   const modal = page.getByTestId('plugin-execution-approval');
   const allow = page.getByTestId('plugin-execution-approval-allow');
   await page.addLocatorHandler(modal, async () => {
-    for (;;) {
-      const before = await readApproval(page);
-      if (!before) break;
-      await allow.click();
-      const deadline = now() + APPROVAL_TRANSITION_TIMEOUT_MS;
+    try {
       for (;;) {
-        const after = await readApproval(page);
-        if (!after ||
-          after.pluginId !== before.pluginId ||
-          after.hostId !== before.hostId ||
-          after.progress !== before.progress) break;
-        if (now() >= deadline) {
-          throw new Error(`Timed out waiting for plugin execution approval modal to close or advance (${before.pluginId})`);
+        const before = await readApproval(page);
+        if (!before) return;
+        await allow.click();
+        const deadline = now() + APPROVAL_TRANSITION_TIMEOUT_MS;
+        for (;;) {
+          if (now() >= deadline) {
+            onError(transitionTimeoutError(before.pluginId));
+            return;
+          }
+          const after = await readApproval(page);
+          if (!after) return;
+          if (now() >= deadline) {
+            onError(transitionTimeoutError(before.pluginId));
+            return;
+          }
+          if (after.pluginId !== before.pluginId ||
+            after.hostId !== before.hostId ||
+            after.progress !== before.progress) break;
+          await pause();
         }
-        await pause();
       }
+    } catch (error) {
+      if (isPageClosed(page, error)) return;
+      onError(error);
     }
   });
 }

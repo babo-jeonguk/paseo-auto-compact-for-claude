@@ -36,7 +36,9 @@ try {
  await waitFor(async()=> (await fixture.row(id)).status==='scheduled', 'UI reservation');
  browser=await chromium.launch({headless:true,executablePath:resolve(executablePath),args:['--no-sandbox']});
  report.chromium=browser.version();
- const page=await browser.newPage(); await allowPluginInApp(page); await page.goto('http://'+fixture.target,{waitUntil:'domcontentloaded'});
+ const page=await browser.newPage();
+ await allowPluginInApp(page,{onError:error=>{(report.approvalErrors??=[]).push(String(error));console.error(error);}});
+ await page.goto('http://'+fixture.target,{waitUntil:'domcontentloaded'});
  await page.getByText('Auto Compact simulation',{exact:true}).first().click();
  await page.getByText('Compact 55m',{exact:true}).first().click();
  await page.getByText('Skip this time',{exact:true}).click();

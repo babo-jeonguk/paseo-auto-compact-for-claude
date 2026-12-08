@@ -96,7 +96,12 @@ function createDesktop() {
     page = await waitFor(() => browser.contexts().flatMap(c => c.pages()).find(p => p.url().startsWith('paseo://')),
       'desktop app window', 120_000);
     await page.waitForLoadState('domcontentloaded');
-    await allowPluginInApp(page);
+    await allowPluginInApp(page, {
+      onError: error => {
+        (report.approvalErrors ??= []).push(String(error));
+        console.error(error);
+      },
+    });
     await appReady();
   }
   // The app waits 30 seconds for the daemon it starts, then shows a startup error with Retry while

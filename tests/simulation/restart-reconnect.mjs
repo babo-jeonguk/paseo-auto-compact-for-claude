@@ -244,7 +244,12 @@ try {
   proxy = await connectionProxy(fixture.target);
   const page = await browser.newPage();
   page.setDefaultTimeout(60_000);
-  await allowPluginInApp(page);
+  await allowPluginInApp(page, {
+    onError: error => {
+      (report.approvalErrors ??= []).push(String(error));
+      console.error(error);
+    },
+  });
   const id = await fixture.agent();
   await fixture.turn(id, 'BROWSER_BASELINE: reply without tools.');
   const baseline = await scheduled(id);
