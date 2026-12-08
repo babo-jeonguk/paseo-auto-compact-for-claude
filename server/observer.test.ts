@@ -153,6 +153,10 @@ test('the compatible pre-fix observer stays readable during rollout; unknown bui
   }
   await writeFile(manifestPath, JSON.stringify({ ...f.manifest, build: 'unknown-build' }));
   assert.equal(await kindOf(f.observer), 'none');
+  // With no earlier launch to defer to, its ledger is not read at all.
+  await rm(join(f.directory, 'ledger.json'));
+  await mkdir(join(f.directory, 'ledger.json'));
+  assert.equal(await kindOf(f.observer), 'none', 'a ledger that is not a file is never looked at');
 });
 
 test('observer rejects mismatched sessions, busy native work, default TTL fallback and changed generations', async (t) => {
@@ -1509,7 +1513,11 @@ test('an open of a conversation whose newest launch has this build reuses it and
   const kept = ['mod/.claude-plugin/plugin.json', 'mod/hooks/hooks.json', 'mod/hooks/register.mjs', 'ledger.json', 'request.json']
     .map(name => join(f.directory, name));
   const contents = () => waitAll(kept.map(path => readFile(path, 'utf8')));
+  // A request prepared in the running launch stays for the process that
+  // follows, whose admission refuses it as a restarted query.
+  const prepared = await f.observer.prepare(f.agent, false, 1_030_000).ready;
   const before = await contents();
+  assert.equal(JSON.parse(before[4]).preparation, prepared.preparation);
   f.advance(5_000);
   assert.deepEqual(await f.observer.prepareSession(f.request, true), { request: f.prepared, failures: [] },
     'the same request, so Paseo sees an unchanged launch');
@@ -1593,6 +1601,24 @@ test('a newest launch with a linked part is not reused, and the link is reported
     assert.notEqual(launchOf(opened.request.env), f.manifest.launchId, name);
     assertSame(opened.failures, [anInstanceOf(ObserverFileFault, { path })], name);
     // The linked launch may have run, so the new one is opened over it.
+    assert.deepEqual((await manifestOf(f.parent)).previous,
+      { launchId: f.manifest.launchId, build: observerAsset.version }, name);
+  }
+});
+
+test('a newest launch with a part of the wrong kind is not reused, and only that part is reported', async (t) => {
+  for (const part of LAUNCH_PARTS) {
+    const f = await fixture(cleanupScope(t));
+    const path = join(f.directory, part);
+    await rm(path, { recursive: true });
+    // A folder becomes a file and a file a folder; nothing below it is a second fault.
+    if (/\.(json|mjs)$/.test(part)) await mkdir(path);
+    else await writeFile(path, '{}');
+    const opened = await f.observer.prepareSession(f.request, true);
+    const name = part || 'the launch folder';
+    assert.notEqual(launchOf(opened.request.env), f.manifest.launchId, name);
+    assertSame(opened.failures, [anInstanceOf(ObserverFileFault, { path })], name);
+    // The broken launch may have run, so the new one is opened over it.
     assert.deepEqual((await manifestOf(f.parent)).previous,
       { launchId: f.manifest.launchId, build: observerAsset.version }, name);
   }
