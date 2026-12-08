@@ -5,7 +5,8 @@ export const paseoPackages = new Map([
   ['0.17.0-beta.1', '@getpaseo/cli-0-17-beta'],
   ['0.17.6', '@getpaseo/cli-0-17-6'],
   ['0.18.2', '@getpaseo/cli-0-18-2'],
-  ['0.19.0', '@getpaseo/cli-0-19-0'],
+  ['0.19.3', '@getpaseo/cli-0-19-3'],
+  ['0.20.1', '@getpaseo/cli-0-20-1'],
 ]);
 
 // Stable versions among `versions`: those without a prerelease suffix. This
@@ -25,5 +26,6 @@ export function stablePaseoVersions() {
 export const timelineRewind = 'timeline rewind';
 export const providerSwitching = 'provider switching';
 export const requiredCapabilities = new Map([
-  ['0.19.0', new Set([timelineRewind, providerSwitching])],
+  ['0.19.3', new Set([timelineRewind, providerSwitching])],
+  ['0.20.1', new Set([timelineRewind, providerSwitching])],
 ]);
