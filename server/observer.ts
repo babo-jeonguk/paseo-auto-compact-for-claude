@@ -147,6 +147,8 @@ export const CACHE_DEADLINE_MARGIN_MS = 30_000;
 // ledger field is additive, so older readers ignore it.
 // Keep already-open sessions observable until reopen.
 const compatibleBuilds = new Set([observerAsset.version,
+  // v1.0.1, before the input-counting fix
+  '0b5ac1264243363bd6dddf6b942b2a166f952c69f2a7dd307e31d997b010bef2',
   // main before per-preparation checks (#35)
   '4ab2a02a0d279eb0db390fa1462b83db78aa1dea74c8e12af7f07174eb7789b5',
   'f8a02403e4f6c17e010ddda4d0385109fe8c480dfc379c9bb91d309671f87c7a',
