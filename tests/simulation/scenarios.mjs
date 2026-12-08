@@ -1247,7 +1247,7 @@ export default function contribute(server: { registerProvider(p: ProviderRegistr
         await f.turn(id, 'SWITCH_CLAUDE_1: reply without tools.');
         await scheduled(f, id);
         const sessionBefore = (await f.refresh(id)).persistence.sessionId;
-        const launchBefore = (await f.ledger(id)).launchId;
+        const observerBefore = await f.ledger(id);
 
         // Switch Claude -> non-Claude on the same conversation ID.
         await f.client.switchAgentProvider(id, {
@@ -1304,9 +1304,13 @@ export default function contribute(server: { registerProvider(p: ProviderRegistr
 
         const row2 = await scheduled(f, id);
         const sessionAfter = (await f.refresh(id)).persistence.sessionId;
-        const launchAfter = (await f.ledger(id)).launchId;
+        const observerAfter = await f.ledger(id);
         assert.notEqual(sessionAfter, sessionBefore, 'returning to Claude must use a fresh Claude session');
-        assert.notEqual(launchAfter, launchBefore, 'returning to Claude must mount a fresh observer launch');
+        // The unchanged observer keeps the conversation's folder, and the new
+        // Claude process writes there as a new generation of its own session.
+        assert.equal(observerAfter.launchId, observerBefore.launchId, 'returning to Claude keeps the observer folder');
+        assert.notEqual(observerAfter.generation, observerBefore.generation, 'returning to Claude starts a fresh observer');
+        assert.equal(observerAfter.sessionId, sessionAfter, 'the fresh observer records the fresh Claude session');
 
         // Compact now must succeed cleanly on the returned Claude session.
         const operationId = randomUUID();

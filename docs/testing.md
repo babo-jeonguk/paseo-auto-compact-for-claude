@@ -73,7 +73,7 @@ On a heavily loaded machine, `--minimal-builtins` omits the released server's li
 | Downtime | An already-due reservation expires when the plugin returns |
 | Daemon recovery | OFF persists; reopening the same conversation supports a fresh reservation |
 | Timeline rewind | Paseo delivers a live rewind, removes the command and boundary from its timeline, and reports a changed Claude session when recovery reads the refetched snapshot. The plugin does not resend the command. |
-| Provider switching | Switching away from Claude invalidates its reservation and blocks a request for the current non-Claude conversation. Switching back mounts a fresh observer and allows a new compaction. |
+| Provider switching | Switching away from Claude invalidates its reservation and blocks a request for the current non-Claude conversation. Switching back starts a fresh observer, a new generation in the conversation's observer folder recording the new Claude session, and allows a new compaction. |
 
 Some rows are grouped into one scenario. The Paseo 0.19.3 and 0.20.1 lanes require timeline rewind and provider switching. Older hosts that lack either capability report the corresponding scenario as skipped in the console and test reports. The fast suite separately covers clock jumps/sleep, late delivery, permissions, model changes, corrupted state, UI status/countdown formatting and negative dispatch cases. It also distinguishes reports delivered into a main turn from queued SDK/user prompts, foreign or completed turns, explicit waiting, and aborted/error turns. A negative runner test verifies that Linux cannot be reported as a Windows execution and unrun scenarios cannot be counted as passed.
 
