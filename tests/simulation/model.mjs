@@ -1,6 +1,26 @@
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 
+function userMessageTexts(message) {
+  if (!message) return [];
+  if (typeof message.content === 'string') return [message.content];
+  return (message.content ?? [])
+    .filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text);
+}
+
+// Claude Code 2.1.337+ retries /compact once when the model's compaction reply omits
+// <summary>...</summary>. Inspect the untruncated text blocks of the last user message
+// (ignoring background <task-notification> blocks, which also contain <summary> tags).
+function isCompactionPrompt(messages) {
+  const lastUser = (messages ?? []).findLast(message => message?.role === 'user');
+  return userMessageTexts(lastUser).some(text => {
+    if (text.includes('<task-notification>')) return false;
+    const start = text.indexOf('<summary>');
+    return start >= 0 && text.indexOf('</summary>', start + '<summary>'.length) >= 0;
+  });
+}
+
 // Only the external model is simulated. Paseo, Claude, the installed plugin,
 // native transcripts and the automatic timer remain real.
 export async function startModel() {
@@ -24,9 +44,8 @@ export async function startModel() {
       const backgroundShell = nextBackgroundShell && shellTool;
       if (backgroundShell) nextBackgroundShell = false;
       const deliveredNotificationStep = notificationStep && shellTool ? notificationStep-- : 0;
-      const userTexts = (body.messages ?? []).filter(message => message.role === 'user')
-        .flatMap(message => typeof message.content === 'string' ? [message.content]
-          : (message.content ?? []).filter(block => block.type === 'text').map(block => block.text));
+      const userTexts = (body.messages ?? []).filter(message => message?.role === 'user').flatMap(userMessageTexts);
+      const compaction = isCompactionPrompt(body.messages);
       const id = ++count, mode = ttl;
       // Keep test diagnostics metadata-only, even though all inputs are synthetic.
       const entry = { id, ttl: mode, answered: false, cancelled: false, at: arrivedAt,
@@ -45,11 +64,15 @@ export async function startModel() {
       const usage = { input_tokens: 100, output_tokens: 0, cache_read_input_tokens: 499_890,
         cache_creation_input_tokens: five + hour,
         ...(mode === 'missing' ? {} : { cache_creation: { ephemeral_5m_input_tokens: five, ephemeral_1h_input_tokens: hour } }) };
+      const plainReply = `SIMULATION_REPLY_${id}: synthetic summary; no tools or files changed.`;
+      const replyText = compaction
+        ? `<analysis>Synthetic compaction analysis ${id}.</analysis>\n<summary>${plainReply}</summary>`
+        : plainReply;
       const events = [
         { type: 'message_start', message: { id: `msg_${id}`, type: 'message', role: 'assistant',
           model: body.model, content: [], stop_reason: null, stop_sequence: null, usage } },
         { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `SIMULATION_REPLY_${id}: synthetic summary; no tools or files changed.` } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: replyText } },
         { type: 'content_block_stop', index: 0 },
         { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 18 } },
         { type: 'message_stop' },
