@@ -6,6 +6,7 @@ import {
   type PluginButtonContentProps,
 } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/react-native";
+import { ScrollView } from "@getpaseo/plugin/client/ui";
 import {
   useIsMutating,
   useMutation,
@@ -282,8 +283,13 @@ export function ConversationControls({
   );
   const automaticOff = settings.status === "ready" &&
     (!settings.values.enabled || !!row && settings.values.disabledProviders.includes(row.provider));
+  // The host's own scroll view: Paseo 0.20 bounds the popover and the compact
+  // sheet without scrolling them, and registers only this view with the sheet.
+  // It fills the bounded height without collapsing a short body, and on
+  // earlier hosts, which scroll the popover themselves, it is content-sized.
   return (
-    <View testID={`compact-conversation-${agentId}`} style={{ padding: 16, gap: 16, width: "100%", maxWidth: 360 }}>
+    <ScrollView testID={`compact-conversation-${agentId}`} style={{ flexGrow: 1, flexShrink: 1, minHeight: 0, width: "100%", maxWidth: 360 }}
+      contentContainerStyle={{ padding: 16, gap: 16 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
         <View style={{ flex: 1, gap: 4 }}>
           <Text style={{ ...textStyle, fontSize: layout.compact ? 14 : 16, fontWeight: "600" }} accessibilityRole="header">{status ?? "Auto Compact"}</Text>
@@ -347,6 +353,6 @@ export function ConversationControls({
           void settings.reload();
         }, query.isFetching, "RefreshCw") : null}
       {button("Settings", onSettings, false, "Settings2")}
-    </View>
+    </ScrollView>
   );
 }
