@@ -109,6 +109,14 @@ export class Refusal extends Error {
 // any other error is a failure worth reporting.
 export const missing = (error: unknown): boolean =>
   typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+// The file system codes the server acts on: a path that is not there, one
+// whose parent is not a folder, and a file that already exists. Every other
+// error is null, which its caller treats as a fault.
+export type FilesystemCode = "ENOENT" | "ENOTDIR" | "EEXIST";
+class NotImplemented extends Error {}
+export function filesystemErrorCode(_error: unknown): FilesystemCode | null {
+  throw new NotImplemented();
+}
 // A file or folder of the observer's that cannot be used as one, which `path`
 // names. Each fault says which condition it is: by the underlying error it
 // keeps as its cause, or, when there is none, by its own `code`. So two kinds

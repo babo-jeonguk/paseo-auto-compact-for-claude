@@ -8,7 +8,8 @@ import { DeadlineExceeded, INSPECT_TIMEOUT_MS, MARKER_SAVE_TIMEOUT_MS, OBSERVATI
 import { ObserverFileFault, Refusal, targetOf, type AttemptEvidence, type ExecutionContext, type Observation, type OperationEvidence, type State,
   type StoredOperation } from "./model";
 import { createGateway, HostNotAttached, SendWindowPassed } from "./gateway";
-import { createObserver, QUERY_RESTARTED_REFUSAL } from "./observer";
+import { createObserver } from "./observer";
+import { QUERY_RESTARTED_REFUSAL } from "../shared/observer";
 import { createOperationWorker } from "./operations";
 import { createScheduler } from "./scheduler";
 import { createKeyedQueue, createQueue } from "../shared/queue";
