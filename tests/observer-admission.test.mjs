@@ -41,6 +41,7 @@ test('A1: an unreadable request lets an automatic compaction run unattributed, a
   assert.equal(run.executions, 1);
   assert.deepEqual(outcome(f.ledger().compact), { id: null, status: 'running', reason: null });
   assert.deepEqual(f.faults(), ['request.parse/unreadable']);
+  assert.equal(f.ledger().cacheRequest, null, 'every row but A5 clears the cache clock');
 });
 
 test('A2: an unreadable request blocks a manual-looking /compact with the reopen instruction, naming each cause', async (t) => {
@@ -156,10 +157,10 @@ test('A10: a prepared request that needs a clock reading it cannot get is refuse
 });
 
 test('A11: a request a previous generation of this launch and session prepared is refused as a query restart', async (t) => {
-  const f = observerFixture(t);
-  await f.start();
+  const f = await ready(t);
   f.request({ generation: 'prior-generation' });
   assert.match((await f.compact()).text, /query restarted/i);
+  assert.equal(f.ledger().cacheRequest, null, 'every row but A5 clears the cache clock');
   const record = f.ledger().compact;
   assert.deepEqual(outcome(record), { id: 'operation-1', status: 'failed', reason: TEXT.QUERY_RESTARTED });
   assert.equal(record.refusal, 'query_restarted');
@@ -288,10 +289,13 @@ test('B5: an admission save that fails while the hook is open refuses a manual /
   assert.deepEqual(await cancelled.compact(), { text: TEXT.CANCELLED }, 'a decided refusal keeps its own text');
 
   const automatic = await ready(t);
+  const written = ledgerWrites(automatic);
   automatic.mod.fail(`fs.write ${LEDGER}`, 'ENOSPC: no space left on device');
   const run = automatic.invoke('classic.PreCompact', { trigger: 'auto' }, async () => ({ compacted: true }));
   assert.deepEqual(await run.answer, { compacted: true }, 'F1: an automatic compaction is never refused');
   assert.equal(run.executions, 1);
+  await automatic.clock.drained();
+  assert.equal(ledgerWrites(automatic), written, 'F1 changed nothing, so the failed save requests no other (M10)');
 });
 
 test('B7 and C6: a compaction that throws is delivered as is and leaves its result unknown', async (t) => {

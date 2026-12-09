@@ -80,7 +80,9 @@ async function fixture(scope: CleanupScope, files?: DurableFiles) {
     updatedAt: time, revision: 1, activeTurns: [] as string[], pendingInputs: 0,
     ordinaryEndedAt: time as number | null, ordinaryRevision: 1, clockEpoch: 0, transcriptPath: join(home, 'native-a.jsonl'),
     cacheRequest: { startedAt: time, model: 'claude-sonnet-4-6', policy: { ttl: null, source: 'default' } } as object | null,
-    compact: null as null | { id: string; revision: number; status: string }, closed: false };
+    compact: null as null | { id: string; revision: number; status: string }, closed: false,
+    // Every observer build since the per-preparation check writes its checked state.
+    checkedPreparation: null as string | null };
   const save = () => writeFile(join(directory, 'ledger.json'), JSON.stringify(ledger));
   await writeFile(ledger.transcriptPath, JSON.stringify({ type: 'assistant', sessionId: 'native-a',
     timestamp: new Date(time).toISOString(), message: { model: 'claude-sonnet-4-6', usage: {
@@ -143,7 +145,7 @@ const READABLE_BUILDS = ['f8a02403e4f6c17e010ddda4d0385109fe8c480dfc379c9bb91d30
   // main after per-preparation /compact checks (#35)
   '5a63cf937b60c41787f011a1384a22e8cabb02a67249d86b17f22fa6c1f2afe6',
   // built from shared code (#78)
-  'e3bfa86942184ac0cea23c00e5bee7c6cef6a919dec0f820de8a149f60f7ed55'];
+  'f3c8d733a2b3ccfb70bcbece9df5d7db05b731bd59676bc9528665da526ef441'];
 
 test('the current observer build is listed, so the build it replaces stays checked', () => {
   assert(READABLE_BUILDS.includes(observerAsset.version),
