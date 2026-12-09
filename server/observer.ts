@@ -16,6 +16,7 @@ import type { LeftoverDecision } from './model';
 import { createKeyedQueue } from '../shared/queue';
 import { failureOf, waitAll } from './group';
 import { SubjectFailure } from './report';
+import type { ModFaultIntake } from './mod-faults';
 
 const QUERY_RESTARTED_DETAIL = 'Claude query restarted before compaction ran';
 
@@ -257,7 +258,9 @@ function namedPaths(error: unknown, paths = new Set<string>()): Set<string> {
   return paths;
 }
 
-export function createObserver(options: { home?: string; now: () => number; writes?: DurableWrites }) {
+// `intake` takes every ledger's diagnostics (design 2.4, 2.5).
+export function createObserver(options: { home?: string; now: () => number; writes?: DurableWrites;
+  intake: ModFaultIntake }) {
   const base = join(options.home ?? process.env.PASEO_HOME ?? join(homedir(), '.paseo'),
     'plugin-data', 'auto-compact-for-claude', 'observers');
   const now = options.now;

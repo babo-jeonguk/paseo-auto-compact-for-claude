@@ -9,6 +9,7 @@ import { ObserverFileFault, Refusal, targetOf, type AttemptEvidence, type Execut
   type StoredOperation } from "./model";
 import { createGateway, HostNotAttached, SendWindowPassed } from "./gateway";
 import { createObserver } from "./observer";
+import { createModFaultIntake } from "./mod-faults";
 import { QUERY_RESTARTED_REFUSAL } from "../shared/observer";
 import { createOperationWorker } from "./operations";
 import { createScheduler } from "./scheduler";
@@ -2428,7 +2429,7 @@ test("recovery verifies a completed receipt against history fetched after readin
 
 async function realObserverFixture(scope: CleanupScope, now: () => number) {
   const home = await scope.folder("compact-gateway-restart-");
-  const native = createObserver({ home, now });
+  const native = createObserver({ home, now, intake: createModFaultIntake({ reporter: testReporter(scope) }) });
   await native.prepareSession(claudeOpenRequest(home), true);
   return { native, ...await observerFiles(home, now) };
 }

@@ -22,6 +22,7 @@ import {
   toggleRpc,
 } from "./shared/rpc";
 import { compactSettings } from "./shared/settings";
+import { createModFaultIntake } from "./server/mod-faults";
 
 // The plugin's one log sink: the error object itself, printed with its stack and causes.
 const consoleLog = (subject: string, error: unknown) => console.error(logLine(subject, error));
@@ -77,7 +78,8 @@ function contribute(server: ServerHost,
     // Stored times and Claude's own records are wall-clock times, so the
     // components compare them with the wall clock; how long something lasted is
     // measured on the elapsed clock.
-    const observer = createObserver({ writes, now: Date.now });
+    // One intake for the process, so each Mod fault is logged once per launch.
+    const observer = createObserver({ writes, now: Date.now, intake: createModFaultIntake({ reporter }) });
     // The entry point wires in the one real implementation of the injected
     // timers; every unit test passes its own.
     const host = createGateway({ observer, now: Date.now, timers: systemTimers, answered: () => reporter.hostAnswered() });

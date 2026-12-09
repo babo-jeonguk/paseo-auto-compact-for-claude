@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { createObserver } from "../../server/observer";
+import { createModFaultIntake } from "../../server/mod-faults";
 import { createScheduler } from "../../server/scheduler";
 import { createStore } from "../../server/store";
 import { DEFAULT_SETTINGS } from "../../shared/settings";
@@ -27,7 +28,8 @@ test("holds what a unit test acquires until the runner's bound stops it", async 
   const home = await scope.folder("compact-bound-observer-");
   // Nothing here compares times, so the clocks never move.
   const now = () => 1_000_000;
-  await createObserver({ home, now }).prepareSession({
+  const reporter = testReporter(scope);
+  await createObserver({ home, now, intake: createModFaultIntake({ reporter }) }).prepareSession({
     agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create",
     cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {},
   }, true);
@@ -35,7 +37,7 @@ test("holds what a unit test acquires until the runner's bound stops it", async 
   const scheduler = createScheduler({
     store, now, timers: fakeTimers(), settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }),
     gateway: { list: async () => {}, refresh: async () => null, compact: async () => ({ status: "completed", detail: "" }) },
-    reporter: testReporter(scope),
+    reporter,
   });
   scope.defer(() => scheduler.stop());
   await scheduler.ready;

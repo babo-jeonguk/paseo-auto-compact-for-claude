@@ -7,7 +7,8 @@ import type { Reporter } from "./report";
 // dropped count, and whether its fault list failed the schema.
 export type ModFaultSnapshot = {
   launchId: string;
-  generation: string;
+  // The ledger's generation, or null when it names none.
+  generation: string | null;
   faults: ModFault[];
   faultsDropped: number;
   faultsDroppedSince: string | null;
