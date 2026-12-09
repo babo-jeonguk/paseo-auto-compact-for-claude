@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { filterPluginStderr, shutdownNoise } from './e2e/common.mjs';
+import { matchPluginReports, shutdownNoise } from './e2e/common.mjs';
 
 const REAL_32_LINES = [
   '[auto-compact-for-claude] client simulation ClientDefect [TypeError]: simulation-defect-1111',
@@ -37,26 +37,29 @@ const REAL_32_LINES = [
   '}',
 ];
 
+// A client defect the simulation sends, as its scenario declares it.
+const defect = markers => ({ subject: 'client simulation', kind: 'ClientDefect', markers });
+
 const EXPECTED_FIVE = [
-  { markers: ['simulation-defect-1111'] },
-  { markers: ['simulation-defect-2222'] },
-  { markers: ['simulation-defect-3000', 'simulation-defect-3001', 'simulation-defect-3002', 'simulation-defect-3003', 'simulation-defect-3004', 'simulation-defect-3005'] },
-  { markers: ['simulation-defect-4444'] },
-  { markers: ['simulation-defect-5555'] },
+  defect(['simulation-defect-1111']),
+  defect(['simulation-defect-2222']),
+  defect(['simulation-defect-3000', 'simulation-defect-3001', 'simulation-defect-3002', 'simulation-defect-3003', 'simulation-defect-3004', 'simulation-defect-3005']),
+  defect(['simulation-defect-4444']),
+  defect(['simulation-defect-5555']),
 ];
 
-test('filterPluginStderr consumes exact multi-line simulation defect blocks without mutating input', () => {
+test('matchPluginReports consumes exact multi-line declared report blocks without mutating input', () => {
   const snapshot = structuredClone(EXPECTED_FIVE);
-  const result = filterPluginStderr(REAL_32_LINES, { ignore: [shutdownNoise], expectedClientDefects: EXPECTED_FIVE });
+  const result = matchPluginReports(REAL_32_LINES, { ignore: [shutdownNoise], expected: EXPECTED_FIVE });
   assert.deepEqual(result, { unexpected: [], unmatched: [] });
   assert.deepEqual(EXPECTED_FIVE, snapshot);
 
   // Also works when Paseo emits multi-line entries unsplit.
   const combined = [REAL_32_LINES.join('\n')];
-  assert.deepEqual(filterPluginStderr(combined, { expectedClientDefects: EXPECTED_FIVE }), { unexpected: [], unmatched: [] });
+  assert.deepEqual(matchPluginReports(combined, { expected: EXPECTED_FIVE }), { unexpected: [], unmatched: [] });
 });
 
-test('filterPluginStderr consumes single-line defect entries and pre-filters ignored shutdown lines', () => {
+test('matchPluginReports consumes single-line defect entries and pre-filters ignored shutdown lines', () => {
   const lines = [
     '[auto-compact-for-claude] client simulation ClientDefect [Error]: simulation-defect-single { code: null }',
     '[auto-compact-for-claude] client simulation [ClientDefect [Error]: simulation-defect-split] {',
@@ -64,11 +67,11 @@ test('filterPluginStderr consumes single-line defect entries and pre-filters ign
     '  code: null',
     '}',
   ];
-  const expected = [{ markers: ['simulation-defect-single'] }, { markers: ['simulation-defect-split'] }];
-  assert.deepEqual(filterPluginStderr(lines, { ignore: [shutdownNoise], expectedClientDefects: expected }), { unexpected: [], unmatched: [] });
+  const expected = [defect(['simulation-defect-single']), defect(['simulation-defect-split'])];
+  assert.deepEqual(matchPluginReports(lines, { ignore: [shutdownNoise], expected: expected }), { unexpected: [], unmatched: [] });
 });
 
-test('filterPluginStderr preserves real errors, duplicates, refused defects and incomplete blocks', () => {
+test('matchPluginReports preserves real errors, duplicates, refused defects and incomplete blocks', () => {
   const realError = '[auto-compact-for-claude] scheduler Error: real failure';
   const duplicate = [
     '[auto-compact-for-claude] client simulation [ClientDefect [Error]: simulation-defect-1111] {',
@@ -97,10 +100,10 @@ test('filterPluginStderr preserves real errors, duplicates, refused defects and 
     '}',
   ];
   const expected = [
-    { markers: ['simulation-defect-1111'] },
-    { markers: ['simulation-defect-unclosed'] },
-    { markers: ['simulation-defect-cause0', 'simulation-defect-cause1'] },
-    { markers: ['simulation-defect-interleaved'] },
+    defect(['simulation-defect-1111']),
+    defect(['simulation-defect-unclosed']),
+    defect(['simulation-defect-cause0', 'simulation-defect-cause1']),
+    defect(['simulation-defect-interleaved']),
   ];
   const input = [
     ...REAL_32_LINES.slice(0, 4),
@@ -111,11 +114,48 @@ test('filterPluginStderr preserves real errors, duplicates, refused defects and 
     ...missingCause,
     ...interleaved,
   ];
-  const result = filterPluginStderr(input, { ignore: [shutdownNoise], expectedClientDefects: expected });
+  const result = matchPluginReports(input, { ignore: [shutdownNoise], expected: expected });
   assert.deepEqual(result.unexpected, [realError, ...duplicate, ...refused, ...unclosed, ...missingCause, ...interleaved]);
   assert.deepEqual(result.unmatched, [
-    { markers: ['simulation-defect-unclosed'] },
-    { markers: ['simulation-defect-cause0', 'simulation-defect-cause1'] },
-    { markers: ['simulation-defect-interleaved'] },
+    defect(['simulation-defect-unclosed']),
+    defect(['simulation-defect-cause0', 'simulation-defect-cause1']),
+    defect(['simulation-defect-interleaved']),
   ]);
+});
+
+test('matchPluginReports consumes a declared report by its subject and kind, once', () => {
+  const modFault = [
+    '[auto-compact-for-claude] conversation agent-1 ObserverModFault [Error]: Claude observer fault in launch launch-1: request.parse unreadable: not valid JSON (fault fault-1)',
+    '    at ObserverModFault (server/model.ts:1:1) {',
+    "  launchId: 'launch-1',",
+    "  stage: 'request.parse'",
+    '}',
+  ];
+  const reuse = [
+    '[auto-compact-for-claude] conversation agent-1 ObserverFileFault [Error]: Claude observer request could not be read',
+    '    at readRequest (server/observer.ts:1:1) {',
+    "  path: '/observers/launch-1/request.json',",
+    '  [cause]: SyntaxError: Unexpected token',
+    '}',
+  ];
+  const declared = [
+    { subject: 'conversation agent-1', kind: 'ObserverModFault', markers: ['request.parse'] },
+    { subject: 'conversation agent-1', kind: 'ObserverFileFault', markers: ['could not be read', 'request.json'] },
+  ];
+  assert.deepEqual(matchPluginReports([...modFault, ...reuse], { expected: declared }), { unexpected: [], unmatched: [] });
+  // Under another subject, of another kind, or a second time, a report is not the declared one.
+  const elsewhere = modFault[0].replace('conversation agent-1', 'conversation agent-2');
+  const result = matchPluginReports([elsewhere, ...modFault.slice(1), ...modFault, ...modFault],
+    { expected: [declared[0], declared[1]] });
+  assert.deepEqual(result.unexpected, [elsewhere, ...modFault.slice(1), modFault[0], ...modFault.slice(1)]);
+  assert.deepEqual(result.unmatched, [declared[1]], 'a declared report that never came fails the run');
+});
+
+test('matchPluginReports accepts a declared report under any subject it names', () => {
+  const line = subject => `[auto-compact-for-claude] ${subject} ObserverModFault [Error]: request.parse unreadable { launchId: 'launch-1' }`;
+  const declared = () => ({ subject: ['conversation agent-1', 'observer folder abc'], kind: 'ObserverModFault', markers: ['request.parse'] });
+  for (const subject of ['conversation agent-1', 'observer folder abc'])
+    assert.deepEqual(matchPluginReports([line(subject)], { expected: [declared()] }), { unexpected: [], unmatched: [] }, subject);
+  assert.deepEqual(matchPluginReports([line('conversation agent-2')], { expected: [declared()] }),
+    { unexpected: [line('conversation agent-2')], unmatched: [declared()] });
 });

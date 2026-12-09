@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { waitFor } from './fixture.mjs';
 import { connectionProxy } from './proxy.mjs';
@@ -820,6 +820,81 @@ export const scenarios = [
     },
   },
   {
+    name: 'a request the observer cannot read blocks a manual /compact until the conversation is reopened in a new launch',
+    async run({ fixture: f, expectedReports }) {
+      const id = await f.agent();
+      const hash = createHash('sha256').update(id).digest('hex');
+      const parent = join(f.home, 'plugin-data/auto-compact-for-claude/observers', hash);
+      const manifest = async () => JSON.parse(await readFile(join(parent, 'current.json'), 'utf8'));
+      const pluginLines = async () => (await f.client.getPluginLogs('auto-compact-for-claude'))
+        .filter(entry => entry.stream === 'stderr').map(entry => String(entry.message));
+      const logged = (texts, label) => waitFor(async () =>
+        (await pluginLines()).some(line => texts.every(text => line.includes(text))), label);
+      const compactions = async () => boundaries(await f.timeline(id)).length;
+      const compactNow = async label => {
+        const row = await scheduled(f, id);
+        const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target });
+        assert.equal(accepted.status, 'running', label);
+        const { receipt, ...evidence } = await settledAgainstEvidence(f, id, accepted.operationId);
+        assert.equal(evidence.outcome, 'succeeded', `${label}: ${JSON.stringify(evidence)}`);
+        return { accepted, receipt };
+      };
+      try {
+        // A healthy Compact now: one public command, one compaction, an attributable receipt.
+        await f.turn(id, 'UNREADABLE_READY: reply without tools.');
+        const { launchId } = await manifest();
+        const first = await compactNow('the first Compact now');
+        assert.equal(first.receipt.launchId, launchId);
+        // Once that operation's request is retired, it is overwritten with text no parser reads.
+        const requestPath = join(parent, launchId, 'request.json');
+        await waitFor(async () => ['settled', 'cancelled'].includes(JSON.parse(await readFile(requestPath, 'utf8')).status),
+          'the operation\'s request retired');
+        await writeFile(requestPath, '{ not json');
+        // A manual /compact is blocked with the reopen instruction, and nothing compacts.
+        await f.turn(id, 'UNREADABLE_BLOCKED: reply without tools.');
+        const before = await compactions();
+        await f.send(id, '/compact');
+        const refused = await waitFor(async () => {
+          const { compact } = await f.ledger(id);
+          return compact?.id === null && compact.status === 'failed' && (await f.row(id)).status !== 'busy' ? compact : null;
+        }, 'manual /compact refused against the unreadable request');
+        assert.match(refused.reason ?? '', /Reopen this conversation, then run \/compact again/);
+        assert.equal(await compactions(), before, 'the refused command compacted nothing');
+        // The Mod recorded why; a read of its ledger reports it once under the conversation.
+        await f.row(id);
+        expectedReports.push({ subject: `conversation ${id}`, kind: 'ObserverModFault', markers: ['request.parse'] });
+        await logged([`conversation ${id}`, 'ObserverModFault', 'request.parse'], 'the observer\'s fault in the plugin log');
+        // Reopening publishes a new launch, since the old one's request cannot be read,
+        // and reports that once too.
+        await f.client.refreshAgent(id);
+        const reopened = await waitFor(async () => {
+          const current = await manifest();
+          if (current.launchId === launchId) return null;
+          const ledger = await f.ledger(id).catch(() => null);
+          return ledger?.launchId === current.launchId ? current : null;
+        }, 'a new launch written by the reopened session');
+        expectedReports.push({ subject: `conversation ${id}`, kind: 'ObserverFileFault',
+          markers: ['request could not be read', launchId] });
+        await logged([`conversation ${id}`, 'ObserverFileFault', 'request could not be read'],
+          'the reuse fault in the plugin log');
+        // An ordinary reply in the new launch, then Compact now compacts normally.
+        await f.turn(id, 'UNREADABLE_REOPENED: reply without tools.');
+        const second = await compactNow('Compact now in the new launch');
+        assert.equal(second.receipt.launchId, reopened.launchId);
+        // The old launch ends; the next plugin instance reads it once more while
+        // pruning it, and removes it. That instance reports under the
+        // conversation if it has already opened or observed it (Paseo 0.16.2
+        // reopens every session after a reload), else under the observer folder.
+        await waitFor(async () => JSON.parse(await readFile(join(parent, launchId, 'ledger.json'), 'utf8')).closed === true,
+          'the old launch closed');
+        expectedReports.push({ subject: [`conversation ${id}`, `observer folder ${hash}`], kind: 'ObserverModFault',
+          markers: ['request.parse'] });
+        assert.equal((await f.client.reloadPlugin('auto-compact-for-claude')).status, 'running');
+        await waitFor(async () => !(await readdir(parent)).includes(launchId), 'the old launch pruned');
+      } finally { await f.rpc('toggle', { agentId: id, enabled: false }); }
+    },
+  },
+  {
     name: 'plugin reload preserves settings, conversation OFF and existing session without replay',
     async run({ fixture: f, model, id, sessionId }) {
       await f.rpc('toggle', { agentId: id, enabled: false });
@@ -1001,11 +1076,11 @@ export const scenarios = [
   },
   {
     name: 'a client defect report reaches the plugin log through Paseo, and a malformed one is refused',
-    async run({ fixture: f, expectedClientDefects }) {
+    async run({ fixture: f, expectedReports }) {
       // Plugin output and the RPC's reply travel apart, so each report carries
       // its own marker and is waited for in the plugin's log.
       const marker = () => `simulation-defect-${randomUUID()}`;
-      const record = markers => { if (Array.isArray(expectedClientDefects)) expectedClientDefects.push({ markers }); };
+      const record = markers => expectedReports.push({ subject: 'client simulation', kind: 'ClientDefect', markers });
       const lines = async () => (await f.client.getPluginLogs('auto-compact-for-claude'))
         .filter(entry => entry.stream === 'stderr').map(entry => entry.message);
       const logged = (text, label) => waitFor(async () => (await lines()).some(line => line.includes(text)), label);

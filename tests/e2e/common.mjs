@@ -64,16 +64,26 @@ export async function pluginStderr(paths) {
 // Paseo delivers agent.close.after during that shutdown. That is the harness, not the plugin.
 export const shutdownNoise = line => /^Lifecycle hook agent\.close\.after failed: Plugin process exited/.test(line);
 
-const SIMULATION_DEFECT_HEADER = `[${PLUGIN}] client simulation `;
-// Every interior line of Node's `util.formatWithOptions` output for a multi-line ClientDefect
-// is either indented (stack frame, `code:`, `[cause]:`, nested `}`) or the closing `] {` of a
-// frames-only stack line. Anything else (including unprefixed or `[paseo]` errors) breaks the block.
-const isDefectContinuationLine = line => line.startsWith('  ') || line.endsWith('] {');
+const REPORT_HEADER = `[${PLUGIN}] `;
+// Every interior line of Node's `util.formatWithOptions` output for a multi-line report is
+// indented (stack frame, field, `[cause]:`, nested `}`), the closing `] {` of a frames-only
+// stack line, or the report's closing `}`. Anything else (including unprefixed or `[paseo]`
+// lines, and the first line of the next report) ends the report.
+const isContinuationLine = line => !line.startsWith(REPORT_HEADER) &&
+  (line.startsWith('  ') || line.endsWith('] {') || line === '}');
+// A report is whole when each `{` that ends one of its lines is closed by a `}` line, so a
+// report another line cut into is never taken for a declared one.
+const opensBlock = line => line.trimEnd().endsWith('{');
+const closesBlock = line => /^\s*\},?$/.test(line);
 
-// Consume only the exact deliberate `client-defect` reports logged by the simulation
-// scenario (single-line or multi-line Node `util.formatWithOptions` blocks), leaving
-// every real plugin error, duplicate report, or leaked refused report in `unexpected`.
-export function filterPluginStderr(lines, { ignore = [], expectedClientDefects = [] } = {}) {
+// The one matcher of the plugin's log for the native and E2E runs. A scenario declares each
+// report it causes by the subject it is logged under (or the subjects it may be logged
+// under, when which one the plugin knows is a race of the host's), the kind of error (the logged name,
+// such as `ObserverModFault` or `ClientDefect`) and markers the report must carry, the first
+// one on its first line. Each declaration consumes one whole report. Every other report,
+// line or broken block is `unexpected`, and every declaration no report consumed is
+// `unmatched`; a run fails on either.
+export function matchPluginReports(lines, { ignore = [], expected = [] } = {}) {
   const split = lines
     .flatMap(entry => String(entry).split(/\r?\n/))
     .filter(line => !ignore.some(fn => fn(line)));
@@ -81,30 +91,20 @@ export function filterPluginStderr(lines, { ignore = [], expectedClientDefects =
   const unexpected = [];
   for (let i = 0; i < split.length; i++) {
     const line = split[i];
-    if (!line.startsWith(SIMULATION_DEFECT_HEADER)) {
+    if (!line.startsWith(REPORT_HEADER)) {
       unexpected.push(line);
       continue;
     }
-    let end = -1;
-    if (/\s\{[^}]*\bcode:[^}]*\}$/.test(line)) {
-      end = i;
-    } else {
-      for (let j = i + 1; j < split.length; j++) {
-        if (split[j] === '}') { end = j; break; }
-        if (!isDefectContinuationLine(split[j])) break;
-      }
-    }
-    if (end < 0) {
-      unexpected.push(line);
-      continue;
-    }
-    const block = split.slice(i, end + 1).join('\n');
-    const matchIndex = expectedClientDefects.findIndex((expected, index) =>
+    let end = i;
+    while (end + 1 < split.length && isContinuationLine(split[end + 1])) end++;
+    const block = split.slice(i, end + 1);
+    const whole = block.filter(opensBlock).length === block.filter(closesBlock).length;
+    const text = block.join('\n');
+    const matchIndex = whole ? expected.findIndex((declared, index) =>
       !consumed.has(index) &&
-      Array.isArray(expected?.markers) &&
-      expected.markers.length > 0 &&
-      line.includes(expected.markers[0]) &&
-      expected.markers.every(marker => block.includes(marker)));
+      [declared.subject].flat().some(subject => line.startsWith(`${REPORT_HEADER}${subject} `)) &&
+      text.includes(declared.kind) &&
+      (declared.markers ?? []).every((marker, position) => (position === 0 ? line : text).includes(marker))) : -1;
     if (matchIndex < 0) {
       unexpected.push(line);
       continue;
@@ -112,6 +112,6 @@ export function filterPluginStderr(lines, { ignore = [], expectedClientDefects =
     consumed.add(matchIndex);
     i = end;
   }
-  const unmatched = expectedClientDefects.filter((_, index) => !consumed.has(index));
+  const unmatched = expected.filter((_, index) => !consumed.has(index));
   return { unexpected, unmatched };
 }

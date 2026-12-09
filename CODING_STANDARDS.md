@@ -30,7 +30,7 @@ A rule lives in the module that owns it, and every caller asks that module. The 
 
 Every duration is a named constant with a unit suffix (`_MS`) and a comment that says why it has that value. Tests assert the agreed values. A bare number of milliseconds in logic is a finding.
 
-Lint enforces this for the delay argument of timer calls in product code (`setTimeout`, `setInterval`, `bounded`, a clock's `every`, `AbortSignal.timeout`); other durations in logic are left to review.
+Lint enforces this for the delay argument of timer calls in product code (`setTimeout`, `setInterval`, `bounded`, a clock's `every` or `after`, `AbortSignal.timeout`); other durations in logic are left to review.
 
 ## Decisions apart from effects
 
@@ -38,7 +38,7 @@ Keep decisions as pure functions that take the current time and state as input (
 
 A component takes its clock as a required option, never a default, and reads it once per decision: every comparison that decision makes and every field it writes use that one value, and a helper the decision calls is given it. What must vary, such as a retry's jitter, is derived from the decision's input, so the same input gives the same decision. Intervals the plugin measures within its process, such as how long since a scan, a history read or a save, how long a pass holds the next or how long a send is observed live, run on the timers' elapsed clock, so a wall clock stepping back or forward changes none of them; deadlines and ages compared with stored times, such as a request's send deadline or a record's retention, use the wall clock, since those times outlive the process. A timer armed after other work is armed for the time its decision chose, not for a delay computed before that work. Lint rejects `Date.now` and `Math.random` in server and shared code; a repeated read within one decision is left to review.
 
-Server code (`server/`, `shared/`) waits on time only through the injected timers (`Timers`), whose one real implementation is `systemTimers` in `server/deadline.ts`; the plugin's entry point wires real time in. So a unit test drives every wait the code makes and can tell when it has nothing left to run. Lint rejects a global timer or immediate, `AbortSignal.timeout` and the timer modules there. `server/deadline.ts`, which holds `systemTimers`, is the one server file that may call the global `setTimeout`, a file entry in `eslint.config.mjs`; that the call stays inside `systemTimers` is left to review.
+Server code (`server/`, `shared/`) waits on time only through the injected timers (`Timers`), whose one real implementation is `systemTimers` in `server/deadline.ts`; the plugin's entry point wires real time in. So a unit test drives every wait the code makes and can tell when it has nothing left to run. Lint rejects a global timer or immediate, `AbortSignal.timeout` and the timer modules there. `server/deadline.ts`, which holds `systemTimers`, is the one server file that may call the global `setTimeout`, a file entry in `eslint.config.mjs`; that the call stays inside `systemTimers` is left to review. The Claude observer (`server/observer-source.mjs`) runs in Claude Code's Mod runtime instead: it waits on time only through the Mod's `clock`, and it and the shared modules it embeds use only the globals that runtime provides, which lint checks.
 
 ## Never send twice
 

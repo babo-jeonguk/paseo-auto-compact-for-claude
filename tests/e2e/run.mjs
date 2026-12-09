@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { scenarios } from '../simulation/scenarios.mjs';
-import { cliPackagePath, filterPluginStderr, installedPlugin, parseOptions, pluginStderr, PLUGIN, remoteRevision, revisionOf, shutdownNoise, SOURCE as DEFAULT_SOURCE } from './common.mjs';
+import { cliPackagePath, installedPlugin, matchPluginReports, parseOptions, pluginStderr, PLUGIN, remoteRevision, revisionOf, shutdownNoise, SOURCE as DEFAULT_SOURCE } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
@@ -204,12 +204,12 @@ check(`updating to ${TO} again restores operation without replay`, async () => {
 // ---- 6. daemon log ------------------------------------------------------------------------------
 check('daemon log has no plugin errors', async () => {
   const lines = await pluginLog();
-  const { unexpected, unmatched } = filterPluginStderr(lines, {
+  const { unexpected, unmatched } = matchPluginReports(lines, {
     ignore: [shutdownNoise],
-    expectedClientDefects: context.expectedClientDefects,
+    expected: context.expectedReports,
   });
   report.pluginErrorLines = unexpected.slice(0, 40);
-  assert.deepEqual(unmatched, [], 'every deliberate simulation defect report must appear in the daemon log');
+  assert.deepEqual(unmatched, [], 'every report a scenario declared must appear in the daemon log');
   assert.deepEqual(unexpected, []);
 });
 
@@ -241,7 +241,7 @@ try {
     providerEnv: { HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl, https_proxy: proxyUrl, http_proxy: proxyUrl,
       NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' },
     install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', FROM, '--json'); } });
-  context = { fixture, model, expectedClientDefects: [] };
+  context = { fixture, model, expectedReports: [] };
   for (const { name, run } of checks) {
     const started = Date.now();
     console.log(`RUN  ${name}`);

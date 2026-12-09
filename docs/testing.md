@@ -120,11 +120,11 @@ node --no-maglev tests/simulation/lifecycle.mjs cleanup
 
 Results are written under `test-results/<platform>-<arch>/paseo-<version>/`:
 
-- `report.json`: OS/version/source fingerprints, per-scenario pass/fail/duration, model-request metadata, failure state, retained temporary path and, for an OS or Claude Code version mismatch, `mismatch` with the failed check and the found and expected values.
+- `report.json`: OS/version/source fingerprints, per-scenario pass/fail/duration, model-request metadata, failure state, retained temporary path, the first plugin log lines no scenario declared and, for an OS or Claude Code version mismatch, `mismatch` with the failed check and the found and expected values.
 - `junit.xml`: CI-compatible failures and explicit not-run cases.
 - `daemon-1.log`, `daemon-2.log`: initial daemon and restart diagnostics.
 
-The command exits nonzero for failed setup, a failed scenario, an OS or Claude Code version mismatch or failed cleanup. It never turns missing tools or unsupported native execution into a pass. Report files are ignored by Git and excluded from npm packages. Save a run's directory elsewhere if you want to compare multiple runs locally.
+After the scenarios, the run reads the plugin's log: each scenario declares the reports it causes by subject and kind (`matchPluginReports` in `tests/e2e/common.mjs`, which the E2E runs use too), and any other report, or a declared one that never came, fails the run. The command exits nonzero for failed setup, a failed scenario, a plugin log that does not match its declared reports, an OS or Claude Code version mismatch or failed cleanup. It never turns missing tools or unsupported native execution into a pass. Report files are ignored by Git and excluded from npm packages. Save a run's directory elsewhere if you want to compare multiple runs locally.
 
 ## Options and version updates
 

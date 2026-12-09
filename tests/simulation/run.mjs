@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { startFixture } from './fixture.mjs';
 import { startModel } from './model.mjs';
 import { scenarios } from './scenarios.mjs';
+import { matchPluginReports, PLUGIN, shutdownNoise } from '../e2e/common.mjs';
 import { PreflightMismatch, acquireNativeSlot, requireClaudeVersion, requireMatch } from './execution.mjs';
 import { paseoPackages, requiredCapabilities } from './paseo-versions.mjs';
 
@@ -108,7 +109,9 @@ try {
   model = await startModel();
   fixture = await startFixture({ root, plugin, cliPackage, appVersion: report.appVersion,
     binary, model, reportDir, readyTimeoutMs: 240_000 });
-  context = { fixture, model };
+  // Each scenario declares the plugin reports it causes; the run's last check
+  // reads the plugin's log against them.
+  context = { fixture, model, expectedReports: [] };
   for (const scenario of scenarios) {
     const started = Date.now();
     console.log(`RUN  ${scenario.name}`);
@@ -123,6 +126,22 @@ try {
       console.log(`${skipped ? 'SKIP' : 'PASS'} ${scenario.name}${detail ? ` ${JSON.stringify(detail)}` : ''}`);
     } catch (error) {
       report.checks.push({ name: scenario.name, result: 'failed', durationMs: Date.now() - started, error: String(error.stack ?? error) });
+      throw error;
+    }
+  }
+  {
+    const name = 'the plugin log holds exactly the reports the scenarios declared';
+    const started = Date.now();
+    const lines = (await fixture.client.getPluginLogs(PLUGIN))
+      .filter(entry => entry.stream === 'stderr').map(entry => String(entry.message));
+    const { unexpected, unmatched } = matchPluginReports(lines, { ignore: [shutdownNoise], expected: context.expectedReports });
+    report.pluginErrorLines = unexpected.slice(0, 40);
+    try {
+      assert.deepEqual(unmatched, [], 'every report a scenario declared must appear in the plugin log');
+      assert.deepEqual(unexpected, [], 'no report a scenario did not declare');
+      report.checks.push({ name, result: 'passed', durationMs: Date.now() - started });
+    } catch (error) {
+      report.checks.push({ name, result: 'failed', durationMs: Date.now() - started, error: String(error.stack ?? error) });
       throw error;
     }
   }
