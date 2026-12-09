@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { InvalidObserverRequest, parseObserverRequest } from "../shared/observer.ts";
+import {
+  InvalidObserverRequest, MOD_FAULT_LIMIT, MOD_FAULT_MESSAGE_MAX, OBSERVER_FILE_MAX_BYTES, OBSERVER_ID_MAX_LENGTH,
+  parseCheckedState, parseModFaults, parseObserverRequest,
+} from "../shared/observer.ts";
 import { anInstanceOf, assertSame } from "./support/same.ts";
 
 // A request as the server publishes it, with every field a guard compares.
@@ -90,4 +93,107 @@ test("bad JSON, a value that is not a record, and a record with no usable status
   // would let a manual /compact through unchecked.
   assertSame(parse(preparedFields), invalid("status"), "a prepared request with its status removed");
   assertSame(parse({ id: "operation-1" }), invalid("status"), "a record that names only an operation");
+});
+
+test("the observer limits are the agreed values", () => {
+  assertSame({ OBSERVER_FILE_MAX_BYTES, OBSERVER_ID_MAX_LENGTH, MOD_FAULT_LIMIT, MOD_FAULT_MESSAGE_MAX },
+    { OBSERVER_FILE_MAX_BYTES: 32_768, OBSERVER_ID_MAX_LENGTH: 256, MOD_FAULT_LIMIT: 8, MOD_FAULT_MESSAGE_MAX: 500 });
+});
+
+// An identity the observer copies into a receipt path or a ledger must stay
+// encodable and within the bound; the server writes UUIDs.
+const longest = "x".repeat(OBSERVER_ID_MAX_LENGTH);
+const tooLong = "x".repeat(OBSERVER_ID_MAX_LENGTH + 1);
+const loneSurrogate = "operation-\ud800";
+
+test("every identity a request names is a well-formed string within the bound, or the request is unreadable", () => {
+  for (const field of ["id", "preparation", "launchId", "generation", "sessionId"]) {
+    assertSame(parse({ ...prepared, [field]: longest }), { kind: "prepared", request: { ...preparedFields, [field]: longest } },
+      `${field} at the bound reads`);
+    assertSame(parse({ ...prepared, [field]: tooLong }), invalid(field), `${field} past the bound`);
+    assertSame(parse({ ...prepared, [field]: loneSurrogate }), invalid(field), `${field} with a lone surrogate`);
+  }
+  for (const status of ["settled", "cancelled"]) for (const field of ["id", "preparation"]) {
+    const retired = { id: "operation-1", preparation: "preparation-1", status };
+    assertSame(parse({ ...retired, [field]: tooLong }), invalid(field), `${status} ${field} past the bound`);
+    assertSame(parse({ ...retired, [field]: loneSurrogate }), invalid(field), `${status} ${field} with a lone surrogate`);
+  }
+});
+
+test("a request's revision and clock epoch are safe integers, so a value copied into a receipt stays readable", () => {
+  for (const field of ["revision", "clockEpoch"]) {
+    assertSame(parse({ ...prepared, [field]: Number.MAX_SAFE_INTEGER }),
+      { kind: "prepared", request: { ...preparedFields, [field]: Number.MAX_SAFE_INTEGER } }, `${field} at the largest safe integer`);
+    assertSame(parse({ ...prepared, [field]: 2 ** 53 }), invalid(field), `${field} past the safe integers`);
+  }
+});
+
+// The checked state as a ledger persists it; the Mod's restore and the
+// server's reuse check read it through this one validator.
+const invalidField = field => ({ kind: "invalid", field });
+
+test("the persisted checked state is a bounded preparation key or null, and a boolean or absent unknown flag", () => {
+  assertSame(parseCheckedState({ checkedPreparation: "preparation-1", checkedUnknown: true }),
+    { kind: "valid", checkedPreparation: "preparation-1", checkedUnknown: true });
+  assertSame(parseCheckedState({ checkedPreparation: null }), { kind: "valid", checkedPreparation: null, checkedUnknown: false },
+    "a ledger from the build before this one has no unknown flag");
+  assertSame(parseCheckedState({ checkedPreparation: longest, checkedUnknown: false }),
+    { kind: "valid", checkedPreparation: longest, checkedUnknown: false });
+  for (const checkedPreparation of ["", 1, tooLong, loneSurrogate, undefined])
+    assertSame(parseCheckedState(checkedPreparation === undefined ? {} : { checkedPreparation }), invalidField("checkedPreparation"),
+      `checkedPreparation ${JSON.stringify(checkedPreparation)}`);
+  for (const checkedUnknown of [null, "true", 1])
+    assertSame(parseCheckedState({ checkedPreparation: null, checkedUnknown }), invalidField("checkedUnknown"),
+      `checkedUnknown ${JSON.stringify(checkedUnknown)}`);
+});
+
+// A fault as the Mod persists it, stamped by the save that wrote it.
+const fault = {
+  id: "fault-1", generation: "generation-1", at: 1_000_000, stage: "request.parse", kind: "unreadable",
+  message: "not valid JSON",
+};
+
+test("persisted diagnostics read as the faults, the dropped count and the generation that started it", () => {
+  const full = { ...fault, operationId: "operation-1", preparation: "preparation-1", called: true };
+  assertSame(parseModFaults({ faults: [fault, full], faultsDropped: 2, faultsDroppedSince: "generation-1" }),
+    { kind: "valid", faults: [fault, full], faultsDropped: 2, faultsDroppedSince: "generation-1" });
+  assertSame(parseModFaults({}), { kind: "valid", faults: [], faultsDropped: 0, faultsDroppedSince: null },
+    "a ledger from the build before this one has no diagnostics");
+  assertSame(parseModFaults({ faults: [fault], faultsDropped: 0 }),
+    { kind: "valid", faults: [fault], faultsDropped: 0, faultsDroppedSince: null }, "nothing dropped needs no origin");
+  assertSame(parseModFaults({ faults: [{ ...fault, addedLater: 1 }] }),
+    { kind: "valid", faults: [fault], faultsDropped: 0, faultsDroppedSince: null },
+    "a field a later build adds to a fault is not part of it here");
+  const limit = Array.from({ length: MOD_FAULT_LIMIT }, (_, index) => ({ ...fault, id: `fault-${index}` }));
+  assertSame(parseModFaults({ faults: limit }), { kind: "valid", faults: limit, faultsDropped: 0, faultsDroppedSince: null });
+  const message = "m".repeat(MOD_FAULT_MESSAGE_MAX);
+  assertSame(parseModFaults({ faults: [{ ...fault, message }] }),
+    { kind: "valid", faults: [{ ...fault, message }], faultsDropped: 0, faultsDroppedSince: null });
+});
+
+test("diagnostics that break their shape are invalid, naming the first field that does", () => {
+  const cases = [
+    [{ faults: {} }, "faults"],
+    [{ faults: Array.from({ length: MOD_FAULT_LIMIT + 1 }, (_, index) => ({ ...fault, id: `fault-${index}` })) }, "faults"],
+    [{ faults: [null] }, "faults"],
+    [{ faults: [{ ...fault, id: "" }] }, "faults.id"],
+    [{ faults: [{ ...fault, id: tooLong }] }, "faults.id"],
+    [{ faults: [{ ...fault, generation: loneSurrogate }] }, "faults.generation"],
+    [{ faults: [{ ...fault, at: null }] }, "faults.at"],
+    [{ faults: [{ ...fault, at: "1" }] }, "faults.at"],
+    [{ faults: [{ ...fault, stage: "" }] }, "faults.stage"],
+    [{ faults: [{ ...fault, kind: 1 }] }, "faults.kind"],
+    [{ faults: [{ ...fault, message: "m".repeat(MOD_FAULT_MESSAGE_MAX + 1) }] }, "faults.message"],
+    [{ faults: [{ ...fault, message: "two\nlines" }] }, "faults.message"],
+    [{ faults: [{ ...fault, operationId: "" }] }, "faults.operationId"],
+    [{ faults: [{ ...fault, preparation: tooLong }] }, "faults.preparation"],
+    [{ faults: [{ ...fault, called: "true" }] }, "faults.called"],
+    [{ faultsDropped: -1, faultsDroppedSince: "generation-1" }, "faultsDropped"],
+    [{ faultsDropped: 2 ** 53, faultsDroppedSince: "generation-1" }, "faultsDropped"],
+    [{ faultsDropped: 1.5, faultsDroppedSince: "generation-1" }, "faultsDropped"],
+    [{ faultsDropped: 1 }, "faultsDroppedSince"],
+    [{ faultsDropped: 1, faultsDroppedSince: "" }, "faultsDroppedSince"],
+    [{ faultsDroppedSince: 1 }, "faultsDroppedSince"],
+  ];
+  for (const [value, field] of cases) assertSame(parseModFaults(value), invalidField(field), JSON.stringify(value));
 });

@@ -13,6 +13,14 @@ export const CLOCK_STEP_TOLERANCE_MS = 10_000;
 // The refusal code a newer generation of the same launch records when Claude's
 // query restarted before a prepared /compact ran.
 export const QUERY_RESTARTED_REFUSAL = "query_restarted";
+// Ledgers, receipts and requests are small; a larger file is not one of ours.
+export const OBSERVER_FILE_MAX_BYTES = 32_768;
+// The server writes UUIDs; an identity longer than this is not one of its.
+export const OBSERVER_ID_MAX_LENGTH = 256;
+// The Mod keeps at most this many faults in its ledger, dropping the oldest.
+export const MOD_FAULT_LIMIT = 8;
+// A fault's message is one line of at most this many characters.
+export const MOD_FAULT_MESSAGE_MAX = 500;
 
 // A prepared request as every guard compares it. Fields this release does not
 // know are kept beside these, so a record from another release still reads.
@@ -139,4 +147,42 @@ export function parseObserverRequest(text: string): ParsedObserverRequest {
     return { kind: status, id: record.id, ...(namesPreparation ? { preparation } : {}) };
   }
   return { kind: "other", status };
+}
+
+class NotImplemented extends Error {}
+
+// The checked state a ledger persists: the last preparation key any /compact
+// was checked against, and whether a generation could not tell.
+export type CheckedState =
+  | { kind: "valid"; checkedPreparation: string | null; checkedUnknown: boolean }
+  | { kind: "invalid"; field: string };
+
+// The one validator of a ledger's checked state, for the Mod's restore and the
+// server's reuse check.
+export function parseCheckedState(_ledger: Record<string, unknown>): CheckedState {
+  throw new NotImplemented("parseCheckedState");
+}
+
+// A fault as the Mod persists it, stamped (`at`) by the save that wrote it.
+export type ModFault = {
+  id: string;
+  generation: string;
+  at: number;
+  stage: string;
+  kind: string;
+  message: string;
+  operationId?: string;
+  preparation?: string;
+  called?: boolean;
+};
+// A ledger's diagnostics: its faults, how many were dropped past the limit,
+// and the generation that started that count.
+export type ModDiagnostics =
+  | { kind: "valid"; faults: ModFault[]; faultsDropped: number; faultsDroppedSince: string | null }
+  | { kind: "invalid"; field: string };
+
+// The one validator of a ledger's diagnostics, for the Mod's restore and the
+// server's decoder.
+export function parseModFaults(_ledger: Record<string, unknown>): ModDiagnostics {
+  throw new NotImplemented("parseModFaults");
 }
