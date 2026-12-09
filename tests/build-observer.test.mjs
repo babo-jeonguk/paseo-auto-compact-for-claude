@@ -131,6 +131,33 @@ test('the generated Mod is one module with no imports that evaluates and registe
     'a checkout with CRLF line endings builds the same bundle');
 });
 
+// The payload is one module, so a shared value must keep its own name there:
+// a local export list is dropped with the rest of the module's exports, and
+// an export under another name, or a default one, has no name to keep.
+test('a shared module may export its values in a list, but not under another name or as a default', async (t) => {
+  const scope = cleanupScope(t);
+  const listed = await realFolder(scope);
+  await inputs(listed, { shared: 'const SHARED_VALUE: number = 30_000;\nexport { SHARED_VALUE };\n' });
+  await build(scope, listed);
+  const { observerAsset } = await import(pathToFileURL(bundlePath(listed)).href);
+  const launch = await realFolder(scope);
+  const register = join(launch, 'register.mjs');
+  await writeFile(register, observerAsset.source + '\nexport function register(on) { registerObserver(on, {}); }\n');
+  const registered = [];
+  (await import(pathToFileURL(register).href)).register((...args) => registered.push(args));
+  assert.deepEqual(registered, [['session.start', { queue: 'function', value: 30_000, configuration: {} }]]);
+  for (const [what, shared] of Object.entries({
+    'a renamed export': 'const value: number = 30_000;\nexport { value as SHARED_VALUE };\n',
+    'a default export': 'export const SHARED_VALUE: number = 30_000;\nexport default SHARED_VALUE;\n',
+  })) {
+    const root = await realFolder(scope);
+    await inputs(root, { shared });
+    const failed = await failure(scope, root);
+    assert.equal(failed?.code, 1, `${what}: the build fails`);
+    assert.ok(failed.stderr.includes('InvalidObserverBundle: '), `${what}: ${failed.stderr}`);
+  }
+});
+
 test('a Mod source that imports anything but named shared code is refused with its own type', async (t) => {
   const scope = cleanupScope(t);
   const sources = {

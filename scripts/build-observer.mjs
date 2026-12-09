@@ -63,9 +63,18 @@ function exportedNames(file, sourcePath) {
         throw new InvalidObserverBundle('A shared module may not re-export another module',
           { sourcePath, specifier: statement.moduleSpecifier.getText(file) });
       if (statement.exportClause && ts.isNamedExports(statement.exportClause))
-        for (const element of statement.exportClause.elements) names.add(element.name.text);
+        for (const element of statement.exportClause.elements) {
+          // The payload drops the list, so only the value's own name reaches the Mod.
+          if (element.propertyName)
+            throw new InvalidObserverBundle('A shared module may not export a value under another name',
+              { sourcePath, importedName: element.name.text });
+          names.add(element.name.text);
+        }
       continue;
     }
+    if (ts.isExportAssignment(statement) ||
+        modifiersOf(statement).some(modifier => modifier.kind === ts.SyntaxKind.DefaultKeyword))
+      throw new InvalidObserverBundle('A shared module may not have a default export', { sourcePath });
     if (!exported(statement)) continue;
     if (ts.isVariableStatement(statement)) {
       for (const declaration of statement.declarationList.declarations)
@@ -123,11 +132,10 @@ function withoutExports(text, sourcePath) {
   const file = parse(sourcePath, text, ts.ScriptKind.JS);
   const edits = [];
   for (const statement of file.statements) {
+    // A local export list, `export {}` from a type-only module included: its
+    // names are already declared in the payload under the same names.
     if (ts.isExportDeclaration(statement)) {
-      // Transpile emits `export {}` to keep a type-only module a module.
-      if (statement.exportClause && ts.isNamedExports(statement.exportClause) &&
-          statement.exportClause.elements.length === 0)
-        edits.push({ start: statement.getStart(file), end: statement.getEnd() });
+      edits.push({ start: statement.getStart(file), end: statement.getEnd() });
       continue;
     }
     const keyword = modifiersOf(statement).find(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword);
