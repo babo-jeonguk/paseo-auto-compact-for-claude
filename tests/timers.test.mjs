@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fakeTimers, reusedHandleTimers, undefinedHandleTimers } from './support/timers.ts';
+import { fakeTimers, modClock, reusedHandleTimers, undefinedHandleTimers } from './support/timers.ts';
+import { testClock } from './support/test-clock.ts';
 
 // A promise chain of many steps, which settles after all of them, as work a
 // callback starts does. A later turn comes after every one; a microtask that
@@ -159,4 +160,90 @@ test('the handle fakes keep the forms bounded() must clear by: no handle, and a 
   assert.equal(reused.pending, 1);
   reused.fire(1);
   assert.deepEqual(ran, ['first', 'third']);
+});
+
+// The Mod clock adapter, on the shared test clock, as observer tests drive it.
+// Its methods are taken off the adapter, as the observer calls them on `$.clock`.
+const modFixture = () => {
+  const clock = testClock();
+  const mod = modClock(clock);
+  return { clock, mod, after: mod.after, every: mod.every };
+};
+
+test('Mod clock: after runs once at its delay, and its handle is synchronous and idempotent', async () => {
+  const { clock, after } = modFixture();
+  const ran = [];
+  const handle = after(1000, () => ran.push(clock.timers.now()));
+  assert.equal(typeof handle.then, 'undefined', 'the handle is not a promise');
+  await clock.to(999);
+  assert.deepEqual(ran, []);
+  await clock.to(1000);
+  assert.deepEqual(ran, [1000]);
+  handle.cancel();
+  handle.cancel();
+  const cancelled = after(500, () => ran.push('cancelled'));
+  cancelled.cancel();
+  cancelled.cancel();
+  await clock.to(2000);
+  assert.deepEqual(ran, [1000], 'a cancelled after never runs');
+  assert.equal(clock.timers.pending, 0);
+});
+
+test('Mod clock: every runs at a fixed interval from arming while its callbacks overlap', async () => {
+  const { clock, every } = modFixture();
+  const started = [];
+  // Each callback stays pending for the whole test, as a slow reading does.
+  const never = new Promise(() => {});
+  await clock.to(250);
+  const handle = every(500, () => { started.push(clock.timers.now()); return never; });
+  await clock.to(749);
+  assert.deepEqual(started, []);
+  await clock.to(1750);
+  assert.deepEqual(started, [750, 1250, 1750]);
+  handle.cancel();
+  handle.cancel();
+  await clock.to(3000);
+  assert.deepEqual(started, [750, 1250, 1750], 'a cancelled every runs no more');
+  assert.equal(clock.timers.pending, 0);
+});
+
+test('Mod clock: a cancel from inside its own callback stops every', async () => {
+  const { clock, every } = modFixture();
+  const started = [];
+  const handle = every(500, () => { started.push(clock.timers.now()); if (started.length === 2) handle.cancel(); });
+  await clock.to(3000);
+  assert.deepEqual(started, [500, 1000]);
+  assert.equal(clock.timers.pending, 0);
+});
+
+test('Mod clock: a callback that throws or rejects stops nothing, and its error is kept', async () => {
+  const { clock, mod, after, every } = modFixture();
+  const started = [];
+  const thrown = new Error('thrown'), rejected = new Error('rejected');
+  const handle = every(500, () => {
+    started.push(clock.timers.now());
+    if (started.length === 1) throw thrown;
+    if (started.length === 2) return Promise.reject(rejected);
+  });
+  after(700, () => { throw thrown; });
+  await clock.to(1500);
+  handle.cancel();
+  assert.deepEqual(started, [500, 1000, 1500]);
+  assert.deepEqual(mod.failures, [thrown, thrown, rejected]);
+});
+
+test('Mod clock: now is an awaited wall read that a wall step moves alone', async () => {
+  const { clock, mod, after } = modFixture();
+  const read = mod.now();
+  assert.ok(read instanceof Promise, 'now() is awaited');
+  assert.equal(await read, 1_000_000);
+  const ran = [];
+  after(1000, () => ran.push('due'));
+  clock.stepWall(-5_000);
+  assert.equal(await mod.now(), 995_000);
+  await clock.to(999);
+  assert.deepEqual(ran, [], 'a wall step back does not delay or advance a pending after');
+  await clock.to(1000);
+  assert.deepEqual(ran, ['due']);
+  assert.equal(await mod.now(), 996_000);
 });
