@@ -25,13 +25,20 @@ import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
 import { SubjectFailure } from "./report";
 import { gate, held } from "../tests/support/gate";
-import { paseoHome, pluginHost } from "../tests/support/plugin-host";
+import { paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
+import { observerFake, preparedRequest, storedOperation } from "../tests/support/builders";
+import type { GatewayAgent, GatewayAgentRefetch, GatewayTimelineEvent, TimelineItem } from "./host";
 import { waitAll } from "./group";
 import type {
-  PluginHandlerContext,
   PluginHookEvents,
   PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
+
+// A message the host's live timeline sends, as the tests write it: what the
+// gateway reads, and fields a real message also carries that it ignores.
+type HostMessage = { agentId: string; subscriptionId?: string;
+  event: GatewayTimelineEvent["event"] & { provider?: string; epoch?: string; seq?: number; retireFromSeq?: number;
+    error?: string } };
 
 // The wall clock's start, which every gateway test's clock (`testClock(START)`) reads from.
 const START = 1_000_000;
@@ -47,7 +54,7 @@ async function observation(gateway: { refresh(agentId: string): Promise<Observat
 
 function fixture(
   scope: CleanupScope,
-  items: unknown[],
+  items: TimelineItem[],
   outcome: unknown = { kind: "completed" },
   changeSession = false,
   liveItems = items,
@@ -73,7 +80,7 @@ function fixture(
   scope.defer(() => host.stop());
   let sends = 0;
   let native = "native-a";
-  const agent = {
+  const agent: GatewayAgent = {
     id: "a",
     provider: "claude",
     cwd: "/work",
@@ -95,11 +102,11 @@ function fixture(
     background: false,
     metadata: {},
   };
-  let liveListener: ((message: unknown) => void) | undefined;
+  let liveListener: ((message: HostMessage) => void) | undefined;
   const ref = {
     timeline: {
-      refetch: async () => ({ entries: [] as Array<{ turnId: string | null; item: unknown }> }),
-      subscribe: (listener: (message: unknown) => void) => {
+      refetch: async () => ({ entries: [] as Array<{ turnId: string | null; item: TimelineItem }> }),
+      subscribe: (listener: (message: GatewayTimelineEvent) => void) => {
         liveListener = listener;
         return Object.assign(() => {}, {
           ready: Promise.resolve(),
@@ -108,7 +115,7 @@ function fixture(
       },
     },
     // The host's answer: the conversation, or null once it is gone.
-    refresh: async (): Promise<{ agent: Record<string, unknown> } | null> => ({
+    refresh: async (): Promise<GatewayAgentRefetch | null> => ({
       agent: { ...agent, persistence: { sessionId: native } },
     }),
     send: async (_text: string, options: { messageId: string }) => {
@@ -142,7 +149,7 @@ function fixture(
     timeline: {
       refetch: recorded("refetch", () => ref.timeline.refetch()),
       // Subscribing answers at once; its readiness is waited on from then.
-      subscribe: (listener: (message: unknown) => void) => {
+      subscribe: (listener: (message: GatewayTimelineEvent) => void) => {
         const at = clock.timers.now();
         calls.push({ name: "subscribe", startedAt: at, endedAt: at });
         clock.changed();
@@ -153,10 +160,10 @@ function fixture(
     refresh: recorded("refresh", () => ref.refresh()),
     send: recorded("send", (text: string, options: { messageId: string }) => ref.send(text, options)),
   };
-  host.attach({
+  host.attach(paseoHost({
     config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => recordedRef },
-  } as unknown as PluginHandlerContext["paseo"]);
+  }));
   return { ...host, ...attempts(host, clock.now, recorded), ref, clock, sendCount: () => sends, answers: () => answers,
     // When each call named `name` started, in order.
     starts: (name: string) => calls.filter(call => call.name === name).map(call => call.startedAt),
@@ -170,7 +177,7 @@ function fixture(
     inspect: (operation: StoredOperation) => host.gateway.inspect(operation, work => work()),
     setAgent: (patch: Record<string, unknown>) => Object.assign(agent, patch),
     // Sends a message on the live timeline the attempt subscribed to last.
-    emit: (message: unknown) => present(liveListener, "the attempt's live timeline")(message) };
+    emit: (message: HostMessage) => present(liveListener, "the attempt's live timeline")(message) };
 }
 
 // The worker's part in an attempt a test starts without one: a fresh
@@ -289,17 +296,16 @@ test("completed command ownership is released", async (t) => {
 
 type Receipt = { status: 'completed' | 'failed' | 'unknown'; detail: string };
 function observer(result: Receipt | null) {
-  const operation = { id: 'operation-1', launchId: 'launch', generation: 'generation',
-    sessionId: 'native-a', revision: 1, preparedAt: START, expiresAt: START + 30000,
-    directory: '/unused', status: 'prepared', requireCache: true } as unknown as Prepared;
-  const native = {
+  const operation = preparedRequest({ id: 'operation-1', preparedAt: START, expiresAt: START + 30000 });
+  const native = observerFake({
     read: async () => ({ kind: 'ledger' as const, directory: '/unused', ledger: {
       version: 1 as const, launchId: 'launch', generation: 'generation', sessionId: 'native-a',
       updatedAt: START, revision: 1, activeTurns: [], pendingInputs: 0, ordinaryEndedAt: 1000,
-      ordinaryRevision: 1, cacheDeadline: START + 300000, compact: null, closed: false,
+      ordinaryRevision: 1, cacheDeadline: START + 300000, cache: null, compact: null, closed: false,
+      clockEpoch: 0, cacheRequest: null, transcriptPath: null,
     } }),
-    prepareSession: async (request: never) => ({ request, failures: [] }),
-    prepare: (_agent: unknown, _cache: boolean, _expires: number, id: string) =>
+    prepareSession: async (request: PluginSessionOpenRequest) => ({ request, failures: [] }),
+    prepare: (_agent: unknown, _cache: boolean, _expires: number, id = operation.id) =>
       preparation(async () => ({ ...operation, id })),
     readiness: () => null,
     startedHere: (_agentId: string, _launchId: string) => true,
@@ -310,7 +316,7 @@ function observer(result: Receipt | null) {
     recoverPrepared: async () => {},
     // A finished operation's request: nothing is left to retire here.
     release: async () => {},
-  } as unknown as Observer;
+  });
   // A preparation as the observer hands one over: its retirement, and the end
   // of its file work, follow the preparation through the same serial queue.
   function preparation(prepare: () => Promise<Prepared>,
@@ -394,7 +400,7 @@ test('before preparing, each reason the session cannot take a compaction is its 
 
 test('just before sending, each reason the attempt must not send is its own refusal', async (t) => {
   const scope = cleanupScope(t);
-  const later: [string, (agent: Record<string, unknown>) => { agent: Record<string, unknown> } | null][] = [
+  const later: [string, (agent: GatewayAgent) => GatewayAgentRefetch | null][] = [
     ['session_unavailable', () => null],
     ['session_busy', agent => ({ agent: { ...agent, status: 'running' } })],
     ['session_changed', agent => ({ agent: { ...agent, persistence: { sessionId: 'native-b' } } })],
@@ -422,7 +428,7 @@ test('just before sending, each reason the attempt must not send is its own refu
 
 // Another user message seen live after the send, in its own turn or in the
 // command's, followed by what Claude and the host report for the command.
-interface OverlapOptions { receipt?: Receipt | null; outcome?: unknown; events?: Array<{ turnId: string; item: unknown }>; timeoutMs?: number }
+interface OverlapOptions { receipt?: Receipt | null; outcome?: unknown; events?: Array<{ turnId: string; item: TimelineItem }>; timeoutMs?: number }
 async function overlap(scope: CleanupScope, { receipt = { status: 'completed', detail: 'Native PostCompact' },
   outcome = { kind: 'completed' }, events = [], timeoutMs = 1_000 }: OverlapOptions = {}) {
   const host = fixture(scope, [], outcome, false, [], { observer: observer(receipt), timeoutMs });
@@ -645,7 +651,7 @@ test("unchanged evidence is saved again only once its interval has passed in ela
     assert.deepEqual(host.starts("checkpoint").slice(2), [savedAt + 5_000, savedAt + 5_001],
       `${step}: changed evidence is saved at the next poll`);
     assert.deepEqual(last, { native: { id: "checkpoint-interval", launchId: "launch", generation: "generation",
-      sessionId: "native-a", revision: 1 }, boundary: false, invalidated: false },
+      sessionId: "native-a", revision: 1, preparation: "preparation" }, boundary: false, invalidated: false },
     `${step}: the save carries the changed evidence: the prepared request, no turn proven`);
     host.stop();
     assert.equal((await attempt).status, "unknown");
@@ -972,9 +978,9 @@ test("releasing a finished operation's native request waits for an attempt's lat
   const { native, writes, reached, land } = stalledPreparation(scope);
   const host = fixture(scope, [], undefined, false, [], { observer: native });
   await abandonedPreparation(host, reached, "finished");
-  const finished = { id: "finished", agentId: "a", evidence: {
-    native: { id: "finished", launchId: "launch", generation: "generation", sessionId: "native-a", revision: 1 } } };
-  const released = host.gateway.release(finished as unknown as StoredOperation);
+  const finished = storedOperation({ id: "finished", agentId: "a", evidence: {
+    native: { id: "finished", launchId: "launch", generation: "generation", sessionId: "native-a", revision: 1 } } });
+  const released = host.gateway.release(finished);
   land();
   await released;
   assert.deepEqual(writes, ["prepare 1", "retire 1", "release"]);
@@ -1000,8 +1006,8 @@ test("a preparation that fails after the attempt stopped waiting on it reaches t
   failing.reject(failure);
   // A finished operation's release takes the conversation's turn only once
   // that preparation's file work has ended.
-  await host.gateway.release({ id: "late-failure", agentId: "a", evidence: { native: {
-    id: "late-failure", launchId: "launch", generation: "generation", sessionId: "native-a", revision: 1 } } } as StoredOperation);
+  await host.gateway.release(storedOperation({ id: "late-failure", agentId: "a", evidence: { native: {
+    id: "late-failure", launchId: "launch", generation: "generation", sessionId: "native-a", revision: 1 } } }));
   assert.deepEqual(host.faults, [failure], "the failure reaches the run that started the attempt");
 });
 
@@ -1370,12 +1376,12 @@ test('native activity identity survives compaction without restoring its schedul
 function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], broken = [] as string[],
   holdRead = (_id: string): Promise<void> | void => {},
   holdPage = (_start: number): Promise<void> | void => {} } = {}) {
-  const base = {
-    provider: "claude", cwd: "/work", title: null, labels: {} as Record<string, string>, status: "idle",
+  const base: Omit<GatewayAgent, "id"> = {
+    provider: "claude", cwd: "/work", title: null, labels: {}, status: "idle",
     activeTurn: null, pendingPermissions: [], lastUserMessageAt: new Date(1000).toISOString(),
     lastUsage: { contextWindowUsedTokens: 210_000 },
   };
-  const agents = [
+  const listed: GatewayAgent[] = [
     { ...base, id: "a" },
     { ...base, id: "b" },
     { ...base, id: "c" },
@@ -1385,7 +1391,8 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
     { ...base, id: "unavailable", providerUnavailable: true },
     { ...base, id: "closed", status: "closed" },
     { ...base, id: "codex", provider: "codex" },
-  ].map(agent => ({ ...agent, persistence: { sessionId: `native-${agent.id}` } }));
+  ];
+  const agents = listed.map(agent => ({ ...agent, persistence: { sessionId: `native-${agent.id}` } }));
   const reads: string[] = [];
   // Held only when the test makes a read slow.
   const slowReads = slow.length > 0 ? held<void>(scope) : undefined;
@@ -1414,7 +1421,7 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
   // need to move.
   const host = createGateway({ observer: native, now: () => START, timers: fakeTimers(), answered: () => {} });
   scope.defer(() => host.stop());
-  host.attach({
+  host.attach(paseoHost({
     config: { get: async () => ({ config: { providers: {} } }) },
     agents: {
       list: async (options: { page?: { limit?: number; cursor?: string } }) => {
@@ -1435,7 +1442,7 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
         } };
       },
     },
-  } as unknown as PluginHandlerContext["paseo"]);
+  }));
   return { host, reads, calls, get listCalls() { return listCalls; }, releaseSlow: () => present(slowReads, "a slow read").resolve(),
     brokenFailure(id: string): Error {
       const failure = brokenFailures.get(id);
@@ -1663,10 +1670,10 @@ const lostEvent = (lost: typeof LOST_VIEW[number]) => ({ agentId: "a", subscript
   event: lost === "replacement" ? { type: lost, epoch: "epoch-2" }
     : lost === "rewind" ? { type: lost, epoch: "epoch-1", seq: 4, retireFromSeq: 2 }
     : lost === "error" ? { type: lost, error: "transport closed" } : { type: lost } });
-type HistoryEntry = { turnId: string | null; item: unknown };
+type HistoryEntry = { turnId: string | null; item: TimelineItem };
 const BOUNDARY = { type: "compaction", status: "completed", trigger: "manual" };
 interface LostViewOptions {
-  live?: readonly unknown[]; before?: readonly unknown[];
+  live?: readonly TimelineItem[]; before?: readonly TimelineItem[];
   history?: (id: string, lose: () => void) => HistoryEntry[];
   receipt?: { status: "completed" | "unknown"; detail: string } | null;
   timeoutMs?: number;
@@ -2192,7 +2199,7 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
     assert.equal(state.operations[0].state, "observing", "offline startup does not complete from stale boundary");
     // A rewind-capable host advertises the capability even when its retirement list is empty.
     let reads = 0;
-    gatewayHost.attach({
+    gatewayHost.attach(paseoHost({
       config: { get: async () => ({ config: { providers: {} } }) },
       agents: {
         ref: () => ({
@@ -2210,7 +2217,7 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
           },
         }),
       },
-    } as unknown as PluginHandlerContext["paseo"]);
+    }));
     if (attachesDuringReceipt) {
       receiptRead.release();
       await startup;
@@ -2271,14 +2278,14 @@ test("a host that attaches while recovery reads the receipt is read within the i
     await receiptRead.reached;
     const readAt = clock.timers.now();
     let reads = 0;
-    gatewayHost.attach({
+    gatewayHost.attach(paseoHost({
       config: { get: async () => ({ config: { providers: {} } }) },
       agents: { ref: () => ({ timeline: { refetch: async () => {
         reads++;
         return { entries: [{ turnId: "compact-1", item: { type: "user_message", clientMessageId: id } },
           { turnId: "compact-1", item: BOUNDARY_ITEM }], retirements: [], agent: { persistence: { sessionId: "native-a" } } };
       } } }) },
-    } as unknown as PluginHandlerContext["paseo"]);
+    }));
     if (side === "inside") {
       // The receipt answers in the window's last millisecond: the attached host
       // is read, and its history proves the command's boundary.
@@ -2464,13 +2471,13 @@ for (const failureOrder of ["before", "after"] as const) {
     const operationId = randomUUID();
     const agent = {
       id: "a", provider: "claude", cwd: home, title: null, parentAgentId: null, workspaceId: "w",
-      background: false, metadata: {}, labels: {}, status: "idle", activeTurn: null, pendingPermissions: [],
+      background: false, metadata: {}, labels: {}, status: "idle" as const, activeTurn: null, pendingPermissions: [],
       lastUserMessageAt: new Date(START).toISOString(), persistence: { sessionId: "native-a" },
     };
-    const rewind = { agentId: "a", event: { type: "rewind" } };
-    let emit: (message: unknown) => void = () => assert.fail("timeline subscription is missing");
+    const rewind: HostMessage = { agentId: "a", event: { type: "rewind" } };
+    let emit: (message: HostMessage) => void = () => assert.fail("timeline subscription is missing");
     let pinned = false, verified = false;
-    const ended = plugin.hook<(event: PluginHookEvents["agent.turn.after"], context: unknown) => Promise<void>>("agent.turn.after");
+    const ended = plugin.hook("agent.turn.after");
     const ref = {
       refresh: async () => {
         // Refetch named the command turn, but the live stream never showed its message.
@@ -2504,20 +2511,20 @@ for (const failureOrder of ["before", "after"] as const) {
         },
       },
     };
-    const context = { paseo: { config: { get: async () => ({ config: { providers: {} } }) },
-      agents: { ref: () => ref } } };
-    const open = plugin.hook<(event: { request: PluginSessionOpenRequest }, context: unknown) => Promise<unknown>>("agent.open.before");
+    const context = { paseo: paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
+      agents: { ref: () => ref } }) };
+    const open = plugin.hook("agent.open.before");
     await open({ request: claudeOpenRequest(home) }, context);
     const observer = await observerFiles(home);
-    const subscribe = plugin.handler<(input: object, context: unknown) => Promise<void>>(stateChangedSubscription.name);
+    const subscribe = plugin.handler(stateChangedSubscription);
     const stop = new AbortController();
     const saved = changes();
     let revision = 0;
     const subscribed = subscribe({}, { ...context, signal: stop.signal,
       push: async () => { revision++; saved.changed(); } });
     scope.defer(async () => { stop.abort(); await subscribed; });
-    const request = plugin.handler<(input: object, context: unknown) => Promise<{ code: string }>>(compactRpc.name);
-    const lookup = plugin.handler<(input: object, context: unknown) => Promise<{ operation: { state: string } | null }>>(operationRpc.name);
+    const request = plugin.handler(compactRpc);
+    const lookup = plugin.handler(operationRpc);
     assert.equal((await request({ agentId: "a", revision: agent.lastUserMessageAt, operationId }, context)).code, "accepted");
     let state;
     do {
@@ -2822,12 +2829,13 @@ test("history reads that fail after a lost live view hand over only their last f
   const native = observer({ status: "completed", detail: "Native PostCompact" });
   const host = fixture(scope, [], undefined, false, [], { observer: native, timeoutMs: 120_000 });
   const send = host.ref.send;
-  const listeners: ((message: unknown) => void)[] = [];
+  const listeners: ((message: GatewayTimelineEvent) => void)[] = [];
   const subscribe = host.ref.timeline.subscribe;
   host.ref.timeline.subscribe = listener => { listeners.push(listener); return subscribe(listener); };
   host.ref.send = async (text, options) => {
     await send(text, options);
-    for (const listener of listeners) listener({ agentId: "a", event: { type: "subscription_restored" }, subscriptionId: "s" });
+    const restored: HostMessage = { agentId: "a", event: { type: "subscription_restored" }, subscriptionId: "s" };
+    for (const listener of listeners) listener(restored);
   };
   const failures: Error[] = [];
   host.ref.timeline.refetch = async () => {

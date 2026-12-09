@@ -4,13 +4,12 @@ import { z } from "zod";
 import contribute from "../index.server";
 import { ClientDefect, clientDefect, logLine } from "./report";
 import { cleanupScope } from "../tests/support/scope";
-import { paseoHome, pluginHost } from "../tests/support/plugin-host";
+import { paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
 import { anInstanceOf, sameAs } from "../tests/support/same";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { CLIENT_DEFECT_LIMITS, clientDefectRpc } from "../shared/rpc";
 
-type Report = (input: unknown, context: { paseo: unknown }) => Promise<unknown>;
 
 const STACK = "TypeError: reconcile failed\n    at reconcile (client/discovery.ts:10:5)";
 const defect = {
@@ -28,7 +27,7 @@ async function started(t: Parameters<typeof cleanupScope>[0], prefix: string) {
   const logged = testReporter(scope);
   const { server, handler } = pluginHost(DEFAULT_SETTINGS);
   scope.defer(contribute(server, { log: logged.log }));
-  return { logged, report: (input: unknown) => handler<Report>(clientDefectRpc.name)(input, { paseo: {} }) };
+  return { logged, report: (input: unknown) => handler(clientDefectRpc)(input, { paseo: paseoHost() }) };
 }
 
 test("a client defect is logged once under the client and the work it came from, with its stack and causes", async (t) => {

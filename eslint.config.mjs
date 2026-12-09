@@ -443,17 +443,25 @@ const directives = {
   },
 };
 
-// A double type assertion: not yet a rule (#78).
-const doubleAssertionRules = [];
+// A double type assertion: an assertion whose value is itself an assertion,
+// parentheses included, since they make no node. It tells the type checker a
+// value is any type at all (#78).
+const doubleAssertion = 'A double type assertion lets any value pass as the type, so a fake or fixture built with one can ' +
+  'drift from what it stands in for without a type error. Build a real value of the type, narrow it, or type the seam ' +
+  '(CODING_STANDARDS.md "General path first").';
+const doubleAssertionRules = [{
+  selector: ":matches(TSAsExpression, TSTypeAssertion):has(> :matches(TSAsExpression, TSTypeAssertion))",
+  message: doubleAssertion,
+}];
 
 // The selectors of each group of files, listed once so a boundary below takes
 // the same list less the one rule it is the boundary for.
 const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules, ...droppedErrorRules, ...combinatorRules,
-  ...definiteRules, ...capturedResolverRules, ...voidRules];
+  ...definiteRules, ...capturedResolverRules, ...voidRules, ...doubleAssertionRules];
 const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
-  ...definiteRules, ...ambientRules];
+  ...definiteRules, ...ambientRules, ...doubleAssertionRules];
 const scriptSyntax = [...namedTimingRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
-  ...discardedOutcomeRules];
+  ...discardedOutcomeRules, ...doubleAssertionRules];
 const without = (rules, boundary) => rules.filter(rule => rule !== boundary);
 
 // A later entry's no-restricted-syntax replaces an earlier one's for the same
@@ -479,7 +487,8 @@ export const projectRules = [
     files: unitTests,
     ignores: [...testSupport, ...processSuites],
     rules: { "no-restricted-syntax": ["error", ...unitTestRules, ...mockTimersRules, ...ownTimerFakeRules, ...turnWaitRules,
-      ...scopeRules, ...droppedErrorRules, ...combinatorRules, ...definiteRules, ...capturedResolverRules, ...voidRules] },
+      ...scopeRules, ...droppedErrorRules, ...combinatorRules, ...definiteRules, ...capturedResolverRules, ...voidRules,
+      ...doubleAssertionRules] },
   },
   {
     files: testSupport,
@@ -508,7 +517,8 @@ export const projectRules = [
     // The client's own plain errors go with the sub-issue that rewrites them.
     files: product,
     ignores: [...tests, ...server],
-    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...droppedErrorRules, ...discardedOutcomeRules] },
+    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...droppedErrorRules, ...discardedOutcomeRules,
+      ...doubleAssertionRules] },
   },
   {
     files: ["scripts/**"],
@@ -525,7 +535,7 @@ export const projectRules = [
     // server work and throws as server code does.
     files: ["index.server.ts"],
     rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...combinatorRules, ...plainErrorRules,
-      ...definiteRules, ...droppedErrorRules] },
+      ...definiteRules, ...droppedErrorRules, ...doubleAssertionRules] },
   },
   {
     files: server,
@@ -551,6 +561,12 @@ export const projectRules = [
     // (CODING_STANDARDS.md "Decisions apart from effects").
     files: ["server/deadline.ts"],
     rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], globalTimeout)] },
+  },
+  {
+    // The simulation and E2E suites drive real processes; a fake built with a
+    // double assertion there still drifts from what it stands in for.
+    files: processSuites,
+    rules: { "no-restricted-syntax": ["error", ...doubleAssertionRules] },
   },
 ];
 

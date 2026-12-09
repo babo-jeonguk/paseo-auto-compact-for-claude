@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { observerAsset } from './observer-assets.generated';
 import type { PluginSessionOpenRequest } from '@getpaseo/plugin/server';
-import type { ExecutionContext, Observation, StoredOperation } from './model';
+import type { ExecutionContext, Observation } from './model';
 import { cleanupScope, type CleanupScope } from '../tests/support/scope';
 import { createDurableWrites, type DurableFiles } from './durable';
 import { createGateway } from './gateway';
@@ -23,7 +23,9 @@ import { failuresOf } from '../tests/support/failures';
 import { changes } from '../tests/support/changes';
 import { present } from '../tests/support/present';
 import { anInstanceOf, assertSame, sameAs } from '../tests/support/same';
-import type { PluginHandlerContext } from '@getpaseo/plugin/server';
+import type { GatewayAgent } from './host';
+import { paseoHost } from '../tests/support/plugin-host';
+import { storedOperation } from '../tests/support/builders';
 
 // Orders delivered failures by the file each concerns, for checks whose folders
 // the file system lists in no fixed order. Where a file system error and the
@@ -519,7 +521,7 @@ test('receipt cleanup protects retained work, collects old orphans and never fol
   await writeFile(join(receipts, 'partial.json'), '{');
   await writeFile(join(receipts, 'recent.json'), JSON.stringify({ ...old, id: 'recent', observedAt: 1001 }));
   for (const file of ['pending.json', 'partial.json']) await utimes(join(receipts, file), 0, 0);
-  const retained = [{ id: 'pending', agentId: 'a' }] as StoredOperation[];
+  const retained = [storedOperation({ id: 'pending', agentId: 'a' })];
   await f.observer.sweepReceipts(retained, 1000);
   assert.deepEqual((await readdir(receipts)).sort(), ['pending.json', 'recent.json']);
   // A late save from an older observer is collected using observedAt, not its fresh mtime.
@@ -934,12 +936,12 @@ test('after a reload the gateway sends nothing to the running launch until this 
   scope.defer(() => host.stop());
   let sends = 0;
   const sent = changes();
-  const agent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
+  const agent: GatewayAgent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
     pendingPermissions: [], lastUserMessageAt: f.agent.revision, persistence: { sessionId: 'native-a' } };
-  host.attach({ config: { get: async () => ({ config: { providers: {} } }) },
+  host.attach(paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => ({ agent }), send: async () => { sends++; sent.changed(); },
-      timeline: { subscribe: () => ({ ready: Promise.resolve(), release() {} }) } }) },
-  } as unknown as PluginHandlerContext['paseo']);
+      timeline: { subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }) } }) },
+  }));
   // The worker's part in each attempt; nothing here is late, so its owner is handed nothing.
   const faults: unknown[] = [];
   const execution = (id: string): ExecutionContext => ({ id, sendBy: f.now() + 10_000, dispatch: admitted, checkpoint: async () => {},
@@ -1568,12 +1570,12 @@ test('while Paseo has not started this instance\'s newer launch, the gateway sen
   const host = createGateway({ observer: f.observer, now: f.now, timers: fakeTimers(), answered: () => {} });
   scope.defer(() => host.stop());
   let sends = 0;
-  const agent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
+  const agent: GatewayAgent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
     pendingPermissions: [], lastUserMessageAt: f.agent.revision, persistence: { sessionId: 'native-a' } };
-  host.attach({ config: { get: async () => ({ config: { providers: {} } }) },
+  host.attach(paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => ({ agent }), send: async () => { sends++; },
-      timeline: { subscribe: () => ({ ready: Promise.resolve(), release() {} }) } }) },
-  } as unknown as PluginHandlerContext['paseo']);
+      timeline: { subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }) } }) },
+  }));
   const faults: unknown[] = [];
   const execution: ExecutionContext = { id: 'pending', sendBy: f.now() + 10_000, dispatch: admitted,
     checkpoint: async () => {}, current: () => true, fault: error => { faults.push(error); },

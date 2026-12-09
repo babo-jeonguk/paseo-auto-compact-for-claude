@@ -507,9 +507,9 @@ test('product code and every test reject a double type assertion', () => {
     'client/a.tsx', 'index.client.tsx', 'server/a.test.ts', 'scripts/a.test.ts', 'client/nested/a.test.tsx',
     'tests/a.test.mjs', 'tests/support/a.ts', 'tests/support/scope.ts', 'tests/support/gate.ts',
     'tests/fixtures/a.generate.mts', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs']) {
-    // An angle-bracket assertion is JSX in a .tsx file, so it is checked
-    // in the other files.
-    const angle = !file.endsWith('.tsx');
+    // An angle-bracket assertion parses only in a .ts file; elsewhere the
+    // parser reads it as JSX.
+    const angle = file.endsWith('.ts');
     for (const [code, count] of [
       ['const paseo = { agents } as unknown as PluginHandlerContext["paseo"];', 1],
       ['const host = fake as any as PluginServerContext;', 1],

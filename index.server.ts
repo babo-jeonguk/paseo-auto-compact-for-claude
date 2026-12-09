@@ -1,4 +1,5 @@
-import type { PluginHandlerContext, PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginServerContribution } from "@getpaseo/plugin/server";
+import type { HandlerContext, HookContext, ServerHost } from "./server/host";
 import { createGateway } from "./server/gateway";
 import { createScheduler, TICK_INTERVAL_MS } from "./server/scheduler";
 import { createCachedStore, createStore } from "./server/store";
@@ -44,7 +45,7 @@ export class RequestFailed extends Error {
 
 // Paseo passes only the server; tests hold file steps through `files` and
 // record what is logged through `log`.
-export default function contribute(server: PluginServerContext,
+function contribute(server: ServerHost,
   options: { files?: DurableFiles; log?: (subject: string, error: unknown) => void } = {}) {
   // Work cut off by shutdown recovers from durable state on next start; see
   // server/report.ts for how its errors are told apart from real ones. The
@@ -127,7 +128,7 @@ export default function contribute(server: PluginServerContext,
       "agent.archive.after",
       "agent.close.after",
     ] as const)
-      releases.push(server.addHook(name, async (event: { agent: { id: string } }, { paseo }: PluginHookContext) => {
+      releases.push(server.addHook(name, async (event: { agent: { id: string } }, { paseo }: HookContext) => {
         host.attach(paseo);
         const subject = conversationSubject(event.agent.id);
         scheduler.invalidate(event.agent.id).catch(reportAs(subject));
@@ -173,7 +174,7 @@ export default function contribute(server: PluginServerContext,
     // the request and its conversation, and rejects with the fixed message. A
     // subscription's work stays pending while it is open, so a failed push closes
     // it with the fixed message, and an abort or a stop ends it quietly.
-    const guarded = async <T>(name: string, agentId: string | undefined, { paseo }: PluginHandlerContext,
+    const guarded = async <T>(name: string, agentId: string | undefined, { paseo }: HandlerContext,
       work: () => T | Promise<T>): Promise<T> => {
       host.attach(paseo);
       const subject = agentId === undefined ? name : `${conversationSubject(agentId)} ${name}`;
@@ -237,3 +238,6 @@ export default function contribute(server: PluginServerContext,
     throw error;
   }
 }
+
+// The host seam is honest only while the SDK's server context assigns to it.
+export default contribute satisfies PluginServerContribution;

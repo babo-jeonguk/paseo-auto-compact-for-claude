@@ -17,7 +17,7 @@ import { fakeTimers } from "../tests/support/timers";
 import { heldFiles } from "../tests/support/files";
 import { gate } from "../tests/support/gate";
 import { present } from "../tests/support/present";
-import { paseoHome, pluginHost } from "../tests/support/plugin-host";
+import { paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
 import contribute from "../index.server";
 import { createHash } from "node:crypto";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
@@ -226,14 +226,13 @@ async function plugin(scope: CleanupScope, files: DurableFiles) {
   let stopping: Promise<void> | undefined;
   const stop = () => stopping ??= cleanup();
   scope.defer(stop);
-  type Before = (input: { request: PluginSessionOpenRequest }, context: unknown) => Promise<PluginSessionOpenRequest>;
-  const request = { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create",
+  const request: PluginSessionOpenRequest = { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create",
     cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {},
-    env: {} } as PluginSessionOpenRequest;
-  const paseo = { config: { get: async () => ({ config: { providers: {} } }) } };
+    env: {} };
+  const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
   const manifest = join(home, "plugin-data", "auto-compact-for-claude", "observers",
     createHash("sha256").update("a").digest("hex"), "current.json");
-  return { open: () => hook<Before>("agent.open.before")({ request }, { paseo }), request, manifest, stop, reporter };
+  return { open: () => hook("agent.open.before")({ request }, { paseo }), request, manifest, stop, reporter };
 }
 
 test("the plugin's stop resolves only once a write it had already issued has landed", async (t) => {
