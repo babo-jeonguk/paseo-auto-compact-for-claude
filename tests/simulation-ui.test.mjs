@@ -11,6 +11,7 @@ function fakePlaywrightPage({
   withAdd = true,
   withRemove = true,
   onAllowClick = async () => {},
+  onWaitHidden = async () => {},
   onRegister = async () => {},
   onRemove = async () => {},
   withBrowser = true,
@@ -26,9 +27,11 @@ function fakePlaywrightPage({
   // Mirrors Playwright 1.58.2 client/page.js:90 & 291-306: EventEmitter dispatches
   // the async listener without catching rejections, so any escaping rejection
   // becomes an unhandledRejection in Node.
-  channel.on('locatorHandlerTriggered', ({ uid }) => {
+  channel.on('locatorHandlerTriggered', ({ uid, onSettled }) => {
     const entry = handlers.get(uid);
-    if (entry) entry.handler(entry.locator);
+    if (!entry) return;
+    const pending = entry.handler(entry.locator);
+    if (onSettled) pending.then(onSettled);
   });
 
   const browser = withBrowser
@@ -50,6 +53,11 @@ function fakePlaywrightPage({
         async click() {
           assert.equal(id, 'plugin-execution-approval-allow');
           await onAllowClick();
+        },
+        async waitFor(options) {
+          assert.equal(id, 'plugin-execution-approval-allow');
+          assert.deepEqual(options, { state: 'hidden' });
+          await onWaitHidden();
         },
       };
     },
@@ -76,10 +84,10 @@ function fakePlaywrightPage({
     handlerCount: () => handlers.size,
     pageListeners: event => pageEvents.listenerCount(event),
     browserListeners: event => browserEvents.listenerCount(event),
-    triggerApproval() {
+    triggerApproval(onSettled) {
       const first = handlers.keys().next();
       assert.equal(first.done, false, 'expected an active locator handler');
-      channel.emit('locatorHandlerTriggered', { uid: first.value });
+      channel.emit('locatorHandlerTriggered', { uid: first.value, onSettled });
     },
     emitClose() {
       closed = true;
@@ -111,56 +119,118 @@ test('withUiSession stays passive on Playwright drivers without addLocatorHandle
   assert.equal(browserListeners('disconnected'), 0);
 });
 
-test('withUiSession registers and removes the allow handler, and reuses one slot on Playwright 1.42-1.43', async (t) => {
+test('withUiSession registers and removes the allow handler, and keeps session ownership through removal', async (t) => {
   const scope = cleanupScope(t);
   const drained = drainer();
+  const removeHold = gate(scope);
   let clicks = 0;
+  let waitHiddenCalls = 0;
   const modern = fakePlaywrightPage({
     onAllowClick: async () => { clicks++; },
+    onWaitHidden: async () => { waitHiddenCalls++; },
+    onRemove: () => removeHold.pass(),
   });
-  await withUiSession(modern.page, async () => {
+
+  const firstSession = withUiSession(modern.page, async () => {
     assert.equal(modern.handlerCount(), 1);
     modern.triggerApproval();
+    await drained();
+    return 'first-done';
   });
+  await removeHold.reached;
+  // While removeLocatorHandler is still in flight, a second session on the same page is rejected.
+  await assert.rejects(() => withUiSession(modern.page, async () => 'overlap'),
+    sameAs(anInstanceOf(UiSessionActiveError, { code: 'ui_session_already_active' })));
+  removeHold.release();
+  assert.equal(await firstSession, 'first-done');
   assert.equal(clicks, 1);
+  // Playwright 1.44+ waits for hidden natively via noWaitAfter: false.
+  assert.equal(waitHiddenCalls, 0);
   assert.equal(modern.handlerCount(), 0);
   assert.equal(modern.pageListeners('close'), 0);
   assert.equal(modern.browserListeners('disconnected'), 0);
 
+  // After removal completes, a new session on the same page is allowed.
+  assert.equal(await withUiSession(modern.page, async () => 'second-done'), 'second-done');
+});
+
+test('withUiSession on Playwright 1.42-1.43 reuses one slot, waits for fade-out before retry, and uses per-session crash listeners', async (t) => {
+  const scope = cleanupScope(t);
+  const drained = drainer();
   let registrations = 0;
+  let clicks = 0;
+  let allowVisible = true;
+  const clickReached = held(scope);
+  const fadeOut = held(scope);
+  let crashEntered = null;
   let crashHold = null;
-  let crashStarted = null;
+
   const legacy = fakePlaywrightPage({
     withRemove: false,
     onRegister: async () => { registrations++; },
     onAllowClick: async () => {
       clicks++;
       if (crashHold) {
-        crashStarted.release();
+        crashEntered.resolve();
         await crashHold.promise;
+        return;
       }
+      assert.equal(clicks, 1, 'fading Allow button must not be clicked twice');
+      clickReached.resolve();
+    },
+    onWaitHidden: async () => {
+      await fadeOut.promise;
+      allowVisible = false;
     },
   });
-  await withUiSession(legacy.page, async () => { legacy.triggerApproval(); });
+
+  // Models Playwright 1.42-1.43: retries the foreground action immediately when the
+  // handler returns without waiting for the trigger locator to hide.
+  const runActionWithRetry = async () => {
+    while (allowVisible) {
+      const done = held(scope);
+      legacy.triggerApproval(() => done.resolve());
+      await done.promise;
+    }
+    return 'action-completed';
+  };
+
+  let actionDone = false;
+  await withUiSession(legacy.page, async () => {
+    const action = runActionWithRetry().then(value => {
+      actionDone = true;
+      return value;
+    });
+    await clickReached.promise;
+    await drained();
+    // Handler must still be waiting for the fading button to hide before Playwright retries.
+    assert.equal(actionDone, false);
+    assert.equal(clicks, 1);
+    fadeOut.resolve();
+    assert.equal(await action, 'action-completed');
+  });
+  assert.equal(clicks, 1);
+
   // Triggering between sessions on 1.42-1.43 stays a no-op.
   legacy.triggerApproval();
   await drained();
-  assert.equal(clicks, 2);
+  assert.equal(clicks, 1);
 
-  // Session 2 uses its own lifecycle listeners so a crash during Session 2 is suppressed.
+  // Session 2 uses its own lifecycle listeners so a crash while Session 2 is active is suppressed.
+  crashEntered = held(scope);
   crashHold = held(scope);
-  crashStarted = gate(scope);
   const crashError = new Error('Target crashed');
   await assert.rejects(() => withUiSession(legacy.page, async () => {
     legacy.triggerApproval();
-    await crashStarted.wait;
+    await crashEntered.promise;
     legacy.emitCrash();
     crashHold.reject(crashError);
+    // Keep the session active until the handler catches and classifies the crash.
+    await drained();
     throw crashError;
   }), error => error === crashError);
-  await drained();
   assert.equal(registrations, 1);
-  assert.equal(clicks, 3);
+  assert.equal(clicks, 2);
   assert.equal(legacy.pageListeners('close'), 0);
   assert.equal(legacy.pageListeners('crash'), 0);
   assert.equal(legacy.browserListeners('disconnected'), 0);
@@ -196,48 +266,49 @@ test('withUiSession fails with PluginApprovalError even if foreground succeeds, 
   })));
 });
 
-test('withUiSession suppresses handler errors on page close, crash, browser disconnect, and after exit', async (t) => {
+test('withUiSession suppresses handler errors on live page close, crash, browser disconnect, and after exit', async (t) => {
   const scope = cleanupScope(t);
   const drained = drainer();
 
   for (const kind of ['close', 'crash', 'disconnect']) {
+    const clickEntered = held(scope);
     const clickHold = held(scope);
-    const clickStarted = gate(scope);
     const teardownError = new Error(`Target closed (${kind})`);
     const driver = fakePlaywrightPage({
       onAllowClick: async () => {
-        clickStarted.release();
+        clickEntered.resolve();
         await clickHold.promise;
       },
     });
+    // Keep foreground active across the rejection so only live teardown detection can suppress it.
     await assert.rejects(() => withUiSession(driver.page, async () => {
       driver.triggerApproval();
-      await clickStarted.wait;
+      await clickEntered.promise;
       if (kind === 'close') driver.emitClose();
       else if (kind === 'crash') driver.emitCrash();
       else driver.emitDisconnect();
       clickHold.reject(teardownError);
+      await drained();
       throw teardownError;
     }), error => error === teardownError);
-    await drained();
     assert.equal(driver.pageListeners('close'), 0);
     assert.equal(driver.pageListeners('crash'), 0);
     assert.equal(driver.browserListeners('disconnected'), 0);
   }
 
   // An orphaned click settling after withUiSession exited stays quiet and does not poison the next session.
+  const orphanedEntered = held(scope);
   const orphanedClick = held(scope);
-  const orphanedStarted = gate(scope);
   const driver = fakePlaywrightPage({
     onAllowClick: async () => {
-      orphanedStarted.release();
+      orphanedEntered.resolve();
       await orphanedClick.promise;
     },
   });
   const foregroundError = new Error('foreground failed first');
   await assert.rejects(() => withUiSession(driver.page, async () => {
     driver.triggerApproval();
-    await orphanedStarted.wait;
+    await orphanedEntered.promise;
     throw foregroundError;
   }), error => error === foregroundError);
   orphanedClick.reject(new Error('late orphaned click failure'));

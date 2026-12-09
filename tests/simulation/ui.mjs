@@ -63,6 +63,11 @@ export async function withUiSession(page, fn) {
   const approve = async () => {
     try {
       await allow.click();
+      // Playwright 1.44+ waits for the trigger locator to hide by default
+      // (noWaitAfter: false). Earlier 1.42-1.43 drivers (which also lack
+      // removeLocatorHandler) do not, so wait explicitly before returning
+      // so a retried action cannot click the fading button again.
+      if (!canRemove) await allow.waitFor({ state: 'hidden' });
     } catch (error) {
       if (!scope.active || isGone()) return;
       if (scope.error === null) scope.error = error;
@@ -97,21 +102,24 @@ export async function withUiSession(page, fn) {
     }
   } finally {
     scope.active = false;
-    slot.active = false;
     if (slot.current === approve) slot.current = null;
-    if (removableRegistered) {
-      try {
-        await page.removeLocatorHandler(allow);
-      } catch (error) {
-        if (!isGone()) cleanupError = error;
+    try {
+      if (removableRegistered) {
+        try {
+          await page.removeLocatorHandler(allow);
+        } catch (error) {
+          if (!isGone()) cleanupError = error;
+        }
       }
+    } finally {
+      slot.active = false;
+      if (!slot.registered) sessions.delete(page);
+      if (hasPageEvents) {
+        page.off('close', markGone);
+        page.off('crash', markGone);
+      }
+      if (hasBrowserEvents) browser.off('disconnected', markGone);
     }
-    if (!slot.registered) sessions.delete(page);
-    if (hasPageEvents) {
-      page.off('close', markGone);
-      page.off('crash', markGone);
-    }
-    if (hasBrowserEvents) browser.off('disconnected', markGone);
   }
 
   if (scope.error !== null) {
