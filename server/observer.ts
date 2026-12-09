@@ -8,7 +8,7 @@ import { observerAsset } from './observer-assets.generated';
 import { filesystemErrorCode, missing, OBSERVER_FAULT, observerFaulted, ObserverFileFault, Refusal, samePreparation, unusableObserver, type NativeOperation,
   type Observation, type StoredOperation } from './model';
 import type { Blocked } from '../shared/rpc';
-import { CACHE_DEADLINE_MARGIN_MS, CLOCK_STEP_TOLERANCE_MS, QUERY_RESTARTED_REFUSAL } from '../shared/observer';
+import { CACHE_DEADLINE_MARGIN_MS, CLOCK_STEP_TOLERANCE_MS, OBSERVER_FILE_MAX_BYTES, QUERY_RESTARTED_REFUSAL } from '../shared/observer';
 import { createCacheReader } from './cache';
 import { Stopped } from './deadline';
 import { createDurableWrites, type DurableWrites } from './durable';
@@ -127,8 +127,6 @@ const LAUNCH_PARTS: readonly { name: string; kind: 'directory' | 'file' }[] = [
   { name: 'mod/hooks/register.mjs', kind: 'file' },
   { name: 'request.json', kind: 'file' },
 ];
-// Ledgers and receipts are small; anything larger is not one of ours.
-const MAX_FILE_BYTES = 32_768;
 // A running observer refreshes its ledger every few seconds, so a launch left
 // idle this long belongs to an ended process.
 const LAUNCH_IDLE_MS = 24 * 60 * 60_000;
@@ -212,8 +210,8 @@ async function readObserverFile<S extends z.ZodType>(path: string, schema: S,
   // Nothing in normal operation makes a link or an oversized file of ours.
   if (!info.isFile() || info.isSymbolicLink())
     throw new ObserverFileFault("Claude observer file is not a regular file", path, { code: "not_a_file", modifiedAt });
-  if (info.size > MAX_FILE_BYTES)
-    throw new ObserverFileFault(`Claude observer file is over ${MAX_FILE_BYTES} bytes`, path,
+  if (info.size > OBSERVER_FILE_MAX_BYTES)
+    throw new ObserverFileFault(`Claude observer file is over ${OBSERVER_FILE_MAX_BYTES} bytes`, path,
       { code: "over_size_limit", modifiedAt });
   let text: string;
   try { text = await readFile(path, 'utf8'); }
