@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startFixture, waitFor } from './fixture.mjs';
 import { startModel } from './model.mjs';
-import { allowPluginInApp } from './ui.mjs';
+import { withUiSession } from './ui.mjs';
 import { connectionProxy } from './proxy.mjs';
 import { acquireNativeSlot } from './execution.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
@@ -242,14 +242,8 @@ try {
   browser = await chromium.launch({ headless: true, executablePath: resolve(executablePath), args: ['--no-sandbox'] });
   report.chromium = browser.version();
   proxy = await connectionProxy(fixture.target);
-  const page = await browser.newPage();
+  await withUiSession(await browser.newPage(), async (page) => {
   page.setDefaultTimeout(60_000);
-  await allowPluginInApp(page, {
-    onError: error => {
-      (report.approvalErrors ??= []).push(String(error));
-      console.error(error);
-    },
-  });
   const id = await fixture.agent();
   await fixture.turn(id, 'BROWSER_BASELINE: reply without tools.');
   const baseline = await scheduled(id);
@@ -298,6 +292,7 @@ try {
     assert.equal(commands[0].item.clientMessageId, running.id);
     await page.screenshot({ path: join(reportDir, 'completed-reconnected.png') });
     return { operation: await operation(running.id), commands, body: await panel.innerText(), sameDocument: true };
+  });
   });
   }
   report.result = 'passed';

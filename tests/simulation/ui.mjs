@@ -1,84 +1,123 @@
-// Matches Playwright's default action timeout; bounds waiting for the modal to
-// close or advance after clicking Allow while letting page-close errors fail at once.
-const APPROVAL_TRANSITION_TIMEOUT_MS = 30_000;
-// Polling cadence while waiting for Paseo's modal fade-out or queue transition.
-const APPROVAL_POLL_MS = 100;
-
-const defaultPause = () => new Promise(resolve => setTimeout(resolve, APPROVAL_POLL_MS));
-
-function readApproval(page) {
-  return page.evaluate(() => {
-    const root = window.document.querySelector('[data-testid="plugin-execution-approval"]');
-    if (!root || root.getClientRects().length === 0) return null;
-    const text = id => window.document.querySelector(`[data-testid="${id}"]`)?.textContent ?? '';
-    // Paseo renders either the raw id or "<Display Name> (<id>)". Extracting the
-    // stable id keeps an async display-name update during fade-out from looking like a new prompt.
-    const stableId = value => value.match(/\(([^()]+)\)$/)?.[1] ?? value;
-    return {
-      pluginId: stableId(text('plugin-execution-approval-plugin')),
-      hostId: stableId(text('plugin-execution-approval-host')),
-      progress: text('plugin-execution-approval-progress'),
-    };
-  });
+export class PluginApprovalError extends Error {
+  constructor(cause, foregroundError) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(detail ? `Plugin execution approval failed: ${detail}` : 'Plugin execution approval failed', { cause });
+    this.name = 'PluginApprovalError';
+    this.code = 'plugin_approval_failed';
+    if (foregroundError !== undefined) this.foregroundError = foregroundError;
+  }
 }
 
-function isPageClosed(page, error) {
-  return (typeof page.isClosed === 'function' && page.isClosed()) || error?.name === 'TargetClosedError';
+export class UiSessionActiveError extends Error {
+  constructor() {
+    super('A UI session is already active on this page');
+    this.name = 'UiSessionActiveError';
+    this.code = 'ui_session_already_active';
+  }
 }
 
-function transitionTimeoutError(pluginId) {
-  return Object.assign(
-    new Error(`Timed out waiting for plugin execution approval modal to close or advance (${pluginId})`),
-    { code: 'approval_transition_timeout', pluginId },
-  );
-}
+// Tracks per-page session ownership, and (for Playwright 1.42-1.43 without
+// removeLocatorHandler) the single forwarding handler slot bound to each page.
+const sessions = new WeakMap();
 
 // Paseo 0.19+ prompts once per (host, plugin) before mounting a plugin's client
-// bundle inside the desktop or web app. Approve any queued plugin modal whenever
-// Playwright encounters it blocking an action or wait. Older caller-supplied
-// Playwright drivers without `addLocatorHandler` stay passive (0.16-0.18 never
-// show this modal; 0.19+ fails visibly at the blocked action).
+// bundle inside the desktop or web app. Scope approval registration to an awaited
+// session so approval failures have one owner and can never be ignored or escape
+// Playwright's EventEmitter dispatch as unhandled rejections.
 //
-// Playwright dispatches locator-handler callbacks from an EventEmitter listener
-// without catching rejections, so the callback never rejects: closed-page errors
-// stop polling cleanly (the awaited foreground Playwright action rejects with
-// TargetClosedError), and any other failure is handed to `onError` so harness
-// cleanup and report writes still run.
-export async function allowPluginInApp(page, {
-  onError = error => { console.error(error); },
-  pause = defaultPause,
-  now = Date.now,
-} = {}) {
-  if (typeof page.addLocatorHandler !== 'function') return;
-  const modal = page.getByTestId('plugin-execution-approval');
-  const allow = page.getByTestId('plugin-execution-approval-allow');
-  await page.addLocatorHandler(modal, async () => {
+// Triggering directly on `plugin-execution-approval-allow` with Playwright's
+// default `noWaitAfter: false` delegates fade-out dismissal to Playwright itself
+// (all isolated harnesses install only this plugin). Close/crash/disconnect
+// lifecycle events classify teardown deterministically without sniffing
+// Playwright's unexported TargetClosedError.
+export async function withUiSession(page, fn) {
+  const existing = sessions.get(page);
+  if (existing?.active) throw new UiSessionActiveError();
+
+  const slot = existing ?? { active: false, registered: false, current: null };
+  slot.active = true;
+  sessions.set(page, slot);
+
+  let gone = false;
+  const markGone = () => { gone = true; };
+  const browser = typeof page.context === 'function' ? page.context()?.browser?.() ?? null : null;
+  const isGone = () => gone ||
+    (typeof page.isClosed === 'function' && page.isClosed()) ||
+    (typeof browser?.isConnected === 'function' && !browser.isConnected());
+
+  const hasPageEvents = typeof page.on === 'function' && typeof page.off === 'function';
+  const hasBrowserEvents = typeof browser?.on === 'function' && typeof browser?.off === 'function';
+  if (hasPageEvents) {
+    page.on('close', markGone);
+    page.on('crash', markGone);
+  }
+  if (hasBrowserEvents) browser.on('disconnected', markGone);
+
+  const scope = { active: true, error: null };
+  const allow = typeof page.addLocatorHandler === 'function'
+    ? page.getByTestId('plugin-execution-approval-allow')
+    : null;
+  const canRemove = typeof page.removeLocatorHandler === 'function';
+  let removableRegistered = false;
+
+  const approve = async () => {
     try {
-      for (;;) {
-        const before = await readApproval(page);
-        if (!before) return;
-        await allow.click();
-        const deadline = now() + APPROVAL_TRANSITION_TIMEOUT_MS;
-        for (;;) {
-          if (now() >= deadline) {
-            onError(transitionTimeoutError(before.pluginId));
-            return;
-          }
-          const after = await readApproval(page);
-          if (!after) return;
-          if (now() >= deadline) {
-            onError(transitionTimeoutError(before.pluginId));
-            return;
-          }
-          if (after.pluginId !== before.pluginId ||
-            after.hostId !== before.hostId ||
-            after.progress !== before.progress) break;
-          await pause();
-        }
-      }
+      await allow.click();
     } catch (error) {
-      if (isPageClosed(page, error)) return;
-      onError(error);
+      if (!scope.active || isGone()) return;
+      if (scope.error === null) scope.error = error;
     }
-  });
+  };
+
+  let result;
+  let foregroundFailed = false;
+  let foregroundError;
+  let cleanupError = null;
+  try {
+    if (allow) {
+      if (canRemove) {
+        await page.addLocatorHandler(allow, approve);
+        removableRegistered = true;
+      } else {
+        if (!slot.registered) {
+          await page.addLocatorHandler(allow, async () => {
+            if (!slot.current) return;
+            await slot.current();
+          });
+          slot.registered = true;
+        }
+        slot.current = approve;
+      }
+    }
+    try {
+      result = await fn(page);
+    } catch (error) {
+      foregroundFailed = true;
+      foregroundError = error;
+    }
+  } finally {
+    scope.active = false;
+    slot.active = false;
+    if (slot.current === approve) slot.current = null;
+    if (removableRegistered) {
+      try {
+        await page.removeLocatorHandler(allow);
+      } catch (error) {
+        if (!isGone()) cleanupError = error;
+      }
+    }
+    if (!slot.registered) sessions.delete(page);
+    if (hasPageEvents) {
+      page.off('close', markGone);
+      page.off('crash', markGone);
+    }
+    if (hasBrowserEvents) browser.off('disconnected', markGone);
+  }
+
+  if (scope.error !== null) {
+    throw new PluginApprovalError(scope.error, foregroundFailed ? foregroundError : undefined);
+  }
+  if (foregroundFailed) throw foregroundError;
+  if (cleanupError !== null) throw cleanupError;
+  return result;
 }

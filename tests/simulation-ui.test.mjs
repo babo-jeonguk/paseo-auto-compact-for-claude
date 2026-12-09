@@ -1,204 +1,286 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
-import { allowPluginInApp } from './simulation/ui.mjs';
+import { PluginApprovalError, UiSessionActiveError, withUiSession } from './simulation/ui.mjs';
+import { drainer } from './support/drained.ts';
+import { gate, held } from './support/gate.ts';
+import { anInstanceOf, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 
-function fakeApprovalDocument(readCurrent) {
-  return {
-    querySelector(selector) {
-      const current = readCurrent();
-      if (!current) return null;
-      if (selector === '[data-testid="plugin-execution-approval"]') {
-        return { getClientRects: () => [{ width: 400, height: 300 }] };
-      }
-      if (selector === '[data-testid="plugin-execution-approval-plugin"]') return { textContent: current.plugin };
-      if (selector === '[data-testid="plugin-execution-approval-host"]') return { textContent: current.host };
-      if (selector === '[data-testid="plugin-execution-approval-progress"]') return { textContent: current.progress };
-      return null;
-    },
-  };
-}
-
-function installFakeWindow(scope, readCurrent) {
-  const hadWindow = 'window' in globalThis;
-  const previousWindow = globalThis.window;
-  scope.defer(() => {
-    if (hadWindow) globalThis.window = previousWindow;
-    else delete globalThis.window;
-  });
-  globalThis.window = { document: fakeApprovalDocument(readCurrent) };
-}
-
-test('allowPluginInApp stays passive on Playwright drivers without addLocatorHandler', async () => {
-  const legacyPage = {
-    getByTestId() {
-      throw new Error('legacy driver must not register a locator handler');
-    },
-  };
-  await allowPluginInApp(legacyPage);
-});
-
-test('allowPluginInApp waits out clock-driven delayed dismissal and ignores async display-name updates', async (t) => {
-  const scope = cleanupScope(t);
-  let clock = 0;
-  let firstClickedAt = null;
-  let secondClickedAt = null;
-
-  // Modal state depends only on fake clock time and clicks, never on read count,
-  // so an extra read or missing stable-id extraction triggers a stale duplicate click.
-  const currentModal = () => {
-    if (firstClickedAt === null) {
-      return { plugin: 'auto-compact-for-claude', host: 'srv_1', progress: '1 of 2' };
-    }
-    if (clock < firstClickedAt + 200) {
-      return clock < firstClickedAt + 100
-        ? { plugin: 'auto-compact-for-claude', host: 'srv_1', progress: '1 of 2' }
-        : { plugin: 'Auto Compact for Claude (auto-compact-for-claude)', host: 'localhost (srv_1)', progress: '1 of 2' };
-    }
-    if (secondClickedAt === null) {
-      return { plugin: 'other-plugin', host: 'localhost (srv_1)', progress: '2 of 2' };
-    }
-    if (clock < secondClickedAt + 200) {
-      return clock < secondClickedAt + 100
-        ? { plugin: 'other-plugin', host: 'localhost (srv_1)', progress: '2 of 2' }
-        : { plugin: 'Other Plugin (other-plugin)', host: 'my-host (srv_1)', progress: '2 of 2' };
-    }
-    return null;
-  };
-  installFakeWindow(scope, currentModal);
-
-  const clicks = [];
-  const errors = [];
-  let registeredLocator = null;
-  let registeredHandler = null;
-  const page = {
-    isClosed: () => false,
-    getByTestId(id) {
-      return {
-        id,
-        async click() {
-          assert.equal(id, 'plugin-execution-approval-allow');
-          const shown = currentModal();
-          assert.ok(shown, 'allow click requires a visible modal');
-          if (firstClickedAt === null) {
-            firstClickedAt = clock;
-          } else if (clock < firstClickedAt + 200) {
-            throw new Error(`stale duplicate click on first prompt at t=${clock}`);
-          } else if (secondClickedAt === null) {
-            secondClickedAt = clock;
-          } else {
-            throw new Error(`stale duplicate click on second prompt at t=${clock}`);
-          }
-          clicks.push(shown.plugin);
-        },
-      };
-    },
-    async evaluate(fn) {
-      return fn();
-    },
-    async addLocatorHandler(locator, handler) {
-      registeredLocator = locator;
-      registeredHandler = handler;
-    },
-  };
-
-  await allowPluginInApp(page, {
-    onError: error => { errors.push(error); },
-    pause: async () => { clock += 100; },
-    now: () => clock,
-  });
-  assert.equal(registeredLocator?.id, 'plugin-execution-approval');
-  assert.equal(typeof registeredHandler, 'function');
-  await registeredHandler();
-  assert.deepEqual(clicks, ['auto-compact-for-claude', 'other-plugin']);
-  assert.equal(currentModal(), null);
-  assert.deepEqual(errors, []);
-});
-
-test('allowPluginInApp stops cleanly on closed page without throwing an unhandled rejection', async (t) => {
-  const scope = cleanupScope(t);
+function fakePlaywrightPage({
+  withAdd = true,
+  withRemove = true,
+  onAllowClick = async () => {},
+  onRegister = async () => {},
+  onRemove = async () => {},
+  withBrowser = true,
+} = {}) {
+  const pageEvents = new EventEmitter();
+  const browserEvents = new EventEmitter();
+  const channel = new EventEmitter();
+  const handlers = new Map();
   let closed = false;
-  installFakeWindow(scope, () => ({ plugin: 'Auto Compact for Claude (auto-compact-for-claude)', host: 'localhost (srv_1)', progress: '' }));
+  let connected = true;
+  let nextUid = 0;
 
-  const closedError = Object.assign(new Error('Target page, context or browser has been closed'), { name: 'TargetClosedError' });
-  const errors = [];
-  let reads = 0;
-  let pauses = 0;
-  let registeredHandler = null;
+  // Mirrors Playwright 1.58.2 client/page.js:90 & 291-306: EventEmitter dispatches
+  // the async listener without catching rejections, so any escaping rejection
+  // becomes an unhandledRejection in Node.
+  channel.on('locatorHandlerTriggered', ({ uid }) => {
+    const entry = handlers.get(uid);
+    if (entry) entry.handler(entry.locator);
+  });
+
+  const browser = withBrowser
+    ? {
+      isConnected: () => connected,
+      on: (event, fn) => browserEvents.on(event, fn),
+      off: (event, fn) => browserEvents.off(event, fn),
+    }
+    : null;
+
   const page = {
     isClosed: () => closed,
+    on: (event, fn) => pageEvents.on(event, fn),
+    off: (event, fn) => pageEvents.off(event, fn),
+    context: () => ({ browser: () => browser }),
     getByTestId(id) {
       return {
         id,
         async click() {
           assert.equal(id, 'plugin-execution-approval-allow');
-          closed = true;
+          await onAllowClick();
         },
       };
     },
-    async evaluate(fn) {
-      reads++;
-      if (closed) throw closedError;
-      return fn();
-    },
-    async addLocatorHandler(_locator, handler) {
-      registeredHandler = handler;
-    },
   };
 
-  await allowPluginInApp(page, {
-    onError: error => { errors.push(error); },
-    pause: async () => { pauses++; },
-    now: () => 0,
+  if (withAdd) {
+    page.addLocatorHandler = async (locator, handler) => {
+      await onRegister(locator);
+      const uid = ++nextUid;
+      handlers.set(uid, { locator, handler });
+    };
+  }
+  if (withAdd && withRemove) {
+    page.removeLocatorHandler = async (locator) => {
+      await onRemove(locator);
+      for (const [uid, entry] of handlers) {
+        if (entry.locator.id === locator.id) handlers.delete(uid);
+      }
+    };
+  }
+
+  return {
+    page,
+    handlerCount: () => handlers.size,
+    pageListeners: event => pageEvents.listenerCount(event),
+    browserListeners: event => browserEvents.listenerCount(event),
+    triggerApproval() {
+      const first = handlers.keys().next();
+      assert.equal(first.done, false, 'expected an active locator handler');
+      channel.emit('locatorHandlerTriggered', { uid: first.value });
+    },
+    emitClose() {
+      closed = true;
+      pageEvents.emit('close');
+    },
+    emitCrash() {
+      // Real Playwright 1.58.2 does not flip isClosed() on crash.
+      pageEvents.emit('crash');
+    },
+    emitDisconnect() {
+      connected = false;
+      browserEvents.emit('disconnected');
+    },
+  };
+}
+
+test('withUiSession stays passive on Playwright drivers without addLocatorHandler and rejects nested calls', async () => {
+  const { page, pageListeners, browserListeners } = fakePlaywrightPage({ withAdd: false, withBrowser: false });
+
+  const value = await withUiSession(page, async (p) => {
+    assert.equal(p, page);
+    await assert.rejects(() => withUiSession(page, async () => 'nested'),
+      sameAs(anInstanceOf(UiSessionActiveError, { code: 'ui_session_already_active' })));
+    return 'ok';
   });
-  // Resolves cleanly (never throws into Playwright's EventEmitter); foreground action owns TargetClosedError.
-  await registeredHandler();
-  assert.equal(reads, 2);
-  assert.equal(pauses, 0);
-  assert.deepEqual(errors, []);
+  assert.equal(value, 'ok');
+  assert.equal(pageListeners('close'), 0);
+  assert.equal(pageListeners('crash'), 0);
+  assert.equal(browserListeners('disconnected'), 0);
 });
 
-test('allowPluginInApp reports transition timeout to onError and stops without clicking past the deadline', async (t) => {
+test('withUiSession registers and removes the allow handler, and reuses one slot on Playwright 1.42-1.43', async (t) => {
   const scope = cleanupScope(t);
-  let clock = 0;
-  let current = { plugin: 'auto-compact-for-claude', host: 'srv_1', progress: '1 of 2' };
-  installFakeWindow(scope, () => current);
-
-  const clicks = [];
-  const errors = [];
-  let registeredHandler = null;
-  const page = {
-    isClosed: () => false,
-    getByTestId(id) {
-      return {
-        id,
-        async click() {
-          assert.equal(id, 'plugin-execution-approval-allow');
-          clicks.push(current.plugin);
-        },
-      };
-    },
-    async evaluate(fn) {
-      // Simulate a slow evaluate() that returns a second prompt after the 30s deadline.
-      if (clicks.length === 1) {
-        clock += 31_000;
-        current = { plugin: 'other-plugin', host: 'srv_1', progress: '2 of 2' };
-      }
-      return fn();
-    },
-    async addLocatorHandler(_locator, handler) {
-      registeredHandler = handler;
-    },
-  };
-
-  await allowPluginInApp(page, {
-    onError: error => { errors.push(error); },
-    pause: async () => { clock += 100; },
-    now: () => clock,
+  const drained = drainer();
+  let clicks = 0;
+  const modern = fakePlaywrightPage({
+    onAllowClick: async () => { clicks++; },
   });
-  await registeredHandler();
-  assert.deepEqual(clicks, ['auto-compact-for-claude']);
-  assert.equal(errors.length, 1);
-  assert.equal(errors[0].code, 'approval_transition_timeout');
-  assert.equal(errors[0].pluginId, 'auto-compact-for-claude');
+  await withUiSession(modern.page, async () => {
+    assert.equal(modern.handlerCount(), 1);
+    modern.triggerApproval();
+  });
+  assert.equal(clicks, 1);
+  assert.equal(modern.handlerCount(), 0);
+  assert.equal(modern.pageListeners('close'), 0);
+  assert.equal(modern.browserListeners('disconnected'), 0);
+
+  let registrations = 0;
+  let crashHold = null;
+  let crashStarted = null;
+  const legacy = fakePlaywrightPage({
+    withRemove: false,
+    onRegister: async () => { registrations++; },
+    onAllowClick: async () => {
+      clicks++;
+      if (crashHold) {
+        crashStarted.release();
+        await crashHold.promise;
+      }
+    },
+  });
+  await withUiSession(legacy.page, async () => { legacy.triggerApproval(); });
+  // Triggering between sessions on 1.42-1.43 stays a no-op.
+  legacy.triggerApproval();
+  await drained();
+  assert.equal(clicks, 2);
+
+  // Session 2 uses its own lifecycle listeners so a crash during Session 2 is suppressed.
+  crashHold = held(scope);
+  crashStarted = gate(scope);
+  const crashError = new Error('Target crashed');
+  await assert.rejects(() => withUiSession(legacy.page, async () => {
+    legacy.triggerApproval();
+    await crashStarted.wait;
+    legacy.emitCrash();
+    crashHold.reject(crashError);
+    throw crashError;
+  }), error => error === crashError);
+  await drained();
+  assert.equal(registrations, 1);
+  assert.equal(clicks, 3);
+  assert.equal(legacy.pageListeners('close'), 0);
+  assert.equal(legacy.pageListeners('crash'), 0);
+  assert.equal(legacy.browserListeners('disconnected'), 0);
+});
+
+test('withUiSession fails with PluginApprovalError even if foreground succeeds, and preserves foregroundError', async () => {
+  const drained = drainer();
+  const clickError = new Error('allow button detached');
+  const live = fakePlaywrightPage({
+    onAllowClick: async () => { throw clickError; },
+  });
+
+  await assert.rejects(() => withUiSession(live.page, async () => {
+    live.triggerApproval();
+    await drained();
+    // Even if the page closes later before exit, an already-recorded approval error stays fatal.
+    live.emitClose();
+    return 'foreground-ok';
+  }), sameAs(anInstanceOf(PluginApprovalError, { code: 'plugin_approval_failed', cause: clickError })));
+
+  const foregroundTimeout = new Error('foreground timed out');
+  const both = fakePlaywrightPage({
+    onAllowClick: async () => { throw clickError; },
+  });
+  await assert.rejects(() => withUiSession(both.page, async () => {
+    both.triggerApproval();
+    await drained();
+    throw foregroundTimeout;
+  }), sameAs(anInstanceOf(PluginApprovalError, {
+    code: 'plugin_approval_failed',
+    cause: clickError,
+    foregroundError: foregroundTimeout,
+  })));
+});
+
+test('withUiSession suppresses handler errors on page close, crash, browser disconnect, and after exit', async (t) => {
+  const scope = cleanupScope(t);
+  const drained = drainer();
+
+  for (const kind of ['close', 'crash', 'disconnect']) {
+    const clickHold = held(scope);
+    const clickStarted = gate(scope);
+    const teardownError = new Error(`Target closed (${kind})`);
+    const driver = fakePlaywrightPage({
+      onAllowClick: async () => {
+        clickStarted.release();
+        await clickHold.promise;
+      },
+    });
+    await assert.rejects(() => withUiSession(driver.page, async () => {
+      driver.triggerApproval();
+      await clickStarted.wait;
+      if (kind === 'close') driver.emitClose();
+      else if (kind === 'crash') driver.emitCrash();
+      else driver.emitDisconnect();
+      clickHold.reject(teardownError);
+      throw teardownError;
+    }), error => error === teardownError);
+    await drained();
+    assert.equal(driver.pageListeners('close'), 0);
+    assert.equal(driver.pageListeners('crash'), 0);
+    assert.equal(driver.browserListeners('disconnected'), 0);
+  }
+
+  // An orphaned click settling after withUiSession exited stays quiet and does not poison the next session.
+  const orphanedClick = held(scope);
+  const orphanedStarted = gate(scope);
+  const driver = fakePlaywrightPage({
+    onAllowClick: async () => {
+      orphanedStarted.release();
+      await orphanedClick.promise;
+    },
+  });
+  const foregroundError = new Error('foreground failed first');
+  await assert.rejects(() => withUiSession(driver.page, async () => {
+    driver.triggerApproval();
+    await orphanedStarted.wait;
+    throw foregroundError;
+  }), error => error === foregroundError);
+  orphanedClick.reject(new Error('late orphaned click failure'));
+  await drained();
+  assert.equal(await withUiSession(driver.page, async () => 'next-session-ok'), 'next-session-ok');
+});
+
+test('withUiSession releases listeners and session lock when handler registration or cleanup fails', async () => {
+  const drained = drainer();
+  const registerError = new Error('protocol rejected registration');
+  const regDriver = fakePlaywrightPage({
+    onRegister: async () => { throw registerError; },
+  });
+  await assert.rejects(() => withUiSession(regDriver.page, async () => 'unreachable'), error => error === registerError);
+  assert.equal(regDriver.pageListeners('close'), 0);
+  assert.equal(regDriver.pageListeners('crash'), 0);
+  assert.equal(regDriver.browserListeners('disconnected'), 0);
+  assert.equal(regDriver.handlerCount(), 0);
+
+  const removeError = new Error('removeLocatorHandler failed');
+  const liveCleanup = fakePlaywrightPage({ onRemove: async () => { throw removeError; } });
+  await assert.rejects(() => withUiSession(liveCleanup.page, async () => 'ok'), error => error === removeError);
+  assert.equal(liveCleanup.pageListeners('close'), 0);
+
+  const foregroundError = new Error('foreground failed');
+  const maskedByFg = fakePlaywrightPage({ onRemove: async () => { throw removeError; } });
+  await assert.rejects(() => withUiSession(maskedByFg.page, async () => { throw foregroundError; }),
+    error => error === foregroundError);
+
+  const clickError = new Error('allow failed');
+  const maskedByApproval = fakePlaywrightPage({
+    onAllowClick: async () => { throw clickError; },
+    onRemove: async () => { throw removeError; },
+  });
+  await assert.rejects(() => withUiSession(maskedByApproval.page, async () => {
+    maskedByApproval.triggerApproval();
+    await drained();
+  }), sameAs(anInstanceOf(PluginApprovalError, { code: 'plugin_approval_failed', cause: clickError })));
+
+  const closedCleanup = fakePlaywrightPage({ onRemove: async () => { throw removeError; } });
+  const closedResult = await withUiSession(closedCleanup.page, async () => {
+    closedCleanup.emitClose();
+    return 'closed-cleanly';
+  });
+  assert.equal(closedResult, 'closed-cleanly');
 });
