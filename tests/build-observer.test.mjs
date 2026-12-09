@@ -141,9 +141,13 @@ test('a Mod source that imports anything but named shared code is refused with i
     'a default import': "import queue from '../shared/queue.ts';\n",
     'a name the module does not export': "import { createKeyedQueue } from '../shared/queue.ts';\n",
   };
-  for (const [what, imports] of Object.entries(sources)) {
+  const registration = 'export function registerObserver() {}\n';
+  const modSources = { ...Object.fromEntries(Object.entries(sources).map(([what, imports]) => [what, imports + registration])),
+    // Loaded only once registered, so evaluating the module would not show it.
+    'a dynamic import': "export function registerObserver() { return import('node:fs'); }\n" };
+  for (const [what, source] of Object.entries(modSources)) {
     const root = await realFolder(scope);
-    await inputs(root, { source: imports + 'export function registerObserver() {}\n' });
+    await inputs(root, { source });
     const failed = await failure(scope, root);
     assert.equal(failed?.code, 1, `${what}: the build fails`);
     assert.ok(failed.stderr.includes('InvalidObserverBundle: '), `${what}: ${failed.stderr}`);

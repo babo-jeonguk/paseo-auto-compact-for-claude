@@ -9,7 +9,7 @@ const prepared = {
   sessionId: "native-1", revision: 3, preparedAt: 1_000_000, expiresAt: 1_030_000, requireCache: true,
   cacheDeadline: 4_600_000, clockEpoch: 0, status: "prepared",
 };
-const parse = value => parseObserverRequest(typeof value === "string" ? value : JSON.stringify(value));
+const parse = value => parseObserverRequest(JSON.stringify(value));
 const invalid = field => ({ kind: "unreadable", error: anInstanceOf(InvalidObserverRequest, { field }) });
 // `record` without the fields `names`.
 const without = (record, ...names) => Object.fromEntries(Object.entries(record).filter(([name]) => !names.includes(name)));
@@ -23,8 +23,9 @@ test("a prepared request is read with every field a guard compares", () => {
   assertSame(parse(prepared), { kind: "prepared", request: preparedFields });
   assertSame(parse(without(prepared, "preparation")), { kind: "prepared", request: without(preparedFields, "preparation") },
     "a request from an earlier server names no preparation and still reads");
-  assertSame(parse({ ...prepared, addedLater: { by: "a newer release" } }), { kind: "prepared", request: preparedFields },
-    "a field this release does not know does not stop the record reading");
+  const addedLater = { by: "a newer release" };
+  assertSame(parse({ ...prepared, addedLater }), { kind: "prepared", request: { ...preparedFields, addedLater } },
+    "a field this release does not know is kept beside the ones it checks");
   assertSame(parse({ ...prepared, sessionId: null }), { kind: "prepared", request: { ...preparedFields, sessionId: null } });
   for (const cacheDeadline of [null, 4_600_000]) {
     const request = { ...prepared, requireCache: false, cacheDeadline };
@@ -54,6 +55,10 @@ test("a prepared request missing or mistyping any field a guard compares is unre
     assertSame(parse(record), invalid("cacheDeadline"), `a cache-requiring request with a deadline of ${cacheDeadline}`);
   }
   assertSame(parse({ ...prepared, requireCache: false, cacheDeadline: "4600000" }), invalid("cacheDeadline"));
+  // JSON.stringify writes a non-finite number as null, so these are written by hand.
+  for (const field of ["preparedAt", "expiresAt", "cacheDeadline"])
+    assertSame(parseObserverRequest(JSON.stringify(prepared).replace(`"${field}":${prepared[field]}`, `"${field}":1e400`)),
+      invalid(field), `${field} that parses as Infinity`);
 });
 
 test("a retired request is read as settled or cancelled with the identity it retired", () => {
@@ -75,7 +80,7 @@ test("a well-formed record whose status this release does not know is other, not
 });
 
 test("bad JSON, a value that is not a record, and a record with no usable status are unreadable", () => {
-  const unparsed = parse("{\"id\":");
+  const unparsed = parseObserverRequest("{\"id\":");
   assert.equal(unparsed.kind, "unreadable");
   assert.ok(unparsed.error instanceof SyntaxError, "bad JSON keeps the parse error");
   for (const value of [null, [], "prepared", 1, true])
