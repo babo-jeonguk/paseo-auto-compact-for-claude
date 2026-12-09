@@ -1,5 +1,7 @@
 // Runs inside Claude's Mod sandbox. No stdio interception, sockets or model calls.
 // Only identifiers, activity and reported usage are persisted, never message text.
+import { CACHE_DEADLINE_MARGIN_MS, CLOCK_STEP_TOLERANCE_MS, QUERY_RESTARTED_REFUSAL } from '../shared/observer.ts';
+
 let state;
 let configuration;
 let writes = Promise.resolve();
@@ -15,16 +17,9 @@ const preparationKey = request => typeof request?.preparation === 'string'
 // The /compact whose context reset is being read after the command returned.
 // Input submitted then does not refill the context; the next model request does.
 let confirming = null;
-// Paseo and Claude read the same wall clock, which a VM host may step back by
-// a second or two to correct drift (WSL2: observed -1.8 s every few minutes).
-// Only a larger step is a rollback. Must equal CLOCK_STEP_TOLERANCE_MS in
-// server/deadline.ts; it stays within the 30 s cache-deadline margin.
-const CLOCK_STEP_TOLERANCE_MS = 10_000;
 // A running observer rewrites its ledger this often, so the server can tell a
 // live launch from an ended one: it ignores a ledger a minute old.
 const HEARTBEAT_MS = 5_000;
-// Must equal QUERY_RESTARTED_REFUSAL in server/observer.ts.
-const QUERY_RESTARTED_REFUSAL = 'query_restarted';
 const QUERY_RESTARTED_REASON = 'Claude query restarted before compaction ran';
 // A new generation of the same launch (Paseo restarts Claude's query) must not
 // check a leftover preparation again, so it restores the previous generation's
@@ -139,7 +134,7 @@ async function admit($, trigger) {
     else if (now > request.expiresAt || now < request.preparedAt - CLOCK_STEP_TOLERANCE_MS)
       reason = 'Reservation expired';
     else if (request.requireCache && (request.clockEpoch !== state.clockEpoch ||
-        !Number.isFinite(request.cacheDeadline) || now >= request.cacheDeadline - 30_000))
+        !Number.isFinite(request.cacheDeadline) || now >= request.cacheDeadline - CACHE_DEADLINE_MARGIN_MS))
       reason = 'Cache window passed';
     state.checkedPreparation = key;
     state.compact = { id: request.id,

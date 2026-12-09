@@ -5,19 +5,18 @@ import { join, delimiter, sep, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { z } from 'zod';
 import { observerAsset } from './observer-assets.generated';
-import { missing, OBSERVER_FAULT, observerFaulted, ObserverFileFault, Refusal, samePreparation, unusableObserver, type NativeOperation,
+import { filesystemErrorCode, missing, OBSERVER_FAULT, observerFaulted, ObserverFileFault, Refusal, samePreparation, unusableObserver, type NativeOperation,
   type Observation, type StoredOperation } from './model';
 import type { Blocked } from '../shared/rpc';
+import { CACHE_DEADLINE_MARGIN_MS, CLOCK_STEP_TOLERANCE_MS, QUERY_RESTARTED_REFUSAL } from '../shared/observer';
 import { createCacheReader } from './cache';
-import { CLOCK_STEP_TOLERANCE_MS, Stopped } from './deadline';
+import { Stopped } from './deadline';
 import { createDurableWrites, type DurableWrites } from './durable';
 import type { LeftoverDecision } from './model';
 import { createKeyedQueue } from '../shared/queue';
 import { failureOf, waitAll } from './group';
 import { SubjectFailure } from './report';
 
-// Must equal QUERY_RESTARTED_REFUSAL in server/observer-source.mjs.
-export const QUERY_RESTARTED_REFUSAL = 'query_restarted';
 const QUERY_RESTARTED_DETAIL = 'Claude query restarted before compaction ran';
 
 const PreparedIdentitySchema = z.object({
@@ -136,10 +135,6 @@ const LAUNCH_IDLE_MS = 24 * 60 * 60_000;
 // A running observer rewrites its ledger every five seconds, so one not written
 // for a minute belongs to a launch that has ended.
 const LEDGER_STALE_MS = 60_000;
-// Sending stops this long before the cache deadline so the compaction can still
-// read the cache; the observer source applies the same margin when it admits
-// /compact.
-export const CACHE_DEADLINE_MARGIN_MS = 30_000;
 // The input-counting, command-guard, cancellation, clock-step and restart-refusal
 // fixes keep the same ledger and reservation contract, as do comment-only edits.
 // The per-preparation check keeps that contract too: its new checkedPreparation
@@ -162,7 +157,9 @@ const compatibleBuilds = new Set([observerAsset.version,
   // main after #23 (query-restart refusal), installed by direct GitHub updates
   '35dc721b4f7cd02d1618f04fb9b9f856513ba21d07dc6abcac291911d94e8509',
   // v1.2.2
-  '61b60834478e92325dc73fdb2b9235805997f990fe5ab8664bfef7ccc8f06d61']);
+  '61b60834478e92325dc73fdb2b9235805997f990fe5ab8664bfef7ccc8f06d61',
+  // main before the observer was built from shared code (#78)
+  '5a63cf937b60c41787f011a1384a22e8cabb02a67249d86b17f22fa6c1f2afe6']);
 
 // The session's observer has not written yet and may still be starting, so
 // the send is retried until its deadline; `path` is the launch directory.
@@ -570,8 +567,8 @@ export function createObserver(options: { home?: string; now: () => number; writ
                 throw new ObserverFileFault('Unsafe observer folder', path, { code: 'not_a_directory' });
             } catch (error) {
               if (error instanceof ObserverFileFault) throw error;
-              const code = typeof error === 'object' && error !== null ? Reflect.get(error, 'code') : undefined;
-              if (!missing(error) && code !== 'ENOTDIR') throw error;
+              const code = filesystemErrorCode(error);
+              if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
             }
           }
           const receipts = join(parent, 'receipts');
@@ -824,7 +821,7 @@ export function createObserver(options: { home?: string; now: () => number; writ
           await mkdir(receipts, { recursive: true, mode: 0o700 });
           // Pre-create the file for the Mod filesystem capability. Never erase a receipt.
           await writeFile(receiptPath(agent.agentId, id), '{}', { mode: 0o600, flag: 'wx' })
-            .catch(error => { if (error.code !== 'EEXIST') throw error; });
+            .catch(error => { if (filesystemErrorCode(error) !== 'EEXIST') throw error; });
           // The request queue already holds this conversation, so no retirement
           // or recovery asked for before or after this can split the
           // publication, and once it lands, a recovery scan tells this
