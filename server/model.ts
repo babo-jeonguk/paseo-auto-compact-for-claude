@@ -3,6 +3,7 @@ import { z } from "zod";
 import { CompactOperationSchema, StatusSchema, type Blocked, type BlockedReason, type CompactTarget, type Row } from "../shared/rpc";
 import type { CacheWindow } from './cache';
 import type { ObserverReading } from './observer';
+import type { ModFault } from "../shared/observer";
 
 export type Status = Row["status"];
 export interface Observation {
@@ -136,6 +137,48 @@ export class ObserverFileFault extends Error {
     this.path = path;
     if (options.code !== undefined) this.code = options.code;
     if (options.modifiedAt !== undefined) this.modifiedAt = options.modifiedAt;
+  }
+}
+
+// A fault the Claude observer (the Mod) recorded in a launch's ledger, as the
+// Mod fault intake (server/mod-faults.ts) reports it: once per launch and
+// fault ID. Its message names the launch, stage, kind, the Mod's own message,
+// the fault ID and `called`, so two faults never share a reporter signature.
+export class ObserverModFault extends Error {
+  readonly launchId: string;
+  readonly generation: string;
+  readonly faultId: string;
+  readonly stage: string;
+  readonly kind: string;
+  readonly at: number;
+  declare readonly operationId?: string;
+  declare readonly preparation?: string;
+  declare readonly called?: boolean;
+  constructor(launchId: string, fault: ModFault) {
+    // Stub for Slice 4a: the worker writes the message and the optional fields.
+    super("not implemented");
+    this.launchId = launchId;
+    this.generation = fault.generation;
+    this.faultId = fault.id;
+    this.stage = fault.stage;
+    this.kind = fault.kind;
+    this.at = fault.at;
+  }
+}
+// The Mod dropped faults past its limit: `increase` more than the intake had
+// reported for the count the generation `since` started, `total` in all.
+export class ObserverModFaultsDropped extends Error {
+  constructor(readonly launchId: string, readonly since: string, readonly increase: number, readonly total: number) {
+    // Stub for Slice 4a: the worker writes the message.
+    super("not implemented");
+  }
+}
+// A launch's ledger carries a fault list that is not valid, found by the
+// server's reader or by the Mod's own restore.
+export class ObserverFaultRecordInvalid extends Error {
+  constructor(readonly launchId: string) {
+    // Stub for Slice 4a: the worker writes the message.
+    super("not implemented");
   }
 }
 
