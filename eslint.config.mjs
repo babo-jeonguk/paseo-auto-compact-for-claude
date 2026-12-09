@@ -443,6 +443,9 @@ const directives = {
   },
 };
 
+// A double type assertion: not yet a rule (#78).
+const doubleAssertionRules = [];
+
 // The selectors of each group of files, listed once so a boundary below takes
 // the same list less the one rule it is the boundary for.
 const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules, ...droppedErrorRules, ...combinatorRules,
@@ -556,7 +559,7 @@ export const projectRules = [
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
   sharedMockTimersRules, namedTimingRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
   ambientRules, globalTimeout, delayedTimeout, droppedErrorRules, discardedOutcomeRules, capturedResolverRules,
-  capturedResolver, voidRules };
+  capturedResolver, voidRules, doubleAssertionRules };
 
 // Rules that read types, so they apply where type information is: every
 // TypeScript file.

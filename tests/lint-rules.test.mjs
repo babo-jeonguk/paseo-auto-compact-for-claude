@@ -497,6 +497,40 @@ test('product code outside the client asserts no value present', () => {
     for (const code of ['const sendBy = operation.sendBy!;', 'let release!: () => void;']) passes(file, code);
 });
 
+// A double type assertion tells the type checker a value is any type at all,
+// so a fake or a fixture built that way can drift from what it stands in for
+// without a type error. Product code and every test build a real value of the
+// type, narrow it, or type the seam instead.
+test('product code and every test reject a double type assertion', () => {
+  const double = /double type assertion[^]*CODING_STANDARDS\.md "General path first"/;
+  for (const file of ['server/a.ts', 'shared/a.ts', 'scripts/a.ts', 'index.server.ts', 'server/deadline.ts',
+    'client/a.tsx', 'index.client.tsx', 'server/a.test.ts', 'scripts/a.test.ts', 'client/nested/a.test.tsx',
+    'tests/a.test.mjs', 'tests/support/a.ts', 'tests/support/scope.ts', 'tests/support/gate.ts',
+    'tests/fixtures/a.generate.mts', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs']) {
+    // An angle-bracket assertion is JSX in a .tsx file, so it is checked
+    // in the other files.
+    const angle = !file.endsWith('.tsx');
+    for (const [code, count] of [
+      ['const paseo = { agents } as unknown as PluginHandlerContext["paseo"];', 1],
+      ['const host = fake as any as PluginServerContext;', 1],
+      ['const operation = finished as never as StoredOperation;', 1],
+      ['const operation = (finished as unknown) as StoredOperation;', 1],
+      ['use(registered as unknown as Handler, other as unknown as Handler);', 2],
+      ...angle ? [
+        ['const handler = <Handler><unknown>registered;', 1],
+        ['const handler = <Handler>(registered as unknown);', 1],
+        ['const handler = (<unknown>registered) as Handler;', 1],
+      ] : [],
+    ]) flags(file, code, ...Array.from({ length: count }, () => double));
+    for (const code of [
+      'const paseo = fake satisfies GatewayPaseo;',
+      'const status = value as "prepared";',
+      'const count = (reply as Reply).count as number;',
+      'const id = String(value as string);',
+    ]) passes(file, code);
+  }
+});
+
 // A value a test asserts present fails, when it is not, with a TypeError far
 // from the cause, or passes on a value the test never looked at.
 test('unit tests, their support and the fixture generator assert no value present', () => {
@@ -913,7 +947,10 @@ test('each group of files ends with every selector it is meant to have', async (
   for (const [file, rules] of Object.entries(expected)) {
     const config = await eslint.calculateConfigForFile(join(root, file));
     const [, ...entries] = config.rules['no-restricted-syntax'] ?? [0];
-    assert.deepEqual(entries.map(entry => entry.selector).sort(), rules.map(rule => rule.selector).sort(), file);
+    // Every group, the process suites included, also rejects a double type
+    // assertion.
+    assert.deepEqual(entries.map(entry => entry.selector).sort(),
+      [...rules, ...g.doubleAssertionRules].map(rule => rule.selector).sort(), file);
     // Every unit test, support module and the generator, and the product
     // outside the client, reject a non-null assertion.
     const nonNull = !['client/a.tsx', 'index.client.tsx', 'tests/unit.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs']
