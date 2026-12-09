@@ -139,11 +139,16 @@ function contribute(server: ServerHost,
     releases.push(server.addHook("agent.create.after", async (_event, { paseo }) => host.attach(paseo)));
     releases.push(server.addHook("agent.open.before", async ({ request }, { paseo }) => {
       host.attach(paseo);
+      // A history-only open starts no session: it neither revokes the session's
+      // authorization nor sets an observer up.
+      if (request.purpose !== "interactive") return request;
       const subject = conversationSubject(request.agentId);
+      // The open begins before the hook's first await, so a send cannot reach a
+      // launch an open in progress may replace.
+      const open = observer.beginOpen(request.agentId);
       // Plugin failures must not keep a conversation from opening; without an
       // observer the controls ask the user to reopen the session.
-      if (request.purpose === "interactive")
-        await scheduler.invalidate(request.agentId).catch(reportAs(subject));
+      await scheduler.invalidate(request.agentId).catch(reportAs(subject));
       // Add a Claude Mod to this session's environment; never rewrite provider
       // commands or configure, discover, adopt or share another plugin's runtime.
       // A failure of either step is reported under the conversation.
@@ -152,18 +157,29 @@ function contribute(server: ServerHost,
         const { config } = await paseo.config.get();
         providers = config.providers;
       } catch (error) {
+        observer.failOpen(request.agentId, open);
         reporter.report(subject, error);
         return request;
       }
       reporter.hostAnswered();
-      // Stub for Slice 4c: the open begins only here, and a config failure does not call failOpen.
-      const outcome = await observer.prepareSession(request, claudeProvider(providers, request.provider),
-        observer.beginOpen(request.agentId));
+      const outcome = await observer.prepareSession(request, claudeProvider(providers, request.provider), open);
       // Faults that did not stop the observer from being set up still reach
       // the user, once, under the conversation.
       if (outcome.reuseFaults.length) reporter.report(subject, failureOf(outcome.reuseFaults));
-      if (outcome.kind === 'failed') reporter.report(subject, outcome.error);
-      return outcome.kind === 'opened' ? outcome.request : request;
+      switch (outcome.kind) {
+        case 'failed':
+          reporter.report(subject, outcome.error);
+          return request;
+        case 'superseded':
+          // A newer open decides the session; this request goes through as it
+          // was, with its own setup failure, if any, reported.
+          if (outcome.error !== undefined) reporter.report(subject, outcome.error);
+          return request;
+        case 'stopped':
+          return request;
+        case 'opened':
+          return outcome.request;
+      }
     }));
     releases.push(settings.subscribe(() => {
       // Settings move no saved state, so the store cannot report the change.

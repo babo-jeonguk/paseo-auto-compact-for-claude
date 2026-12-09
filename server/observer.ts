@@ -275,21 +275,6 @@ async function readManifest(parent: string): Promise<z.infer<typeof ManifestSche
     { inPlace: false, placeholder: false });
   return file.kind === 'value' ? file.value : null;
 }
-// Every file an error names, following its causes and aggregated errors. A
-// fault read on a path a later write also fails on is that same broken path,
-// so it is not delivered a second time.
-function namedPaths(error: unknown, paths = new Set<string>()): Set<string> {
-  if (typeof error !== 'object' || error === null) return paths;
-  for (const key of ['path', 'dest'] as const) {
-    const value = Reflect.get(error, key);
-    if (typeof value === 'string') paths.add(value);
-  }
-  if (error instanceof AggregateError) for (const nested of error.errors) namedPaths(nested, paths);
-  const cause = Reflect.get(error, 'cause');
-  if (cause !== undefined) namedPaths(cause, paths);
-  return paths;
-}
-
 // An interactive open of a conversation, from beginOpen; the observer compares
 // it with the newest open of that conversation (design 2.4, table S).
 export type SessionOpen = { readonly agentId: string };
@@ -309,6 +294,9 @@ export function createObserver(options: { home?: string; now: () => number; writ
     'plugin-data', 'auto-compact-for-claude', 'observers');
   const now = options.now;
   const writes = options.writes ?? createDurableWrites();
+  // The newest interactive open of each conversation, by identity: only it
+  // authorizes its launch or records a setup failure (design 2.4, table S).
+  const newestOpen = new Map<string, SessionOpen>();
   // The observer launch this plugin instance last started for each agent.
   const launchesStartedHere = new Map<string, string>();
   // Launches whose preparation has not settled: pruning leaves them alone
@@ -560,133 +548,143 @@ export function createObserver(options: { home?: string; now: () => number; writ
       request.id === operation.id && samePreparation(request.preparation, operation.preparation)
         ? { sent } : null);
   }
-  // Today's session preparation (stub for Slice 4c): the session's request
-  // with this conversation's observer added, and the faults met on the way that
-  // did not stop it.
-  async function setUpSession(request: PluginSessionOpenRequest, eligible: boolean):
-    Promise<{ request: PluginSessionOpenRequest; failures: unknown[] }> {
-    if (!eligible || request.purpose !== 'interactive') return { request, failures: [] };
-    const parent = agentDirectory(request.agentId);
-    // Faults met while looking for a launch to reuse; they travel back with
-    // the request when the open still sets an observer up.
-    const failures: unknown[] = [];
+  // An interactive open's session with this conversation's observer added
+  // (design 2.4, table S). Entries run one at a time per conversation; every
+  // decision re-reads the newest open, so a delayed earlier entry can neither
+  // authorize nor record a failure after a newer open began.
+  async function prepareSession(request: PluginSessionOpenRequest, eligible: boolean, open: SessionOpen):
+    Promise<SessionOpenOutcome> {
+    const agentId = request.agentId;
+    const parent = agentDirectory(agentId);
+    const isNewest = () => newestOpen.get(agentId) === open;
+    // Faults met while looking for a launch to reuse; they travel back with the
+    // open whatever its outcome, and never inside its setup error.
+    const reuseFaults: unknown[] = [];
     // One preparation of a conversation at a time, so its launches, and the
     // current.json publication of each, land in call order: a delayed earlier
     // publication cannot replace a newer active launch.
-    try {
-      const prepared = await sessions.run(parent, () => writes.run(async () => {
-        // Before anything is created: a link here would make the observer
-        // write through it, so the open fails alone. A missing or non-folder
-        // path falls through to mkdir, whose failure is the open's alone.
-        for (const path of [base, parent, join(parent, 'receipts')]) {
-          try {
-            if ((await lstat(path)).isSymbolicLink())
-              throw new ObserverFileFault('Unsafe observer folder', path, { code: 'not_a_directory' });
-          } catch (error) {
-            if (error instanceof ObserverFileFault) throw error;
-            const code = filesystemErrorCode(error);
-            if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
-          }
-        }
-        const receipts = join(parent, 'receipts');
-        await mkdir(receipts, { recursive: true, mode: 0o700 });
-        // One reading of the newest launch decides reuse, the next launch's
-        // `previous`, and `preparedOver`. A manifest or ledger fault makes
-        // the launch unusable and is reported with the open that follows.
-        let manifest: z.infer<typeof ManifestSchema> | null = null;
-        try { manifest = await readManifest(parent); }
-        catch (error) { failures.push(error); }
-        const directory = manifest ? join(parent, manifest.launchId) : null;
-        // An older build is never reused, so only its ledger is read.
-        const current = manifest?.build === observerAsset.version;
-        // Whether a part is as required. A missing one only makes the launch
-        // not reusable; any other problem is a fault, recorded here.
-        const check = async (path: string, kind: 'directory' | 'file'): Promise<'intact' | 'missing' | 'faulted'> => {
-          try {
-            const info = await lstat(path);
-            if ((kind === 'directory' ? info.isDirectory() : info.isFile()) && !info.isSymbolicLink()) return 'intact';
-            failures.push(new ObserverFileFault(
-              kind === 'directory' ? 'Claude observer launch folder is not a directory'
-                : 'Claude observer launch file is not a regular file',
-              path, { code: kind === 'directory' ? 'not_a_directory' : 'not_a_file' }));
-          } catch (error) {
-            if (missing(error)) return 'missing';
-            failures.push(error);
-          }
-          return 'faulted';
-        };
-        // One check of the newest launch, which reports at most one fault:
-        // the first of any kind ends it, so one broken path is one fault. The
-        // folder comes first, then the ledger, which also tells whether the
-        // launch ran, then what Claude loads.
-        let found: 'intact' | 'missing' | 'faulted' = 'intact';
-        let newest: ObserverFile<z.output<typeof RawLedgerSchema>> | null = null;
-        if (directory) {
-          if (current) found = await check(directory, 'directory');
-          if (found !== 'faulted') {
+    return sessions.run(parent, async () => {
+      // A newer open already decides this conversation's session: this entry
+      // installs nothing and authorizes nothing.
+      if (!isNewest()) return { kind: 'superseded' as const, request, reuseFaults: [] };
+      if (!eligible) {
+        // Nothing is installed, and the failure recorded for an earlier open no
+        // longer applies; the session stays unauthorized for the newer open.
+        setupFailed.delete(agentId);
+        return { kind: 'opened' as const, request, reuseFaults: [] };
+      }
+      try {
+        const prepared = await writes.run(async () => {
+          // Before anything is created: a link here would make the observer
+          // write through it, so the open fails alone. A missing or non-folder
+          // path falls through to mkdir, whose failure is the open's alone.
+          for (const path of [base, parent, join(parent, 'receipts')]) {
             try {
-              newest = await readLedger(directory, RawLedgerSchema);
+              if ((await lstat(path)).isSymbolicLink())
+                throw new ObserverFileFault('Unsafe observer folder', path, { code: 'not_a_directory' });
             } catch (error) {
-              failures.push(error);
-              found = 'faulted';
+              if (error instanceof ObserverFileFault) throw error;
+              const code = filesystemErrorCode(error);
+              if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
             }
           }
-          for (const part of LAUNCH_PARTS) {
-            if (!current || found !== 'intact') break;
-            found = await check(join(directory, part.name), part.kind);
+          const receipts = join(parent, 'receipts');
+          await mkdir(receipts, { recursive: true, mode: 0o700 });
+          // One reading of the newest launch decides reuse, the next launch's
+          // `previous`, and `preparedOver`. A manifest or ledger fault makes
+          // the launch unusable and is reported with the open that follows.
+          let manifest: z.infer<typeof ManifestSchema> | null = null;
+          try { manifest = await readManifest(parent); }
+          catch (error) { reuseFaults.push(error); }
+          const directory = manifest ? join(parent, manifest.launchId) : null;
+          // An older build is never reused, so only its ledger is read.
+          const current = manifest?.build === observerAsset.version;
+          // Whether a part is as required. A missing one only makes the launch
+          // not reusable; any other problem is a fault, recorded here.
+          const check = async (path: string, kind: 'directory' | 'file'): Promise<'intact' | 'missing' | 'faulted'> => {
+            try {
+              const info = await lstat(path);
+              if ((kind === 'directory' ? info.isDirectory() : info.isFile()) && !info.isSymbolicLink()) return 'intact';
+              reuseFaults.push(new ObserverFileFault(
+                kind === 'directory' ? 'Claude observer launch folder is not a directory'
+                  : 'Claude observer launch file is not a regular file',
+                path, { code: kind === 'directory' ? 'not_a_directory' : 'not_a_file' }));
+            } catch (error) {
+              if (missing(error)) return 'missing';
+              reuseFaults.push(error);
+            }
+            return 'faulted';
+          };
+          // One check of the newest launch, which reports at most one fault:
+          // the first of any kind ends it, so one broken path is one fault. The
+          // folder comes first, then the ledger, which also tells whether the
+          // launch ran, then what Claude loads.
+          let found: 'intact' | 'missing' | 'faulted' = 'intact';
+          let newest: ObserverFile<z.output<typeof RawLedgerSchema>> | null = null;
+          if (directory) {
+            if (current) found = await check(directory, 'directory');
+            if (found !== 'faulted') {
+              try {
+                newest = await readLedger(directory, RawLedgerSchema);
+              } catch (error) {
+                reuseFaults.push(error);
+                found = 'faulted';
+              }
+            }
+            for (const part of LAUNCH_PARTS) {
+              if (!current || found !== 'intact') break;
+              found = await check(join(directory, part.name), part.kind);
+            }
           }
-        }
-        // After the parts, the request decides too: an absent request leaves
-        // nothing to reuse, and an unreadable one is reported with the open.
-        let requestPresent = false;
-        if (current && found === 'intact' && directory) {
-          try { requestPresent = (await readRequest(join(directory, 'request.json'))).kind !== 'absent'; }
-          catch (error) { failures.push(error); }
-        }
-        // The newest ledger allows reuse only while it is the placeholder, or
-        // this launch's record of a checked state parseCheckedState accepts.
-        const checked = newest?.kind === 'value' ? parseCheckedState(newest.value) : null;
-        const checkedOkay = checked?.kind === 'valid' && !checked.checkedUnknown;
-        const ledgerReusable = newest !== null && (newest.kind === 'placeholder' ||
-          (newest.kind === 'value' && manifest !== null && newest.value.launchId === manifest.launchId &&
-            checkedOkay));
-        const intact = current && found === 'intact' && requestPresent && ledgerReusable;
-        const composed = (mod: string) => {
-          const existing = request.env.CLAUDE_CODE_PLUGIN_DIRS?.split(delimiter)
-            .filter(path => path && !path.startsWith(parent + sep));
-          return { ...request, env: { ...request.env,
-            CLAUDE_CODE_PLUGIN_DIRS: [...(existing ?? []), mod].join(delimiter) } };
-        };
-        if (directory && manifest && intact) {
-          // The newest launch still loads the same Mod, so Claude gets its
-          // folder again and Paseo sees an unchanged launch. Only the
-          // preparation is republished.
-          const ledger = newest?.kind === 'value' ? newest.value : null;
-          const preparedOver = ledger && ledger.launchId === manifest.launchId &&
-            typeof ledger.generation === 'string' ? ledger.generation : null;
-          const keepPrevious = newest?.kind === 'placeholder' || newest?.kind === 'absent';
-          // The preparation time is durable so a restarted plugin reads a
-          // placeholder ledger the same way (see placeholderReason).
-          await writes.replace(join(parent, 'current.json'), JSON.stringify({
-            launchId: manifest.launchId, build: observerAsset.version, preparedAt: now(),
-            ...(keepPrevious && manifest.previous ? { previous: manifest.previous } : {}), preparedOver }));
-          launchesStartedHere.set(request.agentId, manifest.launchId);
-          return composed(join(directory, 'mod'));
-        }
-        // What the newest launch remembers: a launch that never wrote did
-        // not run, so its own `previous` is carried forward; one that wrote,
-        // or that could not be read, is the launch this one is opened over.
-        const previous = !manifest ? undefined
-          : newest && (newest.kind === 'placeholder' || newest.kind === 'absent')
-            ? manifest.previous
-            : { launchId: manifest.launchId, build: manifest.build };
-        const launchId = randomUUID();
-        // Pruning keeps this launch while its preparation is in flight, even
-        // before the manifest names it.
-        openingLaunches.add(launchId);
-        try {
-          const launch = join(parent, launchId), mod = join(launch, 'mod');
+          // After the parts, the request decides too: an absent request leaves
+          // nothing to reuse, and an unreadable one is reported with the open.
+          let requestPresent = false;
+          if (current && found === 'intact' && directory) {
+            try { requestPresent = (await readRequest(join(directory, 'request.json'))).kind !== 'absent'; }
+            catch (error) { reuseFaults.push(error); }
+          }
+          // The newest ledger allows reuse only while it is the placeholder, or
+          // this launch's record of a checked state parseCheckedState accepts.
+          const checked = newest?.kind === 'value' ? parseCheckedState(newest.value) : null;
+          const checkedOkay = checked?.kind === 'valid' && !checked.checkedUnknown;
+          const ledgerReusable = newest !== null && (newest.kind === 'placeholder' ||
+            (newest.kind === 'value' && manifest !== null && newest.value.launchId === manifest.launchId &&
+              checkedOkay));
+          const intact = current && found === 'intact' && requestPresent && ledgerReusable;
+          const composed = (mod: string) => {
+            const existing = request.env.CLAUDE_CODE_PLUGIN_DIRS?.split(delimiter)
+              .filter(path => path && !path.startsWith(parent + sep));
+            return { ...request, env: { ...request.env,
+              CLAUDE_CODE_PLUGIN_DIRS: [...(existing ?? []), mod].join(delimiter) } };
+          };
+          if (directory && manifest && intact) {
+            // The newest launch still loads the same Mod, so Claude gets its
+            // folder again and Paseo sees an unchanged launch. Only the
+            // preparation is republished.
+            const ledger = newest?.kind === 'value' ? newest.value : null;
+            const preparedOver = ledger && ledger.launchId === manifest.launchId &&
+              typeof ledger.generation === 'string' ? ledger.generation : null;
+            const keepPrevious = newest?.kind === 'placeholder' || newest?.kind === 'absent';
+            // The preparation time is durable so a restarted plugin reads a
+            // placeholder ledger the same way (see placeholderReason).
+            await writes.replace(join(parent, 'current.json'), JSON.stringify({
+              launchId: manifest.launchId, build: observerAsset.version, preparedAt: now(),
+              ...(keepPrevious && manifest.previous ? { previous: manifest.previous } : {}), preparedOver }));
+            return { launchId: manifest.launchId, request: composed(join(directory, 'mod')) };
+          }
+          // What the newest launch remembers: a launch that never wrote did
+          // not run, so its own `previous` is carried forward; one that wrote,
+          // or that could not be read, is the launch this one is opened over.
+          const previous = !manifest ? undefined
+            : newest && (newest.kind === 'placeholder' || newest.kind === 'absent')
+              ? manifest.previous
+              : { launchId: manifest.launchId, build: manifest.build };
+          const launchId = randomUUID();
+          // Pruning keeps this launch while its preparation is in flight, even
+          // before the manifest names it.
+          openingLaunches.add(launchId);
           try {
+            const launch = join(parent, launchId), mod = join(launch, 'mod');
             await mkdir(join(mod, '.claude-plugin'), { recursive: true, mode: 0o700 });
             await mkdir(join(mod, 'hooks'), { recursive: true, mode: 0o700 });
             const configuration = { launchId, ledger: join(launch, 'ledger.json'), request: join(launch, 'request.json'), receipts };
@@ -700,33 +698,34 @@ export function createObserver(options: { home?: string; now: () => number; writ
             await writes.replace(join(parent, 'current.json'), JSON.stringify({
               launchId, build: observerAsset.version, preparedAt: now(),
               ...(previous ? { previous } : {}), preparedOver: null }));
-            launchesStartedHere.set(request.agentId, launchId);
-            return composed(mod);
-          } catch (error) {
-            if (error instanceof Stopped) throw error;
-            // A fault read on a path the failed write also concerns is the
-            // same broken path, so only the write's error is delivered.
-            const named = namedPaths(error);
-            const kept = failures.filter(failure => {
-              const path = typeof failure === 'object' && failure !== null ? Reflect.get(failure, 'path') : undefined;
-              return typeof path !== 'string' || !named.has(path);
-            });
-            throw failureOf([...kept, error]);
+            return { launchId, request: composed(mod) };
+          } finally {
+            openingLaunches.delete(launchId);
           }
-        } finally {
-          openingLaunches.delete(launchId);
+        });
+        // Still the newest open as the entry ends: it authorizes the launch it
+        // reused or published, and this instance's earlier failure no longer
+        // applies. Otherwise a newer open, queued behind this entry, decides.
+        if (isNewest()) {
+          launchesStartedHere.set(agentId, prepared.launchId);
+          setupFailed.delete(agentId);
+          return { kind: 'opened' as const, request: prepared.request, reuseFaults };
         }
-      }));
-      // A successful open forgets the failure: this session can load it now.
-      setupFailed.delete(request.agentId);
-      return { request: prepared, failures };
-    } catch (error) {
-      // The plugin's own stop refuses the work; it is not this session's
-      // observer failing to set up.
-      if (!(error instanceof Stopped)) setupFailed.add(request.agentId);
-      throw error;
-    }
-}
+        return { kind: 'superseded' as const, request, reuseFaults };
+      } catch (error) {
+        // The plugin's own stop refuses the work; it is not this session's
+        // observer failing to set up.
+        if (error instanceof Stopped) return { kind: 'stopped' as const, reuseFaults };
+        if (isNewest()) {
+          setupFailed.add(agentId);
+          return { kind: 'failed' as const, error, reuseFaults };
+        }
+        // The newer open decides what to record and report; this entry hands
+        // back only its own failure, with the request as it was.
+        return { kind: 'superseded' as const, request, reuseFaults, error };
+      }
+    });
+  }
   return {
     read,
     async removeReceipt(agentId: string, operationId: string) {
@@ -778,24 +777,20 @@ export function createObserver(options: { home?: string; now: () => number; writ
       }
       if (failures.length) throw failureOf(failures);
     },
-    // Stub for Slice 4c: S1 (the open's identity; the authorization is not yet revoked).
+    // The open begins synchronously, before the open hook's first await, so a
+    // delayed send cannot reach a launch an open in progress may replace.
     beginOpen(agentId: string): SessionOpen {
-      return { agentId };
+      const open: SessionOpen = { agentId };
+      newestOpen.set(agentId, open);
+      launchesStartedHere.delete(agentId);
+      return open;
     },
-    // Stub for Slice 4c: S2 and S3 record nothing yet.
-    failOpen(_agentId: string, _open: SessionOpen): void {},
-    // Stub for Slice 4c: today's preparation, its result mapped onto the
-    // outcomes of table S without any of S4–S10's checks.
-    async prepareSession(request: PluginSessionOpenRequest, eligible: boolean, _open: SessionOpen):
-      Promise<SessionOpenOutcome> {
-      try {
-        const { request: prepared, failures } = await setUpSession(request, eligible);
-        return { kind: 'opened', request: prepared, reuseFaults: failures };
-      } catch (error) {
-        if (error instanceof Stopped) return { kind: 'stopped', reuseFaults: [] };
-        return { kind: 'failed', error, reuseFaults: [] };
-      }
+    // The open's host config could not be read: only the newest open records
+    // the failure, since a newer one decides the session that follows.
+    failOpen(agentId: string, open: SessionOpen): void {
+      if (newestOpen.get(agentId) === open) setupFailed.add(agentId);
     },
+    prepareSession,
     // Each conversation's launches other than its active one, removed once
     // closed or a day idle; rejects with every folder it could not read or
     // remove, once every conversation has been tried.
