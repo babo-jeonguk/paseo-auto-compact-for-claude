@@ -305,7 +305,6 @@ function observer(result: Receipt | null) {
       ordinaryRevision: 1, cacheDeadline: START + 300000, cache: null, compact: null, closed: false,
       clockEpoch: 0, cacheRequest: null, transcriptPath: null,
     } }),
-    prepareSession: async (request: PluginSessionOpenRequest) => ({ request, failures: [] }),
     prepare: (_agent: unknown, _cache: boolean, _expires: number, id = operation.id) =>
       preparation(async () => ({ ...operation, id })),
     readiness: () => null,
@@ -2430,7 +2429,8 @@ test("recovery verifies a completed receipt against history fetched after readin
 async function realObserverFixture(scope: CleanupScope, now: () => number) {
   const home = await scope.folder("compact-gateway-restart-");
   const native = createObserver({ home, now, intake: createModFaultIntake({ reporter: testReporter(scope) }) });
-  await native.prepareSession(claudeOpenRequest(home), true);
+  const opened = await native.prepareSession(claudeOpenRequest(home), true, native.beginOpen("a"));
+  assert.equal(opened.kind, "opened");
   return { native, ...await observerFiles(home, now) };
 }
 

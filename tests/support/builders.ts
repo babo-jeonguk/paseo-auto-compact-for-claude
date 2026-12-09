@@ -36,6 +36,8 @@ export function observerFake(parts: Partial<Observer> = {}): Observer {
     removeReceipt: parts.removeReceipt ?? missing("removeReceipt"),
     sweepReceipts: parts.sweepReceipts ?? missing("sweepReceipts"),
     prepareSession: parts.prepareSession ?? missing("prepareSession"),
+    beginOpen: parts.beginOpen ?? missing("beginOpen"),
+    failOpen: parts.failOpen ?? missing("failOpen"),
     pruneLaunches: parts.pruneLaunches ?? missing("pruneLaunches"),
     startedHere: parts.startedHere ?? missing("startedHere"),
     readiness: parts.readiness ?? missing("readiness"),

@@ -4,6 +4,7 @@
 // with a grandchild), prints the PIDs of that process tree, and then waits
 // until the runner's bound stops it. Only the scope's release can then let the
 // run exit and leave its temp directory empty.
+import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -29,10 +30,13 @@ test("holds what a unit test acquires until the runner's bound stops it", async 
   // Nothing here compares times, so the clocks never move.
   const now = () => 1_000_000;
   const reporter = testReporter(scope);
-  await createObserver({ home, now, intake: createModFaultIntake({ reporter }) }).prepareSession({
+  const observer = createObserver({ home, now, intake: createModFaultIntake({ reporter }) });
+  const opened = await observer.prepareSession({
     agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create",
     cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {},
-  }, true);
+  }, true, observer.beginOpen("a"));
+  // The launch was set up before anything is cleaned up.
+  assert.equal(opened.kind, "opened");
   const store = createStore(join(await scope.folder("compact-bound-store-"), "state.json"));
   const scheduler = createScheduler({
     store, now, timers: fakeTimers(), settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }),

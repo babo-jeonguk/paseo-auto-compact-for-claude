@@ -44,10 +44,11 @@ export class RequestFailed extends Error {
   }
 }
 
-// Paseo passes only the server; tests hold file steps through `files` and
-// record what is logged through `log`.
+// Paseo passes only the server; tests hold file steps through `files`, read
+// the wall clock from `now`, and record what is logged through `log`.
 function contribute(server: ServerHost,
-  options: { files?: DurableFiles; log?: (subject: string, error: unknown) => void } = {}) {
+  options: { files?: DurableFiles; now?: () => number; log?: (subject: string, error: unknown) => void } = {}) {
+  const now = options.now ?? Date.now;
   // Work cut off by shutdown recovers from durable state on next start; see
   // server/report.ts for how its errors are told apart from real ones. The
   // reporter is created first because it owns every release failure.
@@ -79,10 +80,10 @@ function contribute(server: ServerHost,
     // components compare them with the wall clock; how long something lasted is
     // measured on the elapsed clock.
     // One intake for the process, so each Mod fault is logged once per launch.
-    const observer = createObserver({ writes, now: Date.now, intake: createModFaultIntake({ reporter }) });
+    const observer = createObserver({ writes, now, intake: createModFaultIntake({ reporter }) });
     // The entry point wires in the one real implementation of the injected
     // timers; every unit test passes its own.
-    const host = createGateway({ observer, now: Date.now, timers: systemTimers, answered: () => reporter.hostAnswered() });
+    const host = createGateway({ observer, now, timers: systemTimers, answered: () => reporter.hostAnswered() });
     releases.push(() => host.stop());
     // The one path every state save takes also feeds this, so screens hear about
     // changes no matter which part of the plugin saved them.
@@ -90,7 +91,7 @@ function contribute(server: ServerHost,
     releases.push(() => changes.stop());
     const scheduler = createScheduler({
       store: createCachedStore(createStore(undefined, writes), changes.saved),
-      now: Date.now,
+      now,
       timers: systemTimers,
       gateway: host.gateway,
       receipts: { remove: observer.removeReceipt, sweep: observer.sweepReceipts },
@@ -155,16 +156,14 @@ function contribute(server: ServerHost,
         return request;
       }
       reporter.hostAnswered();
-      try {
-        const prepared = await observer.prepareSession(request, claudeProvider(providers, request.provider));
-        // Faults that did not stop the observer from being set up still reach
-        // the user, once, under the conversation.
-        if (prepared.failures.length) reporter.report(subject, failureOf(prepared.failures));
-        return prepared.request;
-      } catch (error) {
-        reporter.report(subject, error);
-        return request;
-      }
+      // Stub for Slice 4c: the open begins only here, and a config failure does not call failOpen.
+      const outcome = await observer.prepareSession(request, claudeProvider(providers, request.provider),
+        observer.beginOpen(request.agentId));
+      // Faults that did not stop the observer from being set up still reach
+      // the user, once, under the conversation.
+      if (outcome.reuseFaults.length) reporter.report(subject, failureOf(outcome.reuseFaults));
+      if (outcome.kind === 'failed') reporter.report(subject, outcome.error);
+      return outcome.kind === 'opened' ? outcome.request : request;
     }));
     releases.push(settings.subscribe(() => {
       // Settings move no saved state, so the store cannot report the change.
