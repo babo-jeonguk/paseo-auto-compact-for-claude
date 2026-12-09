@@ -139,7 +139,7 @@ const READABLE_BUILDS = ['f8a02403e4f6c17e010ddda4d0385109fe8c480dfc379c9bb91d30
   // main after per-preparation /compact checks (#35)
   '5a63cf937b60c41787f011a1384a22e8cabb02a67249d86b17f22fa6c1f2afe6',
   // built from shared code (#78)
-  'c18436b0fc06bcbf6fe5eb725cf0b3b33fc301f545099099f1a67a9fc2bfed59'];
+  '3c4df99d7970c4381bb31cc16dbc62318226a7b5249c9a658ed0d35d28e7e655'];
 
 test('the current observer build is listed, so the build it replaces stays checked', () => {
   assert(READABLE_BUILDS.includes(observerAsset.version),

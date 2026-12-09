@@ -75,8 +75,6 @@ test("a retired request is read as settled or cancelled with the identity it ret
 test("a well-formed record whose status this release does not know is other, not a fault", () => {
   assertSame(parse({ id: "operation-1", status: "future-state" }), { kind: "other", status: "future-state" });
   assertSame(parse({ status: "future-state" }), { kind: "other", status: "future-state" });
-  assertSame(parse({ id: "operation-1", preparation: "preparation-1" }), { kind: "other", status: undefined },
-    "a record with no status that names an operation is from a release this one does not know");
 });
 
 test("bad JSON, a value that is not a record, and a record with no usable status are unreadable", () => {
@@ -87,4 +85,9 @@ test("bad JSON, a value that is not a record, and a record with no usable status
     assertSame(parse(value), invalid("request"), JSON.stringify(value));
   for (const status of ["", 1, null]) assertSame(parse({ id: "operation-1", status }), invalid("status"), JSON.stringify(status));
   assertSame(parse({ preparation: "preparation-1" }), invalid("status"), "a record with neither a status nor an operation");
+  // Other is a status this release does not know; a record with none has no
+  // state at all, and read as other a prepared request that lost its status
+  // would let a manual /compact through unchecked.
+  assertSame(parse(preparedFields), invalid("status"), "a prepared request with its status removed");
+  assertSame(parse({ id: "operation-1" }), invalid("status"), "a record that names only an operation");
 });

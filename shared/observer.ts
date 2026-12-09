@@ -37,7 +37,7 @@ export type ParsedObserverRequest =
   | { kind: "placeholder" }
   | { kind: "prepared"; request: PreparedObserverRequest }
   | { kind: "settled" | "cancelled"; id: string; preparation?: string }
-  | { kind: "other"; status: string | undefined }
+  | { kind: "other"; status: string }
   | { kind: "unreadable"; error: SyntaxError | InvalidObserverRequest };
 
 // A request record that fails validation; `field` names the first field that
@@ -125,11 +125,9 @@ export function parseObserverRequest(text: string): ParsedObserverRequest {
   const record = value;
   // Session open writes `{}` until the observer replaces it.
   if (Object.keys(record).length === 0) return { kind: "placeholder" };
-  if (!hasOwnKey(record, "status")) {
-    // Without a status, only a named operation is a record from a release this
-    // one does not know; anything else has no usable state.
-    return nonEmptyString(record.id) ? { kind: "other", status: undefined } : unreadable("status");
-  }
+  // Other is a status this release does not know, so a record without one
+  // has no state: read as other, a prepared request that lost its status
+  // would let a manual /compact through unchecked.
   const status = record.status;
   if (!nonEmptyString(status)) return unreadable("status");
   if (status === "prepared") return parsePrepared(record);
