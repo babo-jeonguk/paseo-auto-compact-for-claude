@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { scenarios } from '../simulation/scenarios.mjs';
-import { cliPackagePath, installedPlugin, parseOptions, pluginStderr, PLUGIN, remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE } from './common.mjs';
+import { cliPackagePath, filterPluginStderr, installedPlugin, parseOptions, pluginStderr, PLUGIN, remoteRevision, revisionOf, shutdownNoise, SOURCE as DEFAULT_SOURCE } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
@@ -64,9 +64,6 @@ async function moveTo(ref, key) {
   return output;
 }
 const pluginLog = () => pluginStderr([1, 2, 3, 4].map(n => join(reportDir, `daemon-${n}.log`)));
-// The fixture stops a daemon by signalling its whole process group, so the plugin can exit before
-// Paseo delivers agent.close.after during that shutdown. That is the harness, not the plugin.
-const shutdownNoise = line => /^Lifecycle hook agent\.close\.after failed: Plugin process exited/.test(line);
 
 // ---- 1. install the release a user has ------------------------------------------------------------
 const legacy = {};
@@ -124,7 +121,7 @@ check(`update to ${TO} keeps state v1, settings, policy, reservation and compact
   // reservation of a conversation opened before the update is held.
   const held = await waitFor(async () => { const row = await fixture.row(legacy.reserved);
     return row.status === 'blocked' ? row : null; }, 'reservation held until the session resumes');
-  assert.match(held.detail, /resume/i, held.detail);
+  assert.equal(held.blockedReason, 'resume_required', held.detail);
   const compacted = await fixture.row(legacy.compacted);
   assert.equal(compacted.status, 'completed');
   assert.equal(compacted.latestOperation?.state, 'succeeded');
@@ -207,8 +204,12 @@ check(`updating to ${TO} again restores operation without replay`, async () => {
 // ---- 6. daemon log ------------------------------------------------------------------------------
 check('daemon log has no plugin errors', async () => {
   const lines = await pluginLog();
-  const unexpected = lines.filter(line => !shutdownNoise(line));
-  report.pluginErrorLines = lines.slice(0, 40);
+  const { unexpected, unmatched } = filterPluginStderr(lines, {
+    ignore: [shutdownNoise],
+    expectedClientDefects: context.expectedClientDefects,
+  });
+  report.pluginErrorLines = unexpected.slice(0, 40);
+  assert.deepEqual(unmatched, [], 'every deliberate simulation defect report must appear in the daemon log');
   assert.deepEqual(unexpected, []);
 });
 
@@ -240,7 +241,7 @@ try {
     providerEnv: { HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl, https_proxy: proxyUrl, http_proxy: proxyUrl,
       NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' },
     install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', FROM, '--json'); } });
-  context = { fixture, model };
+  context = { fixture, model, expectedClientDefects: [] };
   for (const { name, run } of checks) {
     const started = Date.now();
     console.log(`RUN  ${name}`);

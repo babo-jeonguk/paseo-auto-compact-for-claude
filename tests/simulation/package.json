@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@anthropic-ai/claude-code": "2.1.306",
+    "@anthropic-ai/claude-code": "2.1.337",
     "@getpaseo/cli-0-16-2": "npm:@getpaseo/cli@0.16.2",
     "@getpaseo/cli-0-17-6": "npm:@getpaseo/cli@0.17.6",
     "@getpaseo/cli-0-17-beta": "npm:@getpaseo/cli@0.17.0-beta.1",

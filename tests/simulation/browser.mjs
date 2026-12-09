@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startFixture, waitFor } from './fixture.mjs';
 import { startModel } from './model.mjs';
+import { withUiSession } from './ui.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
 const here=dirname(fileURLToPath(import.meta.url)), plugin=resolve(here,'../..');
 const value=(name, fallback)=>{const at=process.argv.indexOf(name); return at<0 ? fallback : process.argv[at+1];};
@@ -27,7 +28,7 @@ try {
    'server/cache.ts','server/observer.ts','server/observer-source.mjs','server/observer-assets.generated.ts',
    'server/gateway.ts','server/scheduler.ts','server/model.ts','server/store.ts','server/state-changes.ts','server/operations.ts',
    'server/retention.ts','server/deadline.ts','shared/rpc.ts','shared/providers.ts','shared/settings.ts',
-   'paseo-plugin.json','package.json','tests/simulation/fixture.mjs','tests/simulation/model.mjs','tests/simulation/paseo-versions.mjs','tests/simulation/browser.mjs']) {
+   'paseo-plugin.json','package.json','tests/simulation/fixture.mjs','tests/simulation/model.mjs','tests/simulation/paseo-versions.mjs','tests/simulation/ui.mjs','tests/simulation/browser.mjs']) {
    report.sources[path]=createHash('sha256').update(await readFile(join(plugin,path))).digest('hex');
  }
  fixture=await startFixture({root,plugin,cliPackage:req.resolve(`${alias}/package.json`),appVersion:version,binary:join(req.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`),process.platform === 'win32' ? '../claude.exe' : '../claude'),model,reportDir,webUi:true});
@@ -35,28 +36,31 @@ try {
  await waitFor(async()=> (await fixture.row(id)).status==='scheduled', 'UI reservation');
  browser=await chromium.launch({headless:true,executablePath:resolve(executablePath),args:['--no-sandbox']});
  report.chromium=browser.version();
- const page=await browser.newPage(); await page.goto('http://'+fixture.target,{waitUntil:'domcontentloaded'});
- await page.getByText('Auto Compact simulation',{exact:true}).first().click();
- await page.getByText('Compact 55m',{exact:true}).first().click();
- await page.getByText('Skip this time',{exact:true}).click();
- await page.getByText('Undo skip',{exact:true}).waitFor();
- assert.equal((await fixture.row(id)).status,'skipped'); report.checks.push('Skip updates UI and daemon state');
- await page.getByText('Undo skip',{exact:true}).click();
- await waitFor(async()=> (await fixture.row(id)).status==='scheduled','UI undo');
- report.checks.push('Undo restores reservation');
- await page.getByText('Compact now',{exact:true}).click();
- await page.getByText('Confirm compact',{exact:true}).click();
- const completed=await waitFor(async()=>{const row=await fixture.row(id); return row.status==='completed' ? row : null;},'UI compact completion',60000);
- assert(completed.operationId); report.checks.push('Compact now completes through native session');
- await page.reload({waitUntil:'domcontentloaded'});
- await page.getByText('Auto Compact simulation',{exact:true}).first().click();
- await page.getByText('Context manually compacted',{exact:true}).waitFor();
- await page.getByText('Compact on',{exact:true}).first().click();
- await page.getByText(/^Last compaction:/).waitFor();
- const body=await page.locator('body').innerText();
- assert.doesNotMatch(body, /Request status unconfirmed|compaction failed/i);
- report.finalBody=body; await page.screenshot({path:join(reportDir,'completed.png')});
- report.checks.push('Conversation remount after completion'); report.result='passed';
+ await withUiSession(await browser.newPage(), async (page) => {
+  await page.goto('http://'+fixture.target,{waitUntil:'domcontentloaded'});
+  await page.getByText('Auto Compact simulation',{exact:true}).first().click();
+  await page.getByText('Compact 55m',{exact:true}).first().click();
+  await page.getByText('Skip this time',{exact:true}).click();
+  await page.getByText('Undo skip',{exact:true}).waitFor();
+  assert.equal((await fixture.row(id)).status,'skipped'); report.checks.push('Skip updates UI and daemon state');
+  await page.getByText('Undo skip',{exact:true}).click();
+  await waitFor(async()=> (await fixture.row(id)).status==='scheduled','UI undo');
+  report.checks.push('Undo restores reservation');
+  await page.getByText('Compact now',{exact:true}).click();
+  await page.getByText('Confirm compact',{exact:true}).click();
+  const completed=await waitFor(async()=>{const row=await fixture.row(id); return row.status==='completed' ? row : null;},'UI compact completion',60000);
+  assert(completed.operationId); report.checks.push('Compact now completes through native session');
+  await page.reload({waitUntil:'domcontentloaded'});
+  await page.getByText('Auto Compact simulation',{exact:true}).first().click();
+  await page.getByText('Context manually compacted',{exact:true}).waitFor();
+  await page.getByText('Compact on',{exact:true}).first().click();
+  await page.getByText(/^Last compaction:/).waitFor();
+  const body=await page.locator('body').innerText();
+  assert.doesNotMatch(body, /Request status unconfirmed|compaction failed/i);
+  report.finalBody=body; await page.screenshot({path:join(reportDir,'completed.png')});
+  report.checks.push('Conversation remount after completion');
+ });
+ report.result='passed';
 } catch(e) {report.result='failed'; report.error=String(e.stack??e); console.error(report.error); process.exitCode=1;}
 finally {
  for (const cleanup of [()=>browser?.close(),()=>fixture?.close(),()=>model.close(),

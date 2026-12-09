@@ -59,3 +59,59 @@ export async function pluginStderr(paths) {
     .split(/\r?\n/).flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } })
     .filter(entry => entry.pluginId === PLUGIN && entry.stream === 'stderr').map(entry => String(entry.message));
 }
+
+// The fixture stops a daemon by signalling its whole process group, so the plugin can exit before
+// Paseo delivers agent.close.after during that shutdown. That is the harness, not the plugin.
+export const shutdownNoise = line => /^Lifecycle hook agent\.close\.after failed: Plugin process exited/.test(line);
+
+const SIMULATION_DEFECT_HEADER = `[${PLUGIN}] client simulation `;
+// Every interior line of Node's `util.formatWithOptions` output for a multi-line ClientDefect
+// is either indented (stack frame, `code:`, `[cause]:`, nested `}`) or the closing `] {` of a
+// frames-only stack line. Anything else (including unprefixed or `[paseo]` errors) breaks the block.
+const isDefectContinuationLine = line => line.startsWith('  ') || line.endsWith('] {');
+
+// Consume only the exact deliberate `client-defect` reports logged by the simulation
+// scenario (single-line or multi-line Node `util.formatWithOptions` blocks), leaving
+// every real plugin error, duplicate report, or leaked refused report in `unexpected`.
+export function filterPluginStderr(lines, { ignore = [], expectedClientDefects = [] } = {}) {
+  const split = lines
+    .flatMap(entry => String(entry).split(/\r?\n/))
+    .filter(line => !ignore.some(fn => fn(line)));
+  const consumed = new Set();
+  const unexpected = [];
+  for (let i = 0; i < split.length; i++) {
+    const line = split[i];
+    if (!line.startsWith(SIMULATION_DEFECT_HEADER)) {
+      unexpected.push(line);
+      continue;
+    }
+    let end = -1;
+    if (/\s\{[^}]*\bcode:[^}]*\}$/.test(line)) {
+      end = i;
+    } else {
+      for (let j = i + 1; j < split.length; j++) {
+        if (split[j] === '}') { end = j; break; }
+        if (!isDefectContinuationLine(split[j])) break;
+      }
+    }
+    if (end < 0) {
+      unexpected.push(line);
+      continue;
+    }
+    const block = split.slice(i, end + 1).join('\n');
+    const matchIndex = expectedClientDefects.findIndex((expected, index) =>
+      !consumed.has(index) &&
+      Array.isArray(expected?.markers) &&
+      expected.markers.length > 0 &&
+      line.includes(expected.markers[0]) &&
+      expected.markers.every(marker => block.includes(marker)));
+    if (matchIndex < 0) {
+      unexpected.push(line);
+      continue;
+    }
+    consumed.add(matchIndex);
+    i = end;
+  }
+  const unmatched = expectedClientDefects.filter((_, index) => !consumed.has(index));
+  return { unexpected, unmatched };
+}

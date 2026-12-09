@@ -16,6 +16,7 @@ import { tmpdir, release } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
+import { withUiSession } from '../simulation/ui.mjs';
 import { cliPackagePath, installedPlugin, parseOptions, pluginStderr as stderrOf, remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -65,6 +66,9 @@ async function executableOf(pid) {
     `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").ExecutablePath`], { windowsHide: true });
   return stdout.trim();
 }
+// Slow isolated hosts can take several minutes to boot Electron and its daemon.
+const APP_STARTUP_TIMEOUT_MS = 240_000;
+
 function createDesktop() {
   let app, browser, page, environment, logPath, launches = 0;
   async function openApp() {
@@ -92,22 +96,31 @@ function createDesktop() {
     page = await waitFor(() => browser.contexts().flatMap(c => c.pages()).find(p => p.url().startsWith('paseo://')),
       'desktop app window', 120_000);
     await page.waitForLoadState('domcontentloaded');
-    await appReady();
+    await withUiSession(page, appReady);
   }
   // The app waits 30 seconds for the daemon it starts, then shows a startup error with Retry while
   // that daemon is still starting. A slow host reaches it; retry as a user would, and record it.
-  async function appReady() {
+  async function appReady(activePage) {
     for (let attempt = 1; attempt <= 3; attempt++) {
-      const error = page.getByText(/did not return a server id|Failed to start|failed to start/i).first();
-      const ready = page.getByText('New workspace', { exact: true }).first().waitFor({ timeout: 240_000 }).then(() => 'ready');
-      const failed = error.waitFor({ timeout: 240_000 }).then(() => 'failed');
-      const outcome = await Promise.race([ready, failed]);
-      ready.catch(() => {}); failed.catch(() => {});
-      if (outcome === 'ready') return;
-      const message = (await page.locator('body').innerText()).split('\n').find(line => /server id|start/i.test(line));
+      const ready = activePage.getByText('New workspace', { exact: true }).first();
+      const error = activePage.getByText(/did not return a server id|Failed to start|failed to start/i).first();
+      if (typeof ready.or === 'function') {
+        // One combined wait avoids leaving a losing waitFor polling in the background,
+        // which otherwise races with Playwright's addLocatorHandler checkpoint on later actions.
+        await ready.or(error).first().waitFor({ timeout: APP_STARTUP_TIMEOUT_MS });
+        if (await ready.isVisible()) return;
+      } else {
+        // Older Playwright drivers without Locator.or also lack addLocatorHandler.
+        const readyWait = ready.waitFor({ timeout: APP_STARTUP_TIMEOUT_MS }).then(() => 'ready');
+        const errorWait = error.waitFor({ timeout: APP_STARTUP_TIMEOUT_MS }).then(() => 'failed');
+        const outcome = await Promise.race([readyWait, errorWait]);
+        readyWait.catch(() => {}); errorWait.catch(() => {});
+        if (outcome === 'ready') return;
+      }
+      const message = (await activePage.locator('body').innerText()).split('\n').find(line => /server id|start/i.test(line));
       report.appStartupRetries.push({ launch: launches, attempt, message, at: new Date().toISOString() });
-      await page.screenshot({ path: join(reportDir, `startup-error-${launches}-${attempt}.png`) }).catch(() => {});
-      await page.getByText('Retry', { exact: true }).click();
+      await activePage.screenshot({ path: join(reportDir, `startup-error-${launches}-${attempt}.png`) }).catch(() => {});
+      await activePage.getByText('Retry', { exact: true }).click();
       // The old error stays rendered for a moment; without this the next round
       // counts it again and the three retries are spent within a second.
       await error.waitFor({ state: 'hidden', timeout: 60_000 }).catch(() => {});
@@ -130,7 +143,12 @@ function createDesktop() {
     await killTree(daemon?.pid);
   }
   return {
-    get page() { return page; }, openApp, closeApp, shutdown,
+    run: fn => {
+      assert(page, 'desktop app window is not open');
+      return withUiSession(page, fn);
+    },
+    screenshot: path => page?.screenshot({ path }),
+    openApp, closeApp, shutdown,
     async start(context) {
       ({ environment, logPath } = context);
       await openApp();
@@ -141,12 +159,12 @@ function createDesktop() {
     },
   };
 }
-const shot = name => desktop.page.screenshot({ path: join(reportDir, `${name}.png`) });
-const openConversation = async () => {
+const shot = (page, name) => page.screenshot({ path: join(reportDir, `${name}.png`) });
+const openConversation = async (page) => {
   // Paseo 0.16 opens a first-run setup dialog over a fresh profile; it intercepts every click.
-  const skip = desktop.page.getByText('Skip setup', { exact: true });
+  const skip = page.getByText('Skip setup', { exact: true });
   if (await skip.isVisible()) await skip.click();
-  await desktop.page.getByText('Auto Compact simulation', { exact: true }).first().click({ timeout: 60_000 });
+  await page.getByText('Auto Compact simulation', { exact: true }).first().click({ timeout: 60_000 });
 };
 const pluginStderr = () => stderrOf([join(fixture.home, 'daemon.log')]);
 
@@ -170,7 +188,7 @@ check(`the plugin installs from GitHub at ${TO} into the desktop daemon`, async 
   if (expected) assert.equal(report.revision, expected);
   // Paseo 0.16's app loads plugin client bundles when the window loads, so a plugin installed
   // through the CLI while the window is open shows no UI until it reloads. Earlier apps load it live.
-  await desktop.page.reload();
+  await desktop.run(page => page.reload());
 });
 check('a conversation started by the desktop daemon loads the observer and earns a 55-minute reservation', async () => {
   state.id = await fixture.agent();
@@ -180,19 +198,18 @@ check('a conversation started by the desktop daemon loads the observer and earns
   assert(row.dueAt > Date.now() + 54 * 60_000 && row.dueAt < Date.now() + 56 * 60_000);
   state.sessionId = (await fixture.refresh(state.id)).persistence.sessionId;
 });
-check('Skip and Undo in the desktop window update the daemon', async () => {
-  const { page } = desktop;
-  await openConversation();
+check('Skip and Undo in the desktop window update the daemon', () => desktop.run(async (page) => {
+  await openConversation(page);
   await page.getByText('Compact 55m', { exact: true }).first().click({ timeout: 60_000 });
   await page.getByText('Skip this time', { exact: true }).click();
   await page.getByText('Undo skip', { exact: true }).waitFor();
   assert.equal((await fixture.row(state.id)).status, 'skipped');
-  await shot('skipped');
+  await shot(page, 'skipped');
   await page.getByText('Undo skip', { exact: true }).click();
   await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'desktop undo');
-});
-check('confirmed Compact now in the desktop window compacts once in the same session', async () => {
-  const { page } = desktop, requests = model.count;
+}));
+check('confirmed Compact now in the desktop window compacts once in the same session', () => desktop.run(async (page) => {
+  const requests = model.count;
   await page.getByText('Compact now', { exact: true }).click();
   await page.getByText('Confirm compact', { exact: true }).click();
   const row = await waitFor(async () => { const r = await fixture.row(state.id);
@@ -202,21 +219,20 @@ check('confirmed Compact now in the desktop window compacts once in the same ses
   assert.equal((await fixture.refresh(state.id)).persistence.sessionId, state.sessionId);
   const boundaries = (await fixture.timeline(state.id)).filter(e => e.item.type === 'compaction' && e.item.status === 'completed');
   assert.equal(boundaries.length, 1);
-});
-const lastResultVisible = async name => {
-  const { page } = desktop;
-  await openConversation();
+}));
+const lastResultVisible = async (page, name) => {
+  await openConversation(page);
   await page.getByText('Context manually compacted', { exact: true }).waitFor({ timeout: 60_000 });
   await page.getByText('Compact on', { exact: true }).first().click({ timeout: 60_000 });
   await page.getByText(/^Last compaction:/).waitFor({ timeout: 60_000 });
   const body = await page.locator('body').innerText();
   assert.doesNotMatch(body, /Request status unconfirmed|compaction failed/i);
-  await shot(name);
+  await shot(page, name);
 };
-check('the desktop window shows the last compaction after reload', async () => {
-  await desktop.page.reload({ waitUntil: 'domcontentloaded' });
-  await lastResultVisible('after-reload');
-});
+check('the desktop window shows the last compaction after reload', () => desktop.run(async (page) => {
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await lastResultVisible(page, 'after-reload');
+}));
 check('closing the window quits the app and its daemon; reopening restores the last result without resending', async () => {
   const before = await daemonInstance(), requests = model.count;
   assert(await desktop.closeApp(), 'the app quits when its window closes');
@@ -225,7 +241,7 @@ check('closing the window quits the app and its daemon; reopening restores the l
   await fixture.restart();
   const after = await daemonInstance();
   assert.notEqual(after.pid, before.pid); assert.equal(after.desktopManaged, true);
-  await lastResultVisible('after-app-restart');
+  await desktop.run(page => lastResultVisible(page, 'after-app-restart'));
   assert.deepEqual((await fixture.rpc('operation', { operationId: state.operation.id })).operation, state.operation);
   assert.equal(model.count, requests, 'restarting the app and daemon sends nothing');
 });
@@ -278,7 +294,7 @@ try {
   model = await startModel();
   desktop = createDesktop();
   fixture = await startFixture({ root, plugin: null, cliPackage, appVersion: report.paseo, binary, model, reportDir,
-    readyTimeoutMs: 240_000, launcher: desktop,
+    readyTimeoutMs: APP_STARTUP_TIMEOUT_MS, launcher: desktop,
     providerEnv: { HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl, https_proxy: proxyUrl, http_proxy: proxyUrl,
       NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' },
     install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', TO, '--json'); } });
@@ -291,7 +307,7 @@ try {
       console.log(`PASS ${name}`);
     } catch (error) {
       report.checks.push({ name, result: 'failed', durationMs: Date.now() - started, error: String(error.stack ?? error) });
-      await desktop?.page?.screenshot({ path: join(reportDir, 'failure.png') }).catch(() => {});
+      await desktop?.screenshot(join(reportDir, 'failure.png'))?.catch(() => {});
       throw error;
     }
   }

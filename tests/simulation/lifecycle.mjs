@@ -40,12 +40,14 @@ try {
  const afterReload = await lifecycleFixture.ledger(id);
  // The plugin sees the session must resume, so it refuses the request instead of accepting it.
  const blocked = await lifecycleFixture.rpc('now',{agentId:id, revision:beforeRow.revision, target:beforeRow.target, operationId});
- assert.equal(blocked.status, 'blocked'); assert.equal(blocked.operation, null);
+ const blockedRow = await lifecycleFixture.row(id);
+ assert.equal(blocked.status, 'blocked'); assert.equal(blocked.code, 'blocked'); assert.equal(blocked.operation, null);
+ assert.equal(blockedRow.status, 'blocked'); assert.equal(blockedRow.blockedReason, 'resume_required');
+ assert.equal(blocked.detail, blockedRow.detail);
  const timeline = await lifecycleFixture.timeline(id);
  let receipt = null; try { receipt = await lifecycleFixture.receipt(id, operationId); } catch { /* no receipt is a valid outcome to report */ }
  const unchanged = await lifecycleFixture.ledger(id);
- console.log('reload refused', JSON.stringify({old,afterReload,unchanged,session,requestDelta:model.count-before,blocked,receipt,timeline}));
- assert.match(blocked.detail, /Waiting for this session to pick up the plugin; send a message first/);
+ console.log('reload refused', JSON.stringify({old,afterReload,unchanged,session,requestDelta:model.count-before,blocked,blockedRow,receipt,timeline}));
  assert.equal(model.count,before); assert.equal(receipt,null);
  assert.equal(timeline.filter(e=>e.item.type==='user_message' && e.item.clientMessageId===operationId).length,0);
  assert.equal(timeline.filter(e=>e.item.type==='compaction').length,0);

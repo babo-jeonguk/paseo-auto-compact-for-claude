@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startFixture, waitFor } from './fixture.mjs';
 import { startModel } from './model.mjs';
+import { withUiSession } from './ui.mjs';
 import { connectionProxy } from './proxy.mjs';
 import { acquireNativeSlot } from './execution.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
@@ -86,7 +87,7 @@ try {
   report.claude = (await promisify(execFile)(binary, ['--version'], { timeout: 30_000 })).stdout.trim();
   for (const path of ['index.server.ts', 'server/gateway.ts', 'server/operations.ts', 'server/observer.ts',
     'server/scheduler.ts', 'client/conversation.tsx', 'client/conversations.tsx', 'client/cadence.ts', 'client/clock.ts', 'client/surface.ts', 'client/session-state.ts',
-    'tests/simulation/restart-reconnect.mjs', 'tests/simulation/fixture.mjs', 'tests/simulation/model.mjs'])
+    'tests/simulation/restart-reconnect.mjs', 'tests/simulation/fixture.mjs', 'tests/simulation/model.mjs', 'tests/simulation/ui.mjs'])
     report.sources[path] = createHash('sha256').update(await readFile(join(plugin, path))).digest('hex');
   model = await startModel();
   if (minimalBuiltins) report.sources['tests/simulation/minimal-builtins-loader.mjs'] = createHash('sha256')
@@ -241,7 +242,7 @@ try {
   browser = await chromium.launch({ headless: true, executablePath: resolve(executablePath), args: ['--no-sandbox'] });
   report.chromium = browser.version();
   proxy = await connectionProxy(fixture.target);
-  const page = await browser.newPage();
+  await withUiSession(await browser.newPage(), async (page) => {
   page.setDefaultTimeout(60_000);
   const id = await fixture.agent();
   await fixture.turn(id, 'BROWSER_BASELINE: reply without tools.');
@@ -291,6 +292,7 @@ try {
     assert.equal(commands[0].item.clientMessageId, running.id);
     await page.screenshot({ path: join(reportDir, 'completed-reconnected.png') });
     return { operation: await operation(running.id), commands, body: await panel.innerText(), sameDocument: true };
+  });
   });
   }
   report.result = 'passed';
