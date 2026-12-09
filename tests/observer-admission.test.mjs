@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { OBSERVER_FILE_MAX_BYTES } from '../shared/observer.ts';
 import { LEDGER, REQUEST, TEXT, observerFixture } from './support/observer.mjs';
 
 // The observer's admission of /compact (design record §2.3 table A), its
@@ -185,6 +186,38 @@ test('A12: each guard that fails refuses with its reason, attributed, and checks
     assert.deepEqual(outcome(f.ledger().compact), { id: 'operation-1', status: 'failed', reason }, name);
     assert.equal(f.ledger().checkedPreparation, 'preparation-1', name);
     assert.equal(f.receipt().reason, reason, name);
+  }
+});
+
+test('A2 and A13: a request of exactly the file limit is read; a byte more is too large', async (t) => {
+  for (const [extra, answer] of [[0, { compacted: true }], [1, { text: TEXT.REOPEN }]]) {
+    const f = await ready(t);
+    f.request({ pad: '' });
+    f.request({ pad: 'x'.repeat(OBSERVER_FILE_MAX_BYTES - Buffer.byteLength(f.mod.files.get(REQUEST)) + extra) });
+    assert.equal(Buffer.byteLength(f.mod.files.get(REQUEST)), OBSERVER_FILE_MAX_BYTES + extra);
+    const run = f.invoke('command.run', command, async () => ({ compacted: true }));
+    assert.deepEqual(await run.answer, answer, `${extra} over`);
+    await f.clock.drained();
+    assert.deepEqual(f.faults(), extra ? ['request.size/too_large'] : [], `${extra} over`);
+  }
+});
+
+test('A12 and A13: each time guard holds at its limit and refuses one millisecond past it', async (t) => {
+  const limits = [
+    ['expiry', now => ({ expiresAt: now }), now => ({ expiresAt: now - 1 }), 'Reservation expired'],
+    ['clock step', now => ({ preparedAt: now + 10_000 }), now => ({ preparedAt: now + 10_001 }), 'Reservation expired'],
+    ['cache margin', now => ({ cacheDeadline: now + 30_001 }), now => ({ cacheDeadline: now + 30_000 }),
+      'Cache window passed'],
+  ];
+  for (const [name, within, past, reason] of limits) {
+    for (const [side, overrides, answer] of [['at the limit', within, { compacted: true }], ['past it', past, { text: reason }]]) {
+      const f = await ready(t);
+      f.request(overrides(f.clock.now()));
+      const run = f.invoke('command.run', command, async () => ({ compacted: true }));
+      assert.deepEqual(await run.answer, answer, `${name} ${side}`);
+      await f.clock.drained();
+      assert.equal(f.ledger().compact.status, side === 'past it' ? 'failed' : 'running', `${name} ${side}`);
+    }
   }
 });
 

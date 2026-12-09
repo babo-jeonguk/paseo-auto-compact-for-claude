@@ -260,6 +260,50 @@ test('D17: a ledger over the file limit drops its oldest faults first, then is n
   assert.ok(f.faults().includes('ledger.size/too_large'), 'carried by the next save that fits');
 });
 
+const ledgerBytes = f => Buffer.byteLength(f.mod.files.get(LEDGER));
+// Starts turns until the ledger the observer writes is exactly `target` bytes,
+// and returns the last turn's ID. A turn grows the ledger by its ID's length
+// and a fixed overhead, measured first on a one-character ID.
+async function fillLedger(f, target) {
+  for (let index = 0; ledgerBytes(f) < target - 400; index++)
+    await f.event('turn.start', { text: 'work', turnId: `turn-${index}-${'t'.repeat(120)}` });
+  const before = ledgerBytes(f);
+  await f.event('turn.start', { text: 'work', turnId: 'p' });
+  const overhead = ledgerBytes(f) - before - 1;
+  await f.event('turn.complete', { turnId: 'p', agentId: 'agent' });
+  const turnId = 'f'.repeat(target - ledgerBytes(f) - overhead);
+  await f.event('turn.start', { text: 'work', turnId });
+  assert.equal(ledgerBytes(f), target, 'the ledger lands on the target');
+  return turnId;
+}
+// Replaces the last turn with one whose ID is a character longer: one byte more.
+async function oneByteMore(f, turnId) {
+  await f.event('turn.complete', { turnId, agentId: 'agent' });
+  const before = f.mod.files.get(LEDGER);
+  await f.event('turn.start', { text: 'work', turnId: `${turnId}f` });
+  return before;
+}
+
+test('D17 at the limit: a ledger of exactly the file limit is written whole; a byte more drops the oldest fault', async (t) => {
+  const f = await ready(t);
+  f.mod.fail(`fs.read ${REQUEST}`, 'earlier fault');
+  await f.compact();
+  const turnId = await fillLedger(f, OBSERVER_FILE_MAX_BYTES);
+  assert.deepEqual(f.faults(), ['request.read/rejected'], 'nothing is dropped at the limit');
+  await oneByteMore(f, turnId);
+  assert.deepEqual(f.faults(), [], 'one byte over drops the oldest fault');
+  assert.equal(f.ledger().faultsDropped, 1);
+  assert.ok(f.ledger().activeTurns.includes(`${turnId}f`), 'and the save is written');
+});
+
+test('D17 at the limit: with no fault to drop, a ledger one byte over the limit is not written', async (t) => {
+  const f = await ready(t);
+  const turnId = await fillLedger(f, OBSERVER_FILE_MAX_BYTES);
+  assert.deepEqual(f.faults(), []);
+  const before = await oneByteMore(f, turnId);
+  assert.equal(f.mod.files.get(LEDGER), before, 'the save is refused');
+});
+
 // The interleaving explorer: for each guarded hook and trigger, the hook's
 // catch runs at each await point before its claim, with that await resolving
 // or rejecting, and after the claim with the compaction resolving, rejecting

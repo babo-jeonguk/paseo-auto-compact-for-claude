@@ -5,7 +5,7 @@ import { basename, join, delimiter, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createObserver, ObserverStarting } from './observer';
 import { CACHE_DEADLINE_MARGIN_MS, CLOCK_STEP_TOLERANCE_MS, InvalidObserverRequest, parseObserverRequest,
-  QUERY_RESTARTED_REFUSAL, type ModFault } from '../shared/observer';
+  OBSERVER_FILE_MAX_BYTES, QUERY_RESTARTED_REFUSAL, type ModFault } from '../shared/observer';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { observerAsset } from './observer-assets.generated';
@@ -592,8 +592,11 @@ test('a ledger caught mid-write is waited for, a malformed one is a fault, and a
   assert.equal(await kindOf(f.observer), 'ledger');
   await assert.rejects(f.observer.prepare({ ...f.agent, sessionId: 'native-other' }, false, f.now() + 30_000, 'op-1').ready,
     (error: unknown) => error instanceof Refusal && error.code === 'observer_other_session');
-  // A genuinely missing or stale observer is absence, and a refusal at dispatch.
-  f.advance(60_001);
+  // A genuinely missing or stale observer is absence, and a refusal at dispatch:
+  // a ledger a minute old is still live, a millisecond more is stale.
+  f.advance(60_000);
+  assert.equal(await kindOf(f.observer), 'ledger');
+  f.advance(1);
   assert.equal(await kindOf(f.observer), 'none');
   await assert.rejects(f.observer.prepare(f.agent, false, f.now() + 30_000, 'op-1').ready,
     (error: unknown) => error instanceof Refusal && error.code === 'observer_unavailable');
@@ -635,10 +638,17 @@ test('the active-launch manifest and the native request are replaced whole, so a
 test('an observer file that is a link or over the size limit is a fault, not absence', async (t) => {
   const f = await fixture(cleanupScope(t));
   const ledger = join(f.directory, 'ledger.json');
-  await writeFile(ledger, JSON.stringify({ ...f.ledger, padding: 'x'.repeat(40_000) }));
   // Each kind of fault has its own code, so two kinds at one path are two causes.
   const ledgerFault = (code: string) => anInstanceOf(ObserverFileFault, { path: ledger, code });
   const readFault = () => f.observer.read('a').then(() => null, (error: unknown) => error);
+  // A ledger of exactly the size limit is read; a byte more is a fault.
+  const sized = (bytes: number) => {
+    const text = JSON.stringify({ ...f.ledger, padding: '' });
+    return JSON.stringify({ ...f.ledger, padding: 'x'.repeat(bytes - Buffer.byteLength(text)) });
+  };
+  await writeFile(ledger, sized(OBSERVER_FILE_MAX_BYTES));
+  assert.equal(await readFault(), null, 'a ledger at the limit');
+  await writeFile(ledger, sized(OBSERVER_FILE_MAX_BYTES + 1));
   assertSame(await readFault(), ledgerFault('over_size_limit'), 'an oversized ledger');
   await rm(ledger);
   await f.save();

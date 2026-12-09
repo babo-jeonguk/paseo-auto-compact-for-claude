@@ -542,6 +542,21 @@ test('operation receipts survive later ordinary activity and session closure', a
   assert.equal(retained.generation, completed.generation);
 });
 
+test('the heartbeat rewrites the ledger every five seconds from the session start, not before', async (t) => {
+  const f = observerFixture(t); await f.start();
+  const started = f.clock.timers.now();
+  const ledgerWrites = () => f.mod.writes.filter(write => write.path === LEDGER).length;
+  const before = ledgerWrites();
+  await f.clock.to(started + HEARTBEAT_MS - 1); await f.clock.drained();
+  assert.equal(ledgerWrites(), before);
+  await f.clock.to(started + HEARTBEAT_MS); await f.clock.drained();
+  assert.equal(ledgerWrites(), before + 1);
+  await f.clock.to(started + 2 * HEARTBEAT_MS - 1); await f.clock.drained();
+  assert.equal(ledgerWrites(), before + 1);
+  await f.clock.to(started + 2 * HEARTBEAT_MS); await f.clock.drained();
+  assert.equal(ledgerWrites(), before + 2);
+});
+
 test('heartbeat and session closure do not recreate a successfully written expired receipt', async (t) => {
   const f = observerFixture(t); await f.start(); await f.ordinary(); f.request();
   await f.compact(async () => {
