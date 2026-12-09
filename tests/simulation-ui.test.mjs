@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 import { PluginApprovalError, UiSessionActiveError, withUiSession } from './simulation/ui.mjs';
+import { changes } from './support/changes.ts';
 import { drainer } from './support/drained.ts';
 import { gate, held } from './support/gate.ts';
 import { anInstanceOf, sameAs } from './support/same.ts';
@@ -19,19 +20,24 @@ function fakePlaywrightPage({
   const pageEvents = new EventEmitter();
   const browserEvents = new EventEmitter();
   const channel = new EventEmitter();
+  const observed = changes();
   const handlers = new Map();
   let closed = false;
   let connected = true;
   let nextUid = 0;
+  let clicks = 0;
+  let settled = 0;
 
   // Mirrors Playwright 1.58.2 client/page.js:90 & 291-306: EventEmitter dispatches
   // the async listener without catching rejections, so any escaping rejection
   // becomes an unhandledRejection in Node.
-  channel.on('locatorHandlerTriggered', ({ uid, onSettled }) => {
+  channel.on('locatorHandlerTriggered', ({ uid }) => {
     const entry = handlers.get(uid);
     if (!entry) return;
-    const pending = entry.handler(entry.locator);
-    if (onSettled) pending.then(onSettled);
+    entry.handler(entry.locator).then(() => {
+      settled++;
+      observed.changed();
+    });
   });
 
   const browser = withBrowser
@@ -52,6 +58,8 @@ function fakePlaywrightPage({
         id,
         async click() {
           assert.equal(id, 'plugin-execution-approval-allow');
+          clicks++;
+          observed.changed();
           await onAllowClick();
         },
         async waitFor(options) {
@@ -81,13 +89,16 @@ function fakePlaywrightPage({
 
   return {
     page,
+    clickCount: () => clicks,
+    settledCount: () => settled,
     handlerCount: () => handlers.size,
     pageListeners: event => pageEvents.listenerCount(event),
     browserListeners: event => browserEvents.listenerCount(event),
-    triggerApproval(onSettled) {
+    until: observed.until,
+    triggerApproval() {
       const first = handlers.keys().next();
       assert.equal(first.done, false, 'expected an active locator handler');
-      channel.emit('locatorHandlerTriggered', { uid: first.value, onSettled });
+      channel.emit('locatorHandlerTriggered', { uid: first.value });
     },
     emitClose() {
       closed = true;
@@ -123,10 +134,8 @@ test('withUiSession registers and removes the allow handler, and keeps session o
   const scope = cleanupScope(t);
   const drained = drainer();
   const removeHold = gate(scope);
-  let clicks = 0;
   let waitHiddenCalls = 0;
   const modern = fakePlaywrightPage({
-    onAllowClick: async () => { clicks++; },
     onWaitHidden: async () => { waitHiddenCalls++; },
     onRemove: () => removeHold.pass(),
   });
@@ -143,7 +152,7 @@ test('withUiSession registers and removes the allow handler, and keeps session o
     sameAs(anInstanceOf(UiSessionActiveError, { code: 'ui_session_already_active' })));
   removeHold.release();
   assert.equal(await firstSession, 'first-done');
-  assert.equal(clicks, 1);
+  assert.equal(modern.clickCount(), 1);
   // Playwright 1.44+ waits for hidden natively via noWaitAfter: false.
   assert.equal(waitHiddenCalls, 0);
   assert.equal(modern.handlerCount(), 0);
@@ -158,25 +167,15 @@ test('withUiSession on Playwright 1.42-1.43 reuses one slot, waits for fade-out 
   const scope = cleanupScope(t);
   const drained = drainer();
   let registrations = 0;
-  let clicks = 0;
   let allowVisible = true;
-  const clickReached = held(scope);
   const fadeOut = held(scope);
-  let crashEntered = null;
   let crashHold = null;
 
   const legacy = fakePlaywrightPage({
     withRemove: false,
     onRegister: async () => { registrations++; },
     onAllowClick: async () => {
-      clicks++;
-      if (crashHold) {
-        crashEntered.resolve();
-        await crashHold.promise;
-        return;
-      }
-      assert.equal(clicks, 1, 'fading Allow button must not be clicked twice');
-      clickReached.resolve();
+      if (crashHold) await crashHold.promise;
     },
     onWaitHidden: async () => {
       await fadeOut.promise;
@@ -187,12 +186,15 @@ test('withUiSession on Playwright 1.42-1.43 reuses one slot, waits for fade-out 
   // Models Playwright 1.42-1.43: retries the foreground action immediately when the
   // handler returns without waiting for the trigger locator to hide.
   const runActionWithRetry = async () => {
-    while (allowVisible) {
-      const done = held(scope);
-      legacy.triggerApproval(() => done.resolve());
-      await done.promise;
+    const first = legacy.settledCount() + 1;
+    legacy.triggerApproval();
+    await legacy.until(() => legacy.settledCount() >= first);
+    if (allowVisible) {
+      const retry = legacy.settledCount() + 1;
+      legacy.triggerApproval();
+      await legacy.until(() => legacy.settledCount() >= retry);
     }
-    return 'action-completed';
+    return allowVisible ? 'retried-while-visible' : 'action-completed';
   };
 
   let actionDone = false;
@@ -201,28 +203,27 @@ test('withUiSession on Playwright 1.42-1.43 reuses one slot, waits for fade-out 
       actionDone = true;
       return value;
     });
-    await clickReached.promise;
+    await legacy.until(() => legacy.clickCount() >= 1);
     await drained();
     // Handler must still be waiting for the fading button to hide before Playwright retries.
+    assert.equal(legacy.clickCount(), 1);
     assert.equal(actionDone, false);
-    assert.equal(clicks, 1);
     fadeOut.resolve();
     assert.equal(await action, 'action-completed');
   });
-  assert.equal(clicks, 1);
+  assert.equal(legacy.clickCount(), 1);
 
   // Triggering between sessions on 1.42-1.43 stays a no-op.
   legacy.triggerApproval();
   await drained();
-  assert.equal(clicks, 1);
+  assert.equal(legacy.clickCount(), 1);
 
   // Session 2 uses its own lifecycle listeners so a crash while Session 2 is active is suppressed.
-  crashEntered = held(scope);
   crashHold = held(scope);
   const crashError = new Error('Target crashed');
   await assert.rejects(() => withUiSession(legacy.page, async () => {
     legacy.triggerApproval();
-    await crashEntered.promise;
+    await legacy.until(() => legacy.clickCount() >= 2);
     legacy.emitCrash();
     crashHold.reject(crashError);
     // Keep the session active until the handler catches and classifies the crash.
@@ -230,7 +231,7 @@ test('withUiSession on Playwright 1.42-1.43 reuses one slot, waits for fade-out 
     throw crashError;
   }), error => error === crashError);
   assert.equal(registrations, 1);
-  assert.equal(clicks, 2);
+  assert.equal(legacy.clickCount(), 2);
   assert.equal(legacy.pageListeners('close'), 0);
   assert.equal(legacy.pageListeners('crash'), 0);
   assert.equal(legacy.browserListeners('disconnected'), 0);
@@ -271,19 +272,15 @@ test('withUiSession suppresses handler errors on live page close, crash, browser
   const drained = drainer();
 
   for (const kind of ['close', 'crash', 'disconnect']) {
-    const clickEntered = held(scope);
     const clickHold = held(scope);
     const teardownError = new Error(`Target closed (${kind})`);
     const driver = fakePlaywrightPage({
-      onAllowClick: async () => {
-        clickEntered.resolve();
-        await clickHold.promise;
-      },
+      onAllowClick: async () => { await clickHold.promise; },
     });
     // Keep foreground active across the rejection so only live teardown detection can suppress it.
     await assert.rejects(() => withUiSession(driver.page, async () => {
       driver.triggerApproval();
-      await clickEntered.promise;
+      await driver.until(() => driver.clickCount() >= 1);
       if (kind === 'close') driver.emitClose();
       else if (kind === 'crash') driver.emitCrash();
       else driver.emitDisconnect();
@@ -297,18 +294,14 @@ test('withUiSession suppresses handler errors on live page close, crash, browser
   }
 
   // An orphaned click settling after withUiSession exited stays quiet and does not poison the next session.
-  const orphanedEntered = held(scope);
   const orphanedClick = held(scope);
   const driver = fakePlaywrightPage({
-    onAllowClick: async () => {
-      orphanedEntered.resolve();
-      await orphanedClick.promise;
-    },
+    onAllowClick: async () => { await orphanedClick.promise; },
   });
   const foregroundError = new Error('foreground failed first');
   await assert.rejects(() => withUiSession(driver.page, async () => {
     driver.triggerApproval();
-    await orphanedEntered.promise;
+    await driver.until(() => driver.clickCount() >= 1);
     throw foregroundError;
   }), error => error === foregroundError);
   orphanedClick.reject(new Error('late orphaned click failure'));
