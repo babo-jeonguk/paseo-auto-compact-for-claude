@@ -23,7 +23,9 @@ const PreparedIdentitySchema = z.object({
   launchId: z.string(), generation: z.string(), sessionId: z.string().nullable(),
   revision: z.number().int(),
 });
-const LedgerSchema = z.object({
+// The ledger and receipt as the server reads them; the observer's tests read
+// every value the Mod writes with these.
+export const LedgerSchema = z.object({
   version: z.literal(1), launchId: z.string(), generation: z.string(),
   sessionId: z.string().nullable(), updatedAt: z.number(), revision: z.number().int().nonnegative(),
   activeTurns: z.array(z.string()), pendingInputs: z.number().int().nonnegative(),
@@ -59,7 +61,7 @@ export type ObserverReading = ObserverRead | { kind: 'fault'; error: unknown };
 // The one rule for "Claude is still working" in a ledger.
 export const claudeWorking = (ledger: Pick<Ledger, 'activeTurns' | 'pendingInputs' | 'compact'>): boolean =>
   ledger.activeTurns.length > 0 || ledger.pendingInputs > 0 || ledger.compact?.status === 'running';
-const ReceiptSchema = z.object({
+export const ReceiptSchema = z.object({
   id: z.string(), launchId: z.string(), generation: z.string(), sessionId: z.string().nullable(),
   revision: z.number().int(), status: z.enum(['completed', 'failed', 'unknown']),
   reason: z.string().nullable(), observedAt: z.number(),

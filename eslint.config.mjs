@@ -20,6 +20,18 @@ const product = ["index.server.ts", "index.client.tsx", "client/**", "server/**"
 // Code the unit tests run with fakes. The plugin's entry point, the client and
 // the scripts run on real time.
 const server = ["server/**", "shared/**"];
+// What runs inside Claude's Mod sandbox: the observer and the shared modules
+// scripts/build-observer.mjs embeds into it.
+const mod = ["server/observer-source.mjs", "shared/observer.ts", "shared/queue.ts"];
+// The globals Claude's Mod runtime provides beyond the ECMAScript built-ins,
+// measured on Claude Code 2.1.337. Every other Node global is absent there.
+const modGlobals = new Set(["Temporal", "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController",
+  "AbortSignal", "crypto", "structuredClone", "console", "performance", "atob", "btoa"]);
+const absentInMod = 'Claude\'s Mod runtime has no such global (measured on Claude Code 2.1.337): the observer and ' +
+  'the shared modules it embeds use only the ECMAScript built-ins and the globals the runtime provides ' +
+  '(eslint.config.mjs modGlobals), and reach everything else through the capabilities `$` gives a hook.';
+const modGlobalRules = Object.keys(globals.node).filter(name => !modGlobals.has(name)).sort()
+  .map(name => ({ name, message: absentInMod }));
 
 const realTime = 'Unit tests start no real timer with a delay. Move the injected timers on (fakeTimers() in ' +
   'tests/support/timers.ts) and wait on observable state such as a fake being called; the test runner bounds every test, so a wait needs ' +
@@ -297,7 +309,7 @@ const turnWaitRules = [
 const namedTimingRules = [{
   selector: [
     literal(`CallExpression:matches([callee.name=${timer}], [callee.property.name=${timer}], [callee.name='bounded'])`, 2),
-    literal("CallExpression[callee.property.name='every']:matches([callee.object.name='clock'], " +
+    literal("CallExpression[callee.property.name=/^(every|after)$/]:matches([callee.object.name='clock'], " +
       "[callee.object.property.name='clock'])", 1),
     literal("CallExpression[callee.object.name='AbortSignal'][callee.property.name='timeout']", 1),
   ].join(", "),
@@ -543,10 +555,9 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...serverSyntax, ...droppedErrorRules] },
   },
   {
-    // The observer runs inside Claude's Mod sandbox; its dropped errors go
-    // with the sub-issue that rewrites it, so it keeps the server rules only.
-    files: ["server/observer-source.mjs"],
-    rules: { "no-restricted-syntax": ["error", ...serverSyntax] },
+    // The observer and what it embeds run inside Claude's Mod sandbox.
+    files: mod,
+    rules: { "no-restricted-globals": ["error", ...modGlobalRules] },
   },
   {
     // A value asserted present hides the case where it is not. The client's
@@ -575,7 +586,7 @@ export const projectRules = [
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
   sharedMockTimersRules, namedTimingRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
   ambientRules, globalTimeout, delayedTimeout, droppedErrorRules, discardedOutcomeRules, capturedResolverRules,
-  capturedResolver, voidRules, doubleAssertionRules };
+  capturedResolver, voidRules, doubleAssertionRules, modGlobalRules };
 
 // Rules that read types, so they apply where type information is: every
 // TypeScript file.

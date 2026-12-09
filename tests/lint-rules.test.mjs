@@ -437,8 +437,10 @@ test('product code and unit tests drop no error', () => {
       flags(file, code, dropped);
     passes(file, 'const outcomes = await Promise.allSettled(works);');
   }
-  // The observer source runs inside Claude; its sub-issue turns these on.
-  for (const code of shapes) passes('server/observer-source.mjs', code);
+  // The observer inside Claude drops none either; its hook catch takes the
+  // runtime's arguments, so it is a handler that takes them.
+  for (const code of shapes) flags('server/observer-source.mjs', code, dropped);
+  passes('server/observer-source.mjs', "on('command.run', run).catch(async ($, e, next) => refuse(next.error));");
   for (const code of shapes) passes('tests/simulation/a.mjs', code);
 });
 
@@ -775,10 +777,12 @@ test('product timer and deadline arguments are named constants', () => {
       'bounded(work, 5_000);',
       'await $.clock.every(5_000, save);',
       'clock.every(500, read);',
+      '$.clock.after(10_000, cutoff);',
     ]) flags(file, code, /CODING_STANDARDS\.md "Named timings"/);
     for (const code of [
       'timers.setTimeout(fire, POLL_MS);',
       'timers.setTimeout(fire, 0);',
+      '$.clock.after(CONFIRMATION_WINDOW_MS, cutoff);',
       'bounded(work, Math.min(INSPECT_TIMEOUT_MS, deadline - now));',
       'clock.every(HEARTBEAT_MS, save);',
       'items.every(item => item.size > 1000);',
@@ -921,7 +925,7 @@ test('each group of files ends with every selector it is meant to have', async (
     'server/a.ts': [...server, ...g.droppedErrorRules],
     'shared/a.ts': [...server, ...g.droppedErrorRules],
     'server/deadline.ts': [...server, ...g.droppedErrorRules].filter(rule => rule !== g.globalTimeout),
-    'server/observer-source.mjs': server,
+    'server/observer-source.mjs': [...server, ...g.droppedErrorRules],
     'index.server.ts': [...g.namedTimingRules, ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
       ...g.droppedErrorRules],
     'client/a.tsx': [...g.namedTimingRules, ...g.droppedErrorRules, ...g.discardedOutcomeRules],
@@ -957,4 +961,21 @@ test('each group of files ends with every selector it is meant to have', async (
       .includes(file);
     assert.equal(config.rules['@typescript-eslint/no-non-null-assertion']?.[0] === 2, nonNull, `${file}: non-null`);
   }
+});
+
+// The observer runs inside Claude's Mod sandbox, which has the ECMAScript
+// built-ins and a measured set of globals; Node's others are absent there.
+test('the observer and the shared modules it embeds use only the globals Claude\'s Mod runtime has', () => {
+  const absent = /Claude's Mod runtime has no such global/;
+  for (const file of ['server/observer-source.mjs', 'shared/observer.ts', 'shared/queue.ts']) {
+    for (const code of ['process.env.HOME;', 'Buffer.from(text);', "await fetch('https://example.com');",
+      "require('node:fs');", 'queueMicrotask(run);', "new Event('x');", 'new EventTarget();',
+      "new DOMException('x');", 'setTimeout(run, POLL_MS);'])
+      flags(file, code, ...findings('server/a.ts', code).filter(message => !absent.test(message)).map(() => /./), absent);
+    for (const code of ['crypto.randomUUID();', 'Temporal.Now.instant();', "new URL('https://example.com');",
+      'new TextEncoder().encode(text);', 'structuredClone(value);', 'console.log(text);', 'performance.now();',
+      "atob('eA==');", 'new AbortController();', 'JSON.parse(text);', 'Number.isSafeInteger(value);'])
+      passes(file, code);
+  }
+  passes('server/a.ts', 'process.env.HOME;');
 });

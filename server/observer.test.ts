@@ -18,6 +18,8 @@ import { ObserverFileFault, Refusal } from './model';
 import { Stopped } from './deadline';
 import { heldFiles } from '../tests/support/files';
 import { fakeTimers } from '../tests/support/timers';
+import { modRuntime } from '../tests/support/mod';
+import { testClock } from '../tests/support/test-clock';
 import { drainer } from '../tests/support/drained';
 import { failuresOf } from '../tests/support/failures';
 import { changes } from '../tests/support/changes';
@@ -199,46 +201,34 @@ test('a ledger written just before a WSL clock step back stays readable; a far-f
 });
 
 // The Mod a session open installed, loaded from the launch folder's own
-// register.mjs as Claude loads it, over the launch's real files. Its
-// capabilities answer at once; its clock reads `time.wall` and its timers never run.
-async function installedObserver(f: Awaited<ReturnType<typeof fixture>>) {
+// register.mjs as Claude loads it, on the fake Mod runtime (tests/support/mod.ts)
+// over copies of the launch's files. Its clock starts at the fixture's time.
+async function installedObserver(f: Awaited<ReturnType<typeof fixture>>, scope: CleanupScope) {
   const module: unknown = await import(pathToFileURL(join(f.directory, 'mod', 'hooks', 'register.mjs')).href);
-  const time = { wall: f.now() };
-  type Hook = ($: unknown, event: object, next: () => Promise<object>) => Promise<object | undefined>;
-  const hooks = new Map<string, Hook>();
-  const handle = { cancel() {} };
-  const $ = {
-    clock: { now: async () => time.wall, every: () => handle, after: () => handle },
-    fs: { read: (path: string) => readFile(path, 'utf8'), write: (path: string, value: string) => writeFile(path, value) },
-    session: { id: async () => 'native-1', usage: async () => ({ context: { window: 1_000_000, tokens: 100_000 } }) },
-    env: { get: async () => undefined },
-    settings: { read: async () => ({}) },
-  };
-  const on = (name: string, ...rest: unknown[]) => {
-    const hook = rest.at(-1);
-    if (typeof hook === 'function') hooks.set(name, ($, event, next) => hook($, event, next));
-    return { catch() {} };
-  };
+  const clock = testClock(f.now());
+  const runtime = modRuntime(clock, scope);
+  const ledgerPath = join(f.directory, 'ledger.json'), requestPath = join(f.directory, 'request.json');
+  for (const path of [ledgerPath, requestPath]) runtime.files.set(path, await readFile(path, 'utf8'));
   assert.ok(typeof module === 'object' && module !== null && 'register' in module && typeof module.register === 'function',
     'the launch\'s register.mjs exports register');
-  module.register(on);
-  const hook = (name: string) => present(hooks.get(name), name);
-  await hook('session.start')($, {}, async () => ({}));
-  const ledger = async () => JSON.parse(await readFile(join(f.directory, 'ledger.json'), 'utf8'));
+  module.register(runtime.on);
+  await runtime.run('session.start', {}).answer;
+  const ledger = () => JSON.parse(present(runtime.files.get(ledgerPath), 'the ledger'));
   // Runs /compact against a request prepared on the Mod's current ledger with
   // `overrides`, and tells whether Claude's command ran.
   let preparations = 0;
   const compact = async (overrides: object) => {
-    const state = await ledger();
-    await writeFile(join(f.directory, 'request.json'), JSON.stringify({ id: 'operation',
+    const state = ledger();
+    runtime.files.set(requestPath, JSON.stringify({ id: 'operation',
       preparation: `preparation-${++preparations}`, launchId: state.launchId, generation: state.generation,
-      sessionId: state.sessionId, revision: state.revision, preparedAt: time.wall, expiresAt: time.wall + 30_000,
+      sessionId: state.sessionId, revision: state.revision, preparedAt: clock.now(), expiresAt: clock.now() + 30_000,
       requireCache: false, cacheDeadline: null, clockEpoch: state.clockEpoch, status: 'prepared', ...overrides }));
     let ran = false;
-    await hook('command.run')($, { command: 'compact', args: '' }, async () => { ran = true; return {}; });
+    await runtime.run('command.run', { command: 'compact', args: '' }, async () => { ran = true; return {}; }).answer;
+    await clock.drained();
     return ran;
   };
-  return { time, ledger, compact };
+  return { wall: clock.now(), ledger, compact };
 }
 
 test('the installed observer applies the agreed clock-step tolerance, cache margin and query-restart refusal', async (t) => {
@@ -246,8 +236,9 @@ test('the installed observer applies the agreed clock-step tolerance, cache marg
   assert.equal(CLOCK_STEP_TOLERANCE_MS, 10_000);
   assert.equal(CACHE_DEADLINE_MARGIN_MS, 30_000);
   assert.equal(QUERY_RESTARTED_REFUSAL, 'query_restarted');
-  const mod = await installedObserver(await fixture(cleanupScope(t)));
-  const wall = mod.time.wall;
+  const scope = cleanupScope(t);
+  const mod = await installedObserver(await fixture(scope), scope);
+  const wall = mod.wall;
   assert.equal(await mod.compact({ preparedAt: wall + 10_000 }), true,
     'a preparation stamped up to ten seconds ahead of the observer\'s clock is admitted');
   assert.equal(await mod.compact({ preparedAt: wall + 10_001 }), false, 'one stamped further ahead is refused');
@@ -256,7 +247,7 @@ test('the installed observer applies the agreed clock-step tolerance, cache marg
   assert.equal(await mod.compact({ requireCache: true, cacheDeadline: wall + 30_000 }), false,
     'one thirty seconds away refuses it');
   assert.equal(await mod.compact({ generation: 'an earlier generation' }), false);
-  assert.equal((await mod.ledger()).compact.refusal, 'query_restarted',
+  assert.equal(mod.ledger().compact.refusal, 'query_restarted',
     'a request prepared on an earlier generation of the launch is refused with the agreed code');
 });
 

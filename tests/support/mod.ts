@@ -69,6 +69,8 @@ export function modRuntime(clock: TestClock, scope: CleanupScope) {
   // Faults and holds armed for the next calls of a capability, by call name.
   const failing = new Map<string, string[]>();
   const holding = new Map<string, Gate[]>();
+  // Readings armed for the next usage calls, resolved in place of the context.
+  const readings: unknown[] = [];
   const writes: { path: string; text: string; at: number }[] = [];
   let contextTokens: number | undefined = 100_000;
   let sessionId = "native-1";
@@ -99,12 +101,24 @@ export function modRuntime(clock: TestClock, scope: CleanupScope) {
     files.set(path, text);
     writes.push({ path, text, at: clock.timers.now() });
   });
-  const usage = capability(() => "session.usage", () =>
-    ({ context: { window: 1_000_000, ...(contextTokens === undefined ? {} : { tokens: contextTokens }) } }));
+  // The runtime promises no shape, so a reading is unknown until the observer checks it.
+  const usage = capability(() => "session.usage", (): unknown => readings.length ? readings.shift()
+    : { context: { window: 1_000_000, ...(contextTokens === undefined ? {} : { tokens: contextTokens }) } });
   const id = capability(() => "session.id", () => sessionId);
   const getEnv = capability((_name: string) => "env.get", (name: string) => env[name]);
   const readSettings = capability(() => "settings.read", () => settings);
   const now = capability(() => "clock.now", () => clock.now());
+
+  // `arm` (`after` or `every`), unless the test armed a fault for its next
+  // call: then that call throws synchronously, as arming can on the runtime.
+  function arming(name: string, arm: ModClock["after"]): ModClock["after"] {
+    return (ms, callback) => {
+      record.event(name);
+      const fault = failing.get(name)?.shift();
+      if (fault !== undefined) throw new ModCapabilityError(fault);
+      return arm(ms, callback);
+    };
+  }
 
   // The capabilities a hook receives as `$`.
   const $: ModCapabilities = {
@@ -112,7 +126,7 @@ export function modRuntime(clock: TestClock, scope: CleanupScope) {
     session: { usage, id },
     env: { get: getEnv },
     settings: { read: readSettings },
-    clock: { now, after: timeClock.after, every: timeClock.every },
+    clock: { now, after: arming("clock.after", timeClock.after), every: arming("clock.every", timeClock.every) },
   };
 
   // The `on` the observer registers with: `on(name, [filter], handler)`, whose
@@ -232,6 +246,9 @@ export function modRuntime(clock: TestClock, scope: CleanupScope) {
       for (let index = 0; index < count; index++) queue.push(message);
       failing.set(name, queue);
     },
+    // The next usage reading resolves with `value`, such as a shape the
+    // observer does not expect.
+    reading(value: unknown) { readings.push(value); },
     // Holds the next call named `name` until the test releases it; `reached`
     // resolves once the call waits there.
     hold(name: string) {
@@ -251,7 +268,7 @@ export function modRuntime(clock: TestClock, scope: CleanupScope) {
 export type ModRuntime = ReturnType<typeof modRuntime>;
 export type ModCapabilities = {
   fs: { read(path: string): Promise<string>; write(path: string, text: string): Promise<void> };
-  session: { usage(): Promise<{ context: { window: number; tokens?: number } }>; id(): Promise<string> };
+  session: { usage(): Promise<unknown>; id(): Promise<string> };
   env: { get(name: string): Promise<string | undefined> };
   settings: { read(): Promise<Record<string, unknown>> };
   clock: { now(): Promise<number>; after: ModClock["after"]; every: ModClock["every"] };
