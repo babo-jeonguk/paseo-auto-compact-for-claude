@@ -247,9 +247,9 @@ test('M4: a save writes the ledger as it stood when the save began, though a hoo
 });
 
 test('each fault names the operation or preparation it was recorded for, where there is one', async (t) => {
-  const attribution = f => f.ledger().faults.map(({ stage, kind, operationId, preparation }) =>
+  const attribution = f => f.ledger().faults.map(({ stage, kind, operationId, preparation, called }) =>
     ({ fault: `${stage}/${kind}`, ...(operationId === undefined ? {} : { operationId }),
-      ...(preparation === undefined ? {} : { preparation }) }));
+      ...(preparation === undefined ? {} : { preparation }), ...(called === undefined ? {} : { called }) }));
   const operation = { operationId: 'operation-1', preparation: 'preparation-1' };
   const cases = [
     ['a receipt that cannot be written', async f => {
@@ -262,6 +262,11 @@ test('each fault names the operation or preparation it was recorded for, where t
       f.mod.fail('session.usage', 'usage unavailable');
       await f.compact();
     }, [{ fault: 'command.usage/rejected', ...operation }]],
+    ['a baseline reading of an unexpected shape', async f => {
+      f.request();
+      f.mod.reading({});
+      await f.compact();
+    }, [{ fault: 'command.usage/invalid', ...operation }]],
     ['a confirmation reading that fails while the window is open', async f => {
       f.request();
       await f.compact(async () => { f.mod.fail('session.usage', 'usage unavailable'); });
@@ -277,8 +282,7 @@ test('each fault names the operation or preparation it was recorded for, where t
         await f.event('classic.PreCompact', { trigger: 'manual' });
         await f.event('classic.PostCompact', { trigger: 'manual' });
       });
-      f.mod.fail('session.usage', 'usage unavailable');
-      reading.release();
+      reading.fail('usage unavailable');
       await f.clock.drained();
     }, [{ fault: 'confirm.usage/rejected', ...operation }]],
     ['a confirmation window that cannot be armed', async f => {
@@ -291,6 +295,11 @@ test('each fault names the operation or preparation it was recorded for, where t
       f.mod.fail('clock.now', 'clock unavailable');
       await f.compact();
     }, [{ fault: 'request.clock/rejected', ...operation }]],
+    ['a retired request checked without a clock reading', async f => {
+      f.writeRequest({ status: 'settled', id: 'operation-1', preparation: 'preparation-1' });
+      f.mod.fail('clock.now', 'clock unavailable');
+      await f.compact();
+    }, [{ fault: 'request.clock/rejected', ...operation }]],
     ['a nested PreCompact whose catch runs', async f => {
       f.request();
       await f.compact(async () => {
@@ -298,7 +307,7 @@ test('each fault names the operation or preparation it was recorded for, where t
         nested.expire();
         await nested.answer;
       });
-    }, [{ fault: 'hook.classic.PreCompact/caught', ...operation }]],
+    }, [{ fault: 'hook.classic.PreCompact/caught', ...operation, called: true }]],
     ['a command whose catch runs while its compaction runs', async f => {
       f.request();
       const compaction = f.gate();
@@ -309,9 +318,10 @@ test('each fault names the operation or preparation it was recorded for, where t
       compaction.release();
       await run.answer;
       await f.clock.drained();
-    }, [{ fault: 'hook.command.run/caught', ...operation }]],
+    }, [{ fault: 'hook.command.run/caught', ...operation, called: true }]],
+    // Only a request's identity is copied: a field of its own named like a fault's is not.
     ['a prepared request under an unknown checked state', async f => {
-      f.request();
+      f.request({ called: true });
       await f.compact();
     }, [{ fault: 'restore.read/rejected' }, { fault: 'request.admit/checked_unknown', ...operation }],
     { [`fs.read ${LEDGER}`]: 'EACCES: permission denied' }],
@@ -421,21 +431,30 @@ const hooks = [
   { name: 'classic.PreCompact', input: { trigger: 'manual' }, manual: true, refusal: { block: TEXT.VERIFY } },
   { name: 'classic.PreCompact', input: { trigger: 'auto' }, manual: false },
 ];
-const awaits = [`fs.read ${REQUEST}`, 'clock.now', `fs.write ${LEDGER}`, 'session.usage'];
+// Each await point before the claim, and the one fault its capability's rejection
+// records. The restore is awaited first, by a generation that has not saved yet.
+const awaits = new Map([
+  [`fs.read ${LEDGER}`, 'restore.read/rejected'],
+  [`fs.read ${REQUEST}`, 'request.read/rejected'],
+  ['clock.now', 'request.clock/rejected'],
+  [`fs.write ${LEDGER}`, 'save.ledger/rejected'],
+  ['session.usage', 'command.usage/rejected'],
+]);
 
 test('explorer: a catch before the claim answers once and leaves no stray work', async (t) => {
-  for (const hook of hooks) for (const point of awaits) for (const rejects of [false, true]) {
+  for (const hook of hooks) for (const [point, rejected] of awaits) for (const rejects of [false, true]) {
     if (point === 'session.usage' && hook.name !== 'command.run') continue;
     const label = `${hook.name} ${hook.input.trigger ?? ''} at ${point}${rejects ? ', rejected' : ''}`;
-    const f = await ready(t);
+    // A generation whose first step is this hook restores what an earlier one wrote.
+    const f = point === `fs.read ${LEDGER}` ? observerFixture(t, { files: { [LEDGER]: previous() } }) : await ready(t);
     f.request();
     const held = f.mod.hold(point);
-    if (rejects) f.mod.fail(point, 'capability failed');
     const run = f.invoke(hook.name, hook.input, async () => ({ compacted: true }));
     await held.reached;
     run.expire();
     const answer = await run.answer;
-    held.release();
+    if (rejects) held.fail('capability failed');
+    else held.release();
     await f.clock.drained();
     if (hook.manual) {
       assert.deepEqual(answer, hook.refusal, `${label}: F2 refuses`);
@@ -447,10 +466,8 @@ test('explorer: a catch before the claim answers once and leaves no stray work',
     const attributed = f.mod.writes.some(write => JSON.parse(write.text).compact?.id === 'operation-1' ||
       JSON.parse(write.text).id === 'operation-1');
     assert.equal(f.ledger().checkedPreparation === 'preparation-1', attributed, `${label}: M5`);
-    const counts = new Map();
-    for (const name of f.faults()) counts.set(name, (counts.get(name) ?? 0) + 1);
-    assert.ok([...counts.values()].every(count => count === 1), `${label}: M8, each fault once: ${f.faults()}`);
-    assert.equal(counts.has(`hook.${hook.name}/caught`), true, label);
+    // M8: the catch's fault and, for a rejection, its capability's own, each once.
+    assert.deepEqual(f.faults().sort(), [`hook.${hook.name}/caught`, ...(rejects ? [rejected] : [])].sort(), label);
   }
 });
 

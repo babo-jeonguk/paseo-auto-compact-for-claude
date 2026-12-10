@@ -164,7 +164,7 @@ const READABLE_BUILDS = ['f8a02403e4f6c17e010ddda4d0385109fe8c480dfc379c9bb91d30
   // main after per-preparation /compact checks (#35)
   '5a63cf937b60c41787f011a1384a22e8cabb02a67249d86b17f22fa6c1f2afe6',
   // built from shared code (#78)
-  'f3c8d733a2b3ccfb70bcbece9df5d7db05b731bd59676bc9528665da526ef441'];
+  '1a5a38d3ea5e8f682f03779b59b47b4bba304999ee4b8f84788a02be90276631'];
 
 test('the current observer build is listed, so the build it replaces stays checked', () => {
   assert(READABLE_BUILDS.includes(observerAsset.version),
@@ -1688,11 +1688,6 @@ test('a newest launch that ended or never ran is reused too, and remembers the e
   await setUp(f.observer, f.request);
   assert.deepEqual(await manifestOf(f.parent), { launchId: basename(newer), build: observerAsset.version,
     preparedAt: 1_002_000, preparedOver: 'newer-generation' });
-  // A generation is recorded only from a ledger of this launch that names one.
-  await writeFile(join(newer, 'ledger.json'), JSON.stringify({ ...ledger, generation: 5 }));
-  const opened = await setUp(f.observer, f.request);
-  assert.equal(launchOf(opened.request.env), basename(newer));
-  assert.equal((await manifestOf(f.parent)).preparedOver, null);
 });
 
 // The parts of a launch Claude loads or the observer writes, relative to its folder.
@@ -1865,7 +1860,7 @@ test('a newest ledger that cannot say what its observer checked, that this build
   // A ledger this build's reader refuses is a fault, reported once, though its
   // checked state is valid: the launch would only read as broken.
   for (const [name, fields] of [['a revision that is not a count', { revision: 'one' }],
-    ['no active turns', { activeTurns: undefined }]] as const) {
+    ['no active turns', { activeTurns: undefined }], ['a generation that is not a string', { generation: 5 }]] as const) {
     const f = await fixture(cleanupScope(t));
     const ledger = join(f.directory, 'ledger.json');
     await writeFile(ledger, JSON.stringify({ ...f.ledger, ...fields, checkedPreparation: 'preparation-1', checkedUnknown: false }));

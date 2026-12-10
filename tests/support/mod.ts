@@ -1,4 +1,4 @@
-import { gate, held, type Gate } from "./gate";
+import { held, settleable } from "./gate";
 import type { CleanupScope } from "./scope";
 import { recorder, type Call, type TestClock } from "./test-clock";
 import { modClock, type ModClock } from "./timers";
@@ -62,13 +62,17 @@ export type HookRun = {
   expire(): void;
 };
 
+// A capability call a test holds: `reach` resolves once the call waits, and the
+// call goes on, or rejects, when the test settles `released`.
+type HeldCall = { reach: ReturnType<typeof settleable<void>>; released: ReturnType<typeof held<void>> };
+
 export function modRuntime(clock: TestClock, scope: CleanupScope) {
   const calls: Call[] = [];
   const record = recorder(clock, calls);
   const files = new Map<string, string>();
   // Faults and holds armed for the next calls of a capability, by call name.
   const failing = new Map<string, string[]>();
-  const holding = new Map<string, Gate[]>();
+  const holding = new Map<string, HeldCall[]>();
   // Readings armed for the next usage calls, resolved in place of the context.
   const readings: unknown[] = [];
   const writes: { path: string; text: string; at: number }[] = [];
@@ -85,8 +89,11 @@ export function modRuntime(clock: TestClock, scope: CleanupScope) {
     (...args: A): Promise<R> => {
       const named = name(...args);
       return record(named, async () => {
-        const held = holding.get(named)?.shift();
-        if (held) await held.pass();
+        const call = holding.get(named)?.shift();
+        if (call) {
+          call.reach.resolve();
+          await call.released.promise;
+        }
         const fault = failing.get(named)?.shift();
         if (fault !== undefined) throw new ModCapabilityError(fault);
         return work(...args);
@@ -251,12 +258,15 @@ export function modRuntime(clock: TestClock, scope: CleanupScope) {
     reading(value: unknown) { readings.push(value); },
     // Holds the next call named `name` until the test releases it; `reached`
     // resolves once the call waits there.
+    // `fail` ends that call with the capability's rejection instead, whatever
+    // other calls of the capability run while it waits.
     hold(name: string) {
-      const held = gate(scope);
+      const call: HeldCall = { reach: settleable<void>(), released: held<void>(scope) };
       const queue = holding.get(name) ?? [];
-      queue.push(held);
+      queue.push(call);
       holding.set(name, queue);
-      return { reached: held.reached, release: held.release };
+      return { reached: call.reach.promise, release: () => call.released.resolve(),
+        fail: (message = `${name} failed`) => call.released.reject(new ModCapabilityError(message)) };
     },
     // The context the next usage reading reports: a fill, or none after a reset.
     context(tokens: number | undefined) { contextTokens = tokens; },

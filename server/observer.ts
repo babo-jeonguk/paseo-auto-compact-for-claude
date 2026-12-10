@@ -115,8 +115,10 @@ const ManifestSchema = z.object({ launchId: z.uuid(), build: z.string(),
   preparedOver: z.string().nullable().optional() });
 // A ledger of any build: it tells only absent, placeholder, torn and written
 // apart, so a newer format is never validated against this release's schema.
-// Loose, so a written ledger still names its launch and generation for reuse.
 const RawLedgerSchema = z.looseObject({});
+// A ledger of this build as reuse reads it: the core `read` validates, with
+// the fields it leaves out, such as the checked state, kept beside it.
+const ReusableLedgerSchema = LedgerSchema.loose();
 // What a reused launch must still have inside its folder: the folders and
 // files Claude loads, each after the folder holding it. The launch folder, its
 // ledger and its request are checked before these.
@@ -618,14 +620,23 @@ export function createObserver(options: { home?: string; now: () => number; writ
           // One check of the newest launch, which reports at most one fault:
           // the first of any kind ends it, so one broken path is one fault. The
           // folder comes first, then the ledger, which also tells whether the
-          // launch ran, then what Claude loads.
+          // launch ran, then what Claude loads. A launch of this build is read
+          // as `read` reads it, so a ledger it would refuse is a fault here too.
           let found: 'intact' | 'missing' | 'faulted' = 'intact';
-          let newest: ObserverFile<z.output<typeof RawLedgerSchema>> | null = null;
+          let newest: ObserverFile<unknown> | null = null;
+          // What this build's newest ledger says, once it has written one.
+          let written: z.output<typeof ReusableLedgerSchema> | null = null;
           if (directory) {
             if (current) found = await check(directory, 'directory');
             if (found !== 'faulted') {
               try {
-                newest = await readLedger(directory, RawLedgerSchema);
+                if (current) {
+                  const file = await readLedger(directory, ReusableLedgerSchema);
+                  if (file.kind === 'value') written = file.value;
+                  newest = file;
+                } else {
+                  newest = await readLedger(directory, RawLedgerSchema);
+                }
               } catch (error) {
                 reuseFaults.push(error);
                 found = 'faulted';
@@ -645,11 +656,10 @@ export function createObserver(options: { home?: string; now: () => number; writ
           }
           // The newest ledger allows reuse only while it is the placeholder, or
           // this launch's record of a checked state parseCheckedState accepts.
-          const checked = newest?.kind === 'value' ? parseCheckedState(newest.value) : null;
+          const checked = written ? parseCheckedState(written) : null;
           const checkedOkay = checked?.kind === 'valid' && !checked.checkedUnknown;
-          const ledgerReusable = newest !== null && (newest.kind === 'placeholder' ||
-            (newest.kind === 'value' && manifest !== null && newest.value.launchId === manifest.launchId &&
-              checkedOkay));
+          const ledgerReusable = newest?.kind === 'placeholder' ||
+            (written !== null && manifest !== null && written.launchId === manifest.launchId && checkedOkay);
           const intact = current && found === 'intact' && requestPresent && ledgerReusable;
           const composed = (mod: string) => {
             const existing = request.env.CLAUDE_CODE_PLUGIN_DIRS?.split(delimiter)
@@ -661,9 +671,7 @@ export function createObserver(options: { home?: string; now: () => number; writ
             // The newest launch still loads the same Mod, so Claude gets its
             // folder again and Paseo sees an unchanged launch. Only the
             // preparation is republished.
-            const ledger = newest?.kind === 'value' ? newest.value : null;
-            const preparedOver = ledger && ledger.launchId === manifest.launchId &&
-              typeof ledger.generation === 'string' ? ledger.generation : null;
+            const preparedOver = written?.generation ?? null;
             const keepPrevious = newest?.kind === 'placeholder' || newest?.kind === 'absent';
             // The preparation time is durable so a restarted plugin reads a
             // placeholder ledger the same way (see placeholderReason).

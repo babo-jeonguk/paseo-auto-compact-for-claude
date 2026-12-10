@@ -58,8 +58,9 @@ let heartbeat;
 let command = null;
 // Each guarded call's invocation, by the `next` its handler and catch share.
 const invocations = new WeakMap();
-// The `next` of a PreCompact that ran while a command was active (N1).
-const nestedCalls = new WeakSet();
+// The `next` of a PreCompact that ran while a command was active (N1), with
+// the record that command owned then (null for none).
+const nestedCalls = new WeakMap();
 // Records whose downstream has run (Terms: `downstreamRan`); never persisted.
 const downstreamRan = new WeakSet();
 // Loop state of the hooks other than the guarded ones.
@@ -92,18 +93,20 @@ function addFault(fault) {
   }
 }
 
-// `operation` may name the record or request a fault concerns, and the hook
-// catch's `called` (Terms "Fault vocabulary").
-function recordFault(stage, kind, message, operation) {
+// `operation` is the record or request identity a fault concerns, of which
+// only its operation ID and preparation are copied; `called` is a hook catch's
+// `next.called` (Terms "Fault").
+function recordFault(stage, kind, message, { operation, called } = {}) {
   const fault = { id: crypto.randomUUID(), generation: state.generation, at: null, stage, kind,
     message: oneLine(message) };
-  if (operation) {
-    if (typeof operation.id === 'string') fault.operationId = operation.id;
-    if (typeof operation.preparation === 'string') fault.preparation = operation.preparation;
-    if (typeof operation.called === 'boolean') fault.called = operation.called;
-  }
+  if (typeof operation?.id === 'string') fault.operationId = operation.id;
+  if (typeof operation?.preparation === 'string') fault.preparation = operation.preparation;
+  if (typeof called === 'boolean') fault.called = called;
   addFault(fault);
 }
+
+// The operation a read request names, in any state that names one.
+const requestIdentity = seam => seam.kind === 'prepared' ? seam.request : seam;
 
 // One settlement for every record (M3): only a current, running record leaves
 // `running`, and an attributed one enters the pending receipts (M4).
@@ -225,8 +228,9 @@ function save($) {
     for (const record of pendingReceipts.values())
       if (typeof record.id === 'string') record.observedAt ??= now;
     if (state.compact?.id && state.compact.status !== 'running') state.compact.observedAt ??= now;
-    const compact = state.compact ? { ...state.compact } : null;
-    const core = { ...state, compact };
+    // A whole copy: a hook that changes the state while a receipt is written,
+    // such as a turn that starts, belongs to the next save, not to this one.
+    const core = JSON.parse(JSON.stringify(state));
     const batch = [...pendingReceipts].map(([id, record]) => ({ id, record, path: receiptPathFor(id),
       value: receiptValue(record) }));
     // A receipt survives later activity and retention. A failed write stays
@@ -238,7 +242,7 @@ function save($) {
         lastReceiptValue.set(receipt.id, receipt.value);
         if (pendingReceipts.get(receipt.id) === receipt.record) pendingReceipts.delete(receipt.id);
       } catch (error) {
-        recordFault('save.receipt', 'rejected', messageOf(error));
+        recordFault('save.receipt', 'rejected', messageOf(error), { operation: receipt.record });
       }
     }
     for (const fault of state.faults) if (fault.at === null) fault.at = now;
@@ -439,7 +443,7 @@ function decide(invocation, parsed, now) {
   }
   if (state.checkedUnknown) {
     install(unattributedRecord('failed', REOPEN), REOPEN);
-    recordFault('request.admit', 'checked_unknown', 'checked state unknown');
+    recordFault('request.admit', 'checked_unknown', 'checked state unknown', { operation: parsed.request });
     return false;
   }
   const key = preparationKey(parsed.request);
@@ -500,12 +504,13 @@ function closeConfirmation() {
   confirming = null;
 }
 
-function guardTimer($, name, callback) {
+function guardTimer($, name, callback, record) {
   try {
     callback();
   } catch (error) {
-    // D15: the timer keeps its schedule; nothing else changes.
-    recordFault(`timer.${name}`, 'threw', messageOf(error));
+    // D15: the timer keeps its schedule; nothing else changes. A window's
+    // timers name its record.
+    recordFault(`timer.${name}`, 'threw', messageOf(error), { operation: record });
     startPersist($);
   }
 }
@@ -523,16 +528,16 @@ function openConfirmation($, record) {
       settle(record, window.sawFill ? 'failed' : 'unknown',
         window.sawFill ? NOT_COMPLETED : NOT_OBSERVED);
       startPersist($);
-    }));
+    }, record));
     window.poll = $.clock.every(CONFIRMATION_READ_INTERVAL_MS, () => guardTimer($, 'poll', () => {
       // E2–E4: start a reading unless one is in flight; the cutoff, armed
       // first, has already cancelled this poll at the limit.
       if (!window.open || window.inFlight) return;
       startReading($, window);
-    }));
+    }, record));
   } catch (error) {
     // D14: the window does not open, and what it armed is cancelled.
-    recordFault('confirm.arm', 'threw', messageOf(error));
+    recordFault('confirm.arm', 'threw', messageOf(error), { operation: record });
     window.open = false;
     confirming = null;
     window.cutoff?.cancel();
@@ -554,7 +559,14 @@ async function readOnce($, window) {
     outcome = { kind: 'rejected', message: messageOf(error) };
   }
   window.inFlight = false;
-  // E7: a reading that ends after the window closed changes nothing.
+  if (outcome.kind === 'rejected' || outcome.kind === 'invalid') {
+    // E8: in any state, a rejected or unexpected reading is recorded for the
+    // window's record; an open window goes on.
+    recordFault('confirm.usage', outcome.kind, outcome.message, { operation: window.record });
+    startPersist($);
+    return;
+  }
+  // E7: a reset or a fill that ends after the window closed changes nothing.
   if (!window.open) return;
   if (outcome.kind === 'reset') {
     // E5: a reset completes the record and closes the window.
@@ -563,14 +575,8 @@ async function readOnce($, window) {
     startPersist($);
     return;
   }
-  if (outcome.kind === 'fill') {
-    // E6: a fill is evidence for the cutoff; the window goes on.
-    window.sawFill = true;
-    return;
-  }
-  // E8: a rejected or unexpected reading is recorded, and the window goes on.
-  recordFault('confirm.usage', outcome.kind, outcome.message);
-  startPersist($);
+  // E6: a fill is evidence for the cutoff; the window goes on.
+  window.sawFill = true;
 }
 
 function startReading($, window) {
@@ -579,15 +585,16 @@ function startReading($, window) {
   readOnce($, window);
 }
 
-// The baseline usage read before a command's downstream (D6, C2–C5).
-async function readBaseline($) {
+// The baseline usage read before a command's downstream (D6, C2–C5), for the
+// record the command's admission decided.
+async function readBaseline($, record) {
   try {
     const outcome = usageOutcome(await $.session.usage());
     if (outcome.kind === 'fill') return { failed: false, filled: true };
     if (outcome.kind === 'reset') return { failed: false, filled: false };
-    recordFault('command.usage', 'invalid', outcome.message);
+    recordFault('command.usage', 'invalid', outcome.message, { operation: record });
   } catch (error) {
-    recordFault('command.usage', 'rejected', messageOf(error));
+    recordFault('command.usage', 'rejected', messageOf(error), { operation: record });
   }
   return { failed: true, filled: false };
 }
@@ -641,7 +648,7 @@ async function failureSettlement($, e, next, invocation, changed) {
 // B4: the baseline read, the claim, the active command, the first call, then
 // B12 and B6/B7.
 async function runCommand($, e, next, invocation) {
-  const baseline = await readBaseline($);
+  const baseline = await readBaseline($, invocation.owned);
   if (invocation.phase !== 'open') {
     startPersist($);
     return undefined;
@@ -650,23 +657,24 @@ async function runCommand($, e, next, invocation) {
   const active = { classic: false, record: invocation.owned };
   command = active;
   if (invocation.owned) downstreamRan.add(invocation.owned);
-  let result = undefined;
-  let failure = null;
+  // Whether the first call rejected is its own fact: a rejection's reason
+  // may be any value, a falsy one included.
+  let downstream;
   try {
-    result = await next(e);
+    downstream = { rejected: false, value: await next(e) };
   } catch (error) {
-    failure = error;
+    downstream = { rejected: true, error };
   }
   // B12: clear the active command only if it is still this one.
   if (command === active) command = null;
-  if (failure) {
+  if (downstream.rejected) {
     // B7: the downstream's own error, with the record unknown (C6).
     settle(invocation.owned, 'unknown', NOT_OBSERVED);
     startPersist($);
-    throw failure;
+    throw downstream.error;
   }
   settleCommand($, invocation, active, baseline);
-  return result;
+  return downstream.value;
 }
 
 // The original continuation of a guarded invocation (B1–B5).
@@ -684,7 +692,7 @@ async function guarded($, e, next, invocation) {
   try {
     now = await $.clock.now();
   } catch (error) {
-    recordFault('request.clock', 'rejected', messageOf(error));
+    recordFault('request.clock', 'rejected', messageOf(error), { operation: requestIdentity(seam) });
   }
   if (invocation.phase !== 'open') {
     startPersist($);
@@ -697,7 +705,7 @@ async function guarded($, e, next, invocation) {
     if (invocation.phase !== 'open') {
       // B1a: the writer recorded a SaveFailed; a failed save requests no other.
       // B1b: a Mod defect is recorded and carried by the next save.
-      if (!(error instanceof SaveFailed)) recordFault('save.defect', 'defect', messageOf(error));
+      if (!(error instanceof SaveFailed)) recordFault('save.defect', 'defect', messageOf(error), { operation: invocation.owned });
       return undefined;
     }
     if (!(error instanceof SaveFailed)) throw error;
@@ -721,7 +729,7 @@ async function guarded($, e, next, invocation) {
 function guardedCatch($, e, next) {
   const invocation = invocations.get(next);
   recordFault(`hook.${invocation.name}`, 'caught', next.error.message,
-    { called: next.called, ...(invocation.owned ?? {}) });
+    { operation: invocation.owned, called: next.called });
   if (invocation.phase === 'downstream') {
     // B8: the claimer already ran the downstream; this is a cached call.
     settle(invocation.owned, 'unknown', NOT_OBSERVED);
@@ -740,7 +748,8 @@ function guardedCatch($, e, next) {
 // N2: a nested PreCompact's catch records its fault and delivers the
 // compaction, changing nothing else.
 function nestedCatch($, e, next) {
-  recordFault('hook.classic.PreCompact', 'caught', next.error.message, { called: next.called });
+  recordFault('hook.classic.PreCompact', 'caught', next.error.message,
+    { operation: nestedCalls.get(next), called: next.called });
   startPersist($);
   return next(e);
 }
@@ -928,7 +937,7 @@ export function registerObserver(on, config) {
     // N1: while a command is active, PreCompact is nested, not a guarded
     // invocation; the command owns the operation past B8.
     if (command) {
-      nestedCalls.add(next);
+      nestedCalls.set(next, command.record);
       if (command.record) downstreamRan.add(command.record);
       command.classic = true;
       return next(e);

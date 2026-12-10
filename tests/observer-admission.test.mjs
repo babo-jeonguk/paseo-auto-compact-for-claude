@@ -253,7 +253,6 @@ test('B1 and F2: a catch before the claim refuses; the original continuation the
   const f = await ready(t);
   f.request();
   const read = f.mod.hold(`fs.read ${REQUEST}`);
-  f.mod.fail(`fs.read ${REQUEST}`, 'EACCES: permission denied');
   const run = f.invoke('command.run', command, async () => ({ compacted: true }));
   await read.reached;
   run.expire();
@@ -261,7 +260,7 @@ test('B1 and F2: a catch before the claim refuses; the original continuation the
   assert.deepEqual(run.caught.kind, 'expired');
   await f.clock.drained();
   const before = f.ledger().compact;
-  read.release();
+  read.fail('EACCES: permission denied');
   await f.clock.drained();
   assert.equal(run.executions, 0, 'M9: no admission and no downstream call after the answer');
   assert.deepEqual(f.ledger().compact, before);
@@ -273,12 +272,11 @@ test('B1a: an admission save that fails after the catch records nothing more and
   const f = await ready(t);
   f.request();
   const write = f.mod.hold(`fs.write ${LEDGER}`);
-  f.mod.fail(`fs.write ${LEDGER}`, 'ENOSPC: no space left on device');
   const run = f.invoke('command.run', command, async () => ({ compacted: true }));
   await write.reached;
   run.expire();
   assert.deepEqual(await run.answer, { text: TEXT.VERIFY });
-  write.release();
+  write.fail('ENOSPC: no space left on device');
   await f.clock.drained();
   const written = ledgerWrites(f);
   await f.clock.drained();

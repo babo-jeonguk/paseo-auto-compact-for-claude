@@ -175,8 +175,8 @@ test('E8 in any state: a reading that ends after the window closed and fails is 
     ['the session end', f => f.event('session.end'), 'unknown', null],
   ];
   const failures = [
-    ['rejected', f => f.failUsage(), 'confirm.usage/rejected'],
-    ['no context', f => f.mod.reading({ context: null }), 'confirm.usage/invalid'],
+    ['rejected', (f, reading) => reading.fail('usage unavailable'), 'confirm.usage/rejected'],
+    ['no context', (f, reading) => { f.mod.reading({ context: null }); reading.release(); }, 'confirm.usage/invalid'],
   ];
   for (const [closer, close, status, reason] of closers) for (const [failure, fail, fault] of failures) {
     const label = `${failure} after ${closer}`;
@@ -187,8 +187,7 @@ test('E8 in any state: a reading that ends after the window closed and fails is 
     await close(f, returned);
     const settled = { id: 'operation-1', status, reason };
     assert.deepEqual(outcome(f.ledger().compact), settled, `${label}: closed`);
-    fail(f);
-    reading.release();
+    fail(f, reading);
     await f.clock.drained();
     assert.deepEqual(f.faults(), [fault], `${label}: recorded and saved`);
     assert.deepEqual(outcome(f.ledger().compact), settled, `${label}: the result stays`);
