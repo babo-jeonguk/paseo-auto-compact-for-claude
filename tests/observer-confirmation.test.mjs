@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  CONFIRMATION_READ_INTERVAL_MS, CONFIRMATION_WINDOW_MS, LEDGER, TEXT, observerFixture,
+  CONFIRMATION_READ_INTERVAL_MS, CONFIRMATION_WINDOW_MS, HEARTBEAT_MS, LEDGER, TEXT, observerFixture,
 } from './support/observer.mjs';
 
 // The settlement of the current record (design record §2.3 table C) and the
@@ -94,6 +94,27 @@ test('E4, E6, E9 and C10: after a fill reading the cutoff fails the record at ex
   assert.equal(f.clock.timers.pending, HEARTBEAT_ONLY, 'E9: the poll is cancelled');
 });
 
+test('E9: the cutoff saves its own result at the cutoff, between heartbeats, on elapsed time whatever the wall clock does', async (t) => {
+  for (const [name, wallStep] of [['no wall step', 0], ['the wall clock stepped back', -60_000],
+    ['the wall clock stepped forward', 60_000]]) {
+    const f = await ready(t);
+    // Off the heartbeat's phase, so no heartbeat save lands at the cutoff.
+    await f.clock.to(f.clock.timers.now() + HEARTBEAT_MS / 5);
+    await f.clock.drained();
+    const returned = await confirming(f);
+    const cutoff = returned + CONFIRMATION_WINDOW_MS;
+    f.advance(wallStep);
+    await f.clock.to(cutoff - 1);
+    await f.clock.drained();
+    assert.equal(f.ledger().compact.status, 'running', `${name}: still open a millisecond before the cutoff`);
+    await f.clock.to(cutoff);
+    await f.clock.drained();
+    const settled = f.mod.writes.filter(write => write.path === LEDGER && JSON.parse(write.text).compact?.status === 'failed');
+    assert.equal(settled[0]?.at, cutoff, `${name}: the cutoff's own save writes the result at the cutoff`);
+    assert.deepEqual(outcome(f.ledger().compact), { id: 'operation-1', status: 'failed', reason: TEXT.NOT_COMPLETED }, name);
+  }
+});
+
 test('C10: without one reading back, the cutoff leaves the result unknown', async (t) => {
   const f = await ready(t);
   let reading;
@@ -142,6 +163,35 @@ test('E8: a reading that fails or has no context records its fault, and the wind
     f.context(undefined);
     await f.clock.to(returned + CONFIRMATION_READ_INTERVAL_MS);
     assert.equal(f.ledger().compact.status, 'completed', name);
+  }
+});
+
+test('E8 in any state: a reading that ends after the window closed and fails is recorded, and the result stays', async (t) => {
+  const closers = [
+    ['the cutoff', (f, returned) => f.clock.to(returned + CONFIRMATION_WINDOW_MS), 'unknown', TEXT.NOT_OBSERVED],
+    ['PostCompact', f => f.event('classic.PostCompact', { trigger: 'manual' }), 'completed', null],
+    ['a main model request', f => f.step('user-2'), 'unknown', TEXT.NOT_OBSERVED],
+    ['a model switch', f => f.event('classic.PostModelSwitch', { to_model: 'another-model' }), 'unknown', null],
+    ['the session end', f => f.event('session.end'), 'unknown', null],
+  ];
+  const failures = [
+    ['rejected', f => f.failUsage(), 'confirm.usage/rejected'],
+    ['no context', f => f.mod.reading({ context: null }), 'confirm.usage/invalid'],
+  ];
+  for (const [closer, close, status, reason] of closers) for (const [failure, fail, fault] of failures) {
+    const label = `${failure} after ${closer}`;
+    const f = await ready(t);
+    let reading;
+    const returned = await confirming(f, async () => { reading = f.holdUsage(); });
+    await reading.reached;
+    await close(f, returned);
+    const settled = { id: 'operation-1', status, reason };
+    assert.deepEqual(outcome(f.ledger().compact), settled, `${label}: closed`);
+    fail(f);
+    reading.release();
+    await f.clock.drained();
+    assert.deepEqual(f.faults(), [fault], `${label}: recorded and saved`);
+    assert.deepEqual(outcome(f.ledger().compact), settled, `${label}: the result stays`);
   }
 });
 

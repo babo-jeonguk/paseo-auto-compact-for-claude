@@ -331,15 +331,18 @@ test('B5: an admission save that fails while the hook is open refuses a manual /
   assert.equal(ledgerWrites(automatic), written, 'F1 changed nothing, so the failed save requests no other (M10)');
 });
 
-test('B7 and C6: a compaction that throws is delivered as is and leaves its result unknown', async (t) => {
-  const f = await ready(t);
-  f.request();
-  const failure = new Error('compaction failed');
-  const run = f.invoke('command.run', command, async () => { throw failure; });
-  await assert.rejects(run.answer, failure);
-  await f.clock.drained();
-  assert.deepEqual(outcome(f.ledger().compact), { id: 'operation-1', status: 'unknown', reason: TEXT.NOT_OBSERVED });
-  assert.equal(f.receipt().status, 'unknown');
+test('B7 and C6: a compaction that throws is delivered as is and leaves its result unknown, whatever it throws', async (t) => {
+  // A rejection's reason may be any value, a falsy one included.
+  for (const failure of [new Error('compaction failed'), undefined, null, 0, '', false]) {
+    const f = await ready(t);
+    f.request();
+    const run = f.invoke('command.run', command, async () => { throw failure; });
+    await assert.rejects(run.answer, delivered => delivered === failure);
+    await f.clock.drained();
+    assert.deepEqual(outcome(f.ledger().compact), { id: 'operation-1', status: 'unknown', reason: TEXT.NOT_OBSERVED },
+      String(failure));
+    assert.equal(f.receipt().status, 'unknown', String(failure));
+  }
 });
 
 test('B8, C7 and B12: a catch while the compaction runs settles unknown at once and delivers the compaction\'s own result', async (t) => {

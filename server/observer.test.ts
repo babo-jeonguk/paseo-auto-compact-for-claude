@@ -1845,7 +1845,7 @@ test('a newest launch whose request is in any state the parser reads is reused',
   }
 });
 
-test('a newest ledger that cannot say what its observer checked, or is another launch\'s or torn, is not reused', async (t) => {
+test('a newest ledger that cannot say what its observer checked, that this build cannot read, or is another launch\'s or torn, is not reused', async (t) => {
   const cases = [
     ['checked state unknown', (ledger: object) => JSON.stringify({ ...ledger, checkedUnknown: true })],
     ['an invalid checked preparation', (ledger: object) => JSON.stringify({ ...ledger, checkedPreparation: 5 })],
@@ -1861,6 +1861,17 @@ test('a newest ledger that cannot say what its observer checked, or is another l
     assert.deepEqual(opened.reuseFaults, [], `${name}: nothing is reported`);
     assert.deepEqual((await manifestOf(f.parent)).previous,
       { launchId: f.manifest.launchId, build: observerAsset.version }, `${name}: the launch may have run`);
+  }
+  // A ledger this build's reader refuses is a fault, reported once, though its
+  // checked state is valid: the launch would only read as broken.
+  for (const [name, fields] of [['a revision that is not a count', { revision: 'one' }],
+    ['no active turns', { activeTurns: undefined }]] as const) {
+    const f = await fixture(cleanupScope(t));
+    const ledger = join(f.directory, 'ledger.json');
+    await writeFile(ledger, JSON.stringify({ ...f.ledger, ...fields, checkedPreparation: 'preparation-1', checkedUnknown: false }));
+    const opened = await setUp(f.observer, f.request);
+    assert.notEqual(launchOf(opened.request.env), f.manifest.launchId, name);
+    assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path: ledger, cause: anInstanceOf(z.ZodError) })], name);
   }
   // What a ledger says it checked, known and valid, is reused.
   const f = await fixture(cleanupScope(t));

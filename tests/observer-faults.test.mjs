@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { MOD_FAULT_LIMIT, MOD_FAULT_MESSAGE_MAX, OBSERVER_FILE_MAX_BYTES } from '../shared/observer.ts';
 import { LEDGER, REQUEST, TEXT, observerFixture, receiptPath } from './support/observer.mjs';
+import { present } from './support/present.ts';
 
 // The observer's restore across generations (design record §2.3 table R), its
 // capability failures (table D), the writer and fault recording, and the
@@ -221,6 +222,112 @@ test('D11: a receipt that cannot be written stays pending and is written by the 
   await f.event('prompt.submit', { text: 'new input' });
   assert.equal(f.receipt().reason, 'Reservation expired');
   assert.equal(f.receipt().observedAt, f.ledger().compact.observedAt, 'M4: one finalized value for both');
+});
+
+test('M4: a save writes the ledger as it stood when the save began, though a hook changes it while a receipt is written', async (t) => {
+  const f = await ready(t);
+  f.request({ expiresAt: 0 });
+  const before = f.ledger();
+  const receipt = f.mod.hold(`fs.write ${receiptPath('operation-1')}`);
+  const refused = f.compactRun();
+  await receipt.reached;
+  // A new turn starts while the save that settled the refusal writes its receipt.
+  const turn = f.invoke('turn.start', { text: 'new input', turnId: 'user-2' });
+  await f.clock.drained();
+  receipt.release();
+  assert.deepEqual(await refused.answer, { text: 'Reservation expired' });
+  await turn.answer;
+  await f.clock.drained();
+  const ledgers = f.mod.writes.filter(write => write.path === LEDGER).map(write => JSON.parse(write.text));
+  const settled = present(ledgers.find(ledger => ledger.compact?.status === 'failed'), 'the save that settled the refusal');
+  assert.deepEqual({ revision: settled.revision, activeTurns: settled.activeTurns },
+    { revision: before.revision, activeTurns: [] }, 'the turn that started later is the next save\'s');
+  assert.deepEqual({ revision: f.ledger().revision, activeTurns: f.ledger().activeTurns },
+    { revision: before.revision + 1, activeTurns: ['user-2'] });
+});
+
+test('each fault names the operation or preparation it was recorded for, where there is one', async (t) => {
+  const attribution = f => f.ledger().faults.map(({ stage, kind, operationId, preparation }) =>
+    ({ fault: `${stage}/${kind}`, ...(operationId === undefined ? {} : { operationId }),
+      ...(preparation === undefined ? {} : { preparation }) }));
+  const operation = { operationId: 'operation-1', preparation: 'preparation-1' };
+  const cases = [
+    ['a receipt that cannot be written', async f => {
+      f.request({ expiresAt: 0 });
+      f.mod.fail(`fs.write ${receiptPath('operation-1')}`, 'ENOSPC: no space left on device');
+      await f.compact();
+    }, [{ fault: 'save.receipt/rejected', ...operation }]],
+    ['a baseline reading that fails', async f => {
+      f.request();
+      f.mod.fail('session.usage', 'usage unavailable');
+      await f.compact();
+    }, [{ fault: 'command.usage/rejected', ...operation }]],
+    ['a confirmation reading that fails while the window is open', async f => {
+      f.request();
+      await f.compact(async () => { f.mod.fail('session.usage', 'usage unavailable'); });
+    }, [{ fault: 'confirm.usage/rejected', ...operation }]],
+    ['a confirmation reading that fails after a newer admission closed the window', async f => {
+      f.request();
+      let reading;
+      await f.compact(async () => { reading = f.mod.hold('session.usage'); });
+      await reading.reached;
+      // The user's own /compact supersedes the record being confirmed.
+      f.writeRequest({ status: 'settled', id: 'operation-1', preparation: 'preparation-1' });
+      await f.compact(async () => {
+        await f.event('classic.PreCompact', { trigger: 'manual' });
+        await f.event('classic.PostCompact', { trigger: 'manual' });
+      });
+      f.mod.fail('session.usage', 'usage unavailable');
+      reading.release();
+      await f.clock.drained();
+    }, [{ fault: 'confirm.usage/rejected', ...operation }]],
+    ['a confirmation window that cannot be armed', async f => {
+      f.request();
+      f.mod.fail('clock.after', 'cannot arm');
+      await f.compact();
+    }, [{ fault: 'confirm.arm/threw', ...operation }]],
+    ['a prepared request checked without a clock reading', async f => {
+      f.request();
+      f.mod.fail('clock.now', 'clock unavailable');
+      await f.compact();
+    }, [{ fault: 'request.clock/rejected', ...operation }]],
+    ['a nested PreCompact whose catch runs', async f => {
+      f.request();
+      await f.compact(async () => {
+        const nested = f.mod.run('classic.PreCompact', { trigger: 'manual' }, async () => ({ nested: true }));
+        nested.expire();
+        await nested.answer;
+      });
+    }, [{ fault: 'hook.classic.PreCompact/caught', ...operation }]],
+    ['a command whose catch runs while its compaction runs', async f => {
+      f.request();
+      const compaction = f.gate();
+      const run = f.invoke('command.run', command, async () => { await compaction.pass(); return {}; });
+      await compaction.reached;
+      run.expire();
+      await f.clock.drained();
+      compaction.release();
+      await run.answer;
+      await f.clock.drained();
+    }, [{ fault: 'hook.command.run/caught', ...operation }]],
+    ['a prepared request under an unknown checked state', async f => {
+      f.request();
+      await f.compact();
+    }, [{ fault: 'restore.read/rejected' }, { fault: 'request.admit/checked_unknown', ...operation }],
+    { [`fs.read ${LEDGER}`]: 'EACCES: permission denied' }],
+    ['an unreadable request', async f => {
+      f.writeRequest('{ not json');
+      await f.compact();
+    }, [{ fault: 'request.parse/unreadable' }]],
+  ];
+  for (const [name, cause, expected, failAtStart = {}] of cases) {
+    const f = observerFixture(t);
+    for (const [capability, message] of Object.entries(failAtStart)) f.mod.fail(capability, message);
+    await f.start();
+    await f.ordinary();
+    await cause(f);
+    assert.deepEqual(attribution(f), expected, name);
+  }
 });
 
 test('D12: a ledger that cannot be written fails the save; the next save carries its fault', async (t) => {
