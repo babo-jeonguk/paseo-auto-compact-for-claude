@@ -45,8 +45,11 @@ export class RequestFailed extends Error {
 }
 
 // Paseo passes only the server; tests hold file steps through `files`, read
-// the wall clock from `now`, and record what is logged through `log`.
-function contribute(server: ServerHost,
+// the wall clock from `now`, and record what is logged through `log`. The
+// default export is this declaration itself: Paseo 0.16.2 bundles the entry
+// with an esbuild that copies a CommonJS default export before the module's
+// later statements run, so only a hoisted function is there to copy.
+export default function contribute(server: ServerHost,
   options: { files?: DurableFiles; now?: () => number; log?: (subject: string, error: unknown) => void } = {}) {
   const now = options.now ?? Date.now;
   // Work cut off by shutdown recovers from durable state on next start; see
@@ -257,4 +260,4 @@ function contribute(server: ServerHost,
 }
 
 // The host seam is honest only while the SDK's server context assigns to it.
-export default contribute satisfies PluginServerContribution;
+contribute satisfies PluginServerContribution;
