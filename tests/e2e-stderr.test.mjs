@@ -159,3 +159,36 @@ test('matchPluginReports accepts a declared report under any subject it names', 
   assert.deepEqual(matchPluginReports([line('conversation agent-2')], { expected: [declared()] }),
     { unexpected: [line('conversation agent-2')], unmatched: [declared()] });
 });
+
+test('matchPluginReports reads the kind from the report\'s own header, not from a cause inside it', () => {
+  const wrapped = [
+    '[auto-compact-for-claude] conversation agent-1 TypeError: request.parse could not be handled',
+    '    at handle (server/scheduler.ts:1:1) {',
+    '  [cause]: ObserverModFault [Error]: Claude observer fault in launch launch-1: request.parse unreadable',
+    '}',
+  ];
+  const declared = { subject: 'conversation agent-1', kind: 'ObserverModFault', markers: ['request.parse'] };
+  assert.deepEqual(matchPluginReports(wrapped, { expected: [declared] }), { unexpected: wrapped, unmatched: [declared] });
+  // A report whose name differs from its class is printed with the class beside it, or bracketed without a stack.
+  const bracketed = ['[auto-compact-for-claude] conversation agent-1 [ObserverModFault [Error]: request.parse unreadable] {',
+    "  launchId: 'launch-1'", '}'];
+  assert.deepEqual(matchPluginReports(bracketed, { expected: [declared] }), { unexpected: [], unmatched: [] });
+});
+
+test('matchPluginReports takes no report cut short for a declared one, and ends a report where its fields close', () => {
+  const modFault = [
+    '[auto-compact-for-claude] conversation agent-1 ObserverModFault [Error]: Claude observer fault in launch launch-1: request.parse unreadable: not valid JSON (fault fault-1)',
+    '    at ObserverModFault (server/model.ts:1:1) {',
+    "  launchId: 'launch-1',",
+    "  stage: 'request.parse'",
+    '}',
+  ];
+  const declared = () => ({ subject: 'conversation agent-1', kind: 'ObserverModFault', markers: ['request.parse'] });
+  // Only its first line, or its first line and stack, came.
+  for (const cut of [modFault.slice(0, 1), modFault.slice(0, 2)])
+    assert.deepEqual(matchPluginReports(cut, { expected: [declared()] }), { unexpected: cut, unmatched: [declared()] },
+      `${cut.length} lines`);
+  // Indented output after a whole report is not part of it.
+  const stray = '  indented output from elsewhere';
+  assert.deepEqual(matchPluginReports([...modFault, stray], { expected: [declared()] }), { unexpected: [stray], unmatched: [] });
+});

@@ -18,12 +18,13 @@ export class UnexpectedFakeCall extends Error {
 }
 
 // A prepared request for a test that cares about some of its fields; the rest
-// are a valid preparation of a fresh launch.
+// are a valid preparation of a fresh launch, one the observer's request parser
+// reads as prepared: a request that requires the cache names its deadline.
 export function preparedRequest(partial: Partial<Prepared> = {}): Prepared {
   return {
     directory: "/unused", id: "operation", preparation: "preparation", launchId: "launch", generation: "generation",
     sessionId: "native-a", revision: 1, preparedAt: 0, expiresAt: 60_000, requireCache: true,
-    cacheDeadline: null, clockEpoch: 0, status: "prepared", ...partial,
+    cacheDeadline: 3_600_000, clockEpoch: 0, status: "prepared", ...partial,
   };
 }
 

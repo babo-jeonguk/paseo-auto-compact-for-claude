@@ -53,11 +53,16 @@ export async function remoteRevision(source, ref) {
   return (rows.find(([, name]) => name.endsWith('^{}')) ?? rows[0])?.[0] ?? null;
 }
 
+// The plugin's entries in one Paseo daemon's log, which records each line of plugin output
+// as a JSON entry naming the plugin, the stream and the entry's sequence in that daemon.
+export const pluginLogEntries = text => text.split(/\r?\n/)
+  .flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } })
+  .filter(entry => entry.pluginId === PLUGIN);
+
 // The plugin's own stderr: its console.error reports and Paseo's load/hook failures for it.
 export async function pluginStderr(paths) {
-  return (await Promise.all(paths.map(path => readFile(path, 'utf8').catch(() => '')))).join('\n')
-    .split(/\r?\n/).flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } })
-    .filter(entry => entry.pluginId === PLUGIN && entry.stream === 'stderr').map(entry => String(entry.message));
+  return (await Promise.all(paths.map(path => readFile(path, 'utf8').catch(() => ''))))
+    .flatMap(pluginLogEntries).filter(entry => entry.stream === 'stderr').map(entry => String(entry.message));
 }
 
 // The fixture stops a daemon by signalling its whole process group, so the plugin can exit before
@@ -71,10 +76,34 @@ const REPORT_HEADER = `[${PLUGIN}] `;
 // lines, and the first line of the next report) ends the report.
 const isContinuationLine = line => !line.startsWith(REPORT_HEADER) &&
   (line.startsWith('  ') || line.endsWith('] {') || line === '}');
-// A report is whole when each `{` that ends one of its lines is closed by a `}` line, so a
-// report another line cut into is never taken for a declared one.
 const opensBlock = line => line.trimEnd().endsWith('{');
 const closesBlock = line => /^\s*\},?$/.test(line);
+const escaped = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// The report that starts at `lines[start]`: its lines up to the one that closes its fields,
+// and whether it is whole. Every report a scenario declares carries fields (a conversation's
+// observer faults, a client defect's code), so a whole one ends with the `}` that closes them,
+// on its first line or on the line where every `{` it opened is closed. A report another line
+// cut into, or that ends before its fields close, such as only its first line or its stack, is
+// not whole. Indented output after the closing `}` is not part of it.
+function reportAt(lines, start) {
+  let depth = opensBlock(lines[start]) ? 1 : 0;
+  let opened = depth > 0;
+  let end = start;
+  while (!(opened && depth === 0) && end + 1 < lines.length && isContinuationLine(lines[end + 1])) {
+    end++;
+    if (closesBlock(lines[end])) depth--;
+    if (opensBlock(lines[end])) { depth++; opened = true; }
+  }
+  const inline = end === start && !opened && lines[start].trimEnd().endsWith('}');
+  return { end, whole: inline || (opened && depth === 0) };
+}
+
+// Whether the report whose first line is `line` is of `kind` under one of `subjects`: the
+// subject comes first, then the report's own name, alone or bracketed for an error without a
+// stack, so a cause of that kind inside another report is not one.
+const headed = (line, subjects, kind) => [subjects].flat().some(subject =>
+  new RegExp(`^${escaped(`${REPORT_HEADER}${subject} `)}\\[?${escaped(kind)}[\\s:\\]]`).test(line));
 
 // The one matcher of the plugin's log for the native and E2E runs. A scenario declares each
 // report it causes by the subject it is logged under (or the subjects it may be logged
@@ -95,15 +124,10 @@ export function matchPluginReports(lines, { ignore = [], expected = [] } = {}) {
       unexpected.push(line);
       continue;
     }
-    let end = i;
-    while (end + 1 < split.length && isContinuationLine(split[end + 1])) end++;
-    const block = split.slice(i, end + 1);
-    const whole = block.filter(opensBlock).length === block.filter(closesBlock).length;
-    const text = block.join('\n');
+    const { end, whole } = reportAt(split, i);
+    const text = split.slice(i, end + 1).join('\n');
     const matchIndex = whole ? expected.findIndex((declared, index) =>
-      !consumed.has(index) &&
-      [declared.subject].flat().some(subject => line.startsWith(`${REPORT_HEADER}${subject} `)) &&
-      text.includes(declared.kind) &&
+      !consumed.has(index) && headed(line, declared.subject, declared.kind) &&
       (declared.markers ?? []).every((marker, position) => (position === 0 ? line : text).includes(marker))) : -1;
     if (matchIndex < 0) {
       unexpected.push(line);

@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 import { join, dirname, delimiter } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
+import { PLUGIN, pluginLogEntries } from '../e2e/common.mjs';
 
 export async function waitFor(fn, label, timeout = 45_000) {
   const until = Date.now() + timeout;
@@ -217,6 +218,21 @@ export async function startFixture({ root, plugin, cliPackage, appVersion, binar
     },
     async claudeSettings(values) { await writeFile(join(claude, 'settings.json'), JSON.stringify(values)); },
     async restart(options) { await stop(options); await options?.onStopped?.(); await start(); },
+    // Every entry of the plugin's log since the run started, in order. Paseo keeps a
+    // plugin's log in its daemon's memory, as a bounded tail a new daemon starts empty, so
+    // the daemons this run stopped are read from their log files and the running one from
+    // its tail. Each daemon numbers its entries from one, so an entry missing from either
+    // fails the read.
+    async pluginLog() {
+      const daemons = [];
+      for (let earlier = 1; earlier < generation; earlier++)
+        daemons.push(pluginLogEntries(await readFile(join(reportDir, `daemon-${earlier}.log`), 'utf8')));
+      daemons.push(await client.getPluginLogs(PLUGIN));
+      for (const [index, entries] of daemons.entries())
+        assert.deepEqual(entries.map(entry => entry.sequence), entries.map((_, position) => position + 1),
+          `daemon ${index + 1} kept every plugin log entry`);
+      return daemons.flat();
+    },
     async close() { await stop(); },
     async remove() { await rm(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 400 }); },
   };

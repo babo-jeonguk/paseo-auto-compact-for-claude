@@ -831,12 +831,22 @@ export const scenarios = [
       const logged = (texts, label) => waitFor(async () =>
         (await pluginLines()).some(line => texts.every(text => line.includes(text))), label);
       const compactions = async () => boundaries(await f.timeline(id)).length;
+      // One public command, exactly one new completed boundary, on that command's own turn,
+      // and an attributable receipt.
       const compactNow = async label => {
         const row = await scheduled(f, id);
+        const before = await compactions();
         const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target });
         assert.equal(accepted.status, 'running', label);
         const { receipt, ...evidence } = await settledAgainstEvidence(f, id, accepted.operationId);
         assert.equal(evidence.outcome, 'succeeded', `${label}: ${JSON.stringify(evidence)}`);
+        assert.equal(receipt.id, accepted.operationId, label);
+        const rows = await f.timeline(id);
+        const command = rows.find(entry => entry.item.type === 'user_message' && entry.item.clientMessageId === accepted.operationId);
+        assert.ok(command, `${label}: the command row`);
+        assert.equal(boundaries(rows).length, before + 1, `${label}: exactly one new compaction`);
+        assert.deepEqual(boundaries(rows).filter(boundary => boundary.turnId === command.turnId).map(boundary => boundary.item.trigger),
+          ['manual'], `${label}: on the command's own turn`);
         return { accepted, receipt };
       };
       try {
@@ -847,8 +857,10 @@ export const scenarios = [
         assert.equal(first.receipt.launchId, launchId);
         // Once that operation's request is retired, it is overwritten with text no parser reads.
         const requestPath = join(parent, launchId, 'request.json');
-        await waitFor(async () => ['settled', 'cancelled'].includes(JSON.parse(await readFile(requestPath, 'utf8')).status),
-          'the operation\'s request retired');
+        const retired = await waitFor(async () => {
+          const text = await readFile(requestPath, 'utf8');
+          return ['settled', 'cancelled'].includes(JSON.parse(text).status) ? text : null;
+        }, 'the operation\'s request retired');
         await writeFile(requestPath, '{ not json');
         // A manual /compact is blocked with the reopen instruction, and nothing compacts.
         await f.turn(id, 'UNREADABLE_BLOCKED: reply without tools.');
@@ -877,6 +889,9 @@ export const scenarios = [
           markers: ['request could not be read', launchId] });
         await logged([`conversation ${id}`, 'ObserverFileFault', 'request could not be read'],
           'the reuse fault in the plugin log');
+        // The old launch's request is put back as it was retired, so the startup recovery
+        // the plugin reload below runs, which reads it, finds nothing to retire.
+        await writeFile(requestPath, retired);
         // An ordinary reply in the new launch, then Compact now compacts normally.
         await f.turn(id, 'UNREADABLE_REOPENED: reply without tools.');
         const second = await compactNow('Compact now in the new launch');

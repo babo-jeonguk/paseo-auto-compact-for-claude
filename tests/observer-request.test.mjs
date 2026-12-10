@@ -5,6 +5,7 @@ import {
   parseCheckedState, parseModFaults, parseObserverRequest,
 } from "../shared/observer.ts";
 import { anInstanceOf, assertSame } from "./support/same.ts";
+import { preparedRequest } from "./support/builders.ts";
 
 // A request as the server publishes it, with every field a guard compares.
 const prepared = {
@@ -38,6 +39,15 @@ test("a prepared request is read with every field a guard compares", () => {
   assertSame(parse({ ...without(prepared, "cacheDeadline"), requireCache: false }),
     { kind: "prepared", request: { ...preparedFields, requireCache: false, cacheDeadline: null } },
     "a request that does not require the cache may name no deadline");
+});
+
+test("the tests' prepared request is one the parser reads as prepared, with the same fields", () => {
+  const without = (record, field) => Object.fromEntries(Object.entries(record).filter(([name]) => name !== field));
+  // The file holds what the server writes: everything but the folder it wrote to.
+  const written = without(preparedRequest(), "directory");
+  const parsed = parseObserverRequest(JSON.stringify(written));
+  assert.equal(parsed.kind, "prepared");
+  assert.deepEqual(parsed.request, without(written, "status"));
 });
 
 test("a prepared request missing or mistyping any field a guard compares is unreadable, naming that field", () => {

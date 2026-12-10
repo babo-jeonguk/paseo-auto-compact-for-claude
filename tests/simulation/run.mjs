@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { startFixture } from './fixture.mjs';
 import { startModel } from './model.mjs';
 import { scenarios } from './scenarios.mjs';
-import { matchPluginReports, PLUGIN, shutdownNoise } from '../e2e/common.mjs';
+import { matchPluginReports, shutdownNoise } from '../e2e/common.mjs';
 import { PreflightMismatch, acquireNativeSlot, requireClaudeVersion, requireMatch } from './execution.mjs';
 import { paseoPackages, requiredCapabilities } from './paseo-versions.mjs';
 
@@ -132,7 +132,7 @@ try {
   {
     const name = 'the plugin log holds exactly the reports the scenarios declared';
     const started = Date.now();
-    const lines = (await fixture.client.getPluginLogs(PLUGIN))
+    const lines = (await fixture.pluginLog())
       .filter(entry => entry.stream === 'stderr').map(entry => String(entry.message));
     const { unexpected, unmatched } = matchPluginReports(lines, { ignore: [shutdownNoise], expected: context.expectedReports });
     report.pluginErrorLines = unexpected.slice(0, 40);
