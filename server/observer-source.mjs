@@ -299,16 +299,18 @@ function usageOutcome(value) {
 // The cache policy in priority order, with each failing source recorded and
 // skipped (D8).
 async function readPolicy($) {
-  const force = async name => {
+  // Claude's Mod loader lists the variables a Mod reads, so each read names
+  // its variable literally at the call: `read` makes that one call.
+  const environment = async read => {
     try {
-      return await $.env.get(name);
+      return await read();
     } catch (error) {
       recordFault('policy.env', 'rejected', messageOf(error));
       return undefined;
     }
   };
-  if (await force('FORCE_PROMPT_CACHING_5M') === '1') return { ttl: '5m', source: 'environment' };
-  const named = await force('CLAUDE_CODE_PROMPT_CACHE_TTL');
+  if (await environment(() => $.env.get('FORCE_PROMPT_CACHING_5M')) === '1') return { ttl: '5m', source: 'environment' };
+  const named = await environment(() => $.env.get('CLAUDE_CODE_PROMPT_CACHE_TTL'));
   if (named === '5m' || named === '1h') return { ttl: named, source: 'environment' };
   let settings = {};
   try {
@@ -318,7 +320,7 @@ async function readPolicy($) {
   }
   if (settings.promptCacheTtl === '5m' || settings.promptCacheTtl === '1h')
     return { ttl: settings.promptCacheTtl, source: 'settings' };
-  if (await force('ENABLE_PROMPT_CACHING_1H') === '1') return { ttl: '1h', source: 'environment' };
+  if (await environment(() => $.env.get('ENABLE_PROMPT_CACHING_1H')) === '1') return { ttl: '1h', source: 'environment' };
   return { ttl: null, source: 'default' };
 }
 
