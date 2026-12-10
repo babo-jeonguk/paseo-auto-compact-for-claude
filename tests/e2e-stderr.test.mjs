@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { matchPluginReports, shutdownNoise } from './e2e/common.mjs';
+import { matchPluginReports, pluginLogEntries, shutdownNoise } from './e2e/common.mjs';
 
 const REAL_32_LINES = [
   '[auto-compact-for-claude] client simulation ClientDefect [TypeError]: simulation-defect-1111',
@@ -191,4 +191,17 @@ test('matchPluginReports takes no report cut short for a declared one, and ends 
   // Indented output after a whole report is not part of it.
   const stray = '  indented output from elsewhere';
   assert.deepEqual(matchPluginReports([...modFault, stray], { expected: [declared()] }), { unexpected: [stray], unmatched: [] });
+});
+
+test('pluginLogEntries reads the plugin\'s output from a daemon log, and no other entry naming the plugin', () => {
+  const entry = (fields) => JSON.stringify({ level: 30, module: 'plugins', ...fields });
+  const text = [
+    entry({ pluginId: 'auto-compact-for-claude', sequence: 1, stream: 'stdout', message: '[paseo] Loading plugin', msg: 'Plugin output' }),
+    entry({ pluginId: 'auto-compact-for-claude', methods: ['auto-compact.list'], msg: 'Plugin registered methods' }),
+    'not a JSON line',
+    entry({ pluginId: 'another-plugin', sequence: 1, stream: 'stderr', message: 'elsewhere', msg: 'Plugin output' }),
+    entry({ pluginId: 'auto-compact-for-claude', sequence: 2, stream: 'stderr', message: 'a report', msg: 'Plugin output' }),
+  ].join('\n');
+  assert.deepEqual(pluginLogEntries(text).map(({ sequence, stream, message }) => [sequence, stream, message]),
+    [[1, 'stdout', '[paseo] Loading plugin'], [2, 'stderr', 'a report']]);
 });

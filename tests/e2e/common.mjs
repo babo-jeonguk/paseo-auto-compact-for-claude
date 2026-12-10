@@ -53,11 +53,12 @@ export async function remoteRevision(source, ref) {
   return (rows.find(([, name]) => name.endsWith('^{}')) ?? rows[0])?.[0] ?? null;
 }
 
-// The plugin's entries in one Paseo daemon's log, which records each line of plugin output
-// as a JSON entry naming the plugin, the stream and the entry's sequence in that daemon.
+// The plugin's output in one Paseo daemon's log, which records each line of plugin output
+// as a JSON entry (`Plugin output`) naming the plugin, the stream and the entry's sequence in
+// that daemon. Other entries name the plugin too, such as its registered methods.
 export const pluginLogEntries = text => text.split(/\r?\n/)
   .flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } })
-  .filter(entry => entry.pluginId === PLUGIN);
+  .filter(entry => entry.pluginId === PLUGIN && entry.msg === 'Plugin output');
 
 // The plugin's own stderr: its console.error reports and Paseo's load/hook failures for it.
 export async function pluginStderr(paths) {
