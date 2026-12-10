@@ -877,14 +877,9 @@ export const scenarios = [
         expectedReports.push({ subject: `conversation ${id}`, kind: 'ObserverModFault', markers: ['request.parse'] });
         await logged([`conversation ${id}`, 'ObserverModFault', 'request.parse'], 'the observer\'s fault in the plugin log');
         // Reopening publishes a new launch, since the old one's request cannot be read,
-        // and reports that once too.
+        // and reports that once too. Paseo starts the new launch when it next opens the
+        // session: at once on 0.16.2, at the conversation's next message on later versions.
         await f.client.refreshAgent(id);
-        const reopened = await waitFor(async () => {
-          const current = await manifest();
-          if (current.launchId === launchId) return null;
-          const ledger = await f.ledger(id).catch(() => null);
-          return ledger?.launchId === current.launchId ? current : null;
-        }, 'a new launch written by the reopened session');
         expectedReports.push({ subject: `conversation ${id}`, kind: 'ObserverFileFault',
           markers: ['request could not be read', launchId] });
         await logged([`conversation ${id}`, 'ObserverFileFault', 'request could not be read'],
@@ -892,8 +887,14 @@ export const scenarios = [
         // The old launch's request is put back as it was retired, so the startup recovery
         // the plugin reload below runs, which reads it, finds nothing to retire.
         await writeFile(requestPath, retired);
-        // An ordinary reply in the new launch, then Compact now compacts normally.
+        // An ordinary reply, which runs in the new launch, then Compact now compacts normally.
         await f.turn(id, 'UNREADABLE_REOPENED: reply without tools.');
+        const reopened = await waitFor(async () => {
+          const current = await manifest();
+          if (current.launchId === launchId) return null;
+          const ledger = await f.ledger(id).catch(() => null);
+          return ledger?.launchId === current.launchId ? current : null;
+        }, 'a new launch written by the reopened session');
         const second = await compactNow('Compact now in the new launch');
         assert.equal(second.receipt.launchId, reopened.launchId);
         // The old launch ends; the next plugin instance reads it once more while
