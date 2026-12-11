@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { PLUGIN, stderrOf } from '../e2e/common.mjs';
+import { matchPluginReports, PLUGIN, stderrOf } from '../e2e/common.mjs';
 import { waitFor } from './fixture.mjs';
 import { connectionProxy } from './proxy.mjs';
 import { providerSwitching, timelineRewind } from './paseo-versions.mjs';
@@ -873,10 +873,14 @@ export const scenarios = [
         }, 'manual /compact refused against the unreadable request');
         assert.equal(refused.reason, REOPEN);
         assert.equal(await compactions(), before, 'the refused command compacted nothing');
-        // The Mod recorded why; a read of its ledger reports it once under the conversation.
+        // The Mod recorded why in the launch's ledger; a read of that ledger reports it
+        // once under the conversation.
+        const parseFaults = (await f.ledger(id)).faults.filter(fault => fault.stage === 'request.parse');
+        assert.equal(parseFaults.length, 1, 'the Mod recorded one unreadable request');
+        const parseFault = { kind: 'ObserverModFault', markers: ['request.parse', parseFaults[0].id] };
         await f.row(id);
-        expectedReports.push({ subject: `conversation ${id}`, kind: 'ObserverModFault', markers: ['request.parse'] });
-        await logged([`conversation ${id}`, 'ObserverModFault', 'request.parse'], 'the observer\'s fault in the plugin log');
+        expectedReports.push({ subject: `conversation ${id}`, ...parseFault });
+        await logged([`conversation ${id}`, parseFault.kind, ...parseFault.markers], 'the observer\'s fault in the plugin log');
         // Reopening publishes a new launch, since the old one's request cannot be read,
         // and reports that once too. Paseo starts the new launch when it next opens the
         // session: at once on 0.16.2, at the conversation's next message on later versions.
@@ -899,8 +903,8 @@ export const scenarios = [
         const reopened = await waitFor(async () => {
           const current = await manifest();
           if (current.launchId === launchId) return null;
-          const ledger = await f.ledger(id).catch(() => null);
-          return ledger?.launchId === current.launchId ? current : null;
+          const ledger = await f.ledger(id);
+          return ledger.launchId === current.launchId ? current : null;
         }, 'a new launch written by the reopened session');
         const second = await compactNow('Compact now in the new launch');
         assert.equal(second.receipt.launchId, reopened.launchId);
@@ -910,20 +914,19 @@ export const scenarios = [
         // reopens every session after a reload), else under the observer folder.
         await waitFor(async () => JSON.parse(await readFile(join(parent, launchId, 'ledger.json'), 'utf8')).closed === true,
           'the old launch closed');
-        // The stored fault's ID and where the log stood before the reload, so the next
-        // instance's report is told apart from this instance's.
-        const beforeReload = await f.client.getPluginLogs(PLUGIN);
-        const faultId = stderrOf(beforeReload).map(line => line.includes(launchId) && line.includes('request.parse')
-          ? /\(fault ([^,)]+)/.exec(line)?.[1] : undefined).find(Boolean);
-        assert.ok(faultId, 'the stored fault\'s ID in the plugin log');
-        const reloadedAfter = beforeReload.at(-1).sequence;
-        expectedReports.push({ subject: [`conversation ${id}`, `observer folder ${hash}`], kind: 'ObserverModFault',
-          markers: ['request.parse'] });
+        // The report must come from the next instance: Paseo logs that the old one stopped
+        // once its process has closed, so only what follows that entry is the new one's.
+        const reloadedAfter = (await f.client.getPluginLogs(PLUGIN)).at(-1).sequence;
+        const again = { subject: [`conversation ${id}`, `observer folder ${hash}`], ...parseFault };
+        expectedReports.push(again);
         assert.equal((await f.client.reloadPlugin('auto-compact-for-claude')).status, 'running');
         await waitFor(async () => !(await readdir(parent)).includes(launchId), 'the old launch pruned');
-        await waitFor(async () => stderrOf((await f.client.getPluginLogs(PLUGIN)).filter(entry => entry.sequence > reloadedAfter))
-          .some(line => line.includes(launchId) && line.includes(`(fault ${faultId}`)),
-          'the next plugin instance reported the stored fault again');
+        await waitFor(async () => {
+          const entries = (await f.client.getPluginLogs(PLUGIN)).filter(entry => entry.sequence > reloadedAfter);
+          const stopped = entries.findIndex(entry => entry.message === '[paseo] Plugin stopped');
+          if (stopped < 0) return false;
+          return matchPluginReports(stderrOf(entries.slice(stopped + 1)), { expected: [again] }).unmatched.length === 0;
+        }, 'the next plugin instance reported the stored fault again');
       } finally { await f.rpc('toggle', { agentId: id, enabled: false }); }
     },
   },
