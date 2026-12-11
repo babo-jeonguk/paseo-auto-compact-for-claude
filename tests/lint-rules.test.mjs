@@ -976,7 +976,8 @@ test('the observer names each environment variable and hook it registers literal
       'on(name, hook);', 'on(`hook.${name}`, hook);', "on(names.start, hook);", 'on();',
       "on('session.start', ...rest);", "on(...registration);", "on('session.start');", "on('session.start', hook, options, extra);",
       "on('command.run', run).catch();", "on('command.run', run).catch(first, second);",
-      "on('command.run', run).catch(...handlers);", "on('command.run', run).catch(handle).then(next);"])
+      "on('command.run', run).catch(...handlers);", "on('command.run', run).catch(handle).then(next);",
+      "on('command.run', run).then(next);", "const handler = on('command.run', run).catch;", "on('command.run', run).catch(null);"])
       flags(file, code, loader);
     for (const code of ["$.env.get('FORCE_PROMPT_CACHING_5M');", '$.env.get(`FORCE_PROMPT_CACHING_5M`);',
       "$.env.set('FORCE_PROMPT_CACHING_5M', value);", "on('session.start', start);", 'on(`session.start`, start, options);',

@@ -470,6 +470,35 @@ const doubleAssertionRules = [{
 // the same list less the one rule it is the boundary for.
 const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules, ...droppedErrorRules, ...combinatorRules,
   ...definiteRules, ...capturedResolverRules, ...voidRules, ...doubleAssertionRules];
+// Claude's Mod loader reads the environment variables a Mod uses and the hooks
+// it registers from the calls themselves, and refuses to load a Mod that names
+// one any other way (measured on Claude Code 2.1.337): `$.env.get` and
+// `$.env.set` take a written name, `on` a written hook name and a handler or
+// two, and a registration's `.catch` one handler and nothing else, with nothing
+// chained after it. A written name is a string or a template with no substitution. These
+// read the spellings `$` and `on`; a renamed binding is left to the native run.
+const modLoader = "Claude's Mod loader refuses this, so the observer never loads (Host compatibility by " +
+  "capability): name an environment variable or hook with a written string, register a hook with a name and " +
+  "one or two more arguments, none spread, and give its .catch one handler with nothing chained after it.";
+const writtenName = ":not([arguments.0.value=type(string)], [arguments.0.type='TemplateLiteral'][arguments.0.expressions.length=0])";
+const registration = "CallExpression[callee.type='Identifier'][callee.name='on']";
+const registrationCatch = `CallExpression[callee.type='MemberExpression'][callee.property.name='catch']` +
+  `[callee.object.type='CallExpression'][callee.object.callee.type='Identifier'][callee.object.callee.name='on']`;
+const modLoaderRules = [
+  { selector: "CallExpression[callee.type='MemberExpression'][callee.object.type='MemberExpression']" +
+    "[callee.object.object.name='$'][callee.object.property.name='env'][callee.property.name=/^(get|set)$/]" + writtenName,
+  message: modLoader },
+  { selector: `${registration}:matches(${writtenName}, [arguments.length<2], [arguments.length>3], ` +
+    "[arguments.1.type='SpreadElement'], [arguments.2.type='SpreadElement'])", message: modLoader },
+  { selector: `${registrationCatch}:matches([arguments.length!=1], [arguments.0.type='SpreadElement'], ` +
+    "[arguments.0.type='Literal'])", message: modLoader },
+  { selector: `MemberExpression[object.type='CallExpression'][object.callee.type='Identifier'][object.callee.name='on']` +
+    ":matches(:not([property.name='catch']), :not(CallExpression > MemberExpression.callee))", message: modLoader },
+  { selector: `MemberExpression[object.type='CallExpression'][object.callee.type='MemberExpression']` +
+    `[object.callee.property.name='catch'][object.callee.object.type='CallExpression']` +
+    `[object.callee.object.callee.type='Identifier'][object.callee.object.callee.name='on']`, message: modLoader },
+];
+
 const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
   ...definiteRules, ...ambientRules, ...doubleAssertionRules];
 const scriptSyntax = [...namedTimingRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
@@ -557,7 +586,8 @@ export const projectRules = [
   {
     // The observer and what it embeds run inside Claude's Mod sandbox.
     files: mod,
-    rules: { "no-restricted-globals": ["error", ...modGlobalRules] },
+    rules: { "no-restricted-globals": ["error", ...modGlobalRules],
+      "no-restricted-syntax": ["error", ...serverSyntax, ...droppedErrorRules, ...modLoaderRules] },
   },
   {
     // A value asserted present hides the case where it is not. The client's
@@ -586,7 +616,7 @@ export const projectRules = [
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
   sharedMockTimersRules, namedTimingRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
   ambientRules, globalTimeout, delayedTimeout, droppedErrorRules, discardedOutcomeRules, capturedResolverRules,
-  capturedResolver, voidRules, doubleAssertionRules, modGlobalRules };
+  capturedResolver, voidRules, doubleAssertionRules, modGlobalRules, modLoaderRules };
 
 // Rules that read types, so they apply where type information is: every
 // TypeScript file.
