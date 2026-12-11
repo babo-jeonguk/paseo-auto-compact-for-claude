@@ -15,7 +15,9 @@ const boundaries = rows => rows.filter(row => row.item.type === 'compaction' && 
 // Claude and Paseo recorded themselves, read apart from the plugin: Claude's
 // receipt for that request, and a completed manual compaction boundary in the
 // /compact message's own turn. Both mean success; anything less never does.
-// The returned evidence says which way it went, for the caller to check.
+// The returned evidence says which way it went, for the caller to check, with
+// what one read of the timeline showed: how many completed compactions the
+// conversation has, and the trigger of each one in the command's own turn.
 async function settledAgainstEvidence(f, id, operationId) {
   const operation = await waitFor(async () => {
     const current = (await f.rpc('operation', { operationId })).operation;
@@ -31,9 +33,9 @@ async function settledAgainstEvidence(f, id, operationId) {
   assert.equal(commands.length, 1, '/compact is sent exactly once');
   const { turnId } = commands[0];
   assert(turnId, 'the command row names its turn');
-  const boundary = rows.some(row => row.turnId === turnId && row.item.type === 'compaction' &&
-    row.item.status === 'completed' && row.item.trigger === 'manual');
-  const evidence = { outcome: operation.state, native: receipt.status, boundary };
+  const turnTriggers = boundaries(rows).filter(row => row.turnId === turnId).map(row => row.item.trigger);
+  const evidence = { outcome: operation.state, native: receipt.status, boundary: turnTriggers.includes('manual'),
+    boundaries: boundaries(rows).length, turnTriggers };
   assert.equal(operation.state === 'succeeded', receipt.status === 'completed' && evidence.boundary, JSON.stringify(evidence));
   return { ...evidence, receipt };
 }
@@ -821,7 +823,9 @@ export const scenarios = [
   },
   {
     name: 'a request the observer cannot read blocks a manual /compact until the conversation is reopened in a new launch',
-    async run({ fixture: f, expectedReports }) {
+    async run({ fixture: f, model, expectedReports }) {
+      // The one fixed instruction a blocked /compact gives the user.
+      const REOPEN = 'Auto Compact could not read its reservation. Reopen this conversation, then run /compact again.';
       const id = await f.agent();
       const hash = createHash('sha256').update(id).digest('hex');
       const parent = join(f.home, 'plugin-data/auto-compact-for-claude/observers', hash);
@@ -840,13 +844,8 @@ export const scenarios = [
         assert.equal(accepted.status, 'running', label);
         const { receipt, ...evidence } = await settledAgainstEvidence(f, id, accepted.operationId);
         assert.equal(evidence.outcome, 'succeeded', `${label}: ${JSON.stringify(evidence)}`);
-        assert.equal(receipt.id, accepted.operationId, label);
-        const rows = await f.timeline(id);
-        const command = rows.find(entry => entry.item.type === 'user_message' && entry.item.clientMessageId === accepted.operationId);
-        assert.ok(command, `${label}: the command row`);
-        assert.equal(boundaries(rows).length, before + 1, `${label}: exactly one new compaction`);
-        assert.deepEqual(boundaries(rows).filter(boundary => boundary.turnId === command.turnId).map(boundary => boundary.item.trigger),
-          ['manual'], `${label}: on the command's own turn`);
+        assert.equal(evidence.boundaries, before + 1, `${label}: exactly one new compaction`);
+        assert.deepEqual(evidence.turnTriggers, ['manual'], `${label}: on the command's own turn`);
         return { accepted, receipt };
       };
       try {
@@ -870,7 +869,7 @@ export const scenarios = [
           const { compact } = await f.ledger(id);
           return compact?.id === null && compact.status === 'failed' && (await f.row(id)).status !== 'busy' ? compact : null;
         }, 'manual /compact refused against the unreadable request');
-        assert.match(refused.reason ?? '', /Reopen this conversation, then run \/compact again/);
+        assert.equal(refused.reason, REOPEN);
         assert.equal(await compactions(), before, 'the refused command compacted nothing');
         // The Mod recorded why; a read of its ledger reports it once under the conversation.
         await f.row(id);
@@ -889,6 +888,12 @@ export const scenarios = [
         await writeFile(requestPath, retired);
         // An ordinary reply, which runs in the new launch, then Compact now compacts normally.
         await f.turn(id, 'UNREADABLE_REOPENED: reply without tools.');
+        // Claude showed the user the instruction as the blocked command's output, which its
+        // next request to the model carries.
+        const next = model.requests.find(request => request.texts.some(text => text.includes('UNREADABLE_REOPENED')));
+        assert.ok(next, 'the model request of the reply after the blocked /compact');
+        assert.ok(next.texts.some(text => /^<local-command-stdout>[^<]*: (.*)<\/local-command-stdout>\s*$/.exec(text)?.[1] === REOPEN),
+          `the blocked /compact gave the fixed instruction: ${JSON.stringify(next.texts)}`);
         const reopened = await waitFor(async () => {
           const current = await manifest();
           if (current.launchId === launchId) return null;
