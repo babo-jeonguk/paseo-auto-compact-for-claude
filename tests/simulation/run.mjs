@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { startFixture } from './fixture.mjs';
 import { startModel } from './model.mjs';
 import { scenarios } from './scenarios.mjs';
-import { matchPluginReports, stderrOf } from '../e2e/common.mjs';
+import { checkPluginReports, stderrOf } from '../e2e/common.mjs';
 import { PreflightMismatch, acquireNativeSlot, requireClaudeVersion, requireMatch } from './execution.mjs';
 import { paseoPackages, requiredCapabilities } from './paseo-versions.mjs';
 
@@ -133,11 +133,7 @@ try {
     const name = 'the plugin log holds exactly the reports the scenarios declared';
     const started = Date.now();
     try {
-      const lines = stderrOf(await fixture.pluginLog());
-      const { unexpected, unmatched } = matchPluginReports(lines, { expected: context.expectedReports });
-      report.pluginErrorLines = unexpected.slice(0, 40);
-      assert.deepEqual(unmatched, [], 'every report a scenario declared must appear in the plugin log');
-      assert.deepEqual(unexpected, [], 'no report a scenario did not declare');
+      checkPluginReports(stderrOf(await fixture.pluginLog()), context.expectedReports, report);
       report.checks.push({ name, result: 'passed', durationMs: Date.now() - started });
     } catch (error) {
       report.checks.push({ name, result: 'failed', durationMs: Date.now() - started, error: String(error.stack ?? error) });

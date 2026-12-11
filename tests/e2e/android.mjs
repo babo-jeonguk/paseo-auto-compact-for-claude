@@ -16,7 +16,7 @@ import { homedir, tmpdir, release } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
-import { cliPackagePath, installedPlugin, parseOptions, remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
+import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
@@ -221,8 +221,7 @@ check('force-stopping and reopening the app shows the last result and sends noth
   assert.equal(model.count, requests);
 });
 check('the plugin log has no plugin errors', async () => {
-  report.pluginErrorLines = stderrOf(await fixture.pluginLog());
-  assert.deepEqual(report.pluginErrorLines, []);
+  checkPluginReports(stderrOf(await fixture.pluginLog()), [], report);
 });
 
 // ---- run ----------------------------------------------------------------------------------------

@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { withUiSession } from '../simulation/ui.mjs';
-import { cliPackagePath, installedPlugin, parseOptions, pluginStderr as stderrOf, remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE } from './common.mjs';
+import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, pluginStderr as stderrOf, remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
@@ -253,8 +253,7 @@ check('the app downloaded no update of itself', async () => {
   assert.deepEqual(report.appUpdateFiles, []);
 });
 check('daemon log has no plugin errors', async () => {
-  report.pluginErrorLines = await pluginStderr();
-  assert.deepEqual(report.pluginErrorLines, []);
+  checkPluginReports(await pluginStderr(), [], report);
 });
 
 // ---- run ----------------------------------------------------------------------------------------

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
-import { matchPluginReports, pluginLogEntries, pluginLogOfRun, PluginLogIncomplete, pluginStderr } from './e2e/common.mjs';
+import { checkPluginReports, matchPluginReports, pluginLogEntries, pluginLogOfRun, PluginLogIncomplete, pluginStderr } from './e2e/common.mjs';
 import { cleanupScope } from './support/scope.ts';
 import { anInstanceOf, sameAs } from './support/same.ts';
 
@@ -51,6 +51,28 @@ const EXPECTED_FIVE = [
   defect(['simulation-defect-4444']),
   defect(['simulation-defect-5555']),
 ];
+
+test('checkPluginReports passes a log holding exactly the declared reports and keeps no lines', () => {
+  const report = {};
+  checkPluginReports(REAL_32_LINES, EXPECTED_FIVE, report);
+  assert.deepEqual(report.pluginErrorLines, []);
+});
+
+test('checkPluginReports fails on a declared report the log lacks', () => {
+  const report = {};
+  const missing = { subject: 'simulation', kind: 'ClientDefect', markers: ['never-logged'] };
+  assert.throws(() => checkPluginReports(REAL_32_LINES, [...EXPECTED_FIVE, missing], report),
+    sameAs(anInstanceOf(assert.AssertionError, { actual: [missing], expected: [] })));
+  assert.deepEqual(report.pluginErrorLines, []);
+});
+
+test('checkPluginReports fails on an undeclared line and keeps the first 40 for diagnosis', () => {
+  const report = {};
+  const stray = Array.from({ length: 45 }, (_, index) => `stray ${index}`);
+  assert.throws(() => checkPluginReports(stray, [], report),
+    sameAs(anInstanceOf(assert.AssertionError, { actual: stray, expected: [] })));
+  assert.deepEqual(report.pluginErrorLines, stray.slice(0, 40));
+});
 
 test('matchPluginReports consumes exact multi-line declared report blocks without mutating input', () => {
   const snapshot = structuredClone(EXPECTED_FIVE);

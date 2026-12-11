@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { scenarios } from '../simulation/scenarios.mjs';
-import { cliPackagePath, installedPlugin, matchPluginReports, parseOptions, PLUGIN, remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
+import { cliPackagePath, checkPluginReports, installedPlugin, parseOptions, PLUGIN, remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
@@ -202,11 +202,7 @@ check(`updating to ${TO} again restores operation without replay`, async () => {
 
 // ---- 6. plugin log ------------------------------------------------------------------------------
 check('the plugin log holds exactly the reports the scenarios declared', async () => {
-  const lines = stderrOf(await fixture.pluginLog());
-  const { unexpected, unmatched } = matchPluginReports(lines, { expected: context.expectedReports });
-  report.pluginErrorLines = unexpected.slice(0, 40);
-  assert.deepEqual(unmatched, [], 'every report a scenario declared must appear in the plugin log');
-  assert.deepEqual(unexpected, []);
+  checkPluginReports(stderrOf(await fixture.pluginLog()), context.expectedReports, report);
 });
 
 // ---- run ----------------------------------------------------------------------------------------
