@@ -5,6 +5,8 @@
 // a default export assigned after the module's first statements, fails here
 // before a native run. Needs the simulation packages
 // (`npm --prefix tests/simulation ci --ignore-scripts`).
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -22,8 +24,10 @@ export class SimulationPackagesMissing extends Error {
 }
 
 // The server package a pinned CLI runs, resolved from that CLI's own modules,
-// since npm may hoist one version's server next to the others.
-function serverOf(alias) {
+// since npm may hoist one version's server next to the others. Both must be
+// `version`, as the native runner requires of its CLI, so a stale install or a
+// mismatched alias cannot pass under another version's name.
+function serverOf(alias, version) {
   let cli;
   try { cli = require.resolve(`${alias}/package.json`); }
   catch (error) {
@@ -31,13 +35,16 @@ function serverOf(alias) {
     throw error;
   }
   const control = createRequire(cli).resolve('@getpaseo/server/daemon-control');
-  return control.slice(0, control.lastIndexOf(SERVER) + SERVER.length);
+  const server = control.slice(0, control.lastIndexOf(SERVER) + SERVER.length);
+  for (const pkg of [cli, join(server, 'package.json')])
+    assert.equal(JSON.parse(readFileSync(pkg, 'utf8')).version, version, `${pkg} is not Paseo ${version}`);
+  return server;
 }
 
 const failures = [];
 for (const [version, alias] of paseoPackages) {
   try {
-    const plugins = pathToFileURL(join(serverOf(alias), 'dist/server/server/plugins/'));
+    const plugins = pathToFileURL(join(serverOf(alias, version), 'dist/server/server/plugins/'));
     const { compileDirectoryPlugin } = await import(new URL('compiler-build.js', plugins).href);
     const { evaluateBundle } = await import(new URL('bundle-evaluator.js', plugins).href);
     const { serverBundle } = await compileDirectoryPlugin(plugin, version);

@@ -166,7 +166,7 @@ const openConversation = async (page) => {
   if (await skip.isVisible()) await skip.click();
   await page.getByText('Auto Compact simulation', { exact: true }).first().click({ timeout: 60_000 });
 };
-const pluginStderr = () => stderrOf([join(fixture.home, 'daemon.log')]);
+const pluginStderr = () => stderrOf(join(fixture.home, 'daemon.log'));
 
 // ---- checks -------------------------------------------------------------------------------------
 const state = {};

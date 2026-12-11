@@ -64,10 +64,10 @@ export const pluginLogEntries = text => text.split(/\r?\n/)
 // load/hook failures for it.
 export const stderrOf = entries => entries.filter(entry => entry.stream === 'stderr').map(entry => String(entry.message));
 
-// The plugin's stderr in daemon log files, such as the desktop app's own daemon log. A file
+// The plugin's stderr in a daemon log file, such as the desktop app's own daemon log. A file
 // that cannot be read fails the read.
-export async function pluginStderr(paths) {
-  return stderrOf((await Promise.all(paths.map(path => readFile(path, 'utf8')))).flatMap(pluginLogEntries));
+export async function pluginStderr(path) {
+  return stderrOf(pluginLogEntries(await readFile(path, 'utf8')));
 }
 
 // A daemon's plugin log that is not whole: entry `expected` of daemon `daemon` (from 1, in

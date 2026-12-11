@@ -268,6 +268,6 @@ test('a daemon log file that cannot be read fails the read, never reads as a log
   const log = join(folder, 'daemon.log');
   await writeFile(log, JSON.stringify({ pluginId: 'auto-compact-for-claude', sequence: 1, stream: 'stderr',
     message: 'a report', msg: 'Plugin output' }) + '\n');
-  assert.deepEqual(await pluginStderr([log]), ['a report']);
-  await assert.rejects(pluginStderr([log, join(folder, 'missing.log')]), error => error?.code === 'ENOENT');
+  assert.deepEqual(await pluginStderr(log), ['a report']);
+  await assert.rejects(pluginStderr(join(folder, 'missing.log')), error => error?.code === 'ENOENT');
 });
