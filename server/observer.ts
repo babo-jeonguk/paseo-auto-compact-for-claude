@@ -282,12 +282,13 @@ async function readManifest(parent: string): Promise<z.infer<typeof ManifestSche
 export type SessionOpen = { readonly agentId: string };
 // What preparing an open's session came to (table S): `opened` with the
 // request to answer, `failed` with the setup error, `superseded` by a newer
-// open with the request as it was (and its own setup error, if any), or
+// open with the request as it was (and whether its own setup failed, with that error), or
 // `stopped` by the plugin's stop. Each carries the reuse faults met on the way.
 export type SessionOpenOutcome =
   | { kind: 'opened'; request: PluginSessionOpenRequest; reuseFaults: unknown[] }
   | { kind: 'failed'; error: unknown; reuseFaults: unknown[] }
-  | { kind: 'superseded'; request: PluginSessionOpenRequest; reuseFaults: unknown[]; error?: unknown }
+  | { kind: 'superseded'; request: PluginSessionOpenRequest; reuseFaults: unknown[]; failed: false }
+  | { kind: 'superseded'; request: PluginSessionOpenRequest; reuseFaults: unknown[]; failed: true; error: unknown }
   | { kind: 'stopped'; reuseFaults: unknown[] };
 // `intake` takes every ledger's diagnostics (design 2.4, 2.5).
 export function createObserver(options: { home?: string; now: () => number; writes?: DurableWrites;
@@ -568,7 +569,7 @@ export function createObserver(options: { home?: string; now: () => number; writ
     return sessions.run(parent, async () => {
       // A newer open already decides this conversation's session: this entry
       // installs nothing and authorizes nothing.
-      if (!isNewest()) return { kind: 'superseded' as const, request, reuseFaults: [] };
+      if (!isNewest()) return { kind: 'superseded' as const, request, reuseFaults: [], failed: false as const };
       if (!eligible) {
         // Nothing is installed, and the failure recorded for an earlier open no
         // longer applies; the session stays unauthorized for the newer open.
@@ -719,7 +720,7 @@ export function createObserver(options: { home?: string; now: () => number; writ
           setupFailed.delete(agentId);
           return { kind: 'opened' as const, request: prepared.request, reuseFaults };
         }
-        return { kind: 'superseded' as const, request, reuseFaults };
+        return { kind: 'superseded' as const, request, reuseFaults, failed: false as const };
       } catch (error) {
         // The plugin's own stop refuses the work; it is not this session's
         // observer failing to set up.
@@ -730,7 +731,7 @@ export function createObserver(options: { home?: string; now: () => number; writ
         }
         // The newer open decides what to record and report; this entry hands
         // back only its own failure, with the request as it was.
-        return { kind: 'superseded' as const, request, reuseFaults, error };
+        return { kind: 'superseded' as const, request, reuseFaults, failed: true as const, error };
       }
     });
   }

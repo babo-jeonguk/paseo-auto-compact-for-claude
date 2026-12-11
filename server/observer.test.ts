@@ -926,7 +926,7 @@ test('a delayed publication of an earlier launch cannot replace a newer active l
   held.release();
   // A newer open began while the earlier one published: the earlier is
   // superseded and leaves the session's request as it was (S7).
-  assert.deepEqual(await earlier, { kind: 'superseded', request: f.request, reuseFaults: [] });
+  assert.deepEqual(await earlier, { kind: 'superseded', request: f.request, reuseFaults: [], failed: false });
   const published = JSON.parse(await readFile(manifestPath, 'utf8')).launchId;
   const launch = launchOf((await later).env);
   assert.equal(launch, published, 'the later open reused the launch the earlier one published');
@@ -1992,7 +1992,7 @@ test('S4: an open a newer one followed does nothing once its turn comes', async 
   const older = f.observer.beginOpen('a');
   f.observer.beginOpen('a');
   assert.deepEqual(await f.observer.prepareSession(f.request, true, older),
-    { kind: 'superseded', request: f.request, reuseFaults: [] });
+    { kind: 'superseded', request: f.request, reuseFaults: [], failed: false });
   assert.equal(await readFile(join(f.parent, 'current.json'), 'utf8'), manifest, 'nothing was published');
 });
 
@@ -2030,7 +2030,7 @@ test('S7: an open a newer one followed while it published leaves the authorizati
   await held.reached;
   const newer = f.observer.beginOpen('a');
   held.release();
-  assert.deepEqual(await earlier, { kind: 'superseded', request: f.request, reuseFaults: [] });
+  assert.deepEqual(await earlier, { kind: 'superseded', request: f.request, reuseFaults: [], failed: false });
   assert.equal(f.observer.startedHere('a', f.manifest.launchId), false, 'the reused launch is not authorized');
   // The newer open then fails: the session stays unauthorized and shows it.
   f.observer.failOpen('a', newer);
@@ -2068,7 +2068,7 @@ test('S9: the setup failure of an open a newer one followed is returned, not rec
   held.release();
   assertSame(await earlier, { kind: 'superseded', request: f.request,
     reuseFaults: [anInstanceOf(ObserverFileFault, { path: manifestPath })],
-    error: anInstanceOf(Error, { syscall: 'rename', dest: manifestPath }) });
+    failed: true, error: anInstanceOf(Error, { syscall: 'rename', dest: manifestPath }) });
   assertSame(await f.observer.read('a').then(() => null, (error: unknown) => error),
     anInstanceOf(ObserverFileFault, { path: manifestPath }), 'not the setup failure');
 });

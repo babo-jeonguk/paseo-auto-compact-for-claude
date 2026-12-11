@@ -176,7 +176,7 @@ export default function contribute(server: ServerHost,
         case 'superseded':
           // A newer open decides the session; this request goes through as it
           // was, with its own setup failure, if any, reported.
-          if (outcome.error !== undefined) reporter.report(subject, outcome.error);
+          if (outcome.failed) reporter.report(subject, outcome.error);
           return request;
         case 'stopped':
           return request;
