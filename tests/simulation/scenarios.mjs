@@ -910,10 +910,20 @@ export const scenarios = [
         // reopens every session after a reload), else under the observer folder.
         await waitFor(async () => JSON.parse(await readFile(join(parent, launchId, 'ledger.json'), 'utf8')).closed === true,
           'the old launch closed');
+        // The stored fault's ID and where the log stood before the reload, so the next
+        // instance's report is told apart from this instance's.
+        const beforeReload = await f.client.getPluginLogs(PLUGIN);
+        const faultId = stderrOf(beforeReload).map(line => line.includes(launchId) && line.includes('request.parse')
+          ? /\(fault ([^,)]+)/.exec(line)?.[1] : undefined).find(Boolean);
+        assert.ok(faultId, 'the stored fault\'s ID in the plugin log');
+        const reloadedAfter = beforeReload.at(-1).sequence;
         expectedReports.push({ subject: [`conversation ${id}`, `observer folder ${hash}`], kind: 'ObserverModFault',
           markers: ['request.parse'] });
         assert.equal((await f.client.reloadPlugin('auto-compact-for-claude')).status, 'running');
         await waitFor(async () => !(await readdir(parent)).includes(launchId), 'the old launch pruned');
+        await waitFor(async () => stderrOf((await f.client.getPluginLogs(PLUGIN)).filter(entry => entry.sequence > reloadedAfter))
+          .some(line => line.includes(launchId) && line.includes(`(fault ${faultId}`)),
+          'the next plugin instance reported the stored fault again');
       } finally { await f.rpc('toggle', { agentId: id, enabled: false }); }
     },
   },
