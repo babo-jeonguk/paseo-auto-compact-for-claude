@@ -145,11 +145,13 @@ To change a tested Paseo version, edit its exact alias in `tests/simulation/pack
 
 ## CI
 
-[Check workflow](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/blob/main/.github/workflows/check.yml) has native simulation jobs for Paseo 0.16.2, 0.17.6, 0.18.2, 0.19.3 and 0.20.1 on **ubuntu-latest** and **windows-latest**, in addition to fast SDK checks for the same versions on Linux, macOS and Windows. Pull requests, main-branch pushes and manual workflow dispatch run them and upload their reports/logs even when a test fails. No API secret is needed. [View workflow runs](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/actions/workflows/check.yml). Native macOS execution is not covered by the fast macOS checks.
+[Check workflow](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/blob/main/.github/workflows/check.yml) has native simulation jobs for Paseo 0.16.2, 0.17.6, 0.18.2, 0.19.3 and 0.20.1 on **ubuntu-latest** and **windows-latest**, a `bundle` job that builds the plugin with every pinned Paseo's compiler, in addition to fast SDK checks for the same versions on Linux, macOS and Windows. Pull requests, main-branch pushes and manual workflow dispatch run them and upload their reports/logs even when a test fails. No API secret is needed. [View workflow runs](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/actions/workflows/check.yml). Native macOS execution is not covered by the fast macOS checks.
 
 [Claude Code update workflow](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/blob/main/.github/workflows/claude-code-update.yml) runs weekly (and on manual dispatch from `main`) to test a newer `@anthropic-ai/claude-code` release across the full Linux and Windows simulation matrix, each lane checking that the native executable reports the candidate version. A pass can become a pull request bumping `tests/simulation/package.json` and its lockfile, and a failure a record on a `claude-code-update` issue; which release it picks and when it writes are described once in [development](development.md).
 
 ## Fast feedback and isolated runs
+
+`npm run test:bundle` builds the plugin (its manifest, client and server entries) with the compiler of every pinned Paseo version, the 0.17.0 beta included, and loads the server bundle with that version's bundle evaluator, as installing the plugin does; it takes seconds and needs the simulation packages (`npm --prefix tests/simulation ci --ignore-scripts`). Run it after changing the manifest, an entry or what it bundles, `tsconfig.json` or the Paseo pins; CI's `bundle` job runs it on every pull request.
 
 `npm run test:focused -- server/cache.test.ts` runs just the named test file. `npm run test:update` runs only the fast checks; it no longer starts native daemons. `npm run test:release` explicitly runs the fast checks and the full native matrix from one committed snapshot.
 
