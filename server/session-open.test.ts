@@ -253,6 +253,35 @@ test("a fault met while opening a session that still got its observer is reporte
   logged.assertReports([{ subject: "conversation a", error: anInstanceOf(ObserverFileFault, { path: manifest }) }]);
 });
 
+test("an open a newer one followed still reports its own setup failure, whatever value it was rejected with", async (t) => {
+  for (const failure of [new Error("publication failed"), undefined, null, 0, "", false]) {
+    await t.test(String(failure), async (t) => {
+      const scope = cleanupScope(t);
+      const home = await paseoHome(scope, "compact-open-superseded-failure-");
+      const signal = changes();
+      const logged = testReporter(scope, signal.changed);
+      const { files, holdWrite } = heldFiles(scope);
+      const { server, hook } = pluginHost();
+      scope.defer(contribute(server, { files, log: logged.log }));
+      const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
+      const open = hook("agent.open.before");
+      const first = answered(await open({ request: interactive(home) }, { paseo }));
+      // The next open republishes the launch it reuses; that publication fails
+      // after a newer open has begun.
+      const manifest = join(dirname(launchFolder(first)), "current.json");
+      const publication = holdWrite(manifest);
+      const earlier = open({ request: interactive(home) }, { paseo });
+      await publication.reached;
+      const later = open({ request: interactive(home) }, { paseo });
+      publication.fail(failure);
+      assert.deepEqual(await earlier, interactive(home), "superseded: the request as it was");
+      assert.match(answered(await later).env.CLAUDE_CODE_PLUGIN_DIRS ?? "", /observers.+mod$/, "the newer open sets it up");
+      await signal.until(() => logged.reports.length >= 1);
+      logged.assertReports([{ subject: "conversation a", error: failure }]);
+    });
+  }
+});
+
 // Interactive opens through the plugin entry (design 2.6, table S). The open
 // begins before the hook's first await, so a send can never go to a launch an
 // open in progress may replace.
@@ -350,4 +379,33 @@ test("an open a newer one followed returns the request as it was and still repor
   assert.match(answered(await later).env.CLAUDE_CODE_PLUGIN_DIRS ?? "", /observers.+mod$/, "the newer open sets it up");
   await signal.until(() => logged.reports.length >= 1);
   logged.assertReports([{ subject: "conversation a", error: anInstanceOf(ObserverFileFault, { path: manifest }) }]);
+});
+
+test("an open a newer one followed still reports its own setup failure, whatever value it was rejected with", async (t) => {
+  for (const failure of [new Error("publication failed"), undefined, null, 0, "", false]) {
+    await t.test(String(failure), async (t) => {
+      const scope = cleanupScope(t);
+      const home = await paseoHome(scope, "compact-open-superseded-failure-");
+      const signal = changes();
+      const logged = testReporter(scope, signal.changed);
+      const { files, holdWrite } = heldFiles(scope);
+      const { server, hook } = pluginHost();
+      scope.defer(contribute(server, { files, log: logged.log }));
+      const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
+      const open = hook("agent.open.before");
+      const first = answered(await open({ request: interactive(home) }, { paseo }));
+      // The next open republishes the launch it reuses; that publication fails
+      // after a newer open has begun.
+      const manifest = join(dirname(launchFolder(first)), "current.json");
+      const publication = holdWrite(manifest);
+      const earlier = open({ request: interactive(home) }, { paseo });
+      await publication.reached;
+      const later = open({ request: interactive(home) }, { paseo });
+      publication.fail(failure);
+      assert.deepEqual(await earlier, interactive(home), "superseded: the request as it was");
+      assert.match(answered(await later).env.CLAUDE_CODE_PLUGIN_DIRS ?? "", /observers.+mod$/, "the newer open sets it up");
+      await signal.until(() => logged.reports.length >= 1);
+      logged.assertReports([{ subject: "conversation a", error: failure }]);
+    });
+  }
 });
