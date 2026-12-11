@@ -925,7 +925,9 @@ test('each group of files ends with every selector it is meant to have', async (
     'server/a.ts': [...server, ...g.droppedErrorRules],
     'shared/a.ts': [...server, ...g.droppedErrorRules],
     'server/deadline.ts': [...server, ...g.droppedErrorRules].filter(rule => rule !== g.globalTimeout),
-    'server/observer-source.mjs': [...server, ...g.droppedErrorRules],
+    'server/observer-source.mjs': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
+    'shared/observer.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
+    'shared/queue.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
     'index.server.ts': [...g.namedTimingRules, ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
       ...g.droppedErrorRules],
     'client/a.tsx': [...g.namedTimingRules, ...g.droppedErrorRules, ...g.discardedOutcomeRules],
@@ -961,6 +963,28 @@ test('each group of files ends with every selector it is meant to have', async (
       .includes(file);
     assert.equal(config.rules['@typescript-eslint/no-non-null-assertion']?.[0] === 2, nonNull, `${file}: non-null`);
   }
+});
+
+// Claude's Mod loader reads which environment variables a Mod uses and which
+// hooks it registers from the call itself, and refuses to load a Mod that
+// names one any other way (measured on Claude Code 2.1.337).
+test('the observer names each environment variable and hook it registers literally, as Claude\'s Mod loader requires', () => {
+  const loader = /Claude's Mod loader/;
+  for (const file of ['server/observer-source.mjs', 'shared/observer.ts', 'shared/queue.ts']) {
+    for (const code of ['$.env.get(name);', '$.env.get(`CLAUDE_${name}`);', "$.env.get('CLAUDE_' + name);",
+      '$.env.get(names.ttl);', '$.env.get();', '$.env.get(...names);', '$.env.get(1);', "$.env.set(name, '1');",
+      'on(name, hook);', 'on(`hook.${name}`, hook);', "on(names.start, hook);", 'on();',
+      "on('session.start', ...rest);", "on(...registration);", "on('session.start');", "on('session.start', hook, options, extra);",
+      "on('command.run', run).catch();", "on('command.run', run).catch(first, second);",
+      "on('command.run', run).catch(...handlers);", "on('command.run', run).catch(handle).then(next);"])
+      flags(file, code, loader);
+    for (const code of ["$.env.get('FORCE_PROMPT_CACHING_5M');", '$.env.get(`FORCE_PROMPT_CACHING_5M`);',
+      "$.env.set('FORCE_PROMPT_CACHING_5M', value);", "on('session.start', start);", 'on(`session.start`, start, options);',
+      "$.fs.read(path);", "other.on(name, hook);", "on('command.run', run).catch(handle);"])
+      passes(file, code);
+  }
+  passes('server/a.ts', '$.env.get(name);');
+  passes('server/a.ts', 'on(name, hook);');
 });
 
 // The observer runs inside Claude's Mod sandbox, which has the ECMAScript

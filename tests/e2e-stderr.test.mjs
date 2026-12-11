@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { matchPluginReports, pluginLogEntries, shutdownNoise } from './e2e/common.mjs';
+import { matchPluginReports, pluginLogEntries, pluginLogOfRun, PluginLogIncomplete, shutdownNoise } from './e2e/common.mjs';
+import { anInstanceOf, sameAs } from './support/same.ts';
 
 const REAL_32_LINES = [
   '[auto-compact-for-claude] client simulation ClientDefect [TypeError]: simulation-defect-1111',
@@ -204,4 +205,54 @@ test('pluginLogEntries reads the plugin\'s output from a daemon log, and no othe
   ].join('\n');
   assert.deepEqual(pluginLogEntries(text).map(({ sequence, stream, message }) => [sequence, stream, message]),
     [[1, 'stdout', '[paseo] Loading plugin'], [2, 'stderr', 'a report']]);
+});
+
+// Paseo's plugin log entries as getPluginLogs returns them, numbered in one daemon.
+const logged = (...sequences) => sequences.map(sequence => ({ sequence, stream: 'stderr', message: `line ${sequence}` }));
+// The daemons of one run, in order: `read` returns the running one's log (or
+// rejects with it, when it is an error), and `restart` moves to the next one.
+function daemons(...logs) {
+  let running = 0;
+  return {
+    read: async () => { const log = logs[running]; if (log instanceof Error) throw log; return log; },
+    restart() { running++; },
+    replace(log) { logs[running] = log; },
+  };
+}
+
+test('the plugin log of a run is every daemon\'s whole log, in the order the daemons ran', async () => {
+  const run = daemons(logged(1, 2), logged(), logged(1, 2, 3));
+  const log = pluginLogOfRun(run.read);
+  await log.daemonEnding(); run.restart();
+  await log.daemonEnding(); run.restart();
+  assert.deepEqual(await log.entries(), [...logged(1, 2), ...logged(1, 2, 3)]);
+  assert.deepEqual(await pluginLogOfRun(daemons(logged()).read).entries(), [], 'a run that logged nothing');
+});
+
+test('a daemon\'s log that is not whole fails the run\'s log, naming the daemon and the first sequence it lacks', async () => {
+  // A tail that lost its start (Paseo keeps a bounded tail), a gap, and a
+  // sequence that starts again (a replaced worker).
+  for (const [sequences, expected, found] of [[[3, 4, 5], 1, 3], [[1, 3], 2, 3], [[1, 2, 1, 2], 3, 1]]) {
+    const ending = daemons(logged(...sequences));
+    await assert.rejects(pluginLogOfRun(ending.read).daemonEnding(),
+      sameAs(anInstanceOf(PluginLogIncomplete, { daemon: 1, expected, found })), `ending: ${sequences}`);
+    const running = daemons(logged(1), logged(...sequences));
+    const log = pluginLogOfRun(running.read);
+    await log.daemonEnding(); running.restart();
+    await assert.rejects(log.entries(), sameAs(anInstanceOf(PluginLogIncomplete, { daemon: 2, expected, found })),
+      `running: ${sequences}`);
+  }
+});
+
+test('a read of a daemon\'s log that fails fails the run\'s log with that failure, and a retry keeps that daemon once', async () => {
+  const failure = new Error('the daemon did not answer');
+  const run = daemons(logged(1), failure, logged(1, 2));
+  const log = pluginLogOfRun(run.read);
+  await log.daemonEnding(); run.restart();
+  await assert.rejects(log.daemonEnding(), error => error === failure);
+  await assert.rejects(log.entries(), error => error === failure, 'the running daemon read the same way');
+  run.replace(logged(1, 2, 3));
+  await log.daemonEnding(); run.restart();
+  assert.deepEqual(await log.entries(), [...logged(1), ...logged(1, 2, 3), ...logged(1, 2)],
+    'the daemon kept before the failure, the one ending after its retry once, then the running one');
 });
