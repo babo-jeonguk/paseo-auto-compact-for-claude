@@ -177,9 +177,9 @@ export function matchPluginReports(lines, { expected = [] } = {}) {
   return { unexpected, unmatched };
 }
 
-// The last check of every run: the plugin log holds exactly the reports the run
-// declared. The first 40 lines no declaration consumed are kept on `report` for
-// diagnosis before the check fails.
+// A run's final plugin log check, for the runs that read the log: it holds exactly
+// the reports the run declared. The first 40 lines no declaration consumed are
+// kept on `report` for diagnosis before the check fails.
 export function checkPluginReports(lines, expected, report) {
   const { unexpected, unmatched } = matchPluginReports(lines, { expected });
   report.pluginErrorLines = unexpected.slice(0, 40);
