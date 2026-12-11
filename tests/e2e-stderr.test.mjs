@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { matchPluginReports, pluginLogEntries, pluginLogOfRun, PluginLogIncomplete, shutdownNoise } from './e2e/common.mjs';
+import { matchPluginReports, pluginLogEntries, pluginLogOfRun, PluginLogIncomplete } from './e2e/common.mjs';
 import { anInstanceOf, sameAs } from './support/same.ts';
 
 const REAL_32_LINES = [
@@ -51,7 +51,7 @@ const EXPECTED_FIVE = [
 
 test('matchPluginReports consumes exact multi-line declared report blocks without mutating input', () => {
   const snapshot = structuredClone(EXPECTED_FIVE);
-  const result = matchPluginReports(REAL_32_LINES, { ignore: [shutdownNoise], expected: EXPECTED_FIVE });
+  const result = matchPluginReports(REAL_32_LINES, { expected: EXPECTED_FIVE });
   assert.deepEqual(result, { unexpected: [], unmatched: [] });
   assert.deepEqual(EXPECTED_FIVE, snapshot);
 
@@ -60,16 +60,19 @@ test('matchPluginReports consumes exact multi-line declared report blocks withou
   assert.deepEqual(matchPluginReports(combined, { expected: EXPECTED_FIVE }), { unexpected: [], unmatched: [] });
 });
 
-test('matchPluginReports consumes single-line defect entries and pre-filters ignored shutdown lines', () => {
+test('matchPluginReports consumes single-line defect entries, and a host line about a plugin hook is never ignored', () => {
+  // The run reads each daemon's log before it stops it, so a hook failure
+  // Paseo logs is the plugin's, whatever it says.
+  const hookFailure = 'Lifecycle hook agent.close.after failed: Plugin process exited with code 0';
   const lines = [
     '[auto-compact-for-claude] client simulation ClientDefect [Error]: simulation-defect-single { code: null }',
     '[auto-compact-for-claude] client simulation [ClientDefect [Error]: simulation-defect-split] {',
-    'Lifecycle hook agent.close.after failed: Plugin process exited with code 0',
     '  code: null',
     '}',
+    hookFailure,
   ];
   const expected = [defect(['simulation-defect-single']), defect(['simulation-defect-split'])];
-  assert.deepEqual(matchPluginReports(lines, { ignore: [shutdownNoise], expected: expected }), { unexpected: [], unmatched: [] });
+  assert.deepEqual(matchPluginReports(lines, { expected: expected }), { unexpected: [hookFailure], unmatched: [] });
 });
 
 test('matchPluginReports preserves real errors, duplicates, refused defects and incomplete blocks', () => {
@@ -115,7 +118,7 @@ test('matchPluginReports preserves real errors, duplicates, refused defects and 
     ...missingCause,
     ...interleaved,
   ];
-  const result = matchPluginReports(input, { ignore: [shutdownNoise], expected: expected });
+  const result = matchPluginReports(input, { expected: expected });
   assert.deepEqual(result.unexpected, [realError, ...duplicate, ...refused, ...unclosed, ...missingCause, ...interleaved]);
   assert.deepEqual(result.unmatched, [
     defect(['simulation-defect-unclosed']),

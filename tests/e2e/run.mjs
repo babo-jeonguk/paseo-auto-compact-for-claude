@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { scenarios } from '../simulation/scenarios.mjs';
-import { cliPackagePath, installedPlugin, matchPluginReports, parseOptions, pluginStderr, PLUGIN, remoteRevision, revisionOf, shutdownNoise, SOURCE as DEFAULT_SOURCE } from './common.mjs';
+import { cliPackagePath, installedPlugin, matchPluginReports, parseOptions, PLUGIN, remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
@@ -63,7 +63,6 @@ async function moveTo(ref, key) {
   if (expected) assert.equal(report.revisions[key], expected, `installed revision for ${ref}`);
   return output;
 }
-const pluginLog = () => pluginStderr([1, 2, 3, 4].map(n => join(reportDir, `daemon-${n}.log`)));
 
 // ---- 1. install the release a user has ------------------------------------------------------------
 const legacy = {};
@@ -201,15 +200,12 @@ check(`updating to ${TO} again restores operation without replay`, async () => {
   await fixture.settings({ enabled: true });
 });
 
-// ---- 6. daemon log ------------------------------------------------------------------------------
-check('daemon log has no plugin errors', async () => {
-  const lines = await pluginLog();
-  const { unexpected, unmatched } = matchPluginReports(lines, {
-    ignore: [shutdownNoise],
-    expected: context.expectedReports,
-  });
+// ---- 6. plugin log ------------------------------------------------------------------------------
+check('the plugin log holds exactly the reports the scenarios declared', async () => {
+  const lines = stderrOf(await fixture.pluginLog());
+  const { unexpected, unmatched } = matchPluginReports(lines, { expected: context.expectedReports });
   report.pluginErrorLines = unexpected.slice(0, 40);
-  assert.deepEqual(unmatched, [], 'every report a scenario declared must appear in the daemon log');
+  assert.deepEqual(unmatched, [], 'every report a scenario declared must appear in the plugin log');
   assert.deepEqual(unexpected, []);
 });
 

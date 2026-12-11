@@ -16,7 +16,7 @@ import { homedir, tmpdir, release } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
-import { cliPackagePath, installedPlugin, parseOptions, pluginStderr as stderrOf, remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE } from './common.mjs';
+import { cliPackagePath, installedPlugin, parseOptions, remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
@@ -145,7 +145,6 @@ const openConversation = () => { let since = 0, tries = 0, selectedAt = 0; retur
   }
   return null;
 }, 'the conversation with the plugin pill', 180_000); };
-const pluginStderr = () => stderrOf([1, 2].map(n => join(reportDir, `daemon-${n}.log`)));
 
 // ---- checks -------------------------------------------------------------------------------------
 const state = {};
@@ -221,8 +220,8 @@ check('force-stopping and reopening the app shows the last result and sends noth
   assert.deepEqual((await fixture.rpc('operation', { operationId: state.operation.id })).operation, state.operation);
   assert.equal(model.count, requests);
 });
-check('daemon log has no plugin errors', async () => {
-  report.pluginErrorLines = await pluginStderr();
+check('the plugin log has no plugin errors', async () => {
+  report.pluginErrorLines = stderrOf(await fixture.pluginLog());
   assert.deepEqual(report.pluginErrorLines, []);
 });
 

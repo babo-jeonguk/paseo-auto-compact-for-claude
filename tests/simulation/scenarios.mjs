@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { PLUGIN, stderrOf } from '../e2e/common.mjs';
 import { waitFor } from './fixture.mjs';
 import { connectionProxy } from './proxy.mjs';
 import { providerSwitching, timelineRewind } from './paseo-versions.mjs';
@@ -830,8 +831,9 @@ export const scenarios = [
       const hash = createHash('sha256').update(id).digest('hex');
       const parent = join(f.home, 'plugin-data/auto-compact-for-claude/observers', hash);
       const manifest = async () => JSON.parse(await readFile(join(parent, 'current.json'), 'utf8'));
-      const pluginLines = async () => (await f.client.getPluginLogs('auto-compact-for-claude'))
-        .filter(entry => entry.stream === 'stderr').map(entry => String(entry.message));
+      // A live probe of the running daemon's log, waiting for one report; the run's
+      // final check matches the whole log.
+      const pluginLines = async () => stderrOf(await f.client.getPluginLogs(PLUGIN));
       const logged = (texts, label) => waitFor(async () =>
         (await pluginLines()).some(line => texts.every(text => line.includes(text))), label);
       const compactions = async () => boundaries(await f.timeline(id)).length;
@@ -1102,8 +1104,7 @@ export const scenarios = [
       // its own marker and is waited for in the plugin's log.
       const marker = () => `simulation-defect-${randomUUID()}`;
       const record = markers => expectedReports.push({ subject: 'client simulation', kind: 'ClientDefect', markers });
-      const lines = async () => (await f.client.getPluginLogs('auto-compact-for-claude'))
-        .filter(entry => entry.stream === 'stderr').map(entry => entry.message);
+      const lines = async () => stderrOf(await f.client.getPluginLogs(PLUGIN));
       const logged = (text, label) => waitFor(async () => (await lines()).some(line => line.includes(text)), label);
       const report = (subject, entry) => f.rpc('client-defect', { subject, chain: [entry] });
 

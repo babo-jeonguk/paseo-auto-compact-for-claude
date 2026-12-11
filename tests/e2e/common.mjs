@@ -60,15 +60,52 @@ export const pluginLogEntries = text => text.split(/\r?\n/)
   .flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } })
   .filter(entry => entry.pluginId === PLUGIN && entry.msg === 'Plugin output');
 
-// The plugin's own stderr: its console.error reports and Paseo's load/hook failures for it.
+// The plugin's own stderr among its log entries: its console.error reports and Paseo's
+// load/hook failures for it.
+export const stderrOf = entries => entries.filter(entry => entry.stream === 'stderr').map(entry => String(entry.message));
+
+// The plugin's stderr in daemon log files, such as the desktop app's own daemon log. A file
+// that cannot be read fails the read.
 export async function pluginStderr(paths) {
-  return (await Promise.all(paths.map(path => readFile(path, 'utf8').catch(() => ''))))
-    .flatMap(pluginLogEntries).filter(entry => entry.stream === 'stderr').map(entry => String(entry.message));
+  return stderrOf((await Promise.all(paths.map(path => readFile(path, 'utf8')))).flatMap(pluginLogEntries));
 }
 
-// The fixture stops a daemon by signalling its whole process group, so the plugin can exit before
-// Paseo delivers agent.close.after during that shutdown. That is the harness, not the plugin.
-export const shutdownNoise = line => /^Lifecycle hook agent\.close\.after failed: Plugin process exited/.test(line);
+// A daemon's plugin log that is not whole: entry `expected` of daemon `daemon` (from 1, in
+// the order the run started them) is missing, and `found` stands in its place.
+export class PluginLogIncomplete extends Error {
+  constructor(daemon, expected, found) {
+    super(`the plugin log of daemon ${daemon} is not whole: entry ${expected} is missing (found ${found})`);
+    this.name = 'PluginLogIncomplete';
+    this.daemon = daemon;
+    this.expected = expected;
+    this.found = found;
+  }
+}
+
+// The plugin's log across every daemon a run starts, each one whole. `read` returns the
+// running daemon's plugin log entries (Paseo's getPluginLogs). Paseo keeps them in the
+// daemon's memory, numbered from 1, as a bounded tail a new daemon starts empty, so the run
+// calls `daemonEnding()` just before it stops a daemon to replace it: that daemon's log is
+// read, checked and kept. `entries()` is every kept log, then the running daemon's. A log
+// is whole when its sequences are 1, 2, 3… with none missing or repeated, so a tail that
+// lost its start fails rather than passes. Both reject with the read's own failure, or with
+// PluginLogIncomplete; a failed `daemonEnding()` keeps nothing, so it can be retried.
+// What this proves is what each daemon's buffer held when it answered the read: output it
+// appended after that, during a stop or after the last read, is not covered, and a worker
+// Paseo's supervisor replaced (which numbers from 1 again) is not detected.
+export function pluginLogOfRun(read) {
+  const kept = [];
+  const whole = async daemon => {
+    const entries = await read();
+    const gap = entries.findIndex((entry, index) => entry.sequence !== index + 1);
+    if (gap >= 0) throw new PluginLogIncomplete(daemon, gap + 1, entries[gap].sequence);
+    return entries;
+  };
+  return {
+    async daemonEnding() { kept.push(await whole(kept.length + 1)); },
+    async entries() { return [...kept, await whole(kept.length + 1)].flat(); },
+  };
+}
 
 const REPORT_HEADER = `[${PLUGIN}] `;
 // Every interior line of Node's `util.formatWithOptions` output for a multi-line report is
@@ -113,10 +150,9 @@ const headed = (line, subjects, kind) => [subjects].flat().some(subject =>
 // one on its first line. Each declaration consumes one whole report. Every other report,
 // line or broken block is `unexpected`, and every declaration no report consumed is
 // `unmatched`; a run fails on either.
-export function matchPluginReports(lines, { ignore = [], expected = [] } = {}) {
+export function matchPluginReports(lines, { expected = [] } = {}) {
   const split = lines
-    .flatMap(entry => String(entry).split(/\r?\n/))
-    .filter(line => !ignore.some(fn => fn(line)));
+    .flatMap(entry => String(entry).split(/\r?\n/));
   const consumed = new Set();
   const unexpected = [];
   for (let i = 0; i < split.length; i++) {
