@@ -10,6 +10,7 @@ import { Abandoned, ScopeClosed, TimedOut, createRun, publishReports, runScope }
 import { held } from './support/gate.ts';
 import { anInstanceOf, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
+import { waitFor } from './simulation/fixture.mjs';
 import { fakeTimers } from './support/timers.ts';
 
 // A process stand-in: signals are emitted by the test, and exit is recorded.
@@ -45,6 +46,16 @@ test('a failed start registers nothing and its rejection reaches the caller (C1)
   await assert.rejects(run.acquire('x', async () => { throw failure; }, async () => assert.fail('nothing to release')),
     sameAs(failure));
   assert.deepEqual(await run.end(), []);
+  assert.deepEqual(run.failures, [], 'the caller received the failure, so the run does not record it again');
+  run.removeSignalHandlers();
+});
+
+test('own hands a failure that came before its deadline to the caller alone (C3)', async () => {
+  const { run } = setup();
+  const failure = new Error('ENOENT, which the caller treats as absent');
+  await assert.rejects(run.own('read', Promise.reject(failure), { ms: 1000 }), sameAs(failure));
+  assert.deepEqual(run.failures, []);
+  await run.end();
   run.removeSignalHandlers();
 });
 
@@ -110,8 +121,9 @@ test('own rejects at its deadline, runs the timeout action, and keeps the late f
   const work = held(cleanupScope(t));
   const cancelled = [];
   const owned = run.own('read', work.promise, { ms: 1000, onTimeout: () => { cancelled.push('cancel'); } });
+  const rejected = assert.rejects(owned, sameAs(anInstanceOf(TimedOut, { what: 'read', ms: 1000 })));
   await timers.tick(1000);
-  await assert.rejects(owned, sameAs(anInstanceOf(TimedOut, { what: 'read', ms: 1000 })));
+  await rejected;
   assert.deepEqual(cancelled, ['cancel']);
   const late = new Error('late read failure');
   work.reject(late);
@@ -181,6 +193,30 @@ test('a child operation that fails after the child ended reaches the run (D29-02
   run.removeSignalHandlers();
 });
 
+test('work a child left behind keeps its deadline after the child ended, and its cancel runs (C4)', async (t) => {
+  const { run, timers } = setup();
+  const wait = held(cleanupScope(t));
+  const cancelled = [];
+  await run.child('scenario', async child => {
+    child.own('events', wait.promise, { ms: 1000, onTimeout: () => { cancelled.push('events'); } });
+  });
+  await timers.tick(1000);
+  assert.deepEqual(cancelled, ['events']);
+  await run.end();
+  run.removeSignalHandlers();
+});
+
+test('a wait a child left behind that ends with the child is not a failure (C3)', async () => {
+  const { run, timers } = setup();
+  await run.child('scenario', async child => {
+    child.own('events', waitFor(async () => false, 'events', 60_000, { scope: child, timers }), { ms: 60_000 });
+  });
+  await timers.tick(0);
+  assert.deepEqual(run.failures, []);
+  await run.end();
+  run.removeSignalHandlers();
+});
+
 test('runScope orders work, release, post-release checks, leak check, retention and publication', async () => {
   const timers = fakeTimers();
   const host = fakeProcess();
@@ -207,8 +243,9 @@ test('an owned operation still pending at the end is recorded as abandoned befor
   const run = createRun({ timers, process: host });
   const outcome = runScope(async scope => {
     const stuck = scope.own('stuck', new Promise(() => {}), { ms: 1000 });
+    const rejected = assert.rejects(stuck, sameAs(anInstanceOf(TimedOut)));
     await timers.tick(1000);
-    await assert.rejects(stuck, sameAs(anInstanceOf(TimedOut)));
+    await rejected;
   }, { run, settleMs: 15_000, publish: async () => {} });
   await timers.jump(15_000);
   const published = await outcome;
@@ -223,8 +260,9 @@ test('a failure after the snapshot is reported outside the reports and fails the
   const run = createRun({ timers, process: host, onLateFailure: failure => { reported.push(failure.error); } });
   const work = held(cleanupScope(t));
   const read = run.own('read', work.promise, { ms: 10 });
+  const rejected = assert.rejects(read, sameAs(anInstanceOf(TimedOut)));
   await timers.tick(10);
-  await assert.rejects(read, sameAs(anInstanceOf(TimedOut)));
+  await rejected;
   run.snapshot();
   const late = new Error('after the reports');
   work.reject(late);

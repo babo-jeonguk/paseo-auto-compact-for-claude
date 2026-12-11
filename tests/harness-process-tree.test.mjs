@@ -8,7 +8,9 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { createRun } from './simulation/scope.mjs';
 import { run as runCommand, spawnTracked, stop, stopPid } from './simulation/process-tree.mjs';
+import { held } from './support/gate.ts';
 import { anInstanceOf, sameAs } from './support/same.ts';
+import { cleanupScope } from './support/scope.ts';
 import { fakeTimers } from './support/timers.ts';
 
 const coded = (code) => Object.assign(new Error(code), { code });
@@ -83,6 +85,51 @@ test('a failed force is a failure even when the child then exits (C5)', async ()
   run.removeSignalHandlers();
 });
 
+test('a stop request that never settles is cut at the grace limit, and the tree is still forced (C4, C5)', async (t) => {
+  const { run, host, timers } = setup({ kill: (pid, signal) => { if (signal === 'SIGKILL') host.children[0].finish(null, 'SIGKILL'); } });
+  const tracked = await spawnTracked(run, 'daemon', 'paseo', [], { host });
+  const hung = held(cleanupScope(t));
+  const stopping = stop(run, 'daemon', tracked, { request: () => hung.promise, graceMs: 100, forceMs: 1000, host, timers });
+  await timers.jump(1000);
+  const outcome = await stopping;
+  assert(outcome.requested instanceof Error, 'the unanswered request is recorded as failed');
+  assert.equal(outcome.forced, 'ok');
+  assert.equal(outcome.exited, true);
+  assert(run.failures.some(failure => failure.phase === 'stop' && failure.error === outcome.requested));
+  run.removeSignalHandlers();
+});
+
+test('a stop request inside a release is bounded too, so the tree is forced (C4, C5)', async (t) => {
+  const { run, host, timers } = setup({ kill: (pid, signal) => { if (signal === 'SIGKILL') host.children[0].finish(null, 'SIGKILL'); } });
+  const tracked = await spawnTracked(run, 'daemon', 'paseo', [], { host });
+  const hung = held(cleanupScope(t));
+  const outcomes = [];
+  run.defer('daemon', async () => {
+    outcomes.push(await stop(run, 'daemon', tracked, { request: () => hung.promise, graceMs: 100, forceMs: 1000, host, timers }));
+  });
+  const ending = run.end();
+  await timers.jump(1000);
+  assert.deepEqual(await ending, []);
+  assert.equal(outcomes[0].forced, 'ok');
+  assert.equal(outcomes[0].exited, true);
+  run.removeSignalHandlers();
+});
+
+test('a stop that fails after the snapshot is reported outside the reports (C3)', async () => {
+  const timers = fakeTimers();
+  const host = fakeHost({ kill: (pid, signal) => { if (signal === 'SIGKILL') throw coded('EPERM'); } });
+  const late = [];
+  const run = createRun({ timers, process: new EventEmitter(), onLateFailure: failure => { late.push(failure.name); } });
+  const tracked = await spawnTracked(run, 'app', 'app', [], { host });
+  run.snapshot();
+  const stopping = stop(run, 'app', tracked, { request: null, graceMs: 0, forceMs: 1000, host, timers });
+  await timers.tick(0);
+  host.children[0].finish(0);
+  await stopping;
+  assert.deepEqual(late, ['app']);
+  run.removeSignalHandlers();
+});
+
 test('a child not observed exited after force is a failure, and its handle is let go (C5, D29-06)', async () => {
   const { run, host, timers } = setup();
   const tracked = await spawnTracked(run, 'emulator', 'emulator', [], { host });
@@ -136,6 +183,23 @@ test('stopPid treats EPERM as alive, and forces only when the identity still hol
   run.removeSignalHandlers();
 });
 
+test('stopPid ends its grace wait as soon as the pid is gone', async () => {
+  const { run, timers } = setup();
+  let alive = true;
+  const host = { platform: 'linux', kill: (pid, signal) => { if (signal === 0 && !alive) throw coded('ESRCH'); } };
+  let outcome;
+  const observed = stopPid(run, 'desktop daemon', 4242, { request: null, graceMs: 10_000, forceMs: 100, verify: async () => true, host, timers })
+    .then(value => { outcome = value; });
+  await timers.tick(0);
+  alive = false;
+  await timers.tick(1000);
+  assert(outcome, 'the stop ended within a poll of the exit, not at the grace limit');
+  await observed;
+  assert.equal(outcome.graceful, true);
+  assert.equal(outcome.exited, true);
+  run.removeSignalHandlers();
+});
+
 test('a command whose stdin fails fails, even when it exits 0', async () => {
   const { run, host, timers } = setup();
   const running = runCommand(run, 'avdmanager', 'avdmanager', ['create', 'avd'], { input: 'no\n', timeout: 60_000, host, timers });
@@ -150,9 +214,31 @@ test('a command whose stdin fails fails, even when it exits 0', async () => {
 test('a command that times out is stopped, and the stop is in the ledger', async () => {
   const { run, host, timers } = setup({ kill: (pid, signal) => { if (signal === 'SIGKILL') host.children[0].finish(null, 'SIGKILL'); } });
   const running = runCommand(run, 'adb', 'adb', ['shell', 'getprop'], { timeout: 1000, host, timers });
+  const rejected = assert.rejects(running, sameAs(anInstanceOf(Error, { timedOut: true })));
   await timers.jump(1000);
-  await assert.rejects(running, sameAs(anInstanceOf(Error, { timedOut: true })));
+  await rejected;
   assert(run.stops.some(entry => entry.name === 'adb' && entry.outcome.exited));
+  run.removeSignalHandlers();
+});
+
+test('a command without a timeout runs as long as it needs, and is not stopped', async () => {
+  const { run, host, timers } = setup();
+  const running = runCommand(run, 'npm pack', 'npm', ['pack', '--json'], { host, timers });
+  await timers.jump(60_000);
+  host.children[0].stdout.write('[]');
+  host.children[0].finish(0);
+  assert.deepEqual(await running, { stdout: '[]', stderr: '' });
+  assert.deepEqual(run.stops, []);
+  run.removeSignalHandlers();
+});
+
+test('a failed command reaches its caller alone; the run does not record it again (C3)', async () => {
+  const { run, host, timers } = setup();
+  const running = runCommand(run, 'adb', 'adb', ['shell', 'getprop'], { timeout: 1000, host, timers });
+  await timers.tick(0);
+  host.children[0].finish(1);
+  await assert.rejects(running, sameAs(anInstanceOf(Error, { code: 1, timedOut: false })));
+  assert.deepEqual(run.failures, []);
   run.removeSignalHandlers();
 });
 

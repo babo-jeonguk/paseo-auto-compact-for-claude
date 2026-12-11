@@ -26,6 +26,7 @@ test('an error the caller did not name rejects at once', async () => {
   let attempts = 0;
   await assert.rejects(waitFor(async () => { attempts += 1; throw failure; }, 'row', 45_000, { scope: run, timers }), sameAs(failure));
   assert.equal(attempts, 1);
+  assert.deepEqual(run.failures, [], 'the caller received the failure, so the run does not record it again');
   run.removeSignalHandlers();
 });
 
@@ -34,8 +35,9 @@ test('a named failure is retried, and the last one is the timeout cause', async 
   const refused = coded('ECONNREFUSED');
   const waiting = waitFor(async () => { throw refused; }, 'daemon port', 1000,
     { scope: run, timers, retry: error => error.code === 'ECONNREFUSED' });
+  const rejected = assert.rejects(waiting, sameAs(anInstanceOf(WaitTimedOut, { label: 'daemon port', timeout: 1000, cause: refused })));
   await timers.jump(1000);
-  await assert.rejects(waiting, sameAs(anInstanceOf(WaitTimedOut, { label: 'daemon port', timeout: 1000, cause: refused })));
+  await rejected;
   run.removeSignalHandlers();
 });
 
@@ -54,8 +56,9 @@ test('the deadline rejects on time, aborts the attempt, and the attempt\'s late 
   const attempt = held(cleanupScope(t));
   let attemptSignal;
   const waiting = waitFor(({ signal }) => { attemptSignal = signal; return attempt.promise; }, 'ledger', 1000, { scope: run, timers });
+  const rejected = assert.rejects(waiting, sameAs(anInstanceOf(WaitTimedOut, { label: 'ledger' })));
   await timers.jump(1000);
-  await assert.rejects(waiting, sameAs(anInstanceOf(WaitTimedOut, { label: 'ledger' })));
+  await rejected;
   assert(attemptSignal.aborted);
   const late = new Error('read failed after the deadline');
   attempt.reject(late);
@@ -63,6 +66,38 @@ test('the deadline rejects on time, aborts the attempt, and the attempt\'s late 
   assert(run.failures.some(failure => failure.error === late));
   run.removeSignalHandlers();
 });
+
+// An attempt that honours its signal rejects with the abort's reason (fetch) or
+// with an AbortError carrying it as its cause (Node's own APIs).
+const honouring = (wrap) => ({ signal }) => new Promise((resolve, reject) => {
+  signal.addEventListener('abort', () => reject(wrap(signal.reason)), { once: true });
+});
+const asReason = reason => reason;
+const asAbortError = reason => Object.assign(new Error('The operation was aborted', { cause: reason }), { name: 'AbortError', code: 'ABORT_ERR' });
+
+for (const [form, wrap] of [['its reason', asReason], ['an AbortError', asAbortError]]) {
+  test(`an attempt that stops on the deadline's abort with ${form} is not a second failure (C3, C4)`, async () => {
+    const { run, timers } = setup();
+    const waiting = waitFor(honouring(wrap), 'ledger', 1000, { scope: run, timers });
+    const rejected = assert.rejects(waiting, sameAs(anInstanceOf(WaitTimedOut, { label: 'ledger' })));
+    await timers.jump(1000);
+    await rejected;
+    await timers.tick(0);
+    assert.deepEqual(run.failures, []);
+    run.removeSignalHandlers();
+  });
+
+  test(`a wait left behind that stops on its scope's end with ${form} is not a failure (C3)`, async () => {
+    const { run, timers } = setup();
+    await run.child('scenario', async child => {
+      child.own('events', waitFor(honouring(wrap), 'events', 60_000, { scope: child, timers }), { ms: 60_000 });
+    });
+    await timers.tick(0);
+    assert.deepEqual(run.failures, []);
+    await run.end();
+    run.removeSignalHandlers();
+  });
+}
 
 test('an interrupt ends the wait at once', async () => {
   const { run, host, timers } = setup();
