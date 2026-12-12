@@ -21,6 +21,7 @@ import { drainer } from '../tests/support/drained';
 import { failuresOf } from '../tests/support/failures';
 import { changes } from '../tests/support/changes';
 import { present } from '../tests/support/present';
+import { claudeOpenRequest } from '../tests/support/open-request';
 import { anInstanceOf, assertSame, sameAs } from '../tests/support/same';
 import type { PluginHandlerContext } from '@getpaseo/plugin/server';
 
@@ -60,10 +61,8 @@ async function fixture(scope: CleanupScope, files?: DurableFiles) {
   const writes = createDurableWrites(files);
   const observer = createObserver({ home, now: () => time, writes });
   // A complete session-open request, which the observer must preserve.
-  const request = { agentId: 'a', workspaceId: 'w', provider: 'claude',
-    purpose: 'interactive', reason: 'create', cwd: home, title: 'Conversation',
-    labels: { retained: 'yes' }, metadata: {}, background: false, tools: [], mcpServers: {},
-    env: { CLAUDE_CODE_PLUGIN_DIRS: '/existing', OTHER: 'preserved' } } as PluginSessionOpenRequest & {
+  const request = claudeOpenRequest(home, { labels: { retained: 'yes' },
+    env: { CLAUDE_CODE_PLUGIN_DIRS: '/existing', OTHER: 'preserved' } }) as PluginSessionOpenRequest & {
       readonly title: string; readonly labels: Readonly<Record<string, string>>;
     };
   const { request: prepared } = await observer.prepareSession(request, true);

@@ -16,6 +16,7 @@ import { cleanupScope } from "./scope";
 import { testReporter } from "./report";
 import { fakeTimers } from "./timers";
 import { present } from "./present";
+import { claudeOpenRequest } from "./open-request";
 
 // Longer than the runner's bound, so the bound, not the child's own limit,
 // is what stops the test; shorter than the run the cleanup-scope test gives
@@ -27,10 +28,7 @@ test("holds what a unit test acquires until the runner's bound stops it", async 
   const home = await scope.folder("compact-bound-observer-");
   // Nothing here compares times, so the clocks never move.
   const now = () => 1_000_000;
-  await createObserver({ home, now }).prepareSession({
-    agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create",
-    cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {},
-  }, true);
+  await createObserver({ home, now }).prepareSession(claudeOpenRequest(home), true);
   const store = createStore(join(await scope.folder("compact-bound-store-"), "state.json"));
   const scheduler = createScheduler({
     store, now, timers: fakeTimers(), settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }),
