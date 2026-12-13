@@ -49,7 +49,8 @@ export class CommandFailed extends Error {
   }
 }
 
-const hasExited = child => child.exitCode !== null || child.signalCode !== null;
+// Whether a child has ended, by its exit code or by the signal that ended it.
+export const hasExited = child => child.exitCode !== null || child.signalCode !== null;
 const failed = outcome => outcome.requested instanceof Error || outcome.forced instanceof Error || !outcome.exited;
 
 // A child started in its own process group on POSIX (so the group can be
@@ -164,6 +165,9 @@ function alivePid(host, pid) {
     throw error;
   }
 }
+
+// The same question for a caller outside this module.
+export const pidAlive = (pid, host = nodeHost) => alivePid(host, pid);
 
 // Polls up to `ms` for the pid to go; true when it has.
 async function goneWithin(run, host, pid, ms) {

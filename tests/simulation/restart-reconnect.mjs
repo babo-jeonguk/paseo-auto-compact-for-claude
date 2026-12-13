@@ -39,7 +39,7 @@ const root = await mkdtemp(join(tmpdir(), 'paseo-restart-reconnect-'));
 const report = { version, suite, platform: process.platform, arch: process.arch, osRelease: release(), node: process.version, root,
   bundledPlugins: minimalBuiltins ? 'omitted by test-only loader; default bundled-plugin coexistence not tested' : 'stock defaults',
   startedAt: new Date().toISOString(), model: 'synthetic loopback only', sources: {}, checks: [] };
-let model, fixture, browser, proxy;
+let model, fixture, browser, proxy, runSignal;
 const scheduled = id => waitFor(async () => {
   const row = await fixture.row(id);
   return row?.status === 'scheduled' && row.dueAt ? row : null;
@@ -65,6 +65,8 @@ async function deliveredRequests(id) {
   return rows;
 }
 const check = async (name, fn) => {
+  // No check starts once the run is interrupted.
+  runSignal.throwIfAborted();
   console.log(`RUN ${name}`);
   const started = Date.now(), entry = { name, result: 'running' };
   report.checks.push(entry);
@@ -74,6 +76,7 @@ const check = async (name, fn) => {
 };
 
 await runProcess(async scope => {
+  runSignal = scope.signal;
   await scope.use('native slot', () => acquireNativeSlot(), (release, { failed }) => (failed ? undefined : release()));
   if (run('interrupted') || run('recovery')) assert.equal(process.platform, 'linux',
     'This restart suite distinguishes Linux graceful shutdown and process-group SIGKILL; use --suite browser|hooks on other systems');
@@ -232,11 +235,12 @@ await runProcess(async scope => {
   assert(executablePath, 'Specify --browser /path/to/chromium for rendered reconnect tests');
   const loaded = await import(pathToFileURL(nativeTools.resolve('playwright-core')));
   const { chromium } = loaded.chromium ? loaded : loaded.default;
+  // Registered before the browser, so the browser that connects through it closes first.
+  proxy = await scope.use('connection proxy', () => connectionProxy(fixture.target), started => started.close());
   // The run owns the signals, so the browser's own handlers stay off.
   browser = await scope.use('browser', () => chromium.launch({ headless: true, executablePath: resolve(executablePath), args: ['--no-sandbox'],
     handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }), launched => launched.close());
   report.chromium = browser.version();
-  proxy = await scope.use('connection proxy', () => connectionProxy(fixture.target), started => started.close());
   const screen = await browser.newPage();
   try {
   await withUiSession(screen, async (page) => {
@@ -308,7 +312,7 @@ await runProcess(async scope => {
 }, {
   publish(outcome) {
     Object.assign(report, reported(outcome));
-    report.requests = model?.requests; report.finishedAt = new Date().toISOString();
+    report.requests = model?.requests; report.daemonStops = fixture?.stops ?? []; report.finishedAt = new Date().toISOString();
     writeReport(join(reportDir, 'report.json'), JSON.stringify(report, null, 2) + '\n');
     if (report.error) console.error(report.error);
     console.log(`${report.result.toUpperCase()}: ${report.checks.filter(c => c.result === 'passed').length}/${report.checks.length}; ${reportDir}/report.json`);

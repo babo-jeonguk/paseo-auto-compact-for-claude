@@ -9,7 +9,7 @@
 import { renameSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { inspect } from "node:util";
-import { DeadlineExceeded, Stopped, bounded as within, pause as pauseFor } from "../../server/deadline.ts";
+import { DeadlineExceeded, Stopped, bounded as deadlineWait, pause as pauseFor } from "../../server/deadline.ts";
 import { failureOf } from "../../shared/wait-all.ts";
 
 // How long one release may take: a client closes, a browser shuts down, a
@@ -107,7 +107,7 @@ export function bounded(what, work, { ms, signal, timers = realTimers, note = no
     if (error === gaveUp || error?.cause === gaveUp) return;
     note({ phase: "late", name: what, error });
   };
-  return within(started, ms, timers, late, signal).catch(error => {
+  return deadlineWait(started, ms, timers, late, signal).catch(error => {
     if (failed) throw error;
     if (error instanceof DeadlineExceeded) gaveUp = deadline;
     else if (error instanceof Stopped) gaveUp = signal.reason;
@@ -197,15 +197,18 @@ class Scope {
   }
 
   // Runs every release in reverse order, each up to its limit, and resolves
-  // the failures. The run's signal is not passed: an interrupt never cuts a
-  // release.
-  async release() {
+  // the failures. `keep` gets each failure as it happens, for a caller that
+  // must hold them even if a later release never returns. The run's signal is
+  // not passed: an interrupt never cuts a release.
+  async release(keep) {
     const failures = [];
     for (const { name, release, ms } of this.#releases.splice(0).reverse()) {
       try {
         await bounded(`release ${name}`, () => release({ failed: failures.length > 0 }), { ms, timers: this.run.timers, note: this.run.note });
       } catch (error) {
-        failures.push({ phase: "release", name, error });
+        const failure = { phase: "release", name, error };
+        failures.push(failure);
+        keep?.(failure);
       }
     }
     return failures;
@@ -331,7 +334,8 @@ export async function runHarness(work, { publish, postRelease, leakCheck, retent
     finish();
     proc.exit(1);
   }, teardownMs);
-  failures.push(...await root.release());
+  // Each release failure is kept as it happens: the watchdog reports what it has.
+  await root.release(failure => failures.push(failure));
   if (postRelease && interrupted === null) await step("post-release", () => postRelease(run));
   await step("leak", async () => {
     if (leakCheck) await leakCheck(run);

@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { PLUGIN, pluginLogOfRun } from '../e2e/common.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
-import { runCommand, spawnTracked, stopTree } from './process-tree.mjs';
+import { hasExited, runCommand, spawnTracked, stopTree } from './process-tree.mjs';
 import { bounded, waitFor } from './scope.mjs';
 
 // The polling wait every runner and scenario uses; it lives with the run.
@@ -24,6 +24,8 @@ export const notYetWritten = error => error.code === 'ENOENT';
 // yet. A ledger that stays unparsable times the read out with that as its cause.
 export const torn = error => error instanceof SyntaxError;
 const TORN_MS = 5000;
+// How long npm may take to list the package's files; it downloads nothing.
+const PACK_LIST_MS = 120_000;
 
 // Stage only the shipped package files (without node_modules or test files) so
 // Paseo compiles the plugin as a real user installation without devDependencies.
@@ -33,6 +35,7 @@ export async function stagePlugin(source, target) {
     cwd: source,
     env: { ...process.env, npm_config_cache: join(dirname(target), 'npm-cache') },
     windowsHide: true,
+    timeout: PACK_LIST_MS,
   });
   const [pack] = JSON.parse(stdout);
   for (const { path } of pack.files) {
@@ -134,6 +137,8 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
   // The daemon that is running, if any, as what stops it and whether it has
   // exited; its client; and whether a start or stop is under way.
   let daemon, client, workspace, generation = 0, busy = false;
+  // How each daemon this fixture spawned was stopped: what was asked, and whether it needed force.
+  const stops = [];
   const paseoBin = join(cliRoot, 'bin/paseo');
   const newClient = options => new DaemonClient({ clientType: 'cli', appVersion,
     localCredential: async () => readLocalCredentialForTarget(home, target) ?? undefined,
@@ -172,7 +177,7 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
       try {
         const tracked = await spawnTracked(run, 'fixture daemon', process.execPath, ['--no-maglev', paseoBin, 'daemon', 'run', '--home', home],
           { env: { ...environment, ...daemonEnv }, stdio: ['ignore', log, log], windowsHide: true });
-        daemon = { exited: () => tracked.child.exitCode !== null || tracked.child.signalCode !== null,
+        daemon = { exited: () => hasExited(tracked.child),
           stop: mode => stopSpawned(tracked, mode) };
       } finally { closeSync(log); }
     }
@@ -206,7 +211,12 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
       catch (error) { failures.push(error); }
     }
     if (daemon) {
-      try { await daemon.stop(mode); daemon = undefined; } catch (error) { failures.push(error); }
+      try {
+        const outcome = await daemon.stop(mode);
+        // A launcher's app stops its own daemon and keeps that outcome itself.
+        if (outcome) stops.push({ generation, ...mode, ...outcome });
+        daemon = undefined;
+      } catch (error) { failures.push(error); }
     }
     if (failures.length > 0) throw failureOf(failures);
   }
@@ -217,7 +227,7 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
   const RECONNECT_BASE_MS = 200;
   const RECONNECT_MAX_MS = 1000;
   const fixture = {
-    root, home, claude, binary, target, get client() { return client; },
+    root, home, claude, binary, target, stops, get client() { return client; },
     rpc: (name, input = {}) => client.invokePluginRpc('auto-compact-for-claude', `auto-compact.${name}`, input),
     // Another client of this daemon that reconnects on its own after its
     // connection drops, as an app does. `via` routes it through a forwarding
@@ -325,8 +335,12 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
   } catch (error) {
     // The terminal worker's log explains a daemon that did not become ready; one that was never written is no log.
     const source = join(home, 'terminal-worker.log');
-    try { await copyFile(source, join(reportDir, 'terminal-worker.log')); } catch (copyError) {
-      if (!(copyError.code === 'ENOENT' && copyError.path === source)) throw failureOf([error, copyError]);
+    let workerLog = null;
+    try { workerLog = await readFile(source); } catch (readError) {
+      if (readError.code !== 'ENOENT') throw failureOf([error, readError]);
+    }
+    if (workerLog !== null) {
+      try { await writeFile(join(reportDir, 'terminal-worker.log'), workerLog); } catch (writeError) { throw failureOf([error, writeError]); }
     }
     throw error;
   }

@@ -134,7 +134,7 @@ Every simulation and E2E script runs as one sequential run (`runProcess` in `tes
 - A wait has a limit and retries only what its caller names as "not yet" (`waitFor`'s `retry`); any other error ends the wait as that error. Lint rejects a handler that drops an error in these suites as it does in product code.
 - A process is stopped in a straight line: ask, wait up to the grace, force the tree, wait again, and report one outcome (`tests/simulation/process-tree.mjs`). A process, process group or port still there after the releases fails the run as a leak.
 - The first SIGINT or SIGTERM ends the work and the run still releases everything and writes its reports; a second one exits at once with 130.
-- The reports are written once, synchronously, after the releases; a failure of setup, a release or the leak check appears in `report.json` under `failures` and in `junit.xml` as its own case. One limit covers everything after the work, so a hung release ends as a failed report and not as a hung job. The temporary root is removed only after a run with no failure.
+- The reports are written once, synchronously, after the releases; a failure of setup, a release or the leak check appears in `report.json` under `failures`, and how each daemon the fixture spawned was stopped under `daemonStops`. The native simulation's `junit.xml` carries those failures together as one failing case; the other scripts write `report.json` only. One limit covers everything after the work, so a hung release ends as a failed report and not as a hung job. The temporary root is removed only after a run with no failure.
 
 ## Options and version updates
 

@@ -2,6 +2,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { paseoPackages } from './paseo-versions.mjs';
+import { failureOf } from '../../shared/wait-all.ts';
 
 // Another run holds the machine's native-test slot: `directory` is the lock and
 // `owner` what its owner file says (or that it is still being written).
@@ -55,7 +56,7 @@ export async function acquireNativeSlot(directory = join(tmpdir(), 'auto-compact
   try {
     await writeFile(join(directory, 'owner.json'), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), cwd: process.cwd() }));
   } catch (error) {
-    await rm(directory, { recursive: true, force: true });
+    try { await rm(directory, { recursive: true, force: true }); } catch (undoError) { throw failureOf([error, undoError]); }
     throw error;
   }
   return () => rm(directory, { recursive: true, force: true });

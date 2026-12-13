@@ -254,6 +254,26 @@ test('an end that outlasts its one outer limit still publishes a failed outcome 
   assert.equal(timers.now(), 5000);
 });
 
+test('a release that failed before the end outlasted its limit is in the failed outcome', async (t) => {
+  const drained = drainer();
+  const stuck = held(cleanupScope(t));
+  const refused = new Error('stop refused');
+  const { timers, published } = start(async scope => {
+    scope.add('stuck', () => stuck.promise, { ms: 60_000 });
+    scope.add('daemon', async () => { throw refused; });
+  }, { teardownMs: 5000 });
+  await drained();
+  await timers.tick(4999);
+  await drained();
+  assert.deepEqual(published, []);
+  await timers.tick(1);
+  await drained();
+  assertSame(published, [{ result: 'failed', interrupted: null, failures: [
+    { phase: 'release', name: 'daemon', error: refused },
+    { phase: 'teardown', error: anInstanceOf(TimedOut, { what: 'the run\'s end', ms: 5000 }) }] }]);
+  assert.equal(timers.now(), 5000);
+});
+
 test('a report write that throws, or is not synchronous, fails the exit code on stderr', async () => {
   const failure = new Error('disk full');
   for (const publish of [() => { throw failure; }, async () => {}]) {

@@ -41,12 +41,16 @@ report.revision = process.env.GITHUB_SHA ?? null;
 const sha = value => createHash('sha256').update(value).digest('hex');
 const xml = value => String(value).replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[c]));
 const describe = error => inspect(error, { depth: 6 });
-let fixture, model;
+let fixture, model, runSignal;
+// How long the first run may take to download the pinned tools.
+const TOOLS_INSTALL_MS = 900_000;
 // Each scenario declares the plugin reports it causes; the run's last check
 // reads the plugin's log against them.
 const context = { expectedReports: [] };
 // One check of the report: a scenario, or the final log check.
 async function check(name, work) {
+  // No check starts once the run is interrupted.
+  runSignal.throwIfAborted();
   const started = Date.now();
   console.log(`RUN  ${name}`);
   try {
@@ -60,6 +64,7 @@ async function check(name, work) {
   }
 }
 await runProcess(async scope => {
+  runSignal = scope.signal;
   const accepted = new Set(['--paseo', '--expect-platform', '--expect-claude', '--claude', '--tools', '--report-dir']);
   for (let i = 2; i < process.argv.length; i += 2) {
     assert(accepted.has(process.argv[i]), `Unknown simulation option: ${process.argv[i]}`);
@@ -83,7 +88,7 @@ await runProcess(async scope => {
     if (!npm) throw new Error('Run npm ci --prefix tests/simulation first, or start using npm run test:simulation', { cause: error });
     console.log('Installing pinned simulation tools (first run)...');
     await runCommand(scope.run, 'npm ci', process.execPath, [npm, 'ci', '--prefix', here, '--ignore-scripts', '--no-audit', '--no-fund'],
-      { signal: scope.signal });
+      { signal: scope.signal, timeout: TOOLS_INSTALL_MS });
     cliPackage = resolveCli(requireTools, paseoRequested);
   }
   report.paseo = JSON.parse(await readFile(cliPackage, 'utf8')).version;
@@ -146,6 +151,7 @@ await runProcess(async scope => {
     const mismatch = outcome.failures.map(failure => failure.error).find(error => error instanceof PreflightMismatch);
     if (mismatch) report.mismatch = { check: mismatch.check, found: mismatch.found, expected: mismatch.expected };
     report.requests = model?.requests ?? [];
+    report.daemonStops = fixture?.stops ?? [];
     report.finishedAt = new Date().toISOString();
     report.checks.push(...scenarios.slice(report.checks.length).map(scenario => ({ name: scenario.name, result: 'not-run' })));
     writeReport(join(reportDir, 'report.json'), JSON.stringify(report, null, 2) + '\n');

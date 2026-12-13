@@ -190,13 +190,21 @@ test('stopPid ends its grace wait within a poll of the pid going, and forces a v
 });
 
 test('stopPid bounds its identity check, and a check that fails is the stop\'s failure', async (t) => {
+  const drained = drainer();
   const { run, timers } = setup();
   const host = { platform: 'linux', kill: () => {} };
   const verify = held(cleanupScope(t));
+  let outcome;
   const stopping = stopPid(run, 'desktop daemon', 4242, { graceMs: 0, forceMs: 1000, verify: () => verify.promise, host })
-    .then(() => assert.fail('an unverified pid fails the stop'), error => error);
-  await timers.jump(1000);
-  assertSame((await stopping).outcome, { requested: 'none', graceful: false, forced: anInstanceOf(TimedOut, { ms: 1000 }), exited: false });
+    .then(() => assert.fail('an unverified pid fails the stop'), error => { outcome = { error, at: timers.now() }; });
+  await drained();
+  await timers.tick(999);
+  await drained();
+  assert.equal(outcome, undefined);
+  await timers.tick(1);
+  await stopping;
+  assertSame(outcome, { at: 1000, error: anInstanceOf(StopFailed,
+    { outcome: { requested: 'none', graceful: false, forced: anInstanceOf(TimedOut, { ms: 1000 }), exited: false } }) });
 });
 
 test('a command returns its output once it exits 0 and its output has ended', async () => {
@@ -232,12 +240,21 @@ test('a command whose stdin fails fails, even when it exits 0', async () => {
 });
 
 test('a command that times out or is interrupted is stopped, and fails with that reason as its cause', async () => {
+  const drained = drainer();
   const { run, host, timers } = setup();
-  host.kill = killsGroup(host);
+  host.kill = (pid, signal) => { host.kills.push([pid, signal, timers.now()]); killsGroup(host)(pid, signal); };
+  let outcome;
   const timedOut = runCommand(run, 'adb', 'adb', ['shell', 'getprop'], { timeout: 1000, host })
-    .then(() => assert.fail('the command timed out'), error => error);
-  await timers.jump(1000);
-  assertSame(await timedOut, anInstanceOf(CommandFailed, { signal: 'SIGKILL', cause: anInstanceOf(TimedOut, { what: 'adb', ms: 1000 }) }));
+    .then(() => assert.fail('the command timed out'), error => { outcome = error; });
+  await drained();
+  await timers.tick(999);
+  await drained();
+  assert.deepEqual(host.kills, []);
+  assert.equal(outcome, undefined);
+  await timers.tick(1);
+  await timedOut;
+  assert.deepEqual(host.kills, [[-1000, 'SIGKILL', 1000]], 'the command is stopped at its limit');
+  assertSame(outcome, anInstanceOf(CommandFailed, { signal: 'SIGKILL', cause: anInstanceOf(TimedOut, { what: 'adb', ms: 1000 }) }));
   const controller = new AbortController();
   const reason = new Interrupted('SIGINT');
   host.kill = (pid, signal) => { if (signal === 'SIGKILL') host.children[1].finish(null, 'SIGKILL'); };
@@ -249,9 +266,11 @@ test('a command that times out or is interrupted is stopped, and fails with that
 });
 
 test('output a descendant still holds open fails the command at the output limit', async () => {
+  const drained = drainer();
   const { run, host, timers } = setup();
+  let outcome;
   const running = runCommand(run, 'gradle', 'gradle', ['assemble'], { host, forceMs: 1000 })
-    .then(() => assert.fail('output that did not end fails the command'), error => error);
+    .then(() => assert.fail('output that did not end fails the command'), error => { outcome = { error, at: timers.now() }; });
   await timers.tick(0);
   const child = host.children[0];
   child.exitCode = 0;
@@ -259,8 +278,13 @@ test('output a descendant still holds open fails the command at the output limit
   // A pipe closed without reaching its end is not output that ended.
   child.stdout.destroy();
   child.stderr.end();
-  await timers.jump(1000);
-  assertSame(await running, anInstanceOf(CommandFailed, { code: 0, cause: anInstanceOf(TimedOut, { ms: 1000 }) }));
+  await drained();
+  await timers.tick(999);
+  await drained();
+  assert.equal(outcome, undefined);
+  await timers.tick(1);
+  await running;
+  assertSame(outcome, { at: 1000, error: anInstanceOf(CommandFailed, { code: 0, cause: anInstanceOf(TimedOut, { ms: 1000 }) }) });
   assert(child.stdout.destroyed);
 });
 

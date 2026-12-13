@@ -228,6 +228,6 @@ await runProcess(async scope => {
   // The temporary root goes only after a run with no failure; a failed run keeps it for inspection.
   retention: async () => { await fixture.remove(); delete report.root; },
   publish(outcome) {
-    publishReport(report, checks, outcome, { reportDir, model, refused: `${report.blocked?.length ?? 0} refused connections` });
+    publishReport(report, checks, outcome, { reportDir, model, fixture, refused: `${report.blocked?.length ?? 0} refused connections` });
   },
 });

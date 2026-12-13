@@ -49,7 +49,7 @@ export async function connectionProxy(target) {
     online() { online = true; },
     async close() {
       for (const socket of [...sockets, ...tunnels]) socket.destroy();
-      await new Promise(done => server.close(done));
+      await new Promise((done, failed) => { server.close(error => (error ? failed(error) : done())); });
       if (failures.length > 0) throw failureOf(failures);
     },
   };

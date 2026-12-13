@@ -14,7 +14,7 @@ import { homedir, tmpdir, release } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
-import { runCommand, spawnTracked, stopTree } from '../simulation/process-tree.mjs';
+import { hasExited, runCommand, spawnTracked, stopTree } from '../simulation/process-tree.mjs';
 import { pause, runProcess } from '../simulation/scope.mjs';
 import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, publishReport, refusingProxy, remoteRevision, revisionOf,
   runChecks, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
@@ -54,16 +54,25 @@ const shell = (...args) => adb(['shell', ...args]);
 // The device is not answering yet: adb exited with a code (no device, or the
 // device refused), or its timeout cut it. A command that could not run is not that.
 const adbRefused = error => typeof error.code === 'number' || error.killed === true;
+// How long the SDK may take to list the virtual devices, and to create one.
+const AVD_LIST_MS = 60_000;
+const AVD_CREATE_MS = 300_000;
+const NOTIFICATIONS = 'android.permission.POST_NOTIFICATIONS';
 // The emulator belongs to the run's scope from its spawn: whatever happens
 // after it, the scope's end asks it to quit and then ends its process group.
 async function bootEmulator(scope) {
   await mkdir(avdHome, { recursive: true });
-  const avds = (await run(tool('emulator', 'emulator'), ['-list-avds'], { env: androidEnv })).stdout.split(/\r?\n/);
+  // The serial must be this run's alone: a device already answering to it would take the run's
+  // commands, and its end would stop that device.
+  const devices = (await run(tool('platform-tools', 'adb'), ['devices'], { env: androidEnv, timeout: AVD_LIST_MS })).stdout;
+  assert(!devices.split(/\r?\n/).some(line => line.split(/\s+/)[0] === serial),
+    `${serial} is already running; stop it or choose another --port`);
+  const avds = (await run(tool('emulator', 'emulator'), ['-list-avds'], { env: androidEnv, timeout: AVD_LIST_MS })).stdout.split(/\r?\n/);
   if (!avds.includes(AVD)) {
     // avdmanager asks whether to build a custom hardware profile.
     await runCommand(scope.run, 'avdmanager create avd', tool('cmdline-tools', 'latest', 'bin', 'avdmanager'),
       ['create', 'avd', '-n', AVD, '-k', arg('--system-image'), '-d', 'pixel_6', '--force'],
-      { env: androidEnv, input: 'no\n', signal: scope.signal });
+      { env: androidEnv, input: 'no\n', signal: scope.signal, timeout: AVD_CREATE_MS });
     const config = join(avdHome, `${AVD}.avd`, 'config.ini');
     await writeFile(config, (await readFile(config, 'utf8')).replace(/^hw\.ramSize=.*$/m, 'hw.ramSize=2048'));
   }
@@ -74,11 +83,13 @@ async function bootEmulator(scope) {
       ['-avd', AVD, '-port', arg('--port'), '-wipe-data', '-no-window',
         '-no-audio', '-no-snapshot', '-no-boot-anim', '-gpu', 'swiftshader_indirect', '-cores', '2'],
       { env: androidEnv, stdio: ['ignore', log, log] }),
-    started => stopTree(scope.run, 'emulator', started, { request: () => adb(['emu', 'kill'], 30_000), graceMs: 30_000 }),
+    async started => {
+      report.emulatorStop = await stopTree(scope.run, 'emulator', started, { request: () => adb(['emu', 'kill'], 30_000), graceMs: 30_000 });
+    },
     { ms: 60_000 });
   } finally { closeSync(log); }
   await waitFor(async () => {
-    assert.equal(emulator.child.exitCode, null, 'emulator exited; see emulator.log');
+    assert(!hasExited(emulator.child), 'emulator exited; see emulator.log');
     return (await shell('getprop', 'sys.boot_completed')).trim() === '1';
   }, 'emulator boot', 600_000, { retry: adbRefused });
   report.android = (await shell('getprop', 'ro.build.version.release')).trim();
@@ -171,8 +182,9 @@ check('the Android app installs and connects to the isolated daemon by direct co
   assert.equal(report.appVersion, PASEO, 'the app must match the requested Paseo version');
   // Granted where there is something to grant: the permission exists from Android 13 (SDK 33),
   // and only for an app that requests it.
-  if (report.androidSdk >= 33 && installed.includes('android.permission.POST_NOTIFICATIONS'))
-    await shell('pm', 'grant', PACKAGE, 'android.permission.POST_NOTIFICATIONS');
+  const grantable = Number.isInteger(report.androidSdk) && report.androidSdk >= 33 && installed.includes(NOTIFICATIONS);
+  report.notificationPermission = grantable ? 'granted' : 'not applicable';
+  if (grantable) await shell('pm', 'grant', PACKAGE, NOTIFICATIONS);
   // The device's 127.0.0.1:<port> reaches this host's daemon; the daemon sees a loopback client.
   const port = fixture.target.split(':').at(-1);
   await adb(['reverse', `tcp:${port}`, `tcp:${port}`]);
@@ -260,6 +272,6 @@ await runProcess(async scope => {
   // The temporary root goes only after a run with no failure; a failed run keeps it for inspection.
   retention: async () => { await fixture.remove(); delete report.root; },
   publish(outcome) {
-    publishReport(report, checks, outcome, { reportDir, model, refused: `${report.blocked?.length ?? 0} refused connections` });
+    publishReport(report, checks, outcome, { reportDir, model, fixture, refused: `${report.blocked?.length ?? 0} refused connections` });
   },
 });

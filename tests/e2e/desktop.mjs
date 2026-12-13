@@ -9,13 +9,13 @@ import { createServer as createNetServer } from 'node:net';
 import { createRequire } from 'node:module';
 import { access, mkdir, mkdtemp, readFile, readdir, readlink, writeFile } from 'node:fs/promises';
 import { closeSync, openSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { tmpdir, release } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { withUiSession } from '../simulation/ui.mjs';
-import { spawnTracked, stopPid, stopTree } from '../simulation/process-tree.mjs';
+import { hasExited, pidAlive as alive, spawnTracked, stopPid, stopTree } from '../simulation/process-tree.mjs';
 import { TimedOut, bounded, runProcess } from '../simulation/scope.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
 import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, pluginStderr as stderrOf, publishReport, refusingProxy,
@@ -49,15 +49,12 @@ const freePort = () => new Promise(done => { const s = createNetServer().listen(
   const port = s.address().port; s.close(() => done(port)); }); });
 const pidFile = () => join(fixture?.home ?? join(root, 'paseo'), 'paseo.pid');
 const daemonInstance = async () => JSON.parse(await readFile(pidFile(), 'utf8'));
-// Whether a process the run did not spawn is still there: ESRCH says gone, EPERM
-// says it is there, and anything else is not an answer.
-const alive = pid => {
-  try { process.kill(pid, 0); return true; } catch (error) {
-    if (error.code === 'ESRCH') return false;
-    if (error.code === 'EPERM') return true;
-    throw error;
-  }
-};
+// How long a question to the OS about one process may take.
+const INSPECT_MS = 30_000;
+// How long the app may take to quit once its window has closed.
+const APP_QUIT_MS = 60_000;
+// How long the DevTools connection may take to close.
+const CONNECTION_CLOSE_MS = 30_000;
 // Asks the app's daemon to end, with what it started: the process tree on Windows, its
 // process group elsewhere, or the process alone when it leads no group. A daemon that has
 // already gone has nothing to ask.
@@ -76,14 +73,28 @@ async function endDaemon(pid) {
 async function executableOf(pid) {
   if (!isWin) return readlink(`/proc/${pid}/exe`);
   const { stdout } = await run('powershell.exe', ['-NoProfile', '-Command',
-    `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").ExecutablePath`], { windowsHide: true });
+    `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").ExecutablePath`], { windowsHide: true, timeout: INSPECT_MS });
   return stdout.trim();
+}
+// Whether a file belongs to the app under test.
+const underApp = path => path.startsWith(appDir + sep);
+// Whether `pid` is still the app's own daemon: alive, and running from the app's directory.
+// A pid that has gone, or that another program has since taken, is not, and is left alone.
+async function ownDaemon(pid) {
+  if (!alive(pid)) return false;
+  try { return underApp(await executableOf(pid)); } catch (error) {
+    // It went between the two questions.
+    if (error.code === 'ENOENT' || error.code === 'ESRCH') return false;
+    throw error;
+  }
 }
 // Slow isolated hosts can take several minutes to boot Electron and its daemon.
 const APP_STARTUP_TIMEOUT_MS = 240_000;
 
 function createDesktop(scope) {
   let app, browser, page, environment, logPath, launches = 0;
+  // Every app this run started, for the run's end to sweep.
+  const launched = [];
   async function openApp() {
     // The app reads PATH from an interactive login shell. Ubuntu's update-motd.sh then runs an
     // unquoted `touch $HOME/.motd_shown`, which splits this spaced home into stray files.
@@ -103,11 +114,12 @@ function createDesktop(scope) {
       // --remote-debugging-port is one of the switches it ignores.
       app = await spawnTracked(scope.run, 'desktop app', appExecutable, ['--no-sandbox', `--remote-debugging-port=${cdp}`],
         { env, stdio: ['ignore', log, log], cwd: root });
+      launched.push(app);
     } finally { closeSync(log); }
     // While the app is running, any failure to attach means its DevTools port is not up yet; the
     // wait's limit carries the last one. Once the app has exited, the failure is the answer.
     const starting = app;
-    const running = () => starting.child.exitCode === null && starting.child.signalCode === null;
+    const running = () => !hasExited(starting.child);
     browser = await waitFor(() => {
       assert(running(), 'the desktop app exited while starting; see its app log');
       return playwright.chromium.connectOverCDP(`http://127.0.0.1:${cdp}`);
@@ -143,26 +155,27 @@ function createDesktop(scope) {
     throw new Error('The desktop app did not become ready after three retries');
   }
   // Closes the window the way a user does, so the app runs its own quit lifecycle, and says
-  // whether it quit by itself. An app that did not is stopped as a process tree. `sweep` also
-  // ends whatever a quit app left in its process group, for the end of the run; a close in the
-  // middle of it leaves the app's own daemon to stop by itself.
-  async function closeApp({ sweep = false } = {}) {
+  // whether it quit by itself. An app that did not is stopped as a process tree. An app that
+  // quit keeps its process group until the run's end (`shutdown`), so its own daemon stops by itself.
+  async function closeApp() {
     const closing = app, window = page, connection = browser;
     app = browser = page = undefined;
     if (!closing) return true;
     const failures = [];
     let graceful = false;
     if (window) {
-      const limit = new TimedOut('app quit after its window closed', 60_000);
+      const limit = new TimedOut('app quit after its window closed', APP_QUIT_MS);
       try {
         // The close runs after the call has answered, so the call does not end with its own page.
         await window.evaluate(() => { setTimeout(() => window.close(), 0); });
-        await bounded('app quit after its window closed', () => closing.exited, { ms: 60_000, deadline: limit });
+        await bounded('app quit after its window closed', () => closing.exited, { ms: APP_QUIT_MS, deadline: limit });
         graceful = true;
       } catch (error) { if (error !== limit) failures.push(error); }
     }
-    try { if (connection?.isConnected()) await connection.close(); } catch (error) { failures.push(error); }
-    if (!graceful || sweep) {
+    try {
+      if (connection?.isConnected()) await bounded('DevTools connection close', () => connection.close(), { ms: CONNECTION_CLOSE_MS });
+    } catch (error) { failures.push(error); }
+    if (!graceful) {
       try { await stopTree(scope.run, 'desktop app', closing); } catch (error) { failures.push(error); }
     }
     if (failures.length > 0) throw failureOf(failures);
@@ -174,12 +187,17 @@ function createDesktop(scope) {
     const failures = [];
     let daemon = null;
     try { daemon = await daemonInstance(); } catch (error) { if (error.code !== 'ENOENT') failures.push(error); }
-    try { await closeApp({ sweep: true }); } catch (error) { failures.push(error); }
+    try { await closeApp(); } catch (error) { failures.push(error); }
+    // Whatever any app of this run left in its process group ends here, also one whose stop failed earlier.
+    for (const started of launched.splice(0)) {
+      try { await stopTree(scope.run, 'desktop app', started); } catch (error) { failures.push(error); }
+    }
     if (daemon?.pid) {
-      // Forced only while the pid is still the app's own daemon, not a process that took its number.
+      // Asked and forced only while the pid is still the app's own daemon, not a process that took its number.
       try {
-        await stopPid(scope.run, 'desktop daemon', daemon.pid, { request: () => endDaemon(daemon.pid), graceMs: 15_000,
-          verify: async () => (await executableOf(daemon.pid)).startsWith(appDir) });
+        report.daemonStop = await stopPid(scope.run, 'desktop daemon', daemon.pid, { graceMs: 15_000,
+          request: async () => { if (await ownDaemon(daemon.pid)) await endDaemon(daemon.pid); },
+          verify: () => ownDaemon(daemon.pid) });
       } catch (error) { failures.push(error); }
     }
     if (failures.length > 0) throw failureOf(failures);
@@ -191,7 +209,7 @@ function createDesktop(scope) {
     },
     // What the window shows, when there is a window.
     async screenshot(path) { if (page) await page.screenshot({ path }); },
-    openApp, closeApp: () => closeApp(), shutdown,
+    openApp, closeApp, shutdown,
     async start(context) {
       ({ environment, logPath } = context);
       await openApp();
@@ -218,7 +236,7 @@ check('the desktop app starts its own daemon on its Electron runtime in an isola
   assert.equal(instance.desktopManaged, true, JSON.stringify(instance));
   report.daemonExecutable = await executableOf(instance.pid);
   assert.match(report.daemonExecutable, isWin ? /Paseo\.exe$/i : /Paseo\.bin$/, 'daemon must run on the app runtime');
-  assert(report.daemonExecutable.startsWith(appDir), `daemon runs from ${report.daemonExecutable}`);
+  assert(underApp(report.daemonExecutable), `daemon runs from ${report.daemonExecutable}`);
   const status = JSON.parse(await fixture.paseo('daemon', 'status', '--json'));
   report.daemonVersion = JSON.stringify(status).match(/"daemonVersion":"([^"]+)"/)?.[1] ?? null;
   assert.equal(report.daemonVersion, PASEO, 'the desktop app must match the requested Paseo version');
@@ -291,9 +309,10 @@ check('closing the window quits the app and its daemon; reopening restores the l
 check('the app downloaded no update of itself', async () => {
   // electron-updater caches downloads under the user's cache directory.
   const cache = isWin ? join(root, 'user', 'AppData', 'Local') : join(root, 'user', '.cache');
-  // An app that cached nothing has no cache directory.
-  let entries = [];
-  try { entries = await readdir(cache, { recursive: true }); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  // An app that cached nothing has no cache directory; a failure below an existing one is a failure.
+  let cached = true;
+  try { await access(cache); } catch (error) { if (error.code !== 'ENOENT') throw error; cached = false; }
+  const entries = cached ? await readdir(cache, { recursive: true }) : [];
   report.appUpdateFiles = entries.filter(name => /getpaseodesktop-updater/.test(name) && /\.(exe|AppImage|deb|rpm|zip)$/i.test(name));
   assert.deepEqual(report.appUpdateFiles, []);
 });

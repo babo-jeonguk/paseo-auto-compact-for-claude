@@ -70,6 +70,8 @@ export async function refusingProxy(blocked) {
 // the report beside the check's and does not replace it.
 export async function runChecks(checks, report, scope, { diagnose } = {}) {
   for (const { name, run } of checks) {
+    // No check starts once the run is interrupted.
+    scope.signal.throwIfAborted();
     const started = Date.now();
     console.log(`RUN  ${name}`);
     try {
@@ -91,10 +93,12 @@ export async function runChecks(checks, report, scope, { diagnose } = {}) {
 }
 
 // A script's one report of a finished run (the `publish` of its run): the
-// outcome, the checks that did not run, report.json and the closing line.
-export function publishReport(report, checks, outcome, { reportDir, model, refused }) {
+// outcome, how each daemon the fixture spawned was stopped, the checks that
+// did not run, report.json and the closing line.
+export function publishReport(report, checks, outcome, { reportDir, model, fixture, refused }) {
   Object.assign(report, reported(outcome));
   report.requests = model?.count ?? 0;
+  report.daemonStops = fixture?.stops ?? [];
   report.finishedAt = new Date().toISOString();
   report.checks.push(...checks.slice(report.checks.length).map(({ name }) => ({ name, result: 'not-run' })));
   const path = join(reportDir, 'report.json');
@@ -124,7 +128,8 @@ export async function remoteRevision(source, ref) {
 // that daemon. Other entries name the plugin too, such as its registered methods. A line
 // that does not start an object is text another program wrote to the same file (the CLI's
 // own messages); a line that starts one and does not parse is a broken log and fails the read.
-export const pluginLogEntries = text => text.split(/\r?\n/)
+// Only lines that have ended count: the daemon may be writing the last one as the file is read.
+export const pluginLogEntries = text => text.slice(0, text.lastIndexOf('\n') + 1).split(/\r?\n/)
   .filter(line => line.startsWith('{'))
   .map(line => JSON.parse(line))
   .filter(entry => entry.pluginId === PLUGIN && entry.msg === 'Plugin output');

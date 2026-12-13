@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
-import { checkPluginReports, matchPluginReports, pluginLogEntries, pluginLogOfRun, PluginLogIncomplete, pluginStderr } from './e2e/common.mjs';
+import { checkPluginReports, matchPluginReports, pluginLogEntries, pluginLogOfRun, PluginLogIncomplete, pluginStderr, runChecks } from './e2e/common.mjs';
 import { cleanupScope } from './support/scope.ts';
 import { anInstanceOf, sameAs } from './support/same.ts';
 
@@ -230,9 +230,13 @@ test('pluginLogEntries reads the plugin\'s output from a daemon log, and no othe
     'not a JSON line',
     entry({ pluginId: 'another-plugin', sequence: 1, stream: 'stderr', message: 'elsewhere', msg: 'Plugin output' }),
     entry({ pluginId: 'auto-compact-for-claude', sequence: 2, stream: 'stderr', message: 'a report', msg: 'Plugin output' }),
-  ].join('\n');
-  assert.deepEqual(pluginLogEntries(text).map(({ sequence, stream, message }) => [sequence, stream, message]),
-    [[1, 'stdout', '[paseo] Loading plugin'], [2, 'stderr', 'a report']]);
+  ].map(line => `${line}\n`).join('');
+  const read = log => pluginLogEntries(log).map(({ sequence, stream, message }) => [sequence, stream, message]);
+  assert.deepEqual(read(text), [[1, 'stdout', '[paseo] Loading plugin'], [2, 'stderr', 'a report']]);
+  // The daemon is still writing its last line: it is not read yet.
+  assert.deepEqual(read(`${text}{"pluginId":"auto-compact-for-claude","sequ`), read(text));
+  // A line that has ended and does not parse is a broken log.
+  assert.throws(() => pluginLogEntries(`${text}{"pluginId":\n`), SyntaxError);
 });
 
 // Paseo's plugin log entries as getPluginLogs returns them, numbered in one daemon.
@@ -292,4 +296,18 @@ test('a daemon log file that cannot be read fails the read, never reads as a log
     message: 'a report', msg: 'Plugin output' }) + '\n');
   assert.deepEqual(await pluginStderr(log), ['a report']);
   await assert.rejects(pluginStderr(join(folder, 'missing.log')), error => error?.code === 'ENOENT');
+});
+
+test('no check starts once the run is interrupted, though the check before it passed', async () => {
+  const controller = new AbortController();
+  const interrupt = new Error('interrupted');
+  const ran = [];
+  const report = { checks: [] };
+  const checks = [
+    { name: 'first', run: async () => { ran.push('first'); controller.abort(interrupt); } },
+    { name: 'second', run: async () => { ran.push('second'); } },
+  ];
+  await assert.rejects(runChecks(checks, report, { signal: controller.signal }), error => error === interrupt);
+  assert.deepEqual(ran, ['first']);
+  assert.deepEqual(report.checks.map(({ name, result }) => [name, result]), [['first', 'passed']]);
 });

@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { failureOf } from '../../shared/wait-all.ts';
 
 function userMessageTexts(message) {
   if (!message) return [];
@@ -23,10 +24,13 @@ function isCompactionPrompt(messages) {
 
 // Only the external model is simulated. Paseo, Claude, the installed plugin,
 // native transcripts and the automatic timer remain real.
+// `scope` is a unit test's cleanup scope (tests/support/scope.ts), which closes the model when the test ends.
 export async function startModel({ scope } = {}) {
   let ttl = '1h', nextGate, nextAgentBatch = false, nextBackgroundShell = false, notificationStep = 0, count = 0;
   const held = new Set();
   const requests = [];
+  // What a request handler failed with, for the close to fail with.
+  const failures = [];
   const server = createServer(async (req, res) => {
     // Stamped on arrival, before the body is read, so ordering checks see when the request started.
     const arrivedAt = Date.now();
@@ -118,12 +122,17 @@ export async function startModel({ scope } = {}) {
       }
       res.setHeader('Content-Type', 'text/event-stream');
       res.end(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''));
-    } catch (error) { res.writeHead(500).end(String(error)); }
+    } catch (error) {
+      // The requester gets the failure, and so does the run, when the model closes.
+      failures.push(error);
+      res.writeHead(500).end(String(error));
+    }
   });
   const close = async () => {
     for (const gate of held) gate.release();
     server.closeAllConnections();
-    if (server.listening) await new Promise(resolve => server.close(resolve));
+    if (server.listening) await new Promise((done, failed) => { server.close(error => (error ? failed(error) : done())); });
+    if (failures.length > 0) throw failureOf(failures.splice(0));
   };
   scope?.defer(close);
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
