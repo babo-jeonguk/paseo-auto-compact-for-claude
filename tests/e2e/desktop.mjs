@@ -53,7 +53,7 @@ const daemonInstance = async () => JSON.parse(await readFile(pidFile(), 'utf8'))
 const INSPECT_MS = 10_000;
 // How long the app may take to quit once its window has closed.
 const APP_QUIT_MS = 60_000;
-// How long the DevTools connection may take to close.
+// How long the window may take to answer a request over DevTools, and the DevTools connection to close.
 const CONNECTION_CLOSE_MS = 30_000;
 // Asks the app's daemon to end, with what it started: the process tree on Windows, its
 // process group elsewhere, or the process alone when it leads no group. A daemon that has
@@ -65,7 +65,7 @@ async function endDaemon(pid) {
         { windowsHide: true, timeout: INSPECT_MS });
     } catch (error) {
       // taskkill exits with a code when the daemon went before it; a taskkill that was cut or could not run is a failure.
-      if (typeof error.code !== 'number' || alive(pid)) throw error;
+      if (typeof error.code !== 'number' || error.killed || alive(pid)) throw error;
     }
     return;
   }
@@ -171,7 +171,8 @@ function createDesktop(scope) {
       const limit = new TimedOut('app quit after its window closed', APP_QUIT_MS);
       try {
         // The close runs after the call has answered, so the call does not end with its own page.
-        await window.evaluate(() => { setTimeout(() => window.close(), 0); });
+        // A window that does not answer is not waited for: the app is then stopped as a process tree.
+        await bounded('window close request', () => window.evaluate(() => { setTimeout(() => window.close(), 0); }), { ms: CONNECTION_CLOSE_MS });
         await bounded('app quit after its window closed', () => closing.exited, { ms: APP_QUIT_MS, deadline: limit });
         graceful = true;
       } catch (error) { if (error !== limit) failures.push(error); }

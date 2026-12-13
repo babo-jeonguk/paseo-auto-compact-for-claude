@@ -198,7 +198,8 @@ test('stopPid waits for its request before it asks again whose the pid is or for
   const drained = drainer();
   const { run, timers } = setup();
   const kills = [];
-  const host = { platform: 'linux', kill: (pid, signal) => { if (signal === 'SIGKILL') kills.push(timers.now()); } };
+  let polls = 0;
+  const host = { platform: 'linux', kill: (pid, signal) => { if (signal === 'SIGKILL') kills.push(timers.now()); else polls += 1; } };
   const request = held(cleanupScope(t));
   let identities = 0;
   const stopping = stopPid(run, 'desktop daemon', 4242, { owned: async () => { identities += 1; return true; },
@@ -208,6 +209,7 @@ test('stopPid waits for its request before it asks again whose the pid is or for
   await timers.tick(900);
   await drained();
   assert.equal(identities, 1, 'the pid is not asked about again while the request is pending');
+  assert.equal(polls, 1, 'nor polled: the wait for it to go starts once the request has answered');
   assert.deepEqual(kills, []);
   request.resolve();
   await drained();
