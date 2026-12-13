@@ -1,12 +1,14 @@
-// Process stop in the harness (design §8, C5 and C7): spawn a child in its own
-// group, request a stop, wait a bounded time for the direct child, force the
-// tree, and record one outcome in the run's stop ledger. Every OS call goes
-// through the injected `host` and every wait through the injected `timers`, so
-// the unit tests drive both.
+// Process stop in the harness: spawn a child in its own group, request a stop,
+// wait a bounded time for the direct child, force the tree, wait again, and
+// give back one outcome. Each function runs its steps in order and awaits each
+// one; a `run` supplies the timers, the sink for failures with no caller and
+// the list its leak check reads. Every OS call goes through the injected
+// `host`, so the unit tests drive it.
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from "node:child_process";
-import { TimedOut } from "./scope.mjs";
+import { TimedOut, bounded, pause } from "./scope.mjs";
 
-// How long a forced stop waits for the child to exit after the force signal.
+// How long a forced stop waits for the child to exit after the force signal,
+// and how long a command's output may take to end after the command.
 const FORCE_MS = 15_000;
 // How often a stop checks whether a pid the harness did not spawn has gone.
 const PID_POLL_MS = 100;
@@ -18,145 +20,140 @@ const nodeHost = {
   spawnSync: (command, args, options) => nodeSpawnSync(command, args, options),
   kill: (pid, signal) => process.kill(pid, signal),
 };
-const nodeTimers = {
-  setTimeout: (callback, ms) => setTimeout(callback, ms),
-  clearTimeout: handle => clearTimeout(handle),
-};
 
-// Answers a stop request within `graceMs`: `none` without one, `ok` when it
-// answered, and its Error when it failed or did not answer, so force still runs.
-async function boundedRequest(run, name, request, graceMs) {
-  if (!request) return "none";
-  try {
-    await run.own(`stop ${name} request`, Promise.resolve().then(() => request()), {
-      ms: graceMs,
-      foreground: false,
-    });
-    return "ok";
-  } catch (error) {
-    if (error instanceof TimedOut) return new Error(`A stop request for ${name} did not answer within ${graceMs} ms`);
-    return error;
+// A stop did not end cleanly: a step failed, or the process outlived it.
+// `outcome` says which: `requested` is "none", "ok" or the request's failure;
+// `graceful` whether it exited within its grace; `forced` is "skipped", "sent"
+// (the signal was delivered), "gone" (nothing was left to signal) or the
+// force's failure; `exited` whether it was seen gone in the end.
+export class StopFailed extends Error {
+  name = "StopFailed";
+
+  constructor(what, outcome) {
+    super(`${what} did not stop cleanly: ${JSON.stringify(outcome, (key, value) => (value instanceof Error ? String(value) : value))}`);
+    this.what = what;
+    this.outcome = outcome;
   }
 }
 
+// A command did not succeed: it exited non-zero, was cut by its timeout or an
+// interrupt (the `cause`), its stdin failed (the `cause`), or its output did
+// not end (the `cause`). `stop` is the StopFailed of a cut command whose stop
+// failed too.
+export class CommandFailed extends Error {
+  name = "CommandFailed";
+
+  constructor(what, { code, signal, stdout, stderr, cause, stop }) {
+    super(`Command ${what} failed (exit ${code}, signal ${signal})`);
+    Object.assign(this, { what, code, signal, stdout, stderr, cause, stop });
+  }
+}
+
+const hasExited = child => child.exitCode !== null || child.signalCode !== null;
+const failed = outcome => outcome.requested instanceof Error || outcome.forced instanceof Error || !outcome.exited;
+
 // A child started in its own process group on POSIX (so the group can be
-// signalled), with the group or child registered for the run's leak check.
-export async function spawnTracked(run, name, command, args, options = {}) {
-  const host = options.host ?? nodeHost;
-  const spawnOptions = { ...options };
-  delete spawnOptions.host;
-  delete spawnOptions.timers;
+// signalled), with the group or the child registered for the run's leak check.
+// Rejects with the spawn's error when it could not start; an error the child
+// emits later has no caller and is noted.
+export async function spawnTracked(run, name, command, args, { host = nodeHost, ...options } = {}) {
   const detached = host.platform !== "win32";
-  const child = host.spawn(command, args, { ...spawnOptions, detached });
+  const child = host.spawn(command, args, { ...options, detached });
   const exited = new Promise(resolve => {
     child.once("exit", (code, signal) => resolve({ code, signal }));
   });
-  let spawned = false;
-  const started = new Promise((resolve, reject) => {
+  await new Promise((resolve, reject) => {
+    let spawned = false;
     child.once("spawn", () => {
       spawned = true;
       resolve();
     });
-    child.once("error", error => {
-      if (!spawned) {
-        reject(error);
-        return;
-      }
-      // An error after the child started is the run's to keep, not a stray
-      // event: nothing else listens for it.
-      run.recordFailure({ phase: "spawn", name, error });
+    child.on("error", error => {
+      if (spawned) run.note({ phase: "spawn", name, error });
+      else reject(error);
     });
   });
-  await started;
   const tracked = { child, pid: child.pid, exited };
-  run.leakCheck(detached ? { group: tracked } : { child: tracked });
+  run.leaks.push(detached ? { group: tracked } : { child: tracked });
   return tracked;
 }
 
-// Waits up to `ms` for the direct child to exit; true when it has, false when
-// the limit passes first.
-function waitExit(child, ms, timers) {
-  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = value => {
-      if (settled) return;
-      settled = true;
-      timers.clearTimeout(handle);
-      child.removeListener("exit", onExit);
-      resolve(value);
-    };
-    const onExit = () => finish(true);
-    const handle = timers.setTimeout(() => finish(false), ms);
-    child.once("exit", onExit);
-  });
-}
-
-// POSIX force: SIGKILL to the child's process group; a group already gone
-// (ESRCH) counts as forced.
-function forceGroup(host, pid) {
+// Whether `work` ended within `ms`; any failure but this wait's own limit is thrown.
+async function endedWithin(run, what, work, ms) {
+  const deadline = new TimedOut(what, ms);
   try {
-    host.kill(-pid, "SIGKILL");
-    return "ok";
+    await bounded(what, work, { ms, timers: run.timers, note: run.note, deadline });
+    return true;
   } catch (error) {
-    return error.code === "ESRCH" ? "ok" : error;
+    if (error === deadline) return false;
+    throw error;
   }
 }
 
-// Windows force: a synchronous taskkill over the tree while the child is
-// unexited, following endTree's status, timeout and error precedence.
+// Asks for the stop within `ms`: "none" without a request, "ok" when it
+// answered, and its failure otherwise, so the rest of the stop still runs.
+async function ask(run, name, request, ms) {
+  if (!request) return "none";
+  try {
+    await bounded(`stop request for ${name}`, () => request(), { ms, timers: run.timers, note: run.note });
+    return "ok";
+  } catch (error) {
+    return error;
+  }
+}
+
+// POSIX force: SIGKILL to the child's process group.
+function forceGroup(host, pid) {
+  try {
+    host.kill(-pid, "SIGKILL");
+    return "sent";
+  } catch (error) {
+    return error.code === "ESRCH" ? "gone" : error;
+  }
+}
+
+// Windows force: a synchronous taskkill over the tree, while the child is unexited.
 function forceWindows(host, child, forceMs) {
-  if (child.exitCode !== null || child.signalCode !== null) return "skipped";
   const ended = host.spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"],
     { windowsHide: true, encoding: "utf8", timeout: forceMs });
-  if (ended.status === 0) return "ok";
-  // taskkill ran but the child exited on its own before it reached it: still
-  // our child's PID, since its handle is open, and no longer running.
+  if (ended.status === 0) return "sent";
+  // taskkill ran but the child exited on its own before it reached it: its
+  // handle is still open, so the PID is still ours, and it no longer runs.
   if (!ended.error) {
     try {
       host.kill(child.pid, 0);
     } catch (error) {
-      if (error.code === "ESRCH") return "ok";
+      if (error.code === "ESRCH") return "gone";
     }
   }
   return ended.error ?? new Error(`taskkill could not end process tree ${child.pid} (exit ${ended.status}): ${ended.stderr}`);
 }
 
-// Stops a child the harness started: request, a bounded grace wait, force, a
-// bounded wait, then one outcome in the run's stop ledger.
-export async function stop(run, name, tracked, options = {}) {
-  const { request = null, graceMs = 0, forceMs = FORCE_MS, host = nodeHost, timers = nodeTimers } = options;
+// Stops a child the harness started and resolves its outcome, or rejects with
+// StopFailed. The request and the wait for the exit share `graceMs`; force
+// then runs whatever came before (on POSIX also after a graceful exit, since
+// the group can outlive the child), and the exit is awaited up to `forceMs`.
+export async function stopTree(run, name, tracked, { request = null, graceMs = 0, forceMs = FORCE_MS, host = nodeHost } = {}) {
   const child = tracked.child;
-  const errors = [];
-  const requested = await boundedRequest(run, name, request, graceMs);
-  if (requested instanceof Error) errors.push(requested);
-  const graceful = await waitExit(child, graceMs, timers);
-  let forced;
-  if (host.platform === "win32") {
-    forced = graceful ? "skipped" : forceWindows(host, child, forceMs);
-  } else {
-    // The group can outlive the direct child, so POSIX forces it even then.
-    forced = forceGroup(host, tracked.pid);
-  }
-  const exited = graceful || await waitExit(child, forceMs, timers);
-  const outcome = { requested, graceful, forced, exited };
-  run.stops.push({ name, outcome });
-  for (const error of errors) run.recordFailure({ phase: "stop", name, error });
-  if (forced instanceof Error) run.recordFailure({ phase: "stop", name, error: forced });
-  if (!exited) {
-    // The child is treated as let go: its pipes are destroyed and its handle
-    // unref'd so the run's process can still exit.
-    run.recordFailure({ phase: "stop", name, error: new Error(`Child ${tracked.pid} did not exit after the stop`) });
-    for (const pipe of child.stdio ?? []) {
-      if (pipe && typeof pipe.destroy === "function") pipe.destroy();
-    }
+  const graceEnds = run.timers.now() + graceMs;
+  const outcome = { requested: await ask(run, name, request, graceMs), graceful: false, forced: "skipped", exited: false };
+  const graceLeft = graceEnds - run.timers.now();
+  outcome.graceful = hasExited(child) || (graceLeft > 0 && await endedWithin(run, `exit of ${name}`, () => tracked.exited, graceLeft));
+  if (host.platform !== "win32") outcome.forced = forceGroup(host, tracked.pid);
+  else if (!outcome.graceful) outcome.forced = forceWindows(host, child, forceMs);
+  outcome.exited = outcome.graceful || await endedWithin(run, `exit of ${name}`, () => tracked.exited, forceMs);
+  if (!outcome.exited) {
+    // The child is let go: its pipes are destroyed and its handle unref'd, so
+    // the run's process can still exit.
+    for (const pipe of child.stdio ?? []) pipe?.destroy?.();
     child.unref?.();
   }
+  if (failed(outcome)) throw new StopFailed(name, outcome);
   return outcome;
 }
 
-// Whether a pid the harness did not spawn is still alive: ESRCH means gone,
-// EPERM means alive, and any other error is unexpected.
+// Whether a pid the harness did not spawn is alive: ESRCH means gone, EPERM
+// alive, and any other error is the caller's.
 function alivePid(host, pid) {
   try {
     host.kill(pid, 0);
@@ -168,197 +165,82 @@ function alivePid(host, pid) {
   }
 }
 
-// Polls up to `ms` for the pid to go, calling `then(alive, error)` from the
-// timer that sees the change, so the stop can settle in that same step. A
-// `kill` that fails for another reason is handed back as an error, not thrown
-// from the timer.
-function pollPid(host, pid, ms, timers, then) {
-  const check = () => {
-    try {
-      return { alive: alivePid(host, pid) };
-    } catch (error) {
-      return { error };
-    }
-  };
-  const first = check();
-  if (first.error) {
-    then(false, first.error);
-    return;
+// Polls up to `ms` for the pid to go; true when it has.
+async function goneWithin(run, host, pid, ms) {
+  const until = run.timers.now() + ms;
+  for (;;) {
+    if (!alivePid(host, pid)) return true;
+    const left = until - run.timers.now();
+    if (left <= 0) return false;
+    await pause(Math.min(PID_POLL_MS, left), { timers: run.timers });
   }
-  if (!first.alive) {
-    then(false);
-    return;
-  }
-  let waited = 0;
-  const poll = () => {
-    waited += PID_POLL_MS;
-    const next = check();
-    if (next.error) {
-      then(false, next.error);
-      return;
-    }
-    if (!next.alive) {
-      then(false);
-      return;
-    }
-    if (waited >= ms) {
-      then(true);
-      return;
-    }
-    timers.setTimeout(poll, Math.min(PID_POLL_MS, ms - waited));
-  };
-  timers.setTimeout(poll, Math.min(PID_POLL_MS, ms));
 }
 
-// Stops a pid the harness did not spawn (the desktop daemon), observing exit
-// through kill(pid, 0) and forcing only while identity still holds.
-export function stopPid(run, name, pid, options = {}) {
-  const { request = null, graceMs = 0, forceMs = FORCE_MS, verify, host = nodeHost, timers = nodeTimers } = options;
-  return new Promise((resolve, reject) => {
-    const errors = [];
-    const complete = (requested, graceful, forced, alive, failure) => {
-      const exited = !alive;
-      if (failure) errors.push(failure);
-      const outcome = { requested, graceful, forced, exited };
-      run.stops.push({ name, outcome });
-      for (const error of errors) run.recordFailure({ phase: "stop", name, error });
-      if (forced instanceof Error) run.recordFailure({ phase: "stop", name, error: forced });
-      if (!exited && !failure) run.recordFailure({ phase: "stop", name, error: new Error(`Process ${pid} did not exit after the stop`) });
-      resolve(outcome);
-    };
-    const afterGrace = requested => {
-      pollPid(host, pid, graceMs, timers, (alive, error) => {
-        if (error) {
-          complete(requested, false, "skipped", true, error);
-          return;
-        }
-        if (!alive) {
-          complete(requested, true, "skipped", false);
-          return;
-        }
-        if (!verify) {
-          complete(requested, false, "skipped", true);
-          return;
-        }
-        Promise.resolve().then(() => verify()).then(verified => {
-          if (!verified) {
-            complete(requested, false, "skipped", true);
-            return;
-          }
-          let forced;
-          try {
-            host.kill(pid, "SIGKILL");
-            forced = "ok";
-          } catch (error) {
-            forced = error.code === "ESRCH" ? "ok" : error;
-          }
-          pollPid(host, pid, forceMs, timers, (stillAlive, pollError) => {
-            if (pollError) complete(requested, false, forced, true, pollError);
-            else complete(requested, false, forced, stillAlive);
-          });
-        }, error => {
-          complete(requested, false, error, true);
-        });
-      });
-    };
-    boundedRequest(run, name, request, graceMs).then(requested => {
-      if (requested instanceof Error) errors.push(requested);
+// Stops a pid the harness did not spawn (the desktop app's daemon), seeing its
+// exit through kill(pid, 0). It forces only a pid `verify` still says is the
+// one meant, and `verify` gets `forceMs` to answer. Same outcome and StopFailed
+// as stopTree.
+export async function stopPid(run, name, pid, { request = null, graceMs = 0, forceMs = FORCE_MS, verify, host = nodeHost } = {}) {
+  const graceEnds = run.timers.now() + graceMs;
+  const outcome = { requested: await ask(run, name, request, graceMs), graceful: false, forced: "skipped", exited: false };
+  try {
+    outcome.graceful = await goneWithin(run, host, pid, Math.max(0, graceEnds - run.timers.now()));
+    outcome.exited = outcome.graceful;
+    if (!outcome.graceful && verify
+      && await bounded(`identity of ${name}`, () => verify(), { ms: forceMs, timers: run.timers, note: run.note })) {
       try {
-        afterGrace(requested);
+        host.kill(pid, "SIGKILL");
+        outcome.forced = "sent";
       } catch (error) {
-        complete(requested, false, "skipped", true, error);
+        outcome.forced = error.code === "ESRCH" ? "gone" : error;
       }
-    }, reject);
-  });
+      outcome.exited = await goneWithin(run, host, pid, forceMs);
+    }
+  } catch (error) {
+    outcome.forced = error;
+  }
+  if (failed(outcome)) throw new StopFailed(name, outcome);
+  return outcome;
 }
 
-// Waits for the output to end after the command has ended, or at `forceMs`, so
-// output a descendant still holds does not hold the command open forever.
-function settleOutput(outputEnd, forceMs, timers) {
-  return new Promise(resolve => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      timers.clearTimeout(handle);
-      resolve();
-    };
-    const handle = timers.setTimeout(finish, forceMs);
-    outputEnd.then(finish);
-  });
-}
-
-// Runs a tracked command with collected output, stopping it on abort or timeout
-// and rejecting with its exit code, signal, timeout flag and output.
-export async function run(runContext, name, command, args, options = {}) {
-  const { input, signal, timeout, shell = false, env, cwd, host = nodeHost, timers = nodeTimers, forceMs = FORCE_MS } = options;
+// Runs a command to its end and resolves its output, or rejects CommandFailed.
+// A `timeout` or an abort of `signal` stops its tree; without either it runs
+// as long as it needs. Its output must end (each pipe read to its end) within
+// `forceMs` of the command ending, so output a descendant holds open fails it
+// instead of holding it.
+export async function runCommand(run, name, command, args, { input, signal, timeout = Infinity, shell = false, env, cwd,
+  host = nodeHost, forceMs = FORCE_MS } = {}) {
   // A shell command is one fixed string the host resolves (Windows npm.cmd);
   // arguments to it could be spliced into the shell line.
   if (shell && args.length > 0) throw new TypeError(`A shell command takes a fixed string and no arguments: ${command}`);
-  const tracked = await spawnTracked(runContext, name, command, args, { host, timers, shell, env, cwd, windowsHide: true });
+  const tracked = await spawnTracked(run, name, command, args, { host, shell, env, cwd, windowsHide: true });
   const child = tracked.child;
-  let stdout = "";
-  let stderr = "";
-  let stdinError = null;
-  for (const [pipe, add] of [[child.stdout, chunk => { stdout += chunk; }], [child.stderr, chunk => { stderr += chunk; }]]) {
-    if (!pipe) continue;
+  const output = { stdout: "", stderr: "" };
+  const pipes = [["stdout", child.stdout], ["stderr", child.stderr]].filter(([, pipe]) => pipe);
+  for (const [key, pipe] of pipes) {
     pipe.setEncoding?.("utf8");
-    pipe.on("data", add);
+    pipe.on("data", chunk => { output[key] += chunk; });
   }
-  child.stdin?.on("error", error => {
-    if (!stdinError) stdinError = error;
-  });
-  if (input !== undefined) child.stdin?.end(input);
-  else child.stdin?.end();
+  const outputEnded = Promise.all(pipes.map(([, pipe]) => new Promise(resolve => { pipe.once("end", resolve); })));
+  let cause;
+  child.stdin?.on("error", error => { cause ??= error; });
+  child.stdin?.end(input);
 
-  const outputs = [child.stdout, child.stderr].filter(pipe => pipe);
-  const outputEnd = Promise.all(outputs.map(pipe => new Promise(resolve => {
-    pipe.once("end", resolve);
-    pipe.once("close", resolve);
-  })));
-
-  let timeoutHandle;
-  let onAbort;
-  const cleanupTimers = () => {
-    if (timeoutHandle !== undefined) timers.clearTimeout(timeoutHandle);
-    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-  };
-  const timed = timeout === undefined ? null : new Promise(resolve => {
-    timeoutHandle = timers.setTimeout(() => resolve("timeout"), timeout);
-  });
-  const aborted = !signal ? null : new Promise(resolve => {
-    onAbort = () => resolve("abort");
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort, { once: true });
-  });
-  // Only the command's own exit, timeout or abort ends it; a command with no
-  // timeout therefore runs as long as it needs. The output after it is bounded
-  // separately, below.
-  const first = await Promise.race([
-    tracked.exited.then(exit => ({ exit })),
-    ...(timed ? [timed] : []),
-    ...(aborted ? [aborted] : []),
-  ]);
-  cleanupTimers();
-  const timedOut = first === "timeout";
-  const wasAborted = first === "abort";
-  if (timedOut || wasAborted) {
+  let stop;
+  try {
+    await bounded(name, () => tracked.exited, { ms: timeout, signal, timers: run.timers, note: run.note });
+  } catch (cut) {
+    cause = cut;
     try {
-      await stop(runContext, name, tracked, { request: null, graceMs: 0, forceMs, host, timers });
+      await stopTree(run, name, tracked, { graceMs: 0, forceMs, host });
     } catch (error) {
-      runContext.recordFailure({ phase: "stop", name, error });
+      stop = error;
     }
   }
-  await settleOutput(outputEnd, forceMs, timers);
-  const code = child.exitCode;
-  const signalCode = child.signalCode;
-  if (!timedOut && !wasAborted && code === 0 && !stdinError) return { stdout, stderr };
-  const error = new Error(`Command ${name} failed`);
-  error.code = code;
-  error.signal = signalCode;
-  error.timedOut = timedOut;
-  error.stdout = stdout;
-  error.stderr = stderr;
-  if (stdinError) error.cause = stdinError;
-  throw error;
+  if (hasExited(child) && !await endedWithin(run, `output of ${name}`, () => outputEnded, forceMs)) {
+    cause ??= new TimedOut(`output of ${name}`, forceMs);
+    for (const [, pipe] of pipes) pipe.destroy();
+  }
+  if (cause === undefined && child.exitCode === 0) return output;
+  throw new CommandFailed(name, { code: child.exitCode, signal: child.signalCode, ...output, cause, stop });
 }

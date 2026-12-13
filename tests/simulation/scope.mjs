@@ -1,44 +1,41 @@
-// The run scope shared by the simulation and E2E suites (design §8, C1–C7): the
-// one owner of what a run acquires, how it is released, and how every failure
-// reaches the run's reports. All timing goes through the injected `timers`, and
-// a signal arrives through the injected `process`, so the unit tests drive both.
-import { rename, writeFile } from "node:fs/promises";
+// The run of a simulation or E2E suite: what it acquires, how that is released,
+// and how every failure reaches its reports (docs/testing.md, "The run").
+//
+// A runner is sequential: a promise is awaited where it is made, so when a
+// scope ends none of its work is still running, and the only place work can be
+// left behind is a wait that reached its limit (`bounded`). That is why a scope
+// is no more than a list of releases, an interrupt no more than an abort of the
+// run's signal, and the run's end one function read from top to bottom.
+import { renameSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
+import { DeadlineExceeded, Stopped, bounded as within, pause as pauseFor } from "../../server/deadline.ts";
 import { failureOf } from "../../shared/wait-all.ts";
 
-// How long an acquisition's start may take before the scope stops waiting for
-// it: a local start is a client connect or a daemon spawn, and the value it
-// resolves with late is released at once.
-const ACQUIRE_MS = 30_000;
-// How long one release may take: a client closes, a browser shuts down, a daemon
-// stops, so a release that hangs must not hold the rest.
+// How long one release may take: a client closes, a browser shuts down, a
+// daemon stops. A release that hangs must not hold the rest.
 const RELEASE_MS = 30_000;
-// How long an owned operation may take before the caller stops waiting for it;
-// callers pass their own limit, and this only bounds a forgotten one.
-const OWN_MS = 60_000;
-// How long one report write may take before the publication gives up on it.
-const PUBLISH_MS = 30_000;
-// How long the run's end waits for outstanding owned work before it marks what
-// is left abandoned: long enough for an in-flight read to settle.
-const SETTLE_MS = 15_000;
+// How long the run's whole end may take, from its first release to its
+// reports: every stop in a run at its own limit still fits, and a run that
+// cannot end still reports and exits.
+const TEARDOWN_MS = 300_000;
+// How long the leak check waits for a port to answer or refuse.
+const PORT_MS = 5000;
+// The pause between two attempts of a polling wait.
+const POLL_MS = 150;
 
-// Something was asked of a scope that has already begun ending.
-export class ScopeClosed extends Error {
-  name = "ScopeClosed";
+// The runners keep real time. Unlike the plugin's own timers these hold the
+// process open: a runner that is waiting must not exit.
+export const realTimers = {
+  setTimeout: (callback, ms) => setTimeout(callback, ms),
+  clearTimeout: handle => clearTimeout(handle),
+  now: () => performance.now(),
+};
 
-  // `scope` is the scope that closed and `what` the acquisition it refused.
-  constructor(scope, what) {
-    super(`The scope has closed: ${what} can no longer start`);
-    this.scope = scope;
-    this.what = what;
-  }
-}
-
-// An owned operation did not settle before its deadline.
+// A wait reached its limit. The work it waited for may still be running.
 export class TimedOut extends Error {
   name = "TimedOut";
 
-  // `what` names the operation and `ms` the limit it passed.
+  // `what` names the work and `ms` the limit it passed.
   constructor(what, ms) {
     super(`${what} did not end within ${ms} ms`);
     this.what = what;
@@ -46,192 +43,133 @@ export class TimedOut extends Error {
   }
 }
 
-// Owned work was still pending when the run took its reports.
-export class Abandoned extends Error {
-  name = "Abandoned";
+// A polling wait did not see its condition before its deadline.
+export class WaitTimedOut extends TimedOut {
+  name = "WaitTimedOut";
 
-  // `what` names the operation and `ms` the limit it had.
-  constructor(what, ms) {
-    super(`${what} was still pending after ${ms} ms`);
-    this.what = what;
-    this.ms = ms;
+  // `label` names the condition, `timeout` the limit, and `cause` the last
+  // failure the caller asked to retry, when there was one.
+  constructor(label, timeout, cause) {
+    super(label, timeout);
+    this.message = `Timed out: ${label} after ${timeout} ms`;
+    this.label = label;
+    this.timeout = timeout;
+    this.cause = cause;
   }
 }
 
-// Whether a failure is the harness's own stop rather than a fault: the scope
-// closing, a deadline, or an abandoned wait, also when an operation honouring
-// its abort signal rejects with Node's AbortError carrying that stop as cause.
-export function isExpectedStop(error) {
-  if (error instanceof ScopeClosed || error instanceof TimedOut || error instanceof Abandoned) return true;
-  return error?.code === "ABORT_ERR" && error.cause !== undefined && isExpectedStop(error.cause);
+// The run was told to stop by `signal`.
+export class Interrupted extends Error {
+  name = "Interrupted";
+
+  constructor(signal) {
+    super(`Interrupted by ${signal}`);
+    this.signal = signal;
+  }
 }
 
-// A promise and the one function that settles it, so a wait for the work to end
-// never rejects and never needs the resolver handed out through a collection.
-function change() {
-  let fire;
-  const promise = new Promise(resolve => { fire = resolve; });
-  return { promise, fire };
+// Text for stderr for a failure of any value.
+const textOf = error => (error instanceof Error ? error.stack ?? `${error.name}: ${error.message}` : String(error));
+
+// Without a run, a failure with no caller still fails the process, on stderr.
+function noteOnStderr(failure) {
+  process.exitCode = 1;
+  process.stderr.write(`${textOf(failure.error)}\n`);
 }
 
-// Text a report can carry for a failure of any value, including a value that
-// cannot be serialized; the serialization failure is kept, not dropped.
-function describeError(error) {
-  if (error instanceof Error) return error.stack ?? `${error.name}: ${error.message}`;
+// Waits for `work(signal)` up to `ms`, or until `signal` aborts. At either the
+// wait rejects (with `deadline`, or with the abort's reason), aborts the
+// work's own signal with that same error, and stops following the work: a
+// failure the work ends with later goes to `note`, unless it is that very
+// error or carries it as its cause, which is the work honouring the abort.
+// Work that fails in time reaches the caller alone.
+export function bounded(what, work, { ms, signal, timers = realTimers, note = noteOnStderr, deadline = new TimedOut(what, ms) }) {
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  const own = new AbortController();
+  // The error this wait gave up with, once it has.
+  let gaveUp;
+  // The work's own failure, so a deadline it fails with is not taken for this wait's.
+  let failed = false;
+  const started = Promise.resolve().then(() => work(own.signal)).catch(error => { failed = true; throw error; });
+  const late = error => {
+    if (error === gaveUp || error?.cause === gaveUp) return;
+    note({ phase: "late", name: what, error });
+  };
+  return within(started, ms, timers, late, signal).catch(error => {
+    if (failed) throw error;
+    if (error instanceof DeadlineExceeded) gaveUp = deadline;
+    else if (error instanceof Stopped) gaveUp = signal.reason;
+    else throw error;
+    own.abort(gaveUp);
+    throw gaveUp;
+  });
+}
+
+// A pause of `ms` that an abort of `signal` ends with its reason.
+export async function pause(ms, { signal, timers = realTimers } = {}) {
   try {
-    return typeof error === "string" ? error : JSON.stringify(error);
-  } catch (serializationError) {
-    return `${String(error)} (unserializable: ${String(serializationError)})`;
+    await pauseFor(ms, timers, signal);
+  } catch (error) {
+    if (error instanceof Stopped) throw signal.reason;
+    throw error;
   }
 }
 
-// One scope in the run's tree: the root is the run itself, and each child is a
-// check or scenario whose work runs while its own releases are held.
+// Polls `fn` until it returns a truthy value or `timeout` passes. `fn` gets a
+// signal aborted when the wait ends. A falsy value means "not yet"; a thrown
+// error rejects at once unless `retry` names it, so a wait retries only what
+// its caller knows to be "not yet".
+export async function waitFor(fn, label, timeout = 45_000, { retry, signal, timers = realTimers, note = noteOnStderr } = {}) {
+  const until = timers.now() + timeout;
+  let lastRetried;
+  for (;;) {
+    const left = until - timers.now();
+    const deadline = new WaitTimedOut(label, timeout, lastRetried);
+    if (left <= 0) throw deadline;
+    try {
+      const value = await bounded(label, attemptSignal => fn({ signal: attemptSignal }), { ms: left, signal, timers, note, deadline });
+      if (value) return value;
+    } catch (error) {
+      if (error === deadline || (signal?.aborted && error === signal.reason)) throw error;
+      if (!retry?.(error)) throw error;
+      lastRetried = error;
+    }
+    await pause(Math.min(POLL_MS, Math.max(0, until - timers.now())), { signal, timers });
+  }
+}
+
+// The releases one function call registered, in order. Only the function that
+// opened the scope ends it (`within`, or the run for its root), after the work
+// inside has settled, so a scope has no end of its own to call.
 class Scope {
-  constructor(run, name) {
+  #releases = [];
+
+  constructor(run) {
     this.run = run;
-    this.name = name;
-    this.controller = new AbortController();
-    this.signal = this.controller.signal;
-    this.entries = [];
-    this.admissions = new Set();
-    this.ending = false;
-    this.ended = null;
+    this.signal = run.signal;
   }
 
-  // A scope is closed once its end begins or the run has been interrupted.
-  get closed() {
-    return this.ending || this.run.interrupted !== null;
+  // Registers the release of something that already exists.
+  add(name, release, { ms = RELEASE_MS } = {}) {
+    this.#releases.push({ name, release, ms });
   }
 
-  // Acquires a value whose start runs under `own` and whose release the scope
-  // holds from the moment it resolves; a value that resolves after the end
-  // began is released at once and the acquirer gets ScopeClosed.
-  acquire(name, start, release, { ms = ACQUIRE_MS } = {}) {
-    const admission = (async () => {
-      if (this.closed) throw new ScopeClosed(this, name);
-      const started = Promise.resolve().then(() => start(this.signal));
-      const value = await this.own(name, started, {
-        ms,
-        foreground: true,
-        // The wait ended on a deadline or an interrupt but the start still
-        // resolved: the scope owns the value and releases it itself.
-        onLateValue: late => this.releaseLate(name, release, late),
-      });
-      if (this.closed) {
-        await this.releaseLate(name, release, value);
-        throw new ScopeClosed(this, name);
-      }
-      const entry = { name, release, value, handle: null };
-      this.entries.push(entry);
-      entry.handle = makeHandle(this, entry, name);
-      return entry.handle;
-    })();
-    this.admissions.add(admission);
-    return admission;
+  // Acquires a value and registers its release. `acquire` gets the run's
+  // signal, and undoes its own partial work before it rejects. Nothing starts
+  // once the run is interrupted; a value acquired across the interrupt is
+  // registered like any other and released in its turn.
+  async use(name, acquire, release, options) {
+    this.signal.throwIfAborted();
+    const value = await acquire(this.signal);
+    this.add(name, () => release(value), options);
+    return value;
   }
 
-  // Registers a release for something made synchronously; its release takes no
-  // value and runs with the rest when the scope ends.
-  defer(name, release) {
-    this.entries.push({ name, release, value: undefined, handle: null });
-  }
-
-  // Holds an operation the caller may stop waiting for: it settles with the
-  // promise before `ms`, and otherwise rejects TimedOut, runs `onTimeout`, and
-  // keeps both the promise and the timeout action's late failure for the run.
-  own(name, promise, { ms = OWN_MS, onTimeout, foreground = true, onLateValue, track = true } = {}) {
-    const run = this.run;
-    const source = Promise.resolve(promise);
-    const settled = change();
-    const operation = { name, ms, scope: this, pending: true, settled: settled.promise, outer: null, taken: false };
-    // A release wrapper is bounded by own but is not outstanding work the
-    // run's settle wait should report abandoned.
-    if (track) run.owned.add(operation);
-    const abortSignal = foreground ? this.signal : null;
-    let done = false;
-    let timer;
-    let abort;
-    const clear = () => {
-      if (timer !== undefined) run.timers.clearTimeout(timer);
-      if (abortSignal && abort) abortSignal.removeEventListener("abort", abort);
-    };
-    const outer = new Promise((resolve, reject) => {
-      const finishResolve = value => {
-        if (done) return false;
-        done = true;
-        clear();
-        resolve(value);
-        return true;
-      };
-      const finishReject = error => {
-        if (done) return false;
-        done = true;
-        clear();
-        reject(error);
-        return true;
-      };
-      // A scope's own end does not cut an operation it has already taken over;
-      // that operation keeps its own deadline. An interrupt ends everything.
-      abort = () => {
-        if (operation.taken && run.interrupted === null) return;
-        finishReject(new ScopeClosed(this, name));
-      };
-      timer = run.timers.setTimeout(() => {
-        if (!finishReject(new TimedOut(name, ms))) return;
-        if (onTimeout) {
-          try {
-            const result = onTimeout();
-            Promise.resolve(result).then(() => {}, error => run.recordFailure({ name, error }));
-          } catch (error) {
-            run.recordFailure({ name, error });
-          }
-        }
-      }, ms);
-      if (abortSignal) {
-        if (abortSignal.aborted) {
-          // An end that began before this operation started does not cut it:
-          // it has a caller and its own deadline. An interrupt still does.
-          if (!(this.ending && run.interrupted === null)) abort();
-        } else {
-          abortSignal.addEventListener("abort", abort, { once: true });
-        }
-      }
-      source.then(
-        value => {
-          operation.pending = false;
-          settled.fire();
-          if (finishResolve(value)) return;
-          if (!onLateValue) return;
-          try {
-            Promise.resolve(onLateValue(value)).then(() => {}, error => run.recordFailure({ name, error }));
-          } catch (error) {
-            run.recordFailure({ name, error });
-          }
-        },
-        error => {
-          operation.pending = false;
-          settled.fire();
-          // A failure after this operation settled (a deadline, an interrupt or
-          // a scope's end) is the run's; one delivered in time is the caller's.
-          if (done) {
-            if (!isExpectedStop(error)) run.recordFailure({ name, error });
-            return;
-          }
-          finishReject(error);
-        },
-      );
-    });
-    operation.outer = outer;
-    return outer;
-  }
-
-  // Runs `work` in a child scope, then ends the child and rethrows one failure
-  // combining the work's own failure with every release failure, in that order.
-  async child(name, work) {
-    if (this.closed) throw new ScopeClosed(this, name);
-    const child = new Scope(this.run, name);
-    this.run.scopes.add(child);
+  // Runs `work` in a child scope, releases what it registered, and gives back
+  // its value or throws its failure together with every release failure.
+  async within(work) {
+    this.signal.throwIfAborted();
+    const child = new Scope(this.run);
     const failures = [];
     let value;
     try {
@@ -239,330 +177,152 @@ class Scope {
     } catch (error) {
       failures.push(error);
     }
-    const releaseFailures = await child.end();
-    this.run.scopes.delete(child);
-    for (const failure of releaseFailures) failures.push(failure.error);
+    for (const failure of await child.release()) failures.push(failure.error);
     if (failures.length > 0) throw failureOf(failures);
     return value;
   }
 
-  // Ends the scope once: takes over work still pending, aborts the foreground
-  // signal, awaits admitted starts, runs releases in reverse order, and resolves
-  // their failures.
-  end() {
-    if (this.ended) return this.ended;
-    this.ending = true;
-    // Work still pending here has lost its caller (end runs after the scope's
-    // work settled), so the run owns its outcome from now on.
-    for (const operation of this.run.owned) {
-      if (operation.scope !== this || !operation.pending || operation.taken) continue;
-      operation.taken = true;
-      operation.outer.catch(error => {
-        // The scope's own end or the deadline is an expected stop, not a failure.
-        if (isExpectedStop(error)) return;
-        this.run.recordFailure({ name: operation.name, error });
-      });
-    }
-    this.controller.abort();
-    this.ended = this.finishEnd();
-    return this.ended;
-  }
-
-  async finishEnd() {
-    while (this.admissions.size > 0) {
-      const admissions = [...this.admissions];
-      this.admissions.clear();
-      // A refused acquisition is its acquirer's failure; here it only has to be
-      // awaited, so each outcome is read rather than discarded.
-      await Promise.all(admissions.map(admission => admission.then(() => null, error => error)));
-    }
+  // Runs every release in reverse order, each up to its limit, and resolves
+  // the failures. The run's signal is not passed: an interrupt never cuts a
+  // release.
+  async release() {
     const failures = [];
-    const entries = this.entries.splice(0).reverse();
-    for (const entry of entries) {
+    for (const { name, release, ms } of this.#releases.splice(0).reverse()) {
       try {
-        await this.own(entry.name, Promise.resolve().then(() => entry.release(entry.value)), {
-          ms: RELEASE_MS,
-          foreground: false,
-          track: false,
-        });
+        await bounded(`release ${name}`, () => release(), { ms, timers: this.run.timers, note: this.run.note });
       } catch (error) {
-        failures.push({ name: entry.name, error });
+        failures.push({ phase: "release", name, error });
       }
     }
     return failures;
   }
-
-  // Releases a value that arrived after the scope stopped waiting for it, and
-  // keeps the release's own failure for the run.
-  async releaseLate(name, release, value) {
-    try {
-      await release(value);
-    } catch (error) {
-      this.run.recordFailure({ name, error });
-    }
-  }
-
-  // Registers a leak target the run's final check inspects: a port, a process
-  // group or a tracked child.
-  leakCheck(target) {
-    this.run.leaks.push(target);
-  }
 }
 
-// The handle for an acquired value: `value` follows a replacement, and
-// `replace` releases the old value, calls onStopped, then starts and registers
-// the new value in the entry's old position.
-function makeHandle(scope, entry, name) {
-  return {
-    get value() {
-      return entry.value;
-    },
-    // Releases the old value, calls onStopped, then starts and registers a new
-    // value in the entry's old position; a failed old release removes the entry
-    // and rejects with that failure, and a closed scope refuses the replacement.
-    replace(start, { onStopped } = {}) {
-      const admission = (async () => {
-        if (scope.closed) throw new ScopeClosed(scope, name);
-        try {
-          await entry.release(entry.value);
-        } catch (error) {
-          const index = scope.entries.indexOf(entry);
-          if (index >= 0) scope.entries.splice(index, 1);
-          throw error;
-        }
-        if (onStopped) await onStopped();
-        if (scope.closed) throw new ScopeClosed(scope, name);
-        const started = Promise.resolve().then(() => start(scope.signal));
-        const value = await scope.own(name, started, {
-          ms: ACQUIRE_MS,
-          foreground: true,
-          onLateValue: late => scope.releaseLate(name, entry.release, late),
-        });
-        if (scope.closed) {
-          await scope.releaseLate(name, entry.release, value);
-          throw new ScopeClosed(scope, name);
-        }
-        entry.value = value;
-        return entry.handle;
-      })();
-      scope.admissions.add(admission);
-      return admission;
-    },
-  };
+// Writes one report file whole or not at all, without yielding: no signal and
+// no other write can come between its steps.
+export function writeReport(path, text) {
+  const temporary = `${path}.tmp`;
+  writeFileSync(temporary, text);
+  renameSync(temporary, path);
 }
 
-// The run's root scope and the ledger every failure and stop reaches.
-class Run extends Scope {
-  constructor({ timers = globalThis, signals = ["SIGINT", "SIGTERM"], process: proc = globalThis.process, onLateFailure } = {}) {
-    super(null, "run");
-    this.run = this;
-    this.timers = timers;
-    this.process = proc;
-    this.owned = new Set();
-    this.scopes = new Set([this]);
-    this.leaks = [];
-    this.failures = [];
-    this.stops = [];
-    this.checks = [];
-    this.interrupted = null;
-    this.snapshotted = false;
-    this.onLateFailure = onLateFailure ?? (failure => {
-      globalThis.process.stderr.write(`${describeError(failure.error)}\n`);
-    });
-    this.listeners = new Map();
-    for (const name of signals) {
-      const listener = () => this.handleSignal(name);
-      this.listeners.set(name, listener);
-      this.process.on(name, listener);
-    }
-  }
-
-  // The first signal records the interrupt, sets the failing exit code and
-  // aborts every open scope; the second exits at once with 130.
-  handleSignal(name) {
-    if (this.interrupted !== null) {
-      this.process.exit(130);
-      return;
-    }
-    this.interrupted = name;
-    this.process.exitCode = 1;
-    for (const scope of this.scopes) scope.controller.abort();
-  }
-
-  // Keeps a failure until the snapshot, then reports it beside the reports and
-  // fails the exit code.
-  recordFailure(failure) {
-    if (this.snapshotted) {
-      this.process.exitCode = 1;
-      this.onLateFailure(failure);
-      return;
-    }
-    this.failures.push(failure);
-  }
-
-  // Freezes the run's ledgers so a later failure cannot change what the reports
-  // were rendered from.
-  snapshot() {
-    this.snapshotted = true;
-    return {
-      interrupted: this.interrupted,
-      failures: this.failures.slice(),
-      checks: this.checks.slice(),
-      stops: this.stops.slice(),
-    };
-  }
-
-  removeSignalHandlers() {
-    for (const [name, listener] of this.listeners) this.process.removeListener(name, listener);
-    this.listeners.clear();
-  }
-}
-
-// Creates the run's root scope with its failure, stop and check ledgers and its
-// signal handlers; the caller removes the handlers after publication.
-export function createRun(options) {
-  return new Run(options);
-}
-
-// One leak target's failure, or null when what it names is gone; a port that
-// refuses, a group that no longer exists and a tracked child that exited pass.
-async function leakOf(run, target) {
+// One leak target's failure, or null when what it names is gone: a port that
+// refuses, a process group that no longer exists, a child that has exited.
+async function leakOf(run, proc, target) {
   if ("port" in target) {
-    const port = target.port;
-    const state = await portState(port);
+    const state = await bounded(`port ${target.port}`, () => portState(target.port), { ms: PORT_MS, timers: run.timers, note: run.note });
     if (state === null) return null;
-    if (state === true) return new Error(`Port ${port} still accepts connections`);
-    return state;
+    return state === true ? new Error(`Port ${target.port} still accepts connections`) : state;
   }
   if ("group" in target) {
     const pid = target.group.pid;
     try {
-      run.process.kill(-pid, 0);
+      proc.kill(-pid, 0);
       return new Error(`Process group ${pid} still exists`);
     } catch (error) {
-      if (error.code === "ESRCH") return null;
-      return error;
+      return error.code === "ESRCH" ? null : error;
     }
   }
-  if ("child" in target) {
-    const child = target.child.child;
-    if (child.exitCode !== null || child.signalCode !== null) return null;
-    return new Error(`Child ${target.child.pid} has not exited`);
-  }
-  return null;
+  const child = target.child.child;
+  return child.exitCode !== null || child.signalCode !== null ? null : new Error(`Child ${target.child.pid} has not exited`);
 }
 
 // Whether anything accepts on `port`: true when it does, null when the port
-// refuses (ECONNREFUSED), and the error when the check could not tell.
+// refuses, and the error when the check could not tell.
 function portState(port) {
   return new Promise(resolve => {
-    let settled = false;
-    let socket;
-    const done = result => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      resolve(result);
-    };
-    socket = createConnection({ port, host: "127.0.0.1" });
-    socket.once("connect", () => done(true));
-    socket.once("error", error => done(error.code === "ECONNREFUSED" ? null : error));
+    const socket = createConnection({ port, host: "127.0.0.1" });
+    socket.once("connect", () => { socket.destroy(); resolve(true); });
+    socket.once("error", error => { socket.destroy(); resolve(error.code === "ECONNREFUSED" ? null : error); });
   });
 }
 
-// Waits up to `settleMs` for owned work still pending, and returns the
-// operations that were still pending when the limit passed.
-async function settleOwned(run, settleMs) {
-  const pending = () => [...run.owned].filter(operation => operation.pending);
-  if (pending().length === 0) return [];
-  const deadline = change();
-  const handle = run.timers.setTimeout(() => deadline.fire(), settleMs);
-  await Promise.race([Promise.all(pending().map(operation => operation.settled)).then(() => {}), deadline.promise]);
-  run.timers.clearTimeout(handle);
-  return pending();
-}
+// Runs a whole suite: `work(root)`, then the root's releases, the post-release
+// checks, the leak check and retention, then `publish(outcome)` and the exit.
+//
+// - A failure of any step is kept and the next step still runs; the outcome is
+//   `failed` when there is any failure or an interrupt, and the exit code
+//   follows it.
+// - The first SIGINT or SIGTERM aborts the run's signal with `Interrupted`.
+//   Whatever is waiting on it rejects and the run ends as on any failure,
+//   without the post-release checks and retention. A second signal, or one
+//   after the reports are written, exits at once with 130.
+// - `publish` is synchronous and runs once, so a report is never half
+//   written, rewritten or overtaken. A failure noted after it goes to stderr
+//   with a failing exit code.
+// - One limit covers everything after the work (`teardownMs`): past it the run
+//   publishes a failed outcome and exits. The limits inside it say what hung;
+//   that the run ends rests on this one.
+// - The run exits by itself once published, so work a wait left behind cannot
+//   hold the process open.
+export async function runHarness(work, { publish, postRelease, leakCheck, retention, teardownMs = TEARDOWN_MS,
+  timers = realTimers, process: proc = process, signals = ["SIGINT", "SIGTERM"] }) {
+  const controller = new AbortController();
+  const failures = [];
+  let interrupted = null;
+  let outcome = null;
+  const note = failure => {
+    if (outcome === null) {
+      failures.push(failure);
+      return;
+    }
+    proc.exitCode = 1;
+    proc.stderr.write(`${textOf(failure.error)}\n`);
+  };
+  const run = { signal: controller.signal, timers, note, leaks: [] };
+  for (const name of signals) {
+    proc.on(name, () => {
+      if (interrupted !== null || outcome !== null) {
+        proc.exit(130);
+        return;
+      }
+      interrupted = name;
+      controller.abort(new Interrupted(name));
+    });
+  }
+  const finish = () => {
+    if (outcome !== null) return;
+    outcome = { result: interrupted !== null || failures.length > 0 ? "failed" : "passed", interrupted, failures: failures.slice() };
+    if (outcome.result === "failed") proc.exitCode = 1;
+    try {
+      const written = publish(outcome);
+      if (written !== undefined) throw new TypeError("publish must write its reports synchronously and return nothing");
+    } catch (error) {
+      proc.exitCode = 1;
+      proc.stderr.write(`${textOf(error)}\n`);
+    }
+  };
+  const step = async (phase, fn) => {
+    try {
+      await fn();
+    } catch (error) {
+      failures.push({ phase, error });
+    }
+  };
 
-// Runs a whole suite's work: records its failure, ends the run, runs the
-// post-release checks, the leak check, retention and the settle wait, then
-// snapshots and publishes the outcome.
-export async function runScope(work, { run, postRelease, retention, publish, settleMs = SETTLE_MS }) {
-  const outcome = { interrupted: run.interrupted, failures: run.failures, checks: run.checks, stops: run.stops };
-  try {
-    await work(run);
-  } catch (error) {
-    run.failures.push({ phase: "work", error });
-  }
-  let releaseFailures;
-  try {
-    releaseFailures = await run.end();
-  } catch (error) {
-    releaseFailures = [{ name: "run", error }];
-  }
-  for (const failure of releaseFailures) run.failures.push({ phase: "release", name: failure.name, error: failure.error });
-  if (postRelease) {
-    try {
-      await postRelease(run);
-    } catch (error) {
-      run.failures.push({ phase: "post-release", error });
+  const root = new Scope(run);
+  await step("work", () => work(root));
+  const watchdog = timers.setTimeout(() => {
+    failures.push({ phase: "teardown", error: new TimedOut("the run's end", teardownMs) });
+    finish();
+    proc.exit(1);
+  }, teardownMs);
+  failures.push(...await root.release());
+  if (postRelease && interrupted === null) await step("post-release", () => postRelease(run));
+  await step("leak", async () => {
+    if (leakCheck) await leakCheck(run);
+    for (const target of run.leaks) {
+      const leak = await leakOf(run, proc, target);
+      if (leak) failures.push({ phase: "leak", error: leak });
     }
-  }
-  for (const target of run.leaks) {
-    const error = await leakOf(run, target);
-    if (error) run.failures.push({ phase: "leak", error });
-  }
-  if (retention) {
-    try {
-      await retention(outcome);
-    } catch (error) {
-      run.failures.push({ phase: "retention", error });
-    }
-  }
-  for (const operation of await settleOwned(run, settleMs)) {
-    run.failures.push({ phase: "abandoned", name: operation.name, error: new Abandoned(operation.name, operation.ms) });
-  }
-  Object.assign(outcome, run.snapshot());
-  outcome.result = outcome.interrupted || outcome.failures.length > 0 ? "failed" : "passed";
-  if (publish) await publish(outcome);
+  });
+  if (retention && interrupted === null && failures.length === 0) await step("retention", () => retention(run));
+  timers.clearTimeout(watchdog);
+  if (outcome !== null) return outcome;
+  finish();
+  // The exit waits for what was already written to the two streams.
+  await new Promise(resolve => { proc.stdout.write("", resolve); });
+  await new Promise(resolve => { proc.stderr.write("", resolve); });
+  proc.exit(proc.exitCode ?? 0);
   return outcome;
-}
-
-// Reports a failed report write where no report can carry it: stderr, with the
-// failing exit code.
-function reportWriteFailure(run, error) {
-  if (run.process) run.process.exitCode = 1;
-  globalThis.process.stderr.write(`${describeError(error)}\n`);
-}
-
-// Writes every report from one snapshot, one writer per destination through a
-// temporary file and a rename; a first signal before all renames landed marks
-// the snapshot interrupted and publishes every file again with a new generation.
-export async function publishReports(run, outcome, files) {
-  let generation = 0;
-  const interruptedAtStart = run.interrupted;
-  const write = async (file, gen) => {
-    const temporary = `${file.path}.tmp-${gen}`;
-    try {
-      await writeFile(temporary, file.render(outcome));
-      // A superseded attempt never renames over a newer generation's file.
-      if (gen !== generation) return;
-      await rename(temporary, file.path);
-    } catch (error) {
-      reportWriteFailure(run, error);
-    }
-  };
-  const publishOnce = async () => {
-    generation += 1;
-    const gen = generation;
-    const writes = files.map(file => run.own(`publish ${file.path}`, write(file, gen), {
-      ms: PUBLISH_MS,
-      foreground: false,
-    }));
-    const outcomes = await Promise.all(writes.map(writeResult => writeResult.then(() => null, error => error)));
-    for (const error of outcomes) if (error) reportWriteFailure(run, error);
-  };
-  await publishOnce();
-  if (run.interrupted !== null && interruptedAtStart === null) {
-    outcome.interrupted = run.interrupted;
-    await publishOnce();
-  }
 }
