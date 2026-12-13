@@ -168,6 +168,8 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
     } });
   };
   async function start() {
+    // Nothing starts once the run is interrupted.
+    run.signal.throwIfAborted();
     const logPath = join(reportDir, `daemon-${++generation}.log`);
     if (launcher) {
       const launched = await launcher.start({ environment, home, target, logPath });
@@ -308,7 +310,6 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
       await pluginLog?.daemonEnding();
       await stop(options);
       await options.onStopped?.();
-      run.signal.throwIfAborted();
       await start();
     }),
     // Every entry of the plugin's log since the run started, each daemon's whole

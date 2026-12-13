@@ -183,8 +183,8 @@ check('the Android app installs and connects to the isolated daemon by direct co
   // Granted where there is something to grant: the permission exists from Android 13 (SDK 33),
   // and only for an app that requests it.
   const grantable = Number.isInteger(report.androidSdk) && report.androidSdk >= 33 && installed.includes(NOTIFICATIONS);
-  report.notificationPermission = grantable ? 'granted' : 'not applicable';
   if (grantable) await shell('pm', 'grant', PACKAGE, NOTIFICATIONS);
+  report.notificationPermission = grantable ? 'granted' : 'not applicable';
   // The device's 127.0.0.1:<port> reaches this host's daemon; the daemon sees a loopback client.
   const port = fixture.target.split(':').at(-1);
   await adb(['reverse', `tcp:${port}`, `tcp:${port}`]);

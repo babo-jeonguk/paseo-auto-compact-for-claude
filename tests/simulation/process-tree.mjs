@@ -181,24 +181,34 @@ async function goneWithin(run, host, pid, ms) {
 }
 
 // Stops a pid the harness did not spawn (the desktop app's daemon), seeing its
-// exit through kill(pid, 0). It forces only a pid `verify` still says is the
-// one meant, and `verify` gets `forceMs` to answer. Same outcome and StopFailed
-// as stopTree.
-export async function stopPid(run, name, pid, { request = null, graceMs = 0, forceMs = FORCE_MS, verify, host = nodeHost } = {}) {
-  const graceEnds = run.timers.now() + graceMs;
-  const outcome = { requested: await ask(run, name, request, graceMs), graceful: false, forced: "skipped", exited: false };
+// exit through kill(pid, 0). A pid number can pass to another process, so
+// `owned()` is asked, each time up to `forceMs`, before the request and again
+// before the force, and each step is awaited before the next: a pid that is
+// gone or no longer the one meant is left alone, and what was meant has then
+// exited. Same outcome and StopFailed as stopTree.
+export async function stopPid(run, name, pid, { owned, request = null, graceMs = 0, forceMs = FORCE_MS, host = nodeHost }) {
+  const outcome = { requested: "none", graceful: false, forced: "skipped", exited: false };
+  const mine = async () => alivePid(host, pid)
+    && await bounded(`identity of ${name}`, () => owned(), { ms: forceMs, timers: run.timers, note: run.note });
   try {
-    outcome.graceful = await goneWithin(run, host, pid, Math.max(0, graceEnds - run.timers.now()));
+    if (!await mine()) outcome.graceful = true;
+    else {
+      const graceEnds = run.timers.now() + graceMs;
+      outcome.requested = await ask(run, name, request, graceMs);
+      outcome.graceful = await goneWithin(run, host, pid, Math.max(0, graceEnds - run.timers.now()));
+    }
     outcome.exited = outcome.graceful;
-    if (!outcome.graceful && verify
-      && await bounded(`identity of ${name}`, () => verify(), { ms: forceMs, timers: run.timers, note: run.note })) {
-      try {
-        host.kill(pid, "SIGKILL");
-        outcome.forced = "sent";
-      } catch (error) {
-        outcome.forced = error.code === "ESRCH" ? "gone" : error;
+    if (!outcome.graceful) {
+      if (!await mine()) outcome.exited = true;
+      else {
+        try {
+          host.kill(pid, "SIGKILL");
+          outcome.forced = "sent";
+        } catch (error) {
+          outcome.forced = error.code === "ESRCH" ? "gone" : error;
+        }
+        outcome.exited = await goneWithin(run, host, pid, forceMs);
       }
-      outcome.exited = await goneWithin(run, host, pid, forceMs);
     }
   } catch (error) {
     outcome.forced = error;

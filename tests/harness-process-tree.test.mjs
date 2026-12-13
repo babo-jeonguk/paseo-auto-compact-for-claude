@@ -150,52 +150,58 @@ test('Windows force runs taskkill on the tree only while the child is unexited',
   assert.equal(calls.length, 1);
 });
 
-test('stopPid treats EPERM as alive, and never forces a pid whose identity no longer holds', async () => {
-  const { run, timers } = setup();
-  const kills = [];
-  const host = { platform: 'linux', kill: (pid, signal) => { kills.push(signal); if (signal === 0) throw coded('EPERM'); } };
-  const stopping = stopPid(run, 'desktop daemon', 4242, { graceMs: 100, forceMs: 100, verify: async () => false, host })
-    .then(() => assert.fail('a pid still alive fails the stop'), error => error);
-  await timers.jump(200);
-  assertSame(await stopping, anInstanceOf(StopFailed, { what: 'desktop daemon',
-    outcome: { requested: 'none', graceful: false, forced: 'skipped', exited: false } }));
+test('stopPid leaves a pid that is gone or no longer the one meant alone: no request, no force', async () => {
+  const { run } = setup();
+  const kills = [], asked = [];
+  const gone = { platform: 'linux', kill: (pid, signal) => { kills.push(signal); throw coded('ESRCH'); } };
+  assertSame(await stopPid(run, 'desktop daemon', 4242, { owned: async () => true, request: async () => { asked.push('gone'); }, graceMs: 100, host: gone }),
+    { requested: 'none', graceful: true, forced: 'skipped', exited: true });
+  // EPERM says the pid is alive; it now belongs to another program.
+  const taken = { platform: 'linux', kill: (pid, signal) => { kills.push(signal); throw coded('EPERM'); } };
+  assertSame(await stopPid(run, 'desktop daemon', 4242, { owned: async () => false, request: async () => { asked.push('taken'); }, graceMs: 100, host: taken }),
+    { requested: 'none', graceful: true, forced: 'skipped', exited: true });
+  assert.deepEqual(asked, []);
   assert(!kills.includes('SIGKILL'));
-  const unverified = stopPid(run, 'desktop daemon', 4242, { graceMs: 100, forceMs: 100, host })
-    .then(() => assert.fail('a pid still alive fails the stop'), error => error);
-  await timers.jump(200);
-  assertSame((await unverified).outcome, { requested: 'none', graceful: false, forced: 'skipped', exited: false });
-  assert(!kills.includes('SIGKILL'), 'a stop given no identity check never forces');
 });
 
-test('stopPid ends its grace wait within a poll of the pid going, and forces a verified pid that stays', async () => {
+test('stopPid asks an owned pid, ends its grace within a poll of the pid going, and forces one that stays only while still owned', async () => {
   const { run, timers } = setup();
-  let alive = true;
+  let alive = true, mine = true;
+  const kills = [];
   const host = { platform: 'linux', kill: (pid, signal) => {
-    if (signal === 'SIGKILL') alive = false;
-    else if (!alive) throw coded('ESRCH');
+    if (signal === 'SIGKILL') { kills.push(timers.now()); alive = false; } else if (!alive) throw coded('ESRCH');
   } };
+  const asked = [];
   let outcome;
-  const first = stopPid(run, 'desktop daemon', 4242, { graceMs: 10_000, forceMs: 100, verify: async () => true, host })
+  const first = stopPid(run, 'desktop daemon', 4242, { owned: async () => mine, request: async () => { asked.push(timers.now()); }, graceMs: 10_000, forceMs: 100, host })
     .then(value => { outcome = { value, at: timers.now() }; });
   await timers.tick(0);
   await timers.tick(50);
   alive = false;
   await timers.jump(100);
   await first;
-  assertSame(outcome, { value: { requested: 'none', graceful: true, forced: 'skipped', exited: true }, at: 100 });
+  assert.deepEqual(asked, [0]);
+  assertSame(outcome, { value: { requested: 'ok', graceful: true, forced: 'skipped', exited: true }, at: 100 });
   alive = true;
-  const second = stopPid(run, 'desktop daemon', 4242, { graceMs: 200, forceMs: 1000, verify: async () => true, host });
+  const second = stopPid(run, 'desktop daemon', 4242, { owned: async () => mine, graceMs: 200, forceMs: 1000, host });
   await timers.jump(400);
   assertSame(await second, { requested: 'none', graceful: false, forced: 'sent', exited: true });
+  assert.deepEqual(kills, [350], 'force ran once the grace had passed');
+  alive = true;
+  const third = stopPid(run, 'desktop daemon', 4242, { owned: async () => mine, request: async () => { mine = false; }, graceMs: 200, forceMs: 1000, host });
+  await timers.jump(400);
+  assertSame(await third, { requested: 'ok', graceful: false, forced: 'skipped', exited: true });
+  assert.deepEqual(kills, [350], 'a pid that passed to another program during the grace is not forced');
 });
 
 test('stopPid bounds its identity check, and a check that fails is the stop\'s failure', async (t) => {
   const drained = drainer();
   const { run, timers } = setup();
   const host = { platform: 'linux', kill: () => {} };
-  const verify = held(cleanupScope(t));
+  const identity = held(cleanupScope(t));
+  const asked = [];
   let outcome;
-  const stopping = stopPid(run, 'desktop daemon', 4242, { graceMs: 0, forceMs: 1000, verify: () => verify.promise, host })
+  const stopping = stopPid(run, 'desktop daemon', 4242, { owned: () => identity.promise, request: async () => { asked.push('request'); }, graceMs: 0, forceMs: 1000, host })
     .then(() => assert.fail('an unverified pid fails the stop'), error => { outcome = { error, at: timers.now() }; });
   await drained();
   await timers.tick(999);
@@ -205,6 +211,7 @@ test('stopPid bounds its identity check, and a check that fails is the stop\'s f
   await stopping;
   assertSame(outcome, { at: 1000, error: anInstanceOf(StopFailed,
     { outcome: { requested: 'none', graceful: false, forced: anInstanceOf(TimedOut, { ms: 1000 }), exited: false } }) });
+  assert.deepEqual(asked, [], 'nothing is asked of a pid whose identity is not known');
 });
 
 test('a command returns its output once it exits 0 and its output has ended', async () => {

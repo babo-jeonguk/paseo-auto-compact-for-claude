@@ -50,7 +50,7 @@ const freePort = () => new Promise(done => { const s = createNetServer().listen(
 const pidFile = () => join(fixture?.home ?? join(root, 'paseo'), 'paseo.pid');
 const daemonInstance = async () => JSON.parse(await readFile(pidFile(), 'utf8'));
 // How long a question to the OS about one process may take.
-const INSPECT_MS = 30_000;
+const INSPECT_MS = 10_000;
 // How long the app may take to quit once its window has closed.
 const APP_QUIT_MS = 60_000;
 // How long the DevTools connection may take to close.
@@ -62,7 +62,7 @@ async function endDaemon(pid) {
   if (isWin) {
     try {
       await run(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/taskkill.exe'), ['/PID', String(pid), '/T', '/F'],
-        { windowsHide: true, timeout: 15_000 });
+        { windowsHide: true, timeout: INSPECT_MS });
     } catch (error) { if (alive(pid)) throw error; }
     return;
   }
@@ -81,9 +81,10 @@ const underApp = path => path.startsWith(appDir + sep);
 // Whether `pid` is still the app's own daemon: alive, and running from the app's directory.
 // A pid that has gone, or that another program has since taken, is not, and is left alone.
 async function ownDaemon(pid) {
-  if (!alive(pid)) return false;
+  // Windows answers with no path for a pid that has gone; there a query that fails could not run.
+  if (isWin) return underApp(await executableOf(pid));
   try { return underApp(await executableOf(pid)); } catch (error) {
-    // It went between the two questions.
+    // The pid went before the question reached it.
     if (error.code === 'ENOENT' || error.code === 'ESRCH') return false;
     throw error;
   }
@@ -189,15 +190,17 @@ function createDesktop(scope) {
     try { daemon = await daemonInstance(); } catch (error) { if (error.code !== 'ENOENT') failures.push(error); }
     try { await closeApp(); } catch (error) { failures.push(error); }
     // Whatever any app of this run left in its process group ends here, also one whose stop failed earlier.
-    for (const started of launched.splice(0)) {
-      try { await stopTree(scope.run, 'desktop app', started); } catch (error) { failures.push(error); }
+    for (const started of [...launched]) {
+      try {
+        await stopTree(scope.run, 'desktop app', started);
+        launched.splice(launched.indexOf(started), 1);
+      } catch (error) { failures.push(error); }
     }
     if (daemon?.pid) {
       // Asked and forced only while the pid is still the app's own daemon, not a process that took its number.
       try {
         report.daemonStop = await stopPid(scope.run, 'desktop daemon', daemon.pid, { graceMs: 15_000,
-          request: async () => { if (await ownDaemon(daemon.pid)) await endDaemon(daemon.pid); },
-          verify: () => ownDaemon(daemon.pid) });
+          owned: () => ownDaemon(daemon.pid), request: () => endDaemon(daemon.pid) });
       } catch (error) { failures.push(error); }
     }
     if (failures.length > 0) throw failureOf(failures);
