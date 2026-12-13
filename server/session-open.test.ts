@@ -312,8 +312,13 @@ test("a history-only open leaves the session's authorization and its request as 
     agents: { ref: () => ({ refresh: async () => hostAgent(home) }) } });
   const open = hook("agent.open.before");
   await liveLedger(launchFolder(answered(await open({ request: claudeOpenRequest(home) }, { paseo }))));
-  const history = claudeOpenRequest(home, { purpose: "history" });
-  assert.deepEqual(await open({ request: history }, { paseo }), history);
+  // Filled labels and environment, compared with a copy taken before the
+  // hook runs, so a history path that clears or rewrites them fails.
+  const history = claudeOpenRequest(home, { purpose: "history", labels: { retained: "yes" },
+    env: { CLAUDE_CODE_PLUGIN_DIRS: "/existing", OTHER: "preserved" } });
+  const unchanged = structuredClone(history);
+  assert.deepEqual(await open({ request: history }, { paseo }), unchanged);
+  assert.deepEqual(history, unchanged);
   const { row } = await handler(sessionRpc)({ agentId: "a" }, { paseo });
   assert.equal(row?.resumeRequired, undefined);
 });
