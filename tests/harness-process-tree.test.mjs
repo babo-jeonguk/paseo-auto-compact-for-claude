@@ -194,6 +194,30 @@ test('stopPid asks an owned pid, ends its grace within a poll of the pid going, 
   assert.deepEqual(kills, [350], 'a pid that passed to another program during the grace is not forced');
 });
 
+test('stopPid waits for its request before it asks again whose the pid is or forces', async (t) => {
+  const drained = drainer();
+  const { run, timers } = setup();
+  const kills = [];
+  const host = { platform: 'linux', kill: (pid, signal) => { if (signal === 'SIGKILL') kills.push(timers.now()); } };
+  const request = held(cleanupScope(t));
+  let identities = 0;
+  const stopping = stopPid(run, 'desktop daemon', 4242, { owned: async () => { identities += 1; return true; },
+    request: () => request.promise, graceMs: 1000, forceMs: 500, host })
+    .then(() => assert.fail('a pid that stays fails the stop'), error => error);
+  await drained();
+  await timers.tick(900);
+  await drained();
+  assert.equal(identities, 1, 'the pid is not asked about again while the request is pending');
+  assert.deepEqual(kills, []);
+  request.resolve();
+  await drained();
+  await timers.jump(600);
+  assertSame((await stopping).outcome,
+    { requested: 'ok', graceful: false, forced: 'sent', exited: false });
+  assert.deepEqual(kills, [1000], 'force ran at the end of the grace the request shared');
+  assert.equal(identities, 2);
+});
+
 test('stopPid bounds its identity check, and a check that fails is the stop\'s failure', async (t) => {
   const drained = drainer();
   const { run, timers } = setup();

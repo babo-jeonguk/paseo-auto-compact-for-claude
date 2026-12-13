@@ -63,7 +63,10 @@ async function endDaemon(pid) {
     try {
       await run(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/taskkill.exe'), ['/PID', String(pid), '/T', '/F'],
         { windowsHide: true, timeout: INSPECT_MS });
-    } catch (error) { if (alive(pid)) throw error; }
+    } catch (error) {
+      // taskkill exits with a code when the daemon went before it; a taskkill that was cut or could not run is a failure.
+      if (typeof error.code !== 'number' || alive(pid)) throw error;
+    }
     return;
   }
   for (const target of [-pid, pid]) {
@@ -184,7 +187,7 @@ function createDesktop(scope) {
   }
   // The app and the daemon it started. Also the run's own release, for a startup that
   // failed before the fixture had the app; with nothing left to stop it does nothing.
-  async function shutdown() {
+  async function stopAll() {
     const failures = [];
     let daemon = null;
     try { daemon = await daemonInstance(); } catch (error) { if (error.code !== 'ENOENT') failures.push(error); }
@@ -204,6 +207,13 @@ function createDesktop(scope) {
       } catch (error) { failures.push(error); }
     }
     if (failures.length > 0) throw failureOf(failures);
+  }
+  // One shutdown at a time: the fixture's release and the run's own both ask for it, and the
+  // second joins a first that is still running and gets its outcome.
+  let ending = null;
+  function shutdown() {
+    ending ??= (async () => { try { await stopAll(); } finally { ending = null; } })();
+    return ending;
   }
   return {
     run: fn => {
