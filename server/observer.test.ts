@@ -28,6 +28,7 @@ import { drainer } from '../tests/support/drained';
 import { failuresOf } from '../tests/support/failures';
 import { changes } from '../tests/support/changes';
 import { present } from '../tests/support/present';
+import { claudeOpenRequest } from '../tests/support/open-request';
 import { anInstanceOf, assertSame, sameAs } from '../tests/support/same';
 import type { GatewayAgent } from './host';
 import { paseoHost } from '../tests/support/plugin-host';
@@ -73,12 +74,8 @@ async function fixture(scope: CleanupScope, files?: DurableFiles) {
   const intake = createModFaultIntake({ reporter });
   const observer = createObserver({ home, now: () => time, writes, intake });
   // A complete session-open request, which the observer must preserve.
-  const request = { agentId: 'a', workspaceId: 'w', provider: 'claude',
-    purpose: 'interactive', reason: 'create', cwd: home, title: 'Conversation',
-    labels: { retained: 'yes' }, metadata: {}, background: false, tools: [], mcpServers: {},
-    env: { CLAUDE_CODE_PLUGIN_DIRS: '/existing', OTHER: 'preserved' } } as PluginSessionOpenRequest & {
-      readonly title: string; readonly labels: Readonly<Record<string, string>>;
-    };
+  const request = claudeOpenRequest(home, { labels: { retained: 'yes' },
+    env: { CLAUDE_CODE_PLUGIN_DIRS: '/existing', OTHER: 'preserved' } });
   const { request: prepared } = await setUp(observer, request);
   const parent = join(home, 'plugin-data/auto-compact-for-claude/observers',
     (await readdir(join(home, 'plugin-data/auto-compact-for-claude/observers')))[0]);
@@ -125,8 +122,8 @@ async function setUp(observer: Observer, request: PluginSessionOpenRequest) {
 test('observer session preparation preserves provider environment and ignores history/non-Claude sessions', async (t) => {
   const f = await fixture(cleanupScope(t));
   assert.equal(f.prepared.env.OTHER, 'preserved');
-  assert.equal((f.prepared as typeof f.request).title, 'Conversation');
-  assert.deepEqual((f.prepared as typeof f.request).labels, { retained: 'yes' });
+  assert.equal(f.prepared.title, 'Conversation');
+  assert.deepEqual(f.prepared.labels, { retained: 'yes' });
   const launch = (await ledgerOf(f.observer)).launchId;
   assert.equal(f.observer.startedHere('a', launch), true);
   assert.equal(createObserver({ intake: f.intake, home: f.home, now: () => 1_000_000 }).startedHere('a', launch), false,

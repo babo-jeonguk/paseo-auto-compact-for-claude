@@ -17,10 +17,10 @@ import { fakeTimers } from "../tests/support/timers";
 import { heldFiles } from "../tests/support/files";
 import { gate } from "../tests/support/gate";
 import { present } from "../tests/support/present";
+import { claudeOpenRequest } from "../tests/support/open-request";
 import { paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
 import contribute from "../index.server";
 import { createHash } from "node:crypto";
-import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 
 // A plugin reload under one daemon: the host stops the old instance, which
 // closes its durable writes and drains them, and starts the next one only once
@@ -226,9 +226,7 @@ async function plugin(scope: CleanupScope, files: DurableFiles) {
   let stopping: Promise<void> | undefined;
   const stop = () => stopping ??= cleanup();
   scope.defer(stop);
-  const request: PluginSessionOpenRequest = { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create",
-    cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {},
-    env: {} };
+  const request = claudeOpenRequest(home);
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
   const manifest = join(home, "plugin-data", "auto-compact-for-claude", "observers",
     createHash("sha256").update("a").digest("hex"), "current.json");

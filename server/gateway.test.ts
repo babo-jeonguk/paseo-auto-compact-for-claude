@@ -19,6 +19,7 @@ import { compactRpc, operationRpc, stateChangedSubscription } from "../shared/rp
 import { changes } from "../tests/support/changes";
 import { anInstanceOf, assertSame, sameAs } from "../tests/support/same";
 import { present } from "../tests/support/present";
+import { claudeOpenRequest } from "../tests/support/open-request";
 import { fakeTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
 import { recorder, testClock, type Call, type Watched } from "../tests/support/test-clock";
@@ -30,10 +31,7 @@ import { paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
 import { observerFake, preparedRequest, storedOperation } from "../tests/support/builders";
 import type { GatewayAgent, GatewayAgentRefetch, GatewayTimelineEvent, TimelineItem } from "./host";
 import { waitAll } from "./group";
-import type {
-  PluginHookEvents,
-  PluginSessionOpenRequest,
-} from "@getpaseo/plugin/server";
+import type { PluginHookEvents } from "@getpaseo/plugin/server";
 
 // A message the host's live timeline sends, as the tests write it: what the
 // gateway reads, and fields a real message also carries that it ignores.
@@ -2432,11 +2430,6 @@ async function realObserverFixture(scope: CleanupScope, now: () => number) {
   const opened = await native.prepareSession(claudeOpenRequest(home), true, native.beginOpen("a"));
   assert.equal(opened.kind, "opened");
   return { native, ...await observerFiles(home, now) };
-}
-
-function claudeOpenRequest(home: string): PluginSessionOpenRequest {
-  return { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create",
-    cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {} };
 }
 
 async function observerFiles(home: string, now?: () => number) {

@@ -18,6 +18,7 @@ import { cleanupScope } from "./scope";
 import { testReporter } from "./report";
 import { fakeTimers } from "./timers";
 import { present } from "./present";
+import { claudeOpenRequest } from "./open-request";
 
 // Longer than the runner's bound, so the bound, not the child's own limit,
 // is what stops the test; shorter than the run the cleanup-scope test gives
@@ -31,10 +32,7 @@ test("holds what a unit test acquires until the runner's bound stops it", async 
   const now = () => 1_000_000;
   const reporter = testReporter(scope);
   const observer = createObserver({ home, now, intake: createModFaultIntake({ reporter }) });
-  const opened = await observer.prepareSession({
-    agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create",
-    cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {},
-  }, true, observer.beginOpen("a"));
+  const opened = await observer.prepareSession(claudeOpenRequest(home), true, observer.beginOpen("a"));
   // The launch was set up before anything is cleaned up.
   assert.equal(opened.kind, "opened");
   const store = createStore(join(await scope.folder("compact-bound-store-"), "state.json"));

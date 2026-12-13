@@ -14,6 +14,7 @@ import type { GatewayAgentRefetch, HookHandlers } from "./host";
 import { testReporter } from "../tests/support/report";
 import { changes } from "../tests/support/changes";
 import { anInstanceOf, sameAs } from "../tests/support/same";
+import { claudeOpenRequest } from "../tests/support/open-request";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { operationRpc, sessionRpc, toggleRpc } from "../shared/rpc";
 import type { DurableFiles } from "./durable";
@@ -41,10 +42,7 @@ test("plugin state or observer failures cannot prevent a Claude session from ope
   await writeFile(join(data, "state.json"), "{ corrupt");
   scope.defer(contribute(server, { log: logged.log }));
   const open = hook("agent.open.before");
-  const request: PluginSessionOpenRequest = { agentId: "a", workspaceId: "w", provider: "claude",
-    purpose: "interactive", reason: "create", cwd: home, title: "Conversation",
-    labels: { retained: "yes" }, metadata: {}, background: false, tools: [], mcpServers: {},
-    env: { CLAUDE_CODE_PLUGIN_DIRS: "/existing" } };
+  const request = claudeOpenRequest(home, { labels: { retained: "yes" }, env: { CLAUDE_CODE_PLUGIN_DIRS: "/existing" } });
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
   const opened = answered(await open({ request }, { paseo }));
   const dirs = opened.env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter);
@@ -213,9 +211,7 @@ test("a session whose observer could not be set up when it opened shows Check co
   await mkdir(data, { recursive: true });
   await writeFile(join(data, "observers"), "not a directory");
   scope.defer(contribute(server, { log: logged.log }));
-  const request: PluginSessionOpenRequest = { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive",
-    reason: "create", cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {},
-    env: {} };
+  const request = claudeOpenRequest(home);
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => hostAgent(home) }) } });
   assert.deepEqual(await hook("agent.open.before")({ request }, { paseo }), request);
@@ -238,9 +234,7 @@ test("a fault met while opening a session that still got its observer is reporte
   const { server, hook } = pluginHost();
   scope.defer(contribute(server, { log: logged.log }));
   const open = hook("agent.open.before");
-  const request: PluginSessionOpenRequest = { agentId: "a", workspaceId: "w", provider: "claude",
-    purpose: "interactive", reason: "create", cwd: home, title: "Conversation",
-    labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {} };
+  const request = claudeOpenRequest(home);
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
   const first = answered(await open({ request }, { paseo }));
   // The plugin directory is the launch's `mod`; the manifest sits beside the launch.
@@ -257,9 +251,6 @@ test("a fault met while opening a session that still got its observer is reporte
 // begins before the hook's first await, so a send can never go to a launch an
 // open in progress may replace.
 
-const interactive = (home: string): PluginSessionOpenRequest => ({ agentId: "a", workspaceId: "w", provider: "claude",
-  purpose: "interactive", reason: "create", cwd: home, title: "Conversation", labels: {}, metadata: {},
-  background: false, tools: [], mcpServers: {}, env: {} });
 // The launch folder an answered request loads the observer from.
 const launchFolder = (request: Pick<PluginSessionOpenRequest, "env">) => dirname(present(request.env.CLAUDE_CODE_PLUGIN_DIRS,
   "the observer folder"));
@@ -279,14 +270,14 @@ test("an interactive open revokes the session's authorization before it reads th
   const agents = { ref: () => ({ refresh: async () => hostAgent(home) }) };
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) }, agents });
   const open = hook("agent.open.before");
-  const first = answered(await open({ request: interactive(home) }, { paseo }));
+  const first = answered(await open({ request: claudeOpenRequest(home) }, { paseo }));
   await liveLedger(launchFolder(first));
   const row = async () => present((await handler(sessionRpc)({ agentId: "a" }, { paseo })).row, "a's row");
   assert.equal((await row()).resumeRequired, undefined, "the open authorized its launch");
   const config = gate(scope);
   const held = paseoHost({ config: { get: async () => { await config.pass(); return { config: { providers: {} } }; } },
     agents });
-  const reopening = open({ request: interactive(home) }, { paseo: held });
+  const reopening = open({ request: claudeOpenRequest(home) }, { paseo: held });
   await config.reached;
   assert.equal((await row()).resumeRequired, true, "revoked while the open waits on the host");
   config.release();
@@ -303,10 +294,10 @@ test("an open whose host config cannot be read leaves the session unauthorized a
   const agents = { ref: () => ({ refresh: async () => hostAgent(home) }) };
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) }, agents });
   const open = hook("agent.open.before");
-  await liveLedger(launchFolder(answered(await open({ request: interactive(home) }, { paseo }))));
+  await liveLedger(launchFolder(answered(await open({ request: claudeOpenRequest(home) }, { paseo }))));
   const failure = new Error("EIO: host config");
   const failing = paseoHost({ config: { get: async () => { throw failure; } }, agents });
-  assert.deepEqual(await open({ request: interactive(home) }, { paseo: failing }), interactive(home));
+  assert.deepEqual(await open({ request: claudeOpenRequest(home) }, { paseo: failing }), claudeOpenRequest(home));
   logged.assertReports([{ subject: "conversation a", error: failure }]);
   const { row } = await handler(sessionRpc)({ agentId: "a" }, { paseo });
   assert.equal(row?.blockedReason, "observer_fault");
@@ -320,8 +311,8 @@ test("a history-only open leaves the session's authorization and its request as 
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => hostAgent(home) }) } });
   const open = hook("agent.open.before");
-  await liveLedger(launchFolder(answered(await open({ request: interactive(home) }, { paseo }))));
-  const history = { ...interactive(home), purpose: "history" as const };
+  await liveLedger(launchFolder(answered(await open({ request: claudeOpenRequest(home) }, { paseo }))));
+  const history = claudeOpenRequest(home, { purpose: "history" });
   assert.deepEqual(await open({ request: history }, { paseo }), history);
   const { row } = await handler(sessionRpc)({ agentId: "a" }, { paseo });
   assert.equal(row?.resumeRequired, undefined);
@@ -337,16 +328,16 @@ test("an open a newer one followed returns the request as it was and still repor
   scope.defer(contribute(server, { files, log: logged.log }));
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
   const open = hook("agent.open.before");
-  const first = answered(await open({ request: interactive(home) }, { paseo }));
+  const first = answered(await open({ request: claudeOpenRequest(home) }, { paseo }));
   // An unreadable manifest: the next open meets it, then publishes a new launch.
   const manifest = join(dirname(launchFolder(first)), "current.json");
   await writeFile(manifest, "{ unreadable");
   const publication = holdWrite(manifest);
-  const earlier = open({ request: interactive(home) }, { paseo });
+  const earlier = open({ request: claudeOpenRequest(home) }, { paseo });
   await publication.reached;
-  const later = open({ request: interactive(home) }, { paseo });
+  const later = open({ request: claudeOpenRequest(home) }, { paseo });
   publication.release();
-  assert.deepEqual(await earlier, interactive(home), "superseded: the request as it was");
+  assert.deepEqual(await earlier, claudeOpenRequest(home), "superseded: the request as it was");
   assert.match(answered(await later).env.CLAUDE_CODE_PLUGIN_DIRS ?? "", /observers.+mod$/, "the newer open sets it up");
   await signal.until(() => logged.reports.length >= 1);
   logged.assertReports([{ subject: "conversation a", error: anInstanceOf(ObserverFileFault, { path: manifest }) }]);
@@ -364,16 +355,16 @@ test("an open a newer one followed still reports its own setup failure, whatever
       scope.defer(contribute(server, { files, log: logged.log }));
       const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
       const open = hook("agent.open.before");
-      const first = answered(await open({ request: interactive(home) }, { paseo }));
+      const first = answered(await open({ request: claudeOpenRequest(home) }, { paseo }));
       // The next open republishes the launch it reuses; that publication fails
       // after a newer open has begun.
       const manifest = join(dirname(launchFolder(first)), "current.json");
       const publication = holdWrite(manifest);
-      const earlier = open({ request: interactive(home) }, { paseo });
+      const earlier = open({ request: claudeOpenRequest(home) }, { paseo });
       await publication.reached;
-      const later = open({ request: interactive(home) }, { paseo });
+      const later = open({ request: claudeOpenRequest(home) }, { paseo });
       publication.fail(failure);
-      assert.deepEqual(await earlier, interactive(home), "superseded: the request as it was");
+      assert.deepEqual(await earlier, claudeOpenRequest(home), "superseded: the request as it was");
       assert.match(answered(await later).env.CLAUDE_CODE_PLUGIN_DIRS ?? "", /observers.+mod$/, "the newer open sets it up");
       await signal.until(() => logged.reports.length >= 1);
       logged.assertReports([{ subject: "conversation a", error: failure }]);
