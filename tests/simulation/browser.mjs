@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startFixture, waitFor } from './fixture.mjs';
 import { startModel } from './model.mjs';
+import { reported, runProcess, writeReport } from './scope.mjs';
 import { withUiSession } from './ui.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
 const here=dirname(fileURLToPath(import.meta.url)), plugin=resolve(here,'../..');
@@ -21,9 +22,9 @@ assert(alias, `Unsupported Paseo version: ${version}`);
 const reportDir=join(resolve(value('--report-dir',join(plugin,'test-results'))),`browser-${version}`);
 await mkdir(reportDir,{recursive:true});
 const root=await mkdtemp(join(tmpdir(),'paseo-ui-validation-'));
-const model=await startModel(); let fixture,browser;
+let fixture;
 const report={version, platform:process.platform, arch:process.arch, node:process.version, checks:[], sources:{}, startedAt:new Date().toISOString()};
-try {
+await runProcess(async scope => {
  for (const path of ['index.client.tsx','client/conversation.tsx','client/compact-submission.ts','client/conversations.tsx','client/format.ts','client/cadence.ts','client/clock.ts','client/surface.ts','client/session-state.ts','client/state-events.ts','client/settings-list.ts','client/settings.tsx','client/toggle.tsx','index.server.ts',
    'server/cache.ts','server/observer.ts','server/observer-source.mjs','server/observer-assets.generated.ts',
    'server/gateway.ts','server/scheduler.ts','server/model.ts','server/store.ts','server/state-changes.ts','server/operations.ts',
@@ -31,10 +32,13 @@ try {
    'paseo-plugin.json','package.json','tests/simulation/fixture.mjs','tests/simulation/model.mjs','tests/simulation/paseo-versions.mjs','tests/simulation/ui.mjs','tests/simulation/browser.mjs']) {
    report.sources[path]=createHash('sha256').update(await readFile(join(plugin,path))).digest('hex');
  }
- fixture=await startFixture({root,plugin,cliPackage:req.resolve(`${alias}/package.json`),appVersion:version,binary:join(req.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`),process.platform === 'win32' ? '../claude.exe' : '../claude'),model,reportDir,webUi:true});
+ const model=await scope.use('model',()=>startModel(),started=>started.close());
+ fixture=await startFixture({scope,root,plugin,cliPackage:req.resolve(`${alias}/package.json`),appVersion:version,binary:join(req.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`),process.platform === 'win32' ? '../claude.exe' : '../claude'),model,reportDir,webUi:true});
  const id=await fixture.agent(); await fixture.turn(id,'UI_READY: reply without tools.');
  await waitFor(async()=> (await fixture.row(id)).status==='scheduled', 'UI reservation');
- browser=await chromium.launch({headless:true,executablePath:resolve(executablePath),args:['--no-sandbox']});
+ // The run owns the signals, so the browser's own handlers stay off.
+ const browser=await scope.use('browser',()=>chromium.launch({headless:true,executablePath:resolve(executablePath),args:['--no-sandbox'],
+   handleSIGINT:false,handleSIGTERM:false,handleSIGHUP:false}),launched=>launched.close());
  report.chromium=browser.version();
  await withUiSession(await browser.newPage(), async (page) => {
   await page.goto('http://'+fixture.target,{waitUntil:'domcontentloaded'});
@@ -60,14 +64,13 @@ try {
   report.finalBody=body; await page.screenshot({path:join(reportDir,'completed.png')});
   report.checks.push('Conversation remount after completion');
  });
- report.result='passed';
-} catch(e) {report.result='failed'; report.error=String(e.stack??e); console.error(report.error); process.exitCode=1;}
-finally {
- for (const cleanup of [()=>browser?.close(),()=>fixture?.close(),()=>model.close(),
-   ()=>report.result==='passed' ? fixture?.remove() : undefined]) {
-   try { await cleanup(); } catch(e) { report.cleanupError=String(e); report.result='failed'; process.exitCode=1; }
- }
- report.finishedAt=new Date().toISOString();
- await writeFile(join(reportDir,'report.json'),JSON.stringify(report,null,2)+'\n');
- console.log(`${report.result.toUpperCase()}: ${report.checks.length} browser checks; ${join(reportDir,'report.json')}`);
-}
+}, {
+ // The temporary root goes only after a run with no failure.
+ retention:()=>fixture.remove(),
+ publish(outcome) {
+  Object.assign(report,reported(outcome)); report.finishedAt=new Date().toISOString();
+  writeReport(join(reportDir,'report.json'),JSON.stringify(report,null,2)+'\n');
+  if (report.error) console.error(report.error);
+  console.log(`${report.result.toUpperCase()}: ${report.checks.length} browser checks; ${join(reportDir,'report.json')}`);
+ },
+});

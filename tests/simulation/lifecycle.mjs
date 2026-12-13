@@ -5,7 +5,9 @@ import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { randomUUID, createHash } from 'node:crypto';
-import { startFixture, waitFor } from './fixture.mjs';
+import { inspect } from 'node:util';
+import { notYetWritten, startFixture, waitFor } from './fixture.mjs';
+import { runProcess } from './scope.mjs';
 import { startModel } from './model.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
 const here = dirname(fileURLToPath(import.meta.url)), plugin = resolve(here, '../..');
@@ -25,11 +27,11 @@ assert(new Set(['reload', 'automatic', 'cleanup']).has(scenario),
 const root = await mkdtemp(join(tmpdir(), 'paseo-lifecycle-'));
 const reportDir = join(root, 'logs'); await mkdir(reportDir);
 const marker = join(root, 'cleanup');
-const model = await startModel();
 let lifecycleFixture;
 const scheduled = id => waitFor(async () => { const row = await lifecycleFixture.row(id); return row.status === 'scheduled' && row.dueAt ? row : null; }, 'scheduled');
-try {
- lifecycleFixture = await startFixture({root, plugin, cliPackage, appVersion:version, binary, model, reportDir, readyTimeoutMs:180_000,
+await runProcess(async scope => {
+ const model = await scope.use('model', () => startModel(), started => started.close());
+ lifecycleFixture = await startFixture({scope, root, plugin, cliPackage, appVersion:version, binary, model, reportDir, readyTimeoutMs:180_000,
    daemonEnv:scenario !== 'cleanup' ? {} : {NODE_OPTIONS:`--experimental-loader=${join(here,'lifecycle-loader.mjs')}`, LIFECYCLE_CLEANUP_MARKER:marker}});
  await lifecycleFixture.settings({idleMinutes:50});
  if (scenario === 'reload') {
@@ -45,7 +47,8 @@ try {
  assert.equal(blockedRow.status, 'blocked'); assert.equal(blockedRow.blockedReason, 'resume_required');
  assert.equal(blocked.detail, blockedRow.detail);
  const timeline = await lifecycleFixture.timeline(id);
- let receipt = null; try { receipt = await lifecycleFixture.receipt(id, operationId); } catch { /* no receipt is a valid outcome to report */ }
+ // No receipt file is a valid outcome to report; any other failure of the read is not.
+ let receipt = null; try { receipt = await lifecycleFixture.receipt(id, operationId); } catch (error) { if (error.code !== 'ENOENT') throw error; }
  const unchanged = await lifecycleFixture.ledger(id);
  console.log('reload refused', JSON.stringify({old,afterReload,unchanged,session,requestDelta:model.count-before,blocked,blockedRow,receipt,timeline}));
  assert.equal(model.count,before); assert.equal(receipt,null);
@@ -117,7 +120,7 @@ try {
  const cleanupId = await lifecycleFixture.agent(); await lifecycleFixture.turn(cleanupId,'CLEANUP_READY: reply without tools.');
  const reservation = await scheduled(cleanupId), oldCleanup = await lifecycleFixture.ledger(cleanupId), cleanupSession = (await lifecycleFixture.refresh(cleanupId)).persistence.sessionId;
  await writeFile(marker,'go');
- const closed = await waitFor(async () => { const l = await lifecycleFixture.ledger(cleanupId); return l.closed ? l : null; }, 'cleanup observer closed', 15000);
+ const closed = await waitFor(async () => { const l = await lifecycleFixture.ledger(cleanupId); return l.closed ? l : null; }, 'cleanup observer closed', 15000, { retry: notYetWritten });
  await rm(marker);
  const statePath = join(lifecycleFixture.home, 'plugin-data/auto-compact-for-claude/state.json');
  const invalidated = await waitFor(async () => { const state = JSON.parse(await readFile(statePath, 'utf8')); const job = state.jobs.find(job => job.agentId === cleanupId); return job?.status === 'skipped' ? job : null; }, 'closed lifecycle invalidates reservation');
@@ -135,4 +138,11 @@ try {
  assert.notEqual(fresh.revision,reservation.revision); assert.equal(model.count,requests+1);
  }
  console.log('PASS lifecycle');
-} finally { await lifecycleFixture?.close(); await model.close(); console.log(`artifacts ${root}`); }
+}, {
+ // The root and its logs are kept, whatever the outcome.
+ publish(outcome) {
+  for (const failure of outcome.failures) console.error(`${failure.phase}${failure.name ? ` ${failure.name}` : ''}:`, inspect(failure.error, { depth: 6 }));
+  if (outcome.interrupted) console.error(`interrupted by ${outcome.interrupted}`);
+  console.log(`artifacts ${root}`);
+ },
+});

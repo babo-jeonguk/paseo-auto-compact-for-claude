@@ -1,19 +1,19 @@
 // Real Paseo + native Claude + rendered web UI; only model replies are synthetic.
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { mkdir, mkdtemp, readFile, writeFile, readdir } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir, release } from 'node:os';
-import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { startFixture, waitFor } from './fixture.mjs';
+import { inspect } from 'node:util';
+import { notYetWritten, startFixture, waitFor } from './fixture.mjs';
 import { startModel } from './model.mjs';
 import { withUiSession } from './ui.mjs';
 import { connectionProxy } from './proxy.mjs';
-import { acquireNativeSlot } from './execution.mjs';
-import { paseoPackages } from './paseo-versions.mjs';
+import { acquireNativeSlot, resolveCli } from './execution.mjs';
+import { runCommand } from './process-tree.mjs';
+import { reported, runProcess, writeReport } from './scope.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url)), plugin = resolve(here, '../..');
 const option = (name, fallback) => {
@@ -29,15 +29,8 @@ const run = part => suite === 'all' || suite === part || suite === 'restart' && 
   suite === 'graceful-recovery' && part === 'recovery' || suite === 'forced-interrupted' && part === 'interrupted';
 const tools = createRequire(join(resolve(option('--tools', here)), 'package.json'));
 const nativeTools = createRequire(join(here, 'package.json'));
-const cliPackage = (() => {
-  try { return tools.resolve('@getpaseo/cli/package.json'); }
-  catch {
-    const alias = paseoPackages.get(version);
-    assert(alias, `Unsupported Paseo version: ${version}`);
-    return tools.resolve(`${alias}/package.json`);
-  }
-})();
-assert.equal(JSON.parse(await readFile(cliPackage, 'utf8')).version, version);
+// A tools folder made for one version holds the plain package; the pinned tools hold an alias.
+const cliPackage = resolveCli(tools, version, { prefer: 'plain' });
 const binary = join(dirname(nativeTools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
   process.platform === 'win32' ? 'claude.exe' : 'claude');
 const reportDir = resolve(option('--report-dir', join(plugin, 'test-results', `restart-reconnect-${version}`)));
@@ -46,7 +39,7 @@ const root = await mkdtemp(join(tmpdir(), 'paseo-restart-reconnect-'));
 const report = { version, suite, platform: process.platform, arch: process.arch, osRelease: release(), node: process.version, root,
   bundledPlugins: minimalBuiltins ? 'omitted by test-only loader; default bundled-plugin coexistence not tested' : 'stock defaults',
   startedAt: new Date().toISOString(), model: 'synthetic loopback only', sources: {}, checks: [] };
-let model, fixture, browser, proxy, releaseSlot;
+let model, fixture, browser, proxy;
 const scheduled = id => waitFor(async () => {
   const row = await fixture.row(id);
   return row?.status === 'scheduled' && row.dueAt ? row : null;
@@ -80,19 +73,19 @@ const check = async (name, fn) => {
   finally { entry.durationMs = Date.now() - started; }
 };
 
-try {
-  releaseSlot = await acquireNativeSlot();
+await runProcess(async scope => {
+  await scope.use('native slot', () => acquireNativeSlot(), (release, { failed }) => (failed ? undefined : release()));
   if (run('interrupted') || run('recovery')) assert.equal(process.platform, 'linux',
     'This restart suite distinguishes Linux graceful shutdown and process-group SIGKILL; use --suite browser|hooks on other systems');
-  report.claude = (await promisify(execFile)(binary, ['--version'], { timeout: 30_000 })).stdout.trim();
+  report.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: 30_000, signal: scope.signal })).stdout.trim();
   for (const path of ['index.server.ts', 'server/gateway.ts', 'server/operations.ts', 'server/observer.ts',
     'server/scheduler.ts', 'client/conversation.tsx', 'client/conversations.tsx', 'client/cadence.ts', 'client/clock.ts', 'client/surface.ts', 'client/session-state.ts',
     'tests/simulation/restart-reconnect.mjs', 'tests/simulation/fixture.mjs', 'tests/simulation/model.mjs', 'tests/simulation/ui.mjs'])
     report.sources[path] = createHash('sha256').update(await readFile(join(plugin, path))).digest('hex');
-  model = await startModel();
+  model = await scope.use('model', () => startModel(), started => started.close());
   if (minimalBuiltins) report.sources['tests/simulation/minimal-builtins-loader.mjs'] = createHash('sha256')
     .update(await readFile(join(here, 'minimal-builtins-loader.mjs'))).digest('hex');
-  fixture = await startFixture({ root, plugin, cliPackage, appVersion: version, binary, model, reportDir,
+  fixture = await startFixture({ scope, root, plugin, cliPackage, appVersion: version, binary, model, reportDir,
     webUi: true, readyTimeoutMs: 240_000,
     daemonEnv: minimalBuiltins ? { NODE_OPTIONS: `--experimental-loader=${pathToFileURL(join(here, 'minimal-builtins-loader.mjs')).href}` } : {},
     recoverySettings: { resumeOnStartup: true, resumePrompt: 'RESTART_RECOVERY: reply without tools.' } });
@@ -184,7 +177,7 @@ try {
         const answer = prompt && rows.find(e => e.item.type === 'assistant_message' && e.turnId === prompt.turnId);
         return answer && ledger.launchId !== oldLedger.launchId && ledger.ordinaryEndedAt &&
           !ledger.activeTurns.length ? { prompt, answer, ledger } : null;
-      }, 'new launch completes the new ordinary reply', 90_000);
+      }, 'new launch completes the new ordinary reply', 90_000, { retry: notYetWritten });
       assert.equal(resumed.ledger.sessionId, oldLedger.sessionId);
       assert.notEqual((await operation(operationId)).state, 'succeeded', 'ordinary recovery reply must not prove compact success');
       const repeated = await fixture.rpc('now', input);
@@ -239,10 +232,14 @@ try {
   assert(executablePath, 'Specify --browser /path/to/chromium for rendered reconnect tests');
   const loaded = await import(pathToFileURL(nativeTools.resolve('playwright-core')));
   const { chromium } = loaded.chromium ? loaded : loaded.default;
-  browser = await chromium.launch({ headless: true, executablePath: resolve(executablePath), args: ['--no-sandbox'] });
+  // The run owns the signals, so the browser's own handlers stay off.
+  browser = await scope.use('browser', () => chromium.launch({ headless: true, executablePath: resolve(executablePath), args: ['--no-sandbox'],
+    handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }), launched => launched.close());
   report.chromium = browser.version();
-  proxy = await connectionProxy(fixture.target);
-  await withUiSession(await browser.newPage(), async (page) => {
+  proxy = await scope.use('connection proxy', () => connectionProxy(fixture.target), started => started.close());
+  const screen = await browser.newPage();
+  try {
+  await withUiSession(screen, async (page) => {
   page.setDefaultTimeout(60_000);
   const id = await fixture.agent();
   await fixture.turn(id, 'BROWSER_BASELINE: reply without tools.');
@@ -294,18 +291,26 @@ try {
     return { operation: await operation(running.id), commands, body: await panel.innerText(), sameDocument: true };
   });
   });
+  } catch (error) {
+    // What the screen showed when the check failed, kept beside the failure;
+    // a screen that can no longer be read is kept too and replaces nothing.
+    if (!scope.signal.aborted) {
+      try {
+        await screen.screenshot({ path: join(reportDir, 'failure.png') });
+        report.failureBody = await screen.locator('body').innerText();
+      } catch (diagnosticError) {
+        report.diagnosticFailures = [inspect(diagnosticError, { depth: 6 })];
+      }
+    }
+    throw error;
   }
-  report.result = 'passed';
-} catch (error) {
-  report.result = 'failed'; report.error = String(error.stack ?? error); console.error(report.error); process.exitCode = 1;
-  if (browser) await browser.contexts()[0]?.pages()[0]?.screenshot({ path: join(reportDir, 'failure.png') }).catch(() => {});
-  if (browser) report.failureBody = await browser.contexts()[0]?.pages()[0]?.locator('body').innerText().catch(() => null);
-} finally {
-  for (const fn of [() => browser?.close(), () => proxy?.close(), () => model?.close(),
-    () => fixture?.close(), () => releaseSlot?.()]) {
-    try { await fn(); } catch (error) { report.cleanupError = String(error); report.result = 'failed'; process.exitCode = 1; }
   }
-  report.requests = model?.requests; report.finishedAt = new Date().toISOString();
-  await writeFile(join(reportDir, 'report.json'), JSON.stringify(report, null, 2) + '\n');
-  console.log(`${report.result.toUpperCase()}: ${report.checks.filter(c => c.result === 'passed').length}/${report.checks.length}; ${reportDir}/report.json`);
-}
+}, {
+  publish(outcome) {
+    Object.assign(report, reported(outcome));
+    report.requests = model?.requests; report.finishedAt = new Date().toISOString();
+    writeReport(join(reportDir, 'report.json'), JSON.stringify(report, null, 2) + '\n');
+    if (report.error) console.error(report.error);
+    console.log(`${report.result.toUpperCase()}: ${report.checks.filter(c => c.result === 'passed').length}/${report.checks.length}; ${reportDir}/report.json`);
+  },
+});

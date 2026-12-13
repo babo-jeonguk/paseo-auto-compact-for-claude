@@ -1,11 +1,16 @@
-// Helpers shared by the E2E scripts: options, the installed plugin and its
-// GitHub revision, and the plugin's own stderr in daemon logs.
+// Helpers shared by the E2E scripts: options, the refusing proxy, the check
+// loop and its report, the installed plugin and its GitHub revision, and the
+// plugin's own stderr in daemon logs.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { paseoPackages } from '../simulation/paseo-versions.mjs';
+import { reported, writeReport } from '../simulation/scope.mjs';
 
 export const PLUGIN = 'auto-compact-for-claude';
 export const SOURCE = 'git:babo-jeonguk/paseo-auto-compact-for-claude';
@@ -38,6 +43,67 @@ export function cliPackagePath(tools, version) {
   return tools.resolve(`${alias}/package.json`);
 }
 
+// A proxy that refuses every request and lists each one in `blocked`: where
+// Claude traffic other than the model's goes, so a run reaches nothing paid.
+// `env` is what points a process at it; `close()` ends its connections too.
+export async function refusingProxy(blocked) {
+  const server = createServer((req, res) => { blocked.push(`HTTP ${req.method} ${req.headers.host}`); res.writeHead(502).end(); });
+  server.on('connect', (req, socket) => { blocked.push(`CONNECT ${req.url}`); socket.end('HTTP/1.1 502 Blocked\r\n\r\n'); });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = server.address().port;
+  const url = `http://127.0.0.1:${port}`;
+  return {
+    port, url,
+    env: { HTTPS_PROXY: url, HTTP_PROXY: url, https_proxy: url, http_proxy: url,
+      NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' },
+    close: () => new Promise((done, fail) => {
+      server.closeAllConnections();
+      server.close(error => (error ? fail(error) : done()));
+    }),
+  };
+}
+
+// Runs a script's checks in order into `report.checks` and stops at the first
+// failure. Each check gets the run's scope. `diagnose` records what the run
+// looked like when a check failed (a screenshot); its own failure is kept on
+// the report beside the check's and does not replace it.
+export async function runChecks(checks, report, scope, { diagnose } = {}) {
+  for (const { name, run } of checks) {
+    const started = Date.now();
+    console.log(`RUN  ${name}`);
+    try {
+      await run(scope);
+      report.checks.push({ name, result: 'passed', durationMs: Date.now() - started });
+      console.log(`PASS ${name}`);
+    } catch (error) {
+      report.checks.push({ name, result: 'failed', durationMs: Date.now() - started, error: String(error.stack ?? error) });
+      if (diagnose && !scope.signal.aborted) {
+        try {
+          await diagnose();
+        } catch (diagnosticError) {
+          report.diagnosticFailures = [String(diagnosticError.stack ?? diagnosticError)];
+        }
+      }
+      throw error;
+    }
+  }
+}
+
+// A script's one report of a finished run (the `publish` of its run): the
+// outcome, the checks that did not run, report.json and the closing line.
+export function publishReport(report, checks, outcome, { reportDir, model, refused }) {
+  Object.assign(report, reported(outcome));
+  report.requests = model?.count ?? 0;
+  report.finishedAt = new Date().toISOString();
+  report.checks.push(...checks.slice(report.checks.length).map(({ name }) => ({ name, result: 'not-run' })));
+  const path = join(reportDir, 'report.json');
+  writeReport(path, JSON.stringify(report, null, 2) + '\n');
+  if (report.result !== 'passed') console.error(report.error);
+  console.log(`${report.result.toUpperCase()}: ${report.checks.filter(c => c.result === 'passed').length}/${checks.length}; ` +
+    `${report.requests} synthetic model requests; ${refused}; ${path}`);
+}
+
 export async function installedPlugin(fixture) {
   const listed = JSON.parse(await fixture.paseo('plugin', 'ls', PLUGIN, '--json'));
   return Array.isArray(listed) ? listed.find(p => p.id === PLUGIN) ?? listed[0] : listed;
@@ -55,9 +121,12 @@ export async function remoteRevision(source, ref) {
 
 // The plugin's output in one Paseo daemon's log, which records each line of plugin output
 // as a JSON entry (`Plugin output`) naming the plugin, the stream and the entry's sequence in
-// that daemon. Other entries name the plugin too, such as its registered methods.
+// that daemon. Other entries name the plugin too, such as its registered methods. A line
+// that does not start an object is text another program wrote to the same file (the CLI's
+// own messages); a line that starts one and does not parse is a broken log and fails the read.
 export const pluginLogEntries = text => text.split(/\r?\n/)
-  .flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } })
+  .filter(line => line.startsWith('{'))
+  .map(line => JSON.parse(line))
   .filter(entry => entry.pluginId === PLUGIN && entry.msg === 'Plugin output');
 
 // The plugin's own stderr among its log entries: its console.error reports and Paseo's

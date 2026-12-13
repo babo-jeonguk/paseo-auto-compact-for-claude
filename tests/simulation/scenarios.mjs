@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { matchPluginReports, PLUGIN, stderrOf } from '../e2e/common.mjs';
-import { waitFor } from './fixture.mjs';
+import { notYetWritten, torn, waitFor } from './fixture.mjs';
 import { connectionProxy } from './proxy.mjs';
 import { providerSwitching, timelineRewind } from './paseo-versions.mjs';
 
@@ -110,7 +110,7 @@ export const scenarios = [
         const agent = await f.refresh(id);
         return state.revision >= 3 && state.ordinaryEndedAt && state.activeTurns.length === 0 &&
           agent.status === 'idle' && !agent.activeTurn ? state : null;
-      }, 'both background notifications consumed by the main session');
+      }, 'both background notifications consumed by the main session', 45_000, { retry: notYetWritten });
       assert.equal(ledger.pendingInputs, 0, 'all input was answered, so no pending-input warning should remain');
       const row = await f.row(id);
       assert.notEqual(row.status, 'busy');
@@ -132,10 +132,13 @@ export const scenarios = [
         const state = await f.ledger(id), agent = await f.refresh(id);
         return state.revision >= 2 && state.ordinaryEndedAt && state.transcriptPath &&
           !state.activeTurns.length && agent.status === 'idle' && !agent.activeTurn ? state : null;
-      }, 'background notification handled within the main turn');
-      const transcript = (await readFile(ledger.transcriptPath, 'utf8')).split('\n').flatMap(line => {
-        try { return [JSON.parse(line)]; } catch { return []; }
-      });
+      }, 'background notification handled within the main turn', 45_000, { retry: notYetWritten });
+      // The turn has ended, so Claude has written every line whole; one that does not parse fails the read.
+      const transcript = (await readFile(ledger.transcriptPath, 'utf8')).split('\n').filter(line => line.trim())
+        .map((line, index) => {
+          try { return JSON.parse(line); }
+          catch (error) { throw new Error(`${ledger.transcriptPath}: line ${index + 1} is not JSON`, { cause: error }); }
+        });
       assert(transcript.some(row => row.type === 'queue-operation' && row.reason === 'absorbed_mid_turn'),
         'The notification must actually be absorbed into this turn, rather than handled by a fresh turn');
       assert.equal(ledger.pendingInputs, 0, 'an already delivered notification must not remain queued');
@@ -190,7 +193,7 @@ export const scenarios = [
         const ledger = await f.ledger(id);
         return ledger.pendingInputs === 0 && ledger.activeTurns.length === 0 &&
           ledger.compact?.status === 'completed' ? ledger : null;
-      }, 'ledger settled after the notification turn', 30_000);
+      }, 'ledger settled after the notification turn', 30_000, { retry: notYetWritten });
       assert.equal(state.pendingInputs, 0, 'a delivered completion notification must not remain queued');
       const fresh = await scheduled(f, id);
       assert.notEqual(fresh.revision, row.revision, 'the notification turn is new activity');
@@ -505,7 +508,7 @@ export const scenarios = [
       const result = await waitFor(async () => {
         const receipt = (await f.ledger(id)).compact;
         return receipt && receipt.status !== 'running' ? receipt : null;
-      }, 'native overlapping compact outcome');
+      }, 'native overlapping compact outcome', 45_000, { retry: notYetWritten });
       // Claude can acknowledge cancellation before the overlapping input is
       // observed. A confirmed cancellation is failed; an uncertain outcome is
       // unknown. Neither may be promoted to successful compaction.
@@ -531,18 +534,18 @@ export const scenarios = [
   },
   {
     name: 'an open state subscription hears a compaction start and finish, and a read after each event shows it',
-    async run({ fixture: f, model }) {
+    async run({ fixture: f, model, scope }) {
       await f.settings({ idleMinutes: 50 });
       const id = await f.agent();
       const other = await f.agent();
       await f.turn(id, 'SUBSCRIPTION_READY: reply without tools.');
       const row = await scheduled(f, id);
-      const subscription = await f.subscribe({ agentId: id });
-      const everything = await f.subscribe();
+      const subscription = await scope.use('subscription', () => f.subscribe({ agentId: id }), opened => opened.close());
+      const everything = await scope.use('subscription to everything', () => f.subscribe(), opened => opened.close());
       // A screen reads only when it hears an event: wait for each new event, read once after it,
-      // and stop at the first read that shows what the screen should.
-      const afterEvents = async (wanted, label) => {
-        let heard = subscription.events.length;
+      // and stop at the first read that shows what the screen should. `heard` is how many
+      // events had arrived before the step whose events are awaited, taken before that step.
+      const afterEvents = async (heard, wanted, label) => {
         return waitFor(async () => {
           if (subscription.events.length === heard) return null;
           heard = subscription.events.length;
@@ -550,72 +553,62 @@ export const scenarios = [
           return wanted(current) ? current : null;
         }, label);
       };
-      try {
-        // Each subscription starts by asking its screen to read everything.
-        await waitFor(() => subscription.events.length, 'the first event');
-        assert.equal(subscription.events[0].agentId, null);
-        const compact = model.holdNext();
-        const started = afterEvents(current => current.status === 'running', 'a read after an event shows the compaction running');
-        const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target });
-        assert.equal(accepted.status, 'running'); assert(accepted.operationId);
-        await waitFor(() => compact.requestId, 'in-flight compaction');
-        await started;
-        const finished = afterEvents(current => current.latestOperation?.id === accepted.operationId &&
-          current.latestOperation?.state === 'succeeded', 'a read after an event shows the finished compaction');
-        compact.release();
-        assert.notEqual((await finished).status, 'running');
-        // A change to another conversation reaches a subscription to everything, not this one.
-        const heardOther = () => everything.events.some(event => event.agentId === other);
-        assert((await f.rpc('toggle', { agentId: other, enabled: false })).changed);
-        await waitFor(heardOther, 'the other conversation\'s event on a subscription to everything');
-        assert(subscription.events.every(event => event.agentId === null || event.agentId === id),
-          'a subscription narrowed to this conversation hears no other');
-        return { events: subscription.events.length };
-      } finally {
-        await subscription.close();
-        await everything.close();
-        await f.rpc('toggle', { agentId: id, enabled: false });
-      }
+      scope.add('compaction off', () => f.rpc('toggle', { agentId: id, enabled: false }));
+      // Each subscription starts by asking its screen to read everything.
+      await waitFor(() => subscription.events.length, 'the first event');
+      assert.equal(subscription.events[0].agentId, null);
+      const compact = model.holdNext();
+      const beforeStart = subscription.events.length;
+      const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target });
+      assert.equal(accepted.status, 'running'); assert(accepted.operationId);
+      await waitFor(() => compact.requestId, 'in-flight compaction');
+      await afterEvents(beforeStart, current => current.status === 'running', 'a read after an event shows the compaction running');
+      const beforeFinish = subscription.events.length;
+      compact.release();
+      const finished = await afterEvents(beforeFinish, current => current.latestOperation?.id === accepted.operationId &&
+        current.latestOperation?.state === 'succeeded', 'a read after an event shows the finished compaction');
+      assert.notEqual(finished.status, 'running');
+      // A change to another conversation reaches a subscription to everything, not this one.
+      const heardOther = () => everything.events.some(event => event.agentId === other);
+      assert((await f.rpc('toggle', { agentId: other, enabled: false })).changed);
+      await waitFor(heardOther, 'the other conversation\'s event on a subscription to everything');
+      assert(subscription.events.every(event => event.agentId === null || event.agentId === id),
+        'a subscription narrowed to this conversation hears no other');
+      return { events: subscription.events.length };
     },
   },
   {
     name: 'a subscriber whose connection drops during a compaction reads the finished state once it reconnects',
-    async run({ fixture: f, model }) {
+    async run({ fixture: f, model, scope }) {
       await f.settings({ idleMinutes: 50 });
       const id = await f.agent();
       await f.turn(id, 'RECONNECT_READY: reply without tools.');
       const row = await scheduled(f, id);
-      const proxy = await connectionProxy(f.target);
-      let app;
-      try {
-        // A client that reconnects on its own after its connection drops, as an app does.
-        app = await f.connect({ via: proxy.url });
-        const subscription = await f.subscribe({ agentId: id }, app);
-        await waitFor(() => subscription.events.length, 'the subscription is live');
-        const compact = model.holdNext();
-        const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target });
-        await waitFor(() => compact.requestId, 'in-flight compaction');
-        proxy.offline();
-        compact.release();
-        await waitFor(async () => (await f.rpc('operation', { operationId: accepted.operationId })).operation
-          ?.state === 'succeeded', 'the compaction finishes while the subscriber is offline', 60_000);
-        const missed = subscription.events.length;
-        proxy.online();
-        // Nothing missed is replayed. The client subscribes again by itself, and
-        // the plugin starts that subscription by asking it to read everything.
-        await waitFor(() => subscription.events.slice(missed).some(event => event.agentId === null),
-          'a read-everything event after the reconnect', 60_000);
-        const current = (await app.invokePluginRpc('auto-compact-for-claude', 'auto-compact.session', { agentId: id })).row;
-        assert.equal(current.latestOperation?.id, accepted.operationId);
-        assert.equal(current.latestOperation?.state, 'succeeded');
-        assert.notEqual(current.status, 'running');
-        await subscription.close();
-        return { disconnects: proxy.disconnects, afterReconnect: subscription.events.slice(missed) };
-      } finally {
-        await app?.close().catch(() => {});
-        await proxy.close();
-        await f.rpc('toggle', { agentId: id, enabled: false });
-      }
+      scope.add('compaction off', () => f.rpc('toggle', { agentId: id, enabled: false }));
+      const proxy = await scope.use('connection proxy', () => connectionProxy(f.target), started => started.close());
+      // A client that reconnects on its own after its connection drops, as an app does.
+      const app = await scope.use('app client', () => f.connect({ via: proxy.url }), client => client.close());
+      const subscription = await f.subscribe({ agentId: id }, app);
+      await waitFor(() => subscription.events.length, 'the subscription is live');
+      const compact = model.holdNext();
+      const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target });
+      await waitFor(() => compact.requestId, 'in-flight compaction');
+      proxy.offline();
+      compact.release();
+      await waitFor(async () => (await f.rpc('operation', { operationId: accepted.operationId })).operation
+        ?.state === 'succeeded', 'the compaction finishes while the subscriber is offline', 60_000);
+      const missed = subscription.events.length;
+      proxy.online();
+      // Nothing missed is replayed. The client subscribes again by itself, and
+      // the plugin starts that subscription by asking it to read everything.
+      await waitFor(() => subscription.events.slice(missed).some(event => event.agentId === null),
+        'a read-everything event after the reconnect', 60_000);
+      const current = (await app.invokePluginRpc('auto-compact-for-claude', 'auto-compact.session', { agentId: id })).row;
+      assert.equal(current.latestOperation?.id, accepted.operationId);
+      assert.equal(current.latestOperation?.state, 'succeeded');
+      assert.notEqual(current.status, 'running');
+      await subscription.close();
+      return { disconnects: proxy.disconnects, afterReconnect: subscription.events.slice(missed) };
     },
   },
   {
@@ -735,35 +728,34 @@ export const scenarios = [
   },
   {
     name: 'a session whose observer never loads is missing only after a reply finishes, and Compact now is refused unsent',
-    async run({ fixture: f, model }) {
+    async run({ fixture: f, model, scope }) {
       // Claude Code does not load Mods while hooks are disabled.
       await f.claudeSettings({ disableAllHooks: true });
-      try {
-        const id = await f.agent();
-        await f.turn(id, 'NO_OBSERVER: reply without tools.');
-        assert.deepEqual(await f.ledger(id), {}, 'the observer must not have loaded');
-        // The reply started and finished after the launch was prepared, so the
-        // placeholder is no longer a starting observer.
-        const row = await waitFor(async () => {
-          const value = await f.row(id);
-          return value.status === 'blocked' && value.blockedReason === 'observer_missing' ? value : null;
-        }, 'missing observer after a completed reply');
-        assert(row.tokens !== null);
-        const requests = model.count, operationId = randomUUID();
-        const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target, operationId });
-        assert.equal(accepted.status, 'running');
-        // Refused at once: failed before dispatch, not retried until its send deadline expires.
-        const operation = await waitFor(async () => {
-          const value = (await f.rpc('operation', { operationId })).operation;
-          return value && value.state !== 'requested' && value.state !== 'dispatching' ? value : null;
-        }, 'refused Compact now');
-        assert.equal(operation.state, 'failed');
-        assert.equal(operation.result.code, 'failed_before_dispatch');
-        assert.equal(model.count, requests, 'nothing may be sent to the model');
-        assert.equal((await f.timeline(id)).filter(entry =>
-          entry.item.type === 'user_message' && entry.item.text === '/compact').length, 0);
-        await f.rpc('toggle', { agentId: id, enabled: false });
-      } finally { await f.claudeSettings({}); }
+      scope.add('Claude settings', () => f.claudeSettings({}));
+      const id = await f.agent();
+      await f.turn(id, 'NO_OBSERVER: reply without tools.');
+      assert.deepEqual(await f.ledger(id), {}, 'the observer must not have loaded');
+      // The reply started and finished after the launch was prepared, so the
+      // placeholder is no longer a starting observer.
+      const row = await waitFor(async () => {
+        const value = await f.row(id);
+        return value.status === 'blocked' && value.blockedReason === 'observer_missing' ? value : null;
+      }, 'missing observer after a completed reply');
+      assert(row.tokens !== null);
+      const requests = model.count, operationId = randomUUID();
+      const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target, operationId });
+      assert.equal(accepted.status, 'running');
+      // Refused at once: failed before dispatch, not retried until its send deadline expires.
+      const operation = await waitFor(async () => {
+        const value = (await f.rpc('operation', { operationId })).operation;
+        return value && value.state !== 'requested' && value.state !== 'dispatching' ? value : null;
+      }, 'refused Compact now');
+      assert.equal(operation.state, 'failed');
+      assert.equal(operation.result.code, 'failed_before_dispatch');
+      assert.equal(model.count, requests, 'nothing may be sent to the model');
+      assert.equal((await f.timeline(id)).filter(entry =>
+        entry.item.type === 'user_message' && entry.item.text === '/compact').length, 0);
+      await f.rpc('toggle', { agentId: id, enabled: false });
     },
   },
   {
@@ -797,7 +789,7 @@ export const scenarios = [
       const refused = await waitFor(async () => {
         const { compact } = await f.ledger(id);
         return compact?.id === left.id && compact.status === 'failed' && await idle() ? compact : null;
-      }, 'first /compact refused against the leftover');
+      }, 'first /compact refused against the leftover', 45_000, { retry: notYetWritten });
       assert.match(refused.reason ?? '', /expired/i);
       assert.equal(await compactions(), before, 'the refused command compacted nothing');
       // Every later command runs as the user's own, each with its own boundary,
@@ -824,7 +816,7 @@ export const scenarios = [
   },
   {
     name: 'a request the observer cannot read blocks a manual /compact until the conversation is reopened in a new launch',
-    async run({ fixture: f, model, expectedReports }) {
+    async run({ fixture: f, model, expectedReports, scope }) {
       // The one fixed instruction a blocked /compact gives the user.
       const REOPEN = 'Auto Compact could not read its reservation. Reopen this conversation, then run /compact again.';
       const id = await f.agent();
@@ -850,84 +842,86 @@ export const scenarios = [
         assert.deepEqual(evidence.turnTriggers, ['manual'], `${label}: on the command's own turn`);
         return { accepted, receipt };
       };
-      try {
-        // A healthy Compact now: one public command, one compaction, an attributable receipt.
-        await f.turn(id, 'UNREADABLE_READY: reply without tools.');
-        const { launchId } = await manifest();
-        const first = await compactNow('the first Compact now');
-        assert.equal(first.receipt.launchId, launchId);
-        // Once that operation's request is retired, it is overwritten with text no parser reads.
-        const requestPath = join(parent, launchId, 'request.json');
-        const retired = await waitFor(async () => {
-          const text = await readFile(requestPath, 'utf8');
-          return ['settled', 'cancelled'].includes(JSON.parse(text).status) ? text : null;
-        }, 'the operation\'s request retired');
-        await writeFile(requestPath, '{ not json');
-        // A manual /compact is blocked with the reopen instruction, and nothing compacts.
-        await f.turn(id, 'UNREADABLE_BLOCKED: reply without tools.');
-        const before = await compactions();
-        await f.send(id, '/compact');
-        const refused = await waitFor(async () => {
-          const { compact } = await f.ledger(id);
-          return compact?.id === null && compact.status === 'failed' && (await f.row(id)).status !== 'busy' ? compact : null;
-        }, 'manual /compact refused against the unreadable request');
-        assert.equal(refused.reason, REOPEN);
-        assert.equal(await compactions(), before, 'the refused command compacted nothing');
-        // The Mod recorded why in the launch's ledger; a read of that ledger reports it
-        // once under the conversation.
-        const parseFaults = (await f.ledger(id)).faults.filter(fault => fault.stage === 'request.parse');
-        assert.equal(parseFaults.length, 1, 'the Mod recorded one unreadable request');
-        const parseFault = { kind: 'ObserverModFault', markers: ['request.parse', parseFaults[0].id] };
-        await f.row(id);
-        expectedReports.push({ subject: `conversation ${id}`, ...parseFault });
-        await logged([`conversation ${id}`, parseFault.kind, ...parseFault.markers], 'the observer\'s fault in the plugin log');
-        // Reopening publishes a new launch, since the old one's request cannot be read,
-        // and reports that once too. Paseo starts the new launch when it next opens the
-        // session: at once on 0.16.2, at the conversation's next message on later versions.
-        await f.client.refreshAgent(id);
-        expectedReports.push({ subject: `conversation ${id}`, kind: 'ObserverFileFault',
-          markers: ['request could not be read', launchId] });
-        await logged([`conversation ${id}`, 'ObserverFileFault', 'request could not be read'],
-          'the reuse fault in the plugin log');
-        // The old launch's request is put back as it was retired, so the startup recovery
-        // the plugin reload below runs, which reads it, finds nothing to retire.
-        await writeFile(requestPath, retired);
-        // An ordinary reply, which runs in the new launch, then Compact now compacts normally.
-        await f.turn(id, 'UNREADABLE_REOPENED: reply without tools.');
-        // Claude showed the user the instruction as the blocked command's output, which its
-        // next request to the model carries.
-        const next = model.requests.find(request => request.texts.some(text => text.includes('UNREADABLE_REOPENED')));
-        assert.ok(next, 'the model request of the reply after the blocked /compact');
-        assert.ok(next.texts.some(text => /^<local-command-stdout>[^<]*: (.*)<\/local-command-stdout>\s*$/.exec(text)?.[1] === REOPEN),
-          `the blocked /compact gave the fixed instruction: ${JSON.stringify(next.texts)}`);
-        const reopened = await waitFor(async () => {
-          const current = await manifest();
-          if (current.launchId === launchId) return null;
-          const ledger = await f.ledger(id);
-          return ledger.launchId === current.launchId ? current : null;
-        }, 'a new launch written by the reopened session');
-        const second = await compactNow('Compact now in the new launch');
-        assert.equal(second.receipt.launchId, reopened.launchId);
-        // The old launch ends; the next plugin instance reads it once more while
-        // pruning it, and removes it. That instance reports under the
-        // conversation if it has already opened or observed it (Paseo 0.16.2
-        // reopens every session after a reload), else under the observer folder.
-        await waitFor(async () => JSON.parse(await readFile(join(parent, launchId, 'ledger.json'), 'utf8')).closed === true,
-          'the old launch closed');
-        // The report must come from the next instance: Paseo logs that the old one stopped
-        // once its process has closed, so only what follows that entry is the new one's.
-        const reloadedAfter = (await f.client.getPluginLogs(PLUGIN)).at(-1).sequence;
-        const again = { subject: [`conversation ${id}`, `observer folder ${hash}`], ...parseFault };
-        expectedReports.push(again);
-        assert.equal((await f.client.reloadPlugin('auto-compact-for-claude')).status, 'running');
-        await waitFor(async () => !(await readdir(parent)).includes(launchId), 'the old launch pruned');
-        await waitFor(async () => {
-          const entries = (await f.client.getPluginLogs(PLUGIN)).filter(entry => entry.sequence > reloadedAfter);
-          const stopped = entries.findIndex(entry => entry.message === '[paseo] Plugin stopped');
-          if (stopped < 0) return false;
-          return matchPluginReports(stderrOf(entries.slice(stopped + 1)), { expected: [again] }).unmatched.length === 0;
-        }, 'the next plugin instance reported the stored fault again');
-      } finally { await f.rpc('toggle', { agentId: id, enabled: false }); }
+      scope.add('compaction off', () => f.rpc('toggle', { agentId: id, enabled: false }));
+      // A healthy Compact now: one public command, one compaction, an attributable receipt.
+      await f.turn(id, 'UNREADABLE_READY: reply without tools.');
+      const { launchId } = await manifest();
+      const first = await compactNow('the first Compact now');
+      assert.equal(first.receipt.launchId, launchId);
+      // Once that operation's request is retired, it is overwritten with text no parser reads.
+      const requestPath = join(parent, launchId, 'request.json');
+      const retired = await waitFor(async () => {
+        const text = await readFile(requestPath, 'utf8');
+        return ['settled', 'cancelled'].includes(JSON.parse(text).status) ? text : null;
+      }, 'the operation\'s request retired');
+      await writeFile(requestPath, '{ not json');
+      // A manual /compact is blocked with the reopen instruction, and nothing compacts.
+      await f.turn(id, 'UNREADABLE_BLOCKED: reply without tools.');
+      const before = await compactions();
+      await f.send(id, '/compact');
+      // One read of the ledger answers both what was refused and why.
+      const refusal = await waitFor(async () => {
+        const ledger = await f.ledger(id);
+        const { compact } = ledger;
+        return compact?.id === null && compact.status === 'failed' && ledger.faults.some(fault => fault.stage === 'request.parse')
+          && (await f.row(id)).status !== 'busy' ? ledger : null;
+      }, 'manual /compact refused against the unreadable request', 45_000, { retry: notYetWritten });
+      assert.equal(refusal.compact.reason, REOPEN);
+      assert.equal(await compactions(), before, 'the refused command compacted nothing');
+      // The Mod recorded why in the launch's ledger; a read of that ledger reports it
+      // once under the conversation.
+      const parseFaults = refusal.faults.filter(fault => fault.stage === 'request.parse');
+      assert.equal(parseFaults.length, 1, 'the Mod recorded one unreadable request');
+      const parseFault = { kind: 'ObserverModFault', markers: ['request.parse', parseFaults[0].id] };
+      await f.row(id);
+      expectedReports.push({ subject: `conversation ${id}`, ...parseFault });
+      await logged([`conversation ${id}`, parseFault.kind, ...parseFault.markers], 'the observer\'s fault in the plugin log');
+      // Reopening publishes a new launch, since the old one's request cannot be read,
+      // and reports that once too. Paseo starts the new launch when it next opens the
+      // session: at once on 0.16.2, at the conversation's next message on later versions.
+      await f.client.refreshAgent(id);
+      expectedReports.push({ subject: `conversation ${id}`, kind: 'ObserverFileFault',
+        markers: ['request could not be read', launchId] });
+      await logged([`conversation ${id}`, 'ObserverFileFault', 'request could not be read'],
+        'the reuse fault in the plugin log');
+      // The old launch's request is put back as it was retired, so the startup recovery
+      // the plugin reload below runs, which reads it, finds nothing to retire.
+      await writeFile(requestPath, retired);
+      // An ordinary reply, which runs in the new launch, then Compact now compacts normally.
+      await f.turn(id, 'UNREADABLE_REOPENED: reply without tools.');
+      // Claude showed the user the instruction as the blocked command's output, which its
+      // next request to the model carries.
+      const next = model.requests.find(request => request.texts.some(text => text.includes('UNREADABLE_REOPENED')));
+      assert.ok(next, 'the model request of the reply after the blocked /compact');
+      assert.ok(next.texts.some(text => /^<local-command-stdout>[^<]*: (.*)<\/local-command-stdout>\s*$/.exec(text)?.[1] === REOPEN),
+        `the blocked /compact gave the fixed instruction: ${JSON.stringify(next.texts)}`);
+      const reopened = await waitFor(async () => {
+        const current = await manifest();
+        if (current.launchId === launchId) return null;
+        const ledger = await f.ledger(id);
+        return ledger.launchId === current.launchId ? current : null;
+      }, 'a new launch written by the reopened session', 45_000, { retry: notYetWritten });
+      const second = await compactNow('Compact now in the new launch');
+      assert.equal(second.receipt.launchId, reopened.launchId);
+      // The old launch ends; the next plugin instance reads it once more while
+      // pruning it, and removes it. That instance reports under the
+      // conversation if it has already opened or observed it (Paseo 0.16.2
+      // reopens every session after a reload), else under the observer folder.
+      await waitFor(async () => JSON.parse(await readFile(join(parent, launchId, 'ledger.json'), 'utf8')).closed === true,
+        'the old launch closed', 45_000, { retry: torn });
+      // The report must come from the next instance: Paseo logs that the old one stopped
+      // once its process has closed, so only what follows that entry is the new one's.
+      const reloadedAfter = (await f.client.getPluginLogs(PLUGIN)).at(-1).sequence;
+      const again = { subject: [`conversation ${id}`, `observer folder ${hash}`], ...parseFault };
+      expectedReports.push(again);
+      assert.equal((await f.client.reloadPlugin('auto-compact-for-claude')).status, 'running');
+      await waitFor(async () => !(await readdir(parent)).includes(launchId), 'the old launch pruned');
+      await waitFor(async () => {
+        const entries = (await f.client.getPluginLogs(PLUGIN)).filter(entry => entry.sequence > reloadedAfter);
+        const stopped = entries.findIndex(entry => entry.message === '[paseo] Plugin stopped');
+        if (stopped < 0) return false;
+        return matchPluginReports(stderrOf(entries.slice(stopped + 1)), { expected: [again] }).unmatched.length === 0;
+      }, 'the next plugin instance reported the stored fault again');
     },
   },
   {
@@ -944,29 +938,28 @@ export const scenarios = [
   },
   {
     name: 'a plugin restart keeps observing a live Claude session, and its next reply is scheduled',
-    async run({ fixture: f }) {
+    async run({ fixture: f, scope }) {
       const id = await f.agent();
       const manifest = async () => JSON.parse(await readFile(join(f.home, 'plugin-data/auto-compact-for-claude/observers',
         createHash('sha256').update(id).digest('hex'), 'current.json'), 'utf8'));
-      try {
-        await f.turn(id, 'RESTART_T1: reply without tools.');
-        const first = await scheduled(f, id);
-        const before = await f.ledger(id), launchId = (await manifest()).launchId;
-        await f.client.disablePlugin('auto-compact-for-claude');
-        assert.equal((await f.client.enablePlugin('auto-compact-for-claude')).status, 'running');
-        await f.turn(id, 'RESTART_T2: reply without tools.');
-        const next = await waitFor(async () => {
-          const row = await f.row(id);
-          return row.status === 'scheduled' && row.dueAt && row.revision !== first.revision ? row : null;
-        }, 'a reservation for the reply after the restart');
-        const after = await f.ledger(id);
-        assert.equal((await manifest()).launchId, launchId, 'the session keeps its observer folder');
-        assert.equal(after.launchId, before.launchId);
-        assert(next.dueAt > first.dueAt);
-        // Paseo 0.16.2 reopens every session after a plugin restart, which starts
-        // a new observer generation in the same folder; later hosts keep it.
-        return { reopened: after.generation !== before.generation };
-      } finally { await f.rpc('toggle', { agentId: id, enabled: false }); }
+      scope.add('compaction off', () => f.rpc('toggle', { agentId: id, enabled: false }));
+      await f.turn(id, 'RESTART_T1: reply without tools.');
+      const first = await scheduled(f, id);
+      const before = await f.ledger(id), launchId = (await manifest()).launchId;
+      await f.client.disablePlugin('auto-compact-for-claude');
+      assert.equal((await f.client.enablePlugin('auto-compact-for-claude')).status, 'running');
+      await f.turn(id, 'RESTART_T2: reply without tools.');
+      const next = await waitFor(async () => {
+        const row = await f.row(id);
+        return row.status === 'scheduled' && row.dueAt && row.revision !== first.revision ? row : null;
+      }, 'a reservation for the reply after the restart');
+      const after = await f.ledger(id);
+      assert.equal((await manifest()).launchId, launchId, 'the session keeps its observer folder');
+      assert.equal(after.launchId, before.launchId);
+      assert(next.dueAt > first.dueAt);
+      // Paseo 0.16.2 reopens every session after a plugin restart, which starts
+      // a new observer generation in the same folder; later hosts keep it.
+      return { reopened: after.generation !== before.generation };
     },
   },
   {
@@ -1052,43 +1045,40 @@ export const scenarios = [
   },
   {
     name: 'an automatic reservation right after a pending thinking-level change fails promptly as a query restart',
-    async run({ fixture: f, model }) {
+    async run({ fixture: f, model, scope }) {
       await f.settings({ idleMinutes: 1 });
       const id = await f.agent();
-      try {
-        await f.client.setAgentThinkingOption(id, 'low');
-        await f.turn(id, 'EFFORT_AUTOMATIC: reply without tools.');
-        await scheduled(f, id);
-        const before = await f.ledger(id);
-        await f.client.setAgentThinkingOption(id, 'default');
-        const requestsBefore = model.count;
-        const settled = await waitFor(async () => {
-          const current = await f.row(id);
-          const op = current.latestOperation;
-          // The observer can record the refusal before Paseo finishes closing the /compact turn.
-          return op?.kind === 'automatic' && ['succeeded', 'failed', 'unknown'].includes(op.state) && current.status !== 'busy'
-            ? { row: current, op } : null;
-        }, 'prompt query-restart refusal for automatic reservation', 100_000);
-        assert.equal(settled.row.status, 'failed', JSON.stringify(settled));
-        assert.equal(settled.op.state, 'failed', JSON.stringify(settled));
-        assert.equal(settled.op.result?.code, 'failed_after_dispatch', JSON.stringify(settled));
-        assert.match(settled.op.result?.message ?? '', /query restarted/i, JSON.stringify(settled));
-        const after = await f.ledger(id);
-        assert.equal(after.launchId, before.launchId);
-        assert.notEqual(after.generation, before.generation);
-        const receipt = await f.receipt(id, settled.op.id);
-        assert.equal(receipt.id, settled.op.id);
-        assert.equal(receipt.status, 'failed');
-        assert.equal(receipt.refusal, 'query_restarted');
-        assert.equal(model.count, requestsBefore, 'a refused restart must send zero compaction model requests');
-        const rows = await f.timeline(id);
-        assert.equal(rows.filter(entry => entry.item.type === 'user_message' && entry.item.clientMessageId === settled.op.id).length, 1,
-          'exactly one /compact command must be sent');
-        assert.equal(boundaries(rows).length, 0, 'no completed compaction boundary may exist');
-      } finally {
-        await f.rpc('toggle', { agentId: id, enabled: false });
-        await f.settings({ idleMinutes: 50 });
-      }
+      scope.add('idle setting', () => f.settings({ idleMinutes: 50 }));
+      scope.add('compaction off', () => f.rpc('toggle', { agentId: id, enabled: false }));
+      await f.client.setAgentThinkingOption(id, 'low');
+      await f.turn(id, 'EFFORT_AUTOMATIC: reply without tools.');
+      await scheduled(f, id);
+      const before = await f.ledger(id);
+      await f.client.setAgentThinkingOption(id, 'default');
+      const requestsBefore = model.count;
+      const settled = await waitFor(async () => {
+        const current = await f.row(id);
+        const op = current.latestOperation;
+        // The observer can record the refusal before Paseo finishes closing the /compact turn.
+        return op?.kind === 'automatic' && ['succeeded', 'failed', 'unknown'].includes(op.state) && current.status !== 'busy'
+          ? { row: current, op } : null;
+      }, 'prompt query-restart refusal for automatic reservation', 100_000);
+      assert.equal(settled.row.status, 'failed', JSON.stringify(settled));
+      assert.equal(settled.op.state, 'failed', JSON.stringify(settled));
+      assert.equal(settled.op.result?.code, 'failed_after_dispatch', JSON.stringify(settled));
+      assert.match(settled.op.result?.message ?? '', /query restarted/i, JSON.stringify(settled));
+      const after = await f.ledger(id);
+      assert.equal(after.launchId, before.launchId);
+      assert.notEqual(after.generation, before.generation);
+      const receipt = await f.receipt(id, settled.op.id);
+      assert.equal(receipt.id, settled.op.id);
+      assert.equal(receipt.status, 'failed');
+      assert.equal(receipt.refusal, 'query_restarted');
+      assert.equal(model.count, requestsBefore, 'a refused restart must send zero compaction model requests');
+      const rows = await f.timeline(id);
+      assert.equal(rows.filter(entry => entry.item.type === 'user_message' && entry.item.clientMessageId === settled.op.id).length, 1,
+        'exactly one /compact command must be sent');
+      assert.equal(boundaries(rows).length, 0, 'no completed compaction boundary may exist');
     },
   },
   {
@@ -1163,99 +1153,95 @@ export const scenarios = [
   {
     name: 'timeline rewind retires a compacted turn and recovery reports its session change without resending',
     capability: timelineRewind,
-    async run({ fixture: f, model }) {
+    async run({ fixture: f, model, scope }) {
       const id = await f.agent();
-      let subscription;
-      try {
-        await f.settings({ idleMinutes: 50 });
-        await f.turn(id, 'REWIND_T1: reply without tools.');
-        const probe = await f.client.fetchAgentTimeline(id, { limit: 1 });
-        // Paseo 0.19+ negotiates timeline_rewind_operations and always returns
-        // `retirements` (even empty); 0.16.2-0.18.2 omit it.
-        if (!Array.isArray(probe.retirements))
-          return { skipped: 'host does not negotiate timelineRewindOperations' };
+      scope.add('compaction off', () => f.rpc('toggle', { agentId: id, enabled: false }));
+      await f.settings({ idleMinutes: 50 });
+      await f.turn(id, 'REWIND_T1: reply without tools.');
+      const probe = await f.client.fetchAgentTimeline(id, { limit: 1 });
+      // Paseo 0.19+ negotiates timeline_rewind_operations and always returns
+      // `retirements` (even empty); 0.16.2-0.18.2 omit it.
+      if (!Array.isArray(probe.retirements))
+        return { skipped: 'host does not negotiate timelineRewindOperations' };
 
-        await f.turn(id, 'REWIND_T2: reply without tools.');
-        const row = await scheduled(f, id);
-        const before = await f.timeline(id);
-        const targetMessageId = before.find(entry => entry.item.type === 'user_message' &&
-          entry.item.text?.includes('REWIND_T2'))?.item.messageId;
-        assert(targetMessageId, 'REWIND_T2 user message must have a messageId for rewind');
+      await f.turn(id, 'REWIND_T2: reply without tools.');
+      const row = await scheduled(f, id);
+      const before = await f.timeline(id);
+      const targetMessageId = before.find(entry => entry.item.type === 'user_message' &&
+        entry.item.text?.includes('REWIND_T2'))?.item.messageId;
+      assert(targetMessageId, 'REWIND_T2 user message must have a messageId for rewind');
 
-        const operationId = randomUUID();
-        let rewind;
-        const commands = [];
-        subscription = f.client.subscribeAgentTimeline(id, message => {
-          if (message.type === 'agent.timeline.rewind') rewind = message.payload;
-          if (message.type !== 'agent_stream') return;
-          const { event } = message.payload;
-          if (event.type === 'timeline' && event.item.type === 'user_message' &&
-              (event.item.clientMessageId === operationId || event.item.text === '/compact')) commands.push(event.item);
-        });
-        await subscription.ready;
-        const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target, operationId });
-        assert.equal(accepted.status, 'running');
-        const settled = await settledAgainstEvidence(f, id, operationId);
-        assert.equal(settled.outcome, 'succeeded', JSON.stringify(settled));
-        await waitFor(() => commands.length > 0, 'live delivery of the original /compact');
-        assert.equal(commands[0].clientMessageId, operationId);
-        const previousSession = settled.receipt.sessionId;
-        assert(previousSession, 'the completion receipt names the prepared Claude session');
-        // Rewind past REWIND_T2 and /compact, observing both live delivery and retired history.
-        await f.client.rewindAgent(id, targetMessageId, 'conversation');
-        await waitFor(() => rewind, 'live Paseo timeline rewind');
-        const rewound = await f.client.fetchAgentTimeline(id, { limit: 200 });
-        assert(Array.isArray(rewound.retirements) && rewound.retirements.length > 0,
-          `expected retirements after rewind: ${JSON.stringify(rewound.retirements)}`);
-        assert(rewound.retirements.some(entry => entry.seq === rewind.seq && entry.retireFromSeq === rewind.retireFromSeq),
-          'the live rewind agrees with history');
-        assert(!rewound.entries.some(entry => entry.item.type === 'user_message' &&
-          (entry.item.clientMessageId === operationId || entry.item.text?.includes('REWIND_T2'))),
-          'rewound turns must leave active timeline entries');
-        assert.equal(boundaries(rewound.entries).length, 0, 'rewound compaction boundary must leave active timeline');
+      const operationId = randomUUID();
+      let rewind;
+      const commands = [];
+      const subscription = f.client.subscribeAgentTimeline(id, message => {
+        if (message.type === 'agent.timeline.rewind') rewind = message.payload;
+        if (message.type !== 'agent_stream') return;
+        const { event } = message.payload;
+        if (event.type === 'timeline' && event.item.type === 'user_message' &&
+            (event.item.clientMessageId === operationId || event.item.text === '/compact')) commands.push(event.item);
+      });
+      scope.add('timeline subscription', () => subscription.release());
+      await subscription.ready;
+      const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target, operationId });
+      assert.equal(accepted.status, 'running');
+      const settled = await settledAgainstEvidence(f, id, operationId);
+      assert.equal(settled.outcome, 'succeeded', JSON.stringify(settled));
+      await waitFor(() => commands.length > 0, 'live delivery of the original /compact');
+      assert.equal(commands[0].clientMessageId, operationId);
+      const previousSession = settled.receipt.sessionId;
+      assert(previousSession, 'the completion receipt names the prepared Claude session');
+      // Rewind past REWIND_T2 and /compact, observing both live delivery and retired history.
+      await f.client.rewindAgent(id, targetMessageId, 'conversation');
+      await waitFor(() => rewind, 'live Paseo timeline rewind');
+      const rewound = await f.client.fetchAgentTimeline(id, { limit: 200 });
+      assert(Array.isArray(rewound.retirements) && rewound.retirements.length > 0,
+        `expected retirements after rewind: ${JSON.stringify(rewound.retirements)}`);
+      assert(rewound.retirements.some(entry => entry.seq === rewind.seq && entry.retireFromSeq === rewind.retireFromSeq),
+        'the live rewind agrees with history');
+      assert(!rewound.entries.some(entry => entry.item.type === 'user_message' &&
+        (entry.item.clientMessageId === operationId || entry.item.text?.includes('REWIND_T2'))),
+        'rewound turns must leave active timeline entries');
+      assert.equal(boundaries(rewound.entries).length, 0, 'rewound compaction boundary must leave active timeline');
 
-        const nextSession = rewound.agent?.persistence?.sessionId;
-        assert(nextSession, 'rewound timeline names the current Claude session');
-        assert.notEqual(nextSession, previousSession, 'conversation rewind forks the Claude session');
+      const nextSession = rewound.agent?.persistence?.sessionId;
+      assert(nextSession, 'rewound timeline names the current Claude session');
+      assert.notEqual(nextSession, previousSession, 'conversation rewind forks the Claude session');
 
-        // A previous checkpoint can survive a restart. Keep the original deadline
-        // so the attached host must establish the failure before expiry.
-        const requestsBefore = model.count;
-        const statePath = join(f.home, 'plugin-data/auto-compact-for-claude/state.json');
-        await f.client.disablePlugin('auto-compact-for-claude');
-        const state = JSON.parse(await readFile(statePath, 'utf8'));
-        const stored = state.operations.find(entry => entry.id === operationId);
-        assert(stored?.evidence?.boundary && stored.evidence.turnId, 'stored completion boundary must exist');
-        assert.equal(stored.evidence.native.sessionId, previousSession, 'the stored evidence agrees with the completion receipt');
-        stored.state = 'observing';
-        stored.result = null;
-        await writeFile(statePath, JSON.stringify(state));
-        assert.equal((await f.client.enablePlugin('auto-compact-for-claude')).status, 'running');
+      // A previous checkpoint can survive a restart. Keep the original deadline
+      // so the attached host must establish the failure before expiry.
+      const requestsBefore = model.count;
+      const statePath = join(f.home, 'plugin-data/auto-compact-for-claude/state.json');
+      await f.client.disablePlugin('auto-compact-for-claude');
+      const state = JSON.parse(await readFile(statePath, 'utf8'));
+      const stored = state.operations.find(entry => entry.id === operationId);
+      assert(stored?.evidence?.boundary && stored.evidence.turnId, 'stored completion boundary must exist');
+      assert.equal(stored.evidence.native.sessionId, previousSession, 'the stored evidence agrees with the completion receipt');
+      stored.state = 'observing';
+      stored.result = null;
+      await writeFile(statePath, JSON.stringify(state));
+      assert.equal((await f.client.enablePlugin('auto-compact-for-claude')).status, 'running');
 
-        const recovered = await waitFor(async () => {
-          const current = (await f.rpc('operation', { operationId })).operation;
-          return current && ['succeeded', 'failed', 'unknown'].includes(current.state) ? current : null;
-        }, 'rewind-aware recovery after plugin restart');
-        assert.equal(recovered.state, 'failed', JSON.stringify(recovered));
-        assert.equal(recovered.result?.code, 'failed_after_dispatch', JSON.stringify(recovered));
-        assert.equal(recovered.result?.message, 'Claude session changed during compaction', JSON.stringify(recovered));
-        assert.equal(model.count, requestsBefore, 'recovery must not request another summary');
-        assert.equal(commands.length, 1, 'recovery must not deliver /compact again');
+      const recovered = await waitFor(async () => {
+        const current = (await f.rpc('operation', { operationId })).operation;
+        return current && ['succeeded', 'failed', 'unknown'].includes(current.state) ? current : null;
+      }, 'rewind-aware recovery after plugin restart');
+      assert.equal(recovered.state, 'failed', JSON.stringify(recovered));
+      assert.equal(recovered.result?.code, 'failed_after_dispatch', JSON.stringify(recovered));
+      assert.equal(recovered.result?.message, 'Claude session changed during compaction', JSON.stringify(recovered));
+      assert.equal(model.count, requestsBefore, 'recovery must not request another summary');
+      assert.equal(commands.length, 1, 'recovery must not deliver /compact again');
 
-        // Follow-up activity on the rewound conversation schedules normally.
-        await f.turn(id, 'REWIND_T3: reply without tools.');
-        await scheduled(f, id);
-        return { retirements: rewound.retirements.length };
-      } finally {
-        try { await subscription?.release(); }
-        finally { await f.rpc('toggle', { agentId: id, enabled: false }); }
-      }
+      // Follow-up activity on the rewound conversation schedules normally.
+      await f.turn(id, 'REWIND_T3: reply without tools.');
+      await scheduled(f, id);
+      return { retirements: rewound.retirements.length };
     },
   },
   {
     name: 'switching Claude -> non-Claude -> Claude invalidates old reservations, blocks compaction on the other provider, and resumes fresh scheduling on return',
     capability: providerSwitching,
-    async run({ fixture: f }) {
+    async run({ fixture: f, scope }) {
       if (typeof f.client.switchAgentProvider !== 'function')
         return { skipped: 'host does not support provider switching' };
 
@@ -1263,189 +1249,183 @@ export const scenarios = [
       const providerId = 'sim-other';
       const providerDir = join(f.root, 'sim-switch-provider');
       const promptLog = join(providerDir, 'prompts.jsonl');
-      let id;
-      let installed = false;
-      try {
-        await mkdir(providerDir, { recursive: true });
-        await writeFile(join(providerDir, 'paseo-plugin.json'), JSON.stringify({
-          id: pluginId,
-          requirements: { paseo: '>=0.19.0' },
-        }));
-        await writeFile(join(providerDir, 'index.server.ts'), `import { appendFile } from "node:fs/promises";
+      scope.add('provider folder', () => rm(providerDir, { recursive: true, force: true }));
+      await mkdir(providerDir, { recursive: true });
+      await writeFile(join(providerDir, 'paseo-plugin.json'), JSON.stringify({
+        id: pluginId,
+        requirements: { paseo: '>=0.19.0' },
+      }));
+      await writeFile(join(providerDir, 'index.server.ts'), `import { appendFile } from "node:fs/promises";
 import type { ProviderEvent, ProviderInput, ProviderRegistration } from "@getpaseo/plugin/server/provider";
 
 const CAPABILITIES = ["prompt.message", "session.persistence"];
 const LOG_PATH = ${JSON.stringify(promptLog)};
 
 const provider: ProviderRegistration = {
-  id: ${JSON.stringify(providerId)},
-  label: "Simulation non-Claude provider",
-  async connect() {
-    let listener: ((event: ProviderEvent) => void) | null = null;
-    const emit = (event: ProviderEvent) => listener?.(event);
-    let turn = 0;
-    return {
-      version: 1,
-      capabilities: CAPABILITIES,
-      async send(input: ProviderInput) {
-        if (input.type === "catalog") {
-          emit({
-            type: "catalog",
-            requestId: input.requestId,
-            catalog: {
-              models: [{ id: "sim-other-model", label: "Sim other model" }],
-              modes: [],
-              thinkingOptions: [],
-              defaultModel: "sim-other-model",
-            },
-          });
-          return;
-        }
-        if (input.type === "session.open") {
-          emit({
-            type: "session.opened",
-            requestId: input.requestId,
-            sessionId: input.sessionId,
-            capabilities: CAPABILITIES,
-            restoration: "core",
-            persistence: { version: 1, data: { token: input.sessionId } },
-            cwd: input.config.cwd,
-          });
-          emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
-          return;
-        }
-        if (input.type === "session.prompt") {
-          turn += 1;
-          const text = typeof input.prompt.text === "string" ? input.prompt.text : JSON.stringify(input.prompt);
-          await appendFile(LOG_PATH, JSON.stringify({ turn, text }) + "\\n");
-          const turnId = "sim-other-turn-" + turn;
-          emit({
-            type: "session.prompt_result",
-            sessionId: input.sessionId,
-            clientMessageId: input.prompt.clientMessageId,
-            result: { type: "turn", turnId },
-          });
-          emit({ type: "session.turn", sessionId: input.sessionId, turnId, state: "started" });
-          emit({
-            type: "timeline.item",
-            sessionId: input.sessionId,
-            item: { type: "assistant_message", id: "sim-other-answer-" + turn, text: "SIM_OTHER_REPLY_" + turn },
-          });
-          emit({ type: "session.turn", sessionId: input.sessionId, turnId, state: "completed" });
-          return;
-        }
-        if (input.type === "session.close") {
-          emit({ type: "session.closed", sessionId: input.sessionId });
-        }
-        if ("requestId" in input) {
-          emit({ type: "request.completed", requestId: input.requestId });
-        }
-      },
-      onEvent(next: (event: ProviderEvent) => void) {
-        listener = next;
-        return () => { if (listener === next) listener = null; };
-      },
-      async close() {},
-    };
-  },
+id: ${JSON.stringify(providerId)},
+label: "Simulation non-Claude provider",
+async connect() {
+  let listener: ((event: ProviderEvent) => void) | null = null;
+  const emit = (event: ProviderEvent) => listener?.(event);
+  let turn = 0;
+  return {
+    version: 1,
+    capabilities: CAPABILITIES,
+    async send(input: ProviderInput) {
+      if (input.type === "catalog") {
+        emit({
+          type: "catalog",
+          requestId: input.requestId,
+          catalog: {
+            models: [{ id: "sim-other-model", label: "Sim other model" }],
+            modes: [],
+            thinkingOptions: [],
+            defaultModel: "sim-other-model",
+          },
+        });
+        return;
+      }
+      if (input.type === "session.open") {
+        emit({
+          type: "session.opened",
+          requestId: input.requestId,
+          sessionId: input.sessionId,
+          capabilities: CAPABILITIES,
+          restoration: "core",
+          persistence: { version: 1, data: { token: input.sessionId } },
+          cwd: input.config.cwd,
+        });
+        emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
+        return;
+      }
+      if (input.type === "session.prompt") {
+        turn += 1;
+        const text = typeof input.prompt.text === "string" ? input.prompt.text : JSON.stringify(input.prompt);
+        await appendFile(LOG_PATH, JSON.stringify({ turn, text }) + "\\n");
+        const turnId = "sim-other-turn-" + turn;
+        emit({
+          type: "session.prompt_result",
+          sessionId: input.sessionId,
+          clientMessageId: input.prompt.clientMessageId,
+          result: { type: "turn", turnId },
+        });
+        emit({ type: "session.turn", sessionId: input.sessionId, turnId, state: "started" });
+        emit({
+          type: "timeline.item",
+          sessionId: input.sessionId,
+          item: { type: "assistant_message", id: "sim-other-answer-" + turn, text: "SIM_OTHER_REPLY_" + turn },
+        });
+        emit({ type: "session.turn", sessionId: input.sessionId, turnId, state: "completed" });
+        return;
+      }
+      if (input.type === "session.close") {
+        emit({ type: "session.closed", sessionId: input.sessionId });
+      }
+      if ("requestId" in input) {
+        emit({ type: "request.completed", requestId: input.requestId });
+      }
+    },
+    onEvent(next: (event: ProviderEvent) => void) {
+      listener = next;
+      return () => { if (listener === next) listener = null; };
+    },
+    async close() {},
+  };
+},
 };
 
 export default function contribute(server: { registerProvider(p: ProviderRegistration): void }) {
-  server.registerProvider(provider);
-  return () => undefined;
+server.registerProvider(provider);
+return () => undefined;
 }
 `);
-        assert.equal((await f.client.installDirectoryPlugin(providerDir)).status, 'running');
-        installed = true;
+      assert.equal((await f.client.installDirectoryPlugin(providerDir)).status, 'running');
+      scope.add('provider plugin', () => f.client.removePlugin(pluginId));
 
-        await f.settings({ idleMinutes: 50 });
-        id = await f.agent('claude');
-        await f.turn(id, 'SWITCH_CLAUDE_1: reply without tools.');
-        await scheduled(f, id);
-        const sessionBefore = (await f.refresh(id)).persistence.sessionId;
-        const observerBefore = await f.ledger(id);
+      await f.settings({ idleMinutes: 50 });
+      const id = await f.agent('claude');
+      scope.add('compaction off', () => f.rpc('toggle', { agentId: id, enabled: false }));
+      await f.turn(id, 'SWITCH_CLAUDE_1: reply without tools.');
+      await scheduled(f, id);
+      const sessionBefore = (await f.refresh(id)).persistence.sessionId;
+      const observerBefore = await f.ledger(id);
 
-        // Switch Claude -> non-Claude on the same conversation ID.
-        await f.client.switchAgentProvider(id, {
-          provider: providerId,
-          model: 'sim-other-model',
-          text: 'SWITCH_OTHER_1: reply on non-claude.',
-        });
-        const other = await waitFor(async () => {
-          const agent = await f.refresh(id);
-          const rows = await f.timeline(id);
-          return agent.provider === providerId &&
-            agent.status === 'idle' && !agent.activeTurn &&
-            rows.some(entry => entry.item.type === 'assistant_message' && entry.item.text.includes('SIM_OTHER_REPLY_1'))
-            ? agent : null;
-        }, 'non-Claude reply after provider switch');
+      // Switch Claude -> non-Claude on the same conversation ID.
+      await f.client.switchAgentProvider(id, {
+        provider: providerId,
+        model: 'sim-other-model',
+        text: 'SWITCH_OTHER_1: reply on non-claude.',
+      });
+      const other = await waitFor(async () => {
+        const agent = await f.refresh(id);
+        const rows = await f.timeline(id);
+        return agent.provider === providerId &&
+          agent.status === 'idle' && !agent.activeTurn &&
+          rows.some(entry => entry.item.type === 'assistant_message' && entry.item.text.includes('SIM_OTHER_REPLY_1'))
+          ? agent : null;
+      }, 'non-Claude reply after provider switch');
 
-        // Old Claude reservation must be invalidated, session RPC must return null
-        // for the ineligible provider, and Compact now must be refused on non-Claude.
-        assert.equal(await f.row(id), null, 'non-Claude conversation must not return an eligible Auto Compact row');
-        const statePath = join(f.home, 'plugin-data/auto-compact-for-claude/state.json');
-        const stateAfterSwitch = await waitFor(async () => {
-          const state = JSON.parse(await readFile(statePath, 'utf8'));
-          const job = state.jobs.find(entry => entry.agentId === id);
-          return job?.status === 'skipped' ? job : null;
-        }, 'invalidated reservation in state.json after switch to non-Claude');
-        assert.equal(stateAfterSwitch.status, 'skipped', JSON.stringify(stateAfterSwitch));
-        // Use the current identity so the request reaches provider eligibility.
-        const refusedId = randomUUID();
-        const refused = await f.rpc('now', {
-          agentId: id, revision: other.lastUserMessageAt, operationId: refusedId,
-          target: { sessionId: other.persistence?.sessionId ?? null, activityKey: null },
-        });
-        assert.equal(refused.code, 'blocked', JSON.stringify(refused));
-        assert.equal(refused.detail, 'This conversation is unavailable for compaction', JSON.stringify(refused));
-        assert.equal(refused.operation, null);
-        assert.equal((await f.rpc('operation', { operationId: refusedId })).operation, null);
+      // Old Claude reservation must be invalidated, session RPC must return null
+      // for the ineligible provider, and Compact now must be refused on non-Claude.
+      assert.equal(await f.row(id), null, 'non-Claude conversation must not return an eligible Auto Compact row');
+      const statePath = join(f.home, 'plugin-data/auto-compact-for-claude/state.json');
+      const stateAfterSwitch = await waitFor(async () => {
+        const state = JSON.parse(await readFile(statePath, 'utf8'));
+        const job = state.jobs.find(entry => entry.agentId === id);
+        return job?.status === 'skipped' ? job : null;
+      }, 'invalidated reservation in state.json after switch to non-Claude');
+      assert.equal(stateAfterSwitch.status, 'skipped', JSON.stringify(stateAfterSwitch));
+      // Use the current identity so the request reaches provider eligibility.
+      const refusedId = randomUUID();
+      const refused = await f.rpc('now', {
+        agentId: id, revision: other.lastUserMessageAt, operationId: refusedId,
+        target: { sessionId: other.persistence?.sessionId ?? null, activityKey: null },
+      });
+      assert.equal(refused.code, 'blocked', JSON.stringify(refused));
+      assert.equal(refused.detail, 'This conversation is unavailable for compaction', JSON.stringify(refused));
+      assert.equal(refused.operation, null);
+      assert.equal((await f.rpc('operation', { operationId: refusedId })).operation, null);
 
-        // Switch non-Claude -> Claude on the same conversation ID.
-        const repliesBeforeReturn = new Set(
-          (await f.timeline(id)).filter(e => e.item.type === 'assistant_message').map(e => e.item.text),
-        );
-        await f.client.switchAgentProvider(id, {
-          provider: 'claude',
-          model: 'claude-sonnet-4-6[1m]',
-          modeId: 'default',
-          text: 'SWITCH_CLAUDE_2: reply without tools.',
-        });
-        await waitFor(async () => {
-          const agent = await f.refresh(id);
-          const rows = await f.timeline(id);
-          const own = rows.findLast(e => e.item.type === 'assistant_message' && !repliesBeforeReturn.has(e.item.text));
-          return agent.provider === 'claude' && own ? own : null;
-        }, 'Claude reply after switching back from non-Claude');
+      // Switch non-Claude -> Claude on the same conversation ID.
+      const repliesBeforeReturn = new Set(
+        (await f.timeline(id)).filter(e => e.item.type === 'assistant_message').map(e => e.item.text),
+      );
+      await f.client.switchAgentProvider(id, {
+        provider: 'claude',
+        model: 'claude-sonnet-4-6[1m]',
+        modeId: 'default',
+        text: 'SWITCH_CLAUDE_2: reply without tools.',
+      });
+      await waitFor(async () => {
+        const agent = await f.refresh(id);
+        const rows = await f.timeline(id);
+        const own = rows.findLast(e => e.item.type === 'assistant_message' && !repliesBeforeReturn.has(e.item.text));
+        return agent.provider === 'claude' && own ? own : null;
+      }, 'Claude reply after switching back from non-Claude');
 
-        const row2 = await scheduled(f, id);
-        const sessionAfter = (await f.refresh(id)).persistence.sessionId;
-        const observerAfter = await f.ledger(id);
-        assert.notEqual(sessionAfter, sessionBefore, 'returning to Claude must use a fresh Claude session');
-        // The unchanged observer keeps the conversation's folder, and the new
-        // Claude process writes there as a new generation of its own session.
-        assert.equal(observerAfter.launchId, observerBefore.launchId, 'returning to Claude keeps the observer folder');
-        assert.notEqual(observerAfter.generation, observerBefore.generation, 'returning to Claude starts a fresh observer');
-        assert.equal(observerAfter.sessionId, sessionAfter, 'the fresh observer records the fresh Claude session');
+      const row2 = await scheduled(f, id);
+      const sessionAfter = (await f.refresh(id)).persistence.sessionId;
+      const observerAfter = await f.ledger(id);
+      assert.notEqual(sessionAfter, sessionBefore, 'returning to Claude must use a fresh Claude session');
+      // The unchanged observer keeps the conversation's folder, and the new
+      // Claude process writes there as a new generation of its own session.
+      assert.equal(observerAfter.launchId, observerBefore.launchId, 'returning to Claude keeps the observer folder');
+      assert.notEqual(observerAfter.generation, observerBefore.generation, 'returning to Claude starts a fresh observer');
+      assert.equal(observerAfter.sessionId, sessionAfter, 'the fresh observer records the fresh Claude session');
 
-        // Compact now must succeed cleanly on the returned Claude session.
-        const operationId = randomUUID();
-        const accepted = await f.rpc('now', { agentId: id, revision: row2.revision, target: row2.target, operationId });
-        assert.equal(accepted.status, 'running', JSON.stringify(accepted));
-        const settled = await settledAgainstEvidence(f, id, operationId);
-        assert.equal(settled.outcome, 'succeeded', JSON.stringify(settled));
+      // Compact now must succeed cleanly on the returned Claude session.
+      const operationId = randomUUID();
+      const accepted = await f.rpc('now', { agentId: id, revision: row2.revision, target: row2.target, operationId });
+      assert.equal(accepted.status, 'running', JSON.stringify(accepted));
+      const settled = await settledAgainstEvidence(f, id, operationId);
+      assert.equal(settled.outcome, 'succeeded', JSON.stringify(settled));
 
-        // Confirm zero /compact commands ever reached the non-Claude provider.
-        const loggedPrompts = (await readFile(promptLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-        assert(loggedPrompts.some(entry => entry.text.includes('SWITCH_OTHER_1')), JSON.stringify(loggedPrompts));
-        assert(!loggedPrompts.some(entry => entry.text.includes('/compact')),
-          `non-Claude provider must never receive /compact: ${JSON.stringify(loggedPrompts)}`);
-        return { otherPrompts: loggedPrompts.length };
-      } finally {
-        if (id) await f.rpc('toggle', { agentId: id, enabled: false }).catch(error => console.error(error));
-        if (installed) await f.client.removePlugin(pluginId).catch(error => console.error(error));
-        await rm(providerDir, { recursive: true, force: true });
-      }
+      // Confirm zero /compact commands ever reached the non-Claude provider.
+      const loggedPrompts = (await readFile(promptLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+      assert(loggedPrompts.some(entry => entry.text.includes('SWITCH_OTHER_1')), JSON.stringify(loggedPrompts));
+      assert(!loggedPrompts.some(entry => entry.text.includes('/compact')),
+        `non-Claude provider must never receive /compact: ${JSON.stringify(loggedPrompts)}`);
+      return { otherPrompts: loggedPrompts.length };
     },
   },
 ];
