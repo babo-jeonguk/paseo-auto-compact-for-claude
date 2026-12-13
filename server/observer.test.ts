@@ -7,7 +7,6 @@ import { createObserver, ObserverStarting, QUERY_RESTARTED_REFUSAL } from './obs
 import { CLOCK_STEP_TOLERANCE_MS } from './deadline';
 import { z } from 'zod';
 import { observerAsset } from './observer-assets.generated';
-import type { PluginSessionOpenRequest } from '@getpaseo/plugin/server';
 import type { ExecutionContext, Observation, StoredOperation } from './model';
 import { cleanupScope, type CleanupScope } from '../tests/support/scope';
 import { createDurableWrites, type DurableFiles } from './durable';
@@ -21,6 +20,7 @@ import { drainer } from '../tests/support/drained';
 import { failuresOf } from '../tests/support/failures';
 import { changes } from '../tests/support/changes';
 import { present } from '../tests/support/present';
+import { claudeOpenRequest } from '../tests/support/open-request';
 import { anInstanceOf, assertSame, sameAs } from '../tests/support/same';
 import type { PluginHandlerContext } from '@getpaseo/plugin/server';
 
@@ -60,12 +60,8 @@ async function fixture(scope: CleanupScope, files?: DurableFiles) {
   const writes = createDurableWrites(files);
   const observer = createObserver({ home, now: () => time, writes });
   // A complete session-open request, which the observer must preserve.
-  const request = { agentId: 'a', workspaceId: 'w', provider: 'claude',
-    purpose: 'interactive', reason: 'create', cwd: home, title: 'Conversation',
-    labels: { retained: 'yes' }, metadata: {}, background: false, tools: [], mcpServers: {},
-    env: { CLAUDE_CODE_PLUGIN_DIRS: '/existing', OTHER: 'preserved' } } as PluginSessionOpenRequest & {
-      readonly title: string; readonly labels: Readonly<Record<string, string>>;
-    };
+  const request = claudeOpenRequest(home, { labels: { retained: 'yes' },
+    env: { CLAUDE_CODE_PLUGIN_DIRS: '/existing', OTHER: 'preserved' } });
   const { request: prepared } = await observer.prepareSession(request, true);
   const parent = join(home, 'plugin-data/auto-compact-for-claude/observers',
     (await readdir(join(home, 'plugin-data/auto-compact-for-claude/observers')))[0]);
@@ -97,8 +93,8 @@ const admitted = async () => {};
 test('observer session preparation preserves provider environment and ignores history/non-Claude sessions', async (t) => {
   const f = await fixture(cleanupScope(t));
   assert.equal(f.prepared.env.OTHER, 'preserved');
-  assert.equal((f.prepared as typeof f.request).title, 'Conversation');
-  assert.deepEqual((f.prepared as typeof f.request).labels, { retained: 'yes' });
+  assert.equal(f.prepared.title, 'Conversation');
+  assert.deepEqual(f.prepared.labels, { retained: 'yes' });
   const launch = (await ledgerOf(f.observer)).launchId;
   assert.equal(f.observer.startedHere('a', launch), true);
   assert.equal(createObserver({ home: f.home, now: () => 1_000_000 }).startedHere('a', launch), false,
@@ -106,7 +102,7 @@ test('observer session preparation preserves provider environment and ignores hi
   assert.equal(f.observer.startedHere('missing', launch), false);
   assert(f.prepared.env.CLAUDE_CODE_PLUGIN_DIRS.startsWith('/existing' + delimiter));
   assert.deepEqual(await f.observer.prepareSession(f.request, false), { request: f.request, failures: [] });
-  const history = { ...f.request, purpose: 'history' as const };
+  const history = claudeOpenRequest(f.home, { purpose: 'history', labels: { ...f.request.labels }, env: f.request.env });
   assert.deepEqual(await f.observer.prepareSession(history, true), { request: history, failures: [] });
   assert.equal(await ready(f.observer, f.agent, 1_060_000), null);
   assert.equal((await ready(f.observer, f.agent, 4_600_000))?.reason, 'idle_delay_exceeds_cache');

@@ -17,6 +17,7 @@ import { fakeTimers } from "../tests/support/timers";
 import { heldFiles } from "../tests/support/files";
 import { gate } from "../tests/support/gate";
 import { present } from "../tests/support/present";
+import { claudeOpenRequest } from "../tests/support/open-request";
 import { paseoHome, pluginHost } from "../tests/support/plugin-host";
 import contribute from "../index.server";
 import { createHash } from "node:crypto";
@@ -227,9 +228,7 @@ async function plugin(scope: CleanupScope, files: DurableFiles) {
   const stop = () => stopping ??= cleanup();
   scope.defer(stop);
   type Before = (input: { request: PluginSessionOpenRequest }, context: unknown) => Promise<PluginSessionOpenRequest>;
-  const request = { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create",
-    cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {},
-    env: {} } as PluginSessionOpenRequest;
+  const request = claudeOpenRequest(home);
   const paseo = { config: { get: async () => ({ config: { providers: {} } }) } };
   const manifest = join(home, "plugin-data", "auto-compact-for-claude", "observers",
     createHash("sha256").update("a").digest("hex"), "current.json");

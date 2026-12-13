@@ -17,6 +17,7 @@ import { compactRpc, operationRpc, stateChangedSubscription } from "../shared/rp
 import { changes } from "../tests/support/changes";
 import { anInstanceOf, assertSame, sameAs } from "../tests/support/same";
 import { present } from "../tests/support/present";
+import { claudeOpenRequest } from "../tests/support/open-request";
 import { fakeTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
 import { recorder, testClock, type Call, type Watched } from "../tests/support/test-clock";
@@ -2423,11 +2424,6 @@ async function realObserverFixture(scope: CleanupScope, now: () => number) {
   const native = createObserver({ home, now });
   await native.prepareSession(claudeOpenRequest(home), true);
   return { native, ...await observerFiles(home, now) };
-}
-
-function claudeOpenRequest(home: string): PluginSessionOpenRequest {
-  return { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive", reason: "create",
-    cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {} };
 }
 
 async function observerFiles(home: string, now?: () => number) {

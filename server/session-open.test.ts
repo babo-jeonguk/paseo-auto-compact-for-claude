@@ -10,6 +10,7 @@ import { paseoHome, pluginHost } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
 import { changes } from "../tests/support/changes";
 import { anInstanceOf, sameAs } from "../tests/support/same";
+import { claudeOpenRequest } from "../tests/support/open-request";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { operationRpc, sessionRpc, toggleRpc } from "../shared/rpc";
 import type { DurableFiles } from "./durable";
@@ -33,10 +34,7 @@ test("plugin state or observer failures cannot prevent a Claude session from ope
   await writeFile(join(data, "state.json"), "{ corrupt");
   scope.defer(contribute(server, { log: logged.log }));
   const open = hook<Before>("agent.open.before");
-  const request = { agentId: "a", workspaceId: "w", provider: "claude",
-    purpose: "interactive", reason: "create", cwd: home, title: "Conversation",
-    labels: { retained: "yes" }, metadata: {}, background: false, tools: [], mcpServers: {},
-    env: { CLAUDE_CODE_PLUGIN_DIRS: "/existing" } } as PluginSessionOpenRequest;
+  const request = claudeOpenRequest(home, { labels: { retained: "yes" }, env: { CLAUDE_CODE_PLUGIN_DIRS: "/existing" } });
   const paseo = { config: { get: async () => ({ config: { providers: {} } }) } };
   const opened = await open({ request }, { paseo });
   const dirs = opened.env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter);
@@ -207,9 +205,7 @@ test("a session whose observer could not be set up when it opened shows Check co
   await mkdir(data, { recursive: true });
   await writeFile(join(data, "observers"), "not a directory");
   scope.defer(contribute(server, { log: logged.log }));
-  const request: PluginSessionOpenRequest = { agentId: "a", workspaceId: "w", provider: "claude", purpose: "interactive",
-    reason: "create", cwd: home, title: "Conversation", labels: {}, metadata: {}, background: false, tools: [], mcpServers: {},
-    env: {} };
+  const request = claudeOpenRequest(home);
   const paseo = { config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => hostAgent(home) }) } };
   assert.deepEqual(await hook<Before>("agent.open.before")({ request }, { paseo }), request);
@@ -232,9 +228,7 @@ test("a fault met while opening a session that still got its observer is reporte
   const { server, hook } = pluginHost();
   scope.defer(contribute(server, { log: logged.log }));
   const open = hook<Before>("agent.open.before");
-  const request = { agentId: "a", workspaceId: "w", provider: "claude",
-    purpose: "interactive", reason: "create", cwd: home, title: "Conversation",
-    labels: {}, metadata: {}, background: false, tools: [], mcpServers: {}, env: {} } as PluginSessionOpenRequest;
+  const request = claudeOpenRequest(home);
   const paseo = { config: { get: async () => ({ config: { providers: {} } }) } };
   const first = await open({ request }, { paseo });
   // The plugin directory is the launch's `mod`; the manifest sits beside the launch.

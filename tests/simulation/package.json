@@ -9,7 +9,8 @@
     "@getpaseo/cli-0-17-beta": "npm:@getpaseo/cli@0.17.0-beta.1",
     "@getpaseo/cli-0-18-2": "npm:@getpaseo/cli@0.18.2",
     "@getpaseo/cli-0-19-3": "npm:@getpaseo/cli@0.19.3",
-    "@getpaseo/cli-0-20-1": "npm:@getpaseo/cli@0.20.1",
+    "@getpaseo/cli-0-20-3": "npm:@getpaseo/cli@0.20.3",
+    "@getpaseo/cli-0-21-1": "npm:@getpaseo/cli@0.21.1",
     "playwright-core": "1.58.2"
   }
 }
