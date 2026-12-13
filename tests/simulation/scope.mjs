@@ -8,6 +8,7 @@
 // run's signal, and the run's end one function read from top to bottom.
 import { renameSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
+import { inspect } from "node:util";
 import { DeadlineExceeded, Stopped, bounded as within, pause as pauseFor } from "../../server/deadline.ts";
 import { failureOf } from "../../shared/wait-all.ts";
 
@@ -71,8 +72,19 @@ export class Interrupted extends Error {
 // Text for stderr for a failure of any value.
 const textOf = error => (error instanceof Error ? error.stack ?? `${error.name}: ${error.message}` : String(error));
 
-// Without a run, a failure with no caller still fails the process, on stderr.
-function noteOnStderr(failure) {
+// The run of this process, once a runner script has started it (`runProcess`).
+// A runner is one process with one run, so a wait its scenarios start without
+// naming a run is that run's: its interrupt ends the wait, and what the wait
+// leaves behind is noted there.
+let processRun = null;
+
+// A failure with no caller goes to the process's run, and without one still
+// fails the process, on stderr.
+function noteAnywhere(failure) {
+  if (processRun) {
+    processRun.note(failure);
+    return;
+  }
   process.exitCode = 1;
   process.stderr.write(`${textOf(failure.error)}\n`);
 }
@@ -83,7 +95,7 @@ function noteOnStderr(failure) {
 // failure the work ends with later goes to `note`, unless it is that very
 // error or carries it as its cause, which is the work honouring the abort.
 // Work that fails in time reaches the caller alone.
-export function bounded(what, work, { ms, signal, timers = realTimers, note = noteOnStderr, deadline = new TimedOut(what, ms) }) {
+export function bounded(what, work, { ms, signal, timers = realTimers, note = noteAnywhere, deadline = new TimedOut(what, ms) }) {
   if (signal?.aborted) return Promise.reject(signal.reason);
   const own = new AbortController();
   // The error this wait gave up with, once it has.
@@ -119,7 +131,7 @@ export async function pause(ms, { signal, timers = realTimers } = {}) {
 // signal aborted when the wait ends. A falsy value means "not yet"; a thrown
 // error rejects at once unless `retry` names it, so a wait retries only what
 // its caller knows to be "not yet".
-export async function waitFor(fn, label, timeout = 45_000, { retry, signal, timers = realTimers, note = noteOnStderr } = {}) {
+export async function waitFor(fn, label, timeout = 45_000, { retry, signal = processRun?.signal, timers = realTimers, note = noteAnywhere } = {}) {
   const until = timers.now() + timeout;
   let lastRetried;
   for (;;) {
@@ -149,7 +161,9 @@ class Scope {
     this.signal = run.signal;
   }
 
-  // Registers the release of something that already exists.
+  // Registers the release of something that already exists. The release is
+  // told whether a release before it in this scope's end failed (`failed`),
+  // for one that guards what the others leave behind.
   add(name, release, { ms = RELEASE_MS } = {}) {
     this.#releases.push({ name, release, ms });
   }
@@ -161,7 +175,7 @@ class Scope {
   async use(name, acquire, release, options) {
     this.signal.throwIfAborted();
     const value = await acquire(this.signal);
-    this.add(name, () => release(value), options);
+    this.add(name, state => release(value, state), options);
     return value;
   }
 
@@ -189,13 +203,22 @@ class Scope {
     const failures = [];
     for (const { name, release, ms } of this.#releases.splice(0).reverse()) {
       try {
-        await bounded(`release ${name}`, () => release(), { ms, timers: this.run.timers, note: this.run.note });
+        await bounded(`release ${name}`, () => release({ failed: failures.length > 0 }), { ms, timers: this.run.timers, note: this.run.note });
       } catch (error) {
         failures.push({ phase: "release", name, error });
       }
     }
     return failures;
   }
+}
+
+// An outcome as a report keeps it: each failure as text that carries its
+// causes, grouped errors and fields, and `error` as the first of them (or the
+// interrupt), for a reader who wants one line.
+export function reported(outcome) {
+  const failures = outcome.failures.map(({ phase, name, error }) => ({ phase, ...(name ? { name } : {}), error: inspect(error, { depth: 6 }) }));
+  const error = failures[0]?.error ?? (outcome.interrupted ? `Interrupted by ${outcome.interrupted}` : undefined);
+  return { result: outcome.result, interrupted: outcome.interrupted, failures, ...(error === undefined ? {} : { error }) };
 }
 
 // Writes one report file whole or not at all, without yielding: no signal and
@@ -256,7 +279,7 @@ function portState(port) {
 // - The run exits by itself once published, so work a wait left behind cannot
 //   hold the process open.
 export async function runHarness(work, { publish, postRelease, leakCheck, retention, teardownMs = TEARDOWN_MS,
-  timers = realTimers, process: proc = process, signals = ["SIGINT", "SIGTERM"] }) {
+  timers = realTimers, process: proc = process, signals = ["SIGINT", "SIGTERM"], adopt }) {
   const controller = new AbortController();
   const failures = [];
   let interrupted = null;
@@ -270,6 +293,7 @@ export async function runHarness(work, { publish, postRelease, leakCheck, retent
     proc.stderr.write(`${textOf(failure.error)}\n`);
   };
   const run = { signal: controller.signal, timers, note, leaks: [] };
+  adopt?.(run);
   for (const name of signals) {
     proc.on(name, () => {
       if (interrupted !== null || outcome !== null) {
@@ -325,4 +349,9 @@ export async function runHarness(work, { publish, postRelease, leakCheck, retent
   await new Promise(resolve => { proc.stderr.write("", resolve); });
   proc.exit(proc.exitCode ?? 0);
   return outcome;
+}
+
+// Runs a runner script's whole suite as this process's run (see `processRun`).
+export function runProcess(work, options) {
+  return runHarness(work, { ...options, adopt: run => { processRun = run; } });
 }

@@ -52,6 +52,16 @@ test('releases run in reverse registration order, a failed release does not stop
   assert.deepEqual(host.exits, [1]);
 });
 
+test('a release is told whether a release before it failed', async () => {
+  const seen = [];
+  await start(async scope => {
+    await scope.use('slot', async () => 'slot', (value, state) => { seen.push([value, state]); });
+    scope.add('daemon', state => { seen.push(['daemon', state]); throw new Error('stop failed'); });
+    scope.add('client', state => { seen.push(['client', state]); });
+  }).done;
+  assert.deepEqual(seen, [['client', { failed: false }], ['daemon', { failed: false }], ['slot', { failed: true }]]);
+});
+
 test('a run with no failure passes, publishes once and exits 0', async () => {
   const { done, host, published } = start(async scope => { scope.add('a', () => {}); });
   const outcome = await done;
