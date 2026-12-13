@@ -2426,7 +2426,6 @@ async function realObserverFixture(scope: CleanupScope, now: () => number) {
   return { native, ...await observerFiles(home, now) };
 }
 
-
 async function observerFiles(home: string, now?: () => number) {
   const parent = join(home, "plugin-data/auto-compact-for-claude/observers",
     (await readdir(join(home, "plugin-data/auto-compact-for-claude/observers")))[0]);
