@@ -4,10 +4,8 @@
 // through uiautomator. Simulated: model responses only (tests/simulation/model.mjs); other Claude
 // traffic goes to a refusing proxy.
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createServer } from 'node:http';
-import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { access, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { closeSync, openSync } from 'node:fs';
@@ -16,7 +14,10 @@ import { homedir, tmpdir, release } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
-import { cliPackagePath, installedPlugin, parseOptions, pluginStderr as stderrOf, remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE } from './common.mjs';
+import { hasExited, runCommand, spawnTracked, stopTree } from '../simulation/process-tree.mjs';
+import { pause, runProcess } from '../simulation/scope.mjs';
+import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, publishReport, refusingProxy, remoteRevision, revisionOf,
+  runChecks, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
@@ -42,7 +43,7 @@ const report = { startedAt: new Date().toISOString(), result: 'running', host: p
   model: 'synthetic-loopback; no paid model requests', root };
 const checks = [];
 const check = (name, fn) => checks.push({ name, run: fn });
-let fixture, model, proxy, emulator;
+let fixture, model, emulator;
 
 // ---- emulator and adb -------------------------------------------------------------------------
 const tool = (...path) => join(sdk, ...path);
@@ -50,41 +51,55 @@ const androidEnv = { ...process.env, ANDROID_HOME: sdk, ANDROID_SDK_ROOT: sdk, A
 const adb = async (args, timeout = 120_000) =>
   (await run(tool('platform-tools', 'adb'), ['-s', serial, ...args], { env: androidEnv, timeout, maxBuffer: 32 * 1024 * 1024 })).stdout;
 const shell = (...args) => adb(['shell', ...args]);
-async function bootEmulator() {
+// The device is not answering yet: adb exited with a code (no device, or the
+// device refused), or its timeout cut it. A command that could not run is not that.
+const adbRefused = error => typeof error.code === 'number' || error.killed === true;
+// How long the SDK may take to list the virtual devices, and to create one.
+const AVD_LIST_MS = 60_000;
+const AVD_CREATE_MS = 300_000;
+const NOTIFICATIONS = 'android.permission.POST_NOTIFICATIONS';
+// The emulator belongs to the run's scope from its spawn: whatever happens
+// after it, the scope's end asks it to quit and then ends its process group.
+async function bootEmulator(scope) {
   await mkdir(avdHome, { recursive: true });
-  const avds = (await run(tool('emulator', 'emulator'), ['-list-avds'], { env: androidEnv })).stdout.split(/\r?\n/);
+  // The serial must be this run's alone: a device already answering to it would take the run's
+  // commands, and its end would stop that device.
+  const devices = (await run(tool('platform-tools', 'adb'), ['devices'], { env: androidEnv, timeout: AVD_LIST_MS })).stdout;
+  assert(!devices.split(/\r?\n/).some(line => line.split(/\s+/)[0] === serial),
+    `${serial} is already running; stop it or choose another --port`);
+  const avds = (await run(tool('emulator', 'emulator'), ['-list-avds'], { env: androidEnv, timeout: AVD_LIST_MS })).stdout.split(/\r?\n/);
   if (!avds.includes(AVD)) {
-    const create = spawn(tool('cmdline-tools', 'latest', 'bin', 'avdmanager'),
-      ['create', 'avd', '-n', AVD, '-k', arg('--system-image'), '-d', 'pixel_6', '--force'], { env: androidEnv });
-    create.stdin.end('no\n'); await once(create, 'exit');
+    // avdmanager asks whether to build a custom hardware profile.
+    await runCommand(scope.run, 'avdmanager create avd', tool('cmdline-tools', 'latest', 'bin', 'avdmanager'),
+      ['create', 'avd', '-n', AVD, '-k', arg('--system-image'), '-d', 'pixel_6', '--force'],
+      { env: androidEnv, input: 'no\n', signal: scope.signal, timeout: AVD_CREATE_MS });
     const config = join(avdHome, `${AVD}.avd`, 'config.ini');
     await writeFile(config, (await readFile(config, 'utf8')).replace(/^hw\.ramSize=.*$/m, 'hw.ramSize=2048'));
   }
   const log = openSync(join(reportDir, 'emulator.log'), 'w');
   try {
     // A fresh data partition per run; two cores keep the emulator's own hang watchdog quieter on a busy host.
-    emulator = spawn(tool('emulator', 'emulator'), ['-avd', AVD, '-port', arg('--port'), '-wipe-data', '-no-window',
-      '-no-audio', '-no-snapshot', '-no-boot-anim', '-gpu', 'swiftshader_indirect', '-cores', '2'],
-      { env: androidEnv, stdio: ['ignore', log, log], detached: true });
+    emulator = await scope.use('emulator', () => spawnTracked(scope.run, 'emulator', tool('emulator', 'emulator'),
+      ['-avd', AVD, '-port', arg('--port'), '-wipe-data', '-no-window',
+        '-no-audio', '-no-snapshot', '-no-boot-anim', '-gpu', 'swiftshader_indirect', '-cores', '2'],
+      { env: androidEnv, stdio: ['ignore', log, log] }),
+    async started => {
+      report.emulatorStop = await stopTree(scope.run, 'emulator', started, { request: () => adb(['emu', 'kill'], 30_000), graceMs: 30_000 });
+    },
+    { ms: 60_000 });
   } finally { closeSync(log); }
   await waitFor(async () => {
-    assert.equal(emulator.exitCode, null, 'emulator exited; see emulator.log');
-    return (await shell('getprop', 'sys.boot_completed').catch(() => '')).trim() === '1';
-  }, 'emulator boot', 600_000);
+    assert(!hasExited(emulator.child), 'emulator exited; see emulator.log');
+    return (await shell('getprop', 'sys.boot_completed')).trim() === '1';
+  }, 'emulator boot', 600_000, { retry: adbRefused });
   report.android = (await shell('getprop', 'ro.build.version.release')).trim();
-}
-async function stopEmulator() {
-  if (!emulator) return;
-  await adb(['emu', 'kill'], 30_000).catch(() => {});
-  await waitFor(() => emulator.exitCode !== null || emulator.signalCode !== null, 'emulator exit', 30_000).catch(() => {});
-  try { process.kill(-emulator.pid, 'SIGKILL'); } catch { /* already exited */ }
-  emulator = undefined;
+  report.androidSdk = Number((await shell('getprop', 'ro.build.version.sdk')).trim());
 }
 
 // ---- UI through uiautomator -------------------------------------------------------------------
 const attribute = (node, name) => node.match(new RegExp(`${name}="([^"]*)"`))?.[1] ?? '';
 async function nodes() {
-  const xml = await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty'], 60_000).catch(() => '');
+  const xml = await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty'], 60_000);
   return [...xml.matchAll(/<node [^>]*>/g)].map(([node]) => {
     const [x1, y1, x2, y2] = (attribute(node, 'bounds').match(/\d+/g) ?? []).map(Number);
     return { text: attribute(node, 'text').replace(/&amp;/g, '&'), desc: attribute(node, 'content-desc').replace(/&amp;/g, '&'),
@@ -100,7 +115,7 @@ async function find(label, what = String(label), timeout = 120_000) {
     const anr = list.find(n => /isn.t responding/.test(n.text)) && list.find(n => n.text === 'Wait');
     if (anr) { report.anrDismissed++; await shell('input', 'tap', String(anr.x), String(anr.y)); return null; }
     return list.find(n => matches(n, label)) ?? null;
-  }, what, timeout);
+  }, what, timeout, { retry: adbRefused });
 }
 const tap = async (label, what) => { const node = await find(label, what); await shell('input', 'tap', String(node.x), String(node.y)); };
 // The field itself, not its visible label of the same name.
@@ -138,14 +153,13 @@ const openConversation = () => { let since = 0, tries = 0, selectedAt = 0; retur
       const close = list.find(n => /^Close (menu|sidebar)$/.test(n.desc));
       if (close) await shell('input', 'tap', String(close.x), String(close.y));
     }
-    await new Promise(r => setTimeout(r, 3_000));
+    await pause(3_000);
   } else {
     const menu = list.find(n => n.desc === 'Open menu');
     if (menu) await shell('input', 'tap', String(menu.x), String(menu.y));
   }
   return null;
-}, 'the conversation with the plugin pill', 180_000); };
-const pluginStderr = () => stderrOf([1, 2].map(n => join(reportDir, `daemon-${n}.log`)));
+}, 'the conversation with the plugin pill', 180_000, { retry: adbRefused }); };
 
 // ---- checks -------------------------------------------------------------------------------------
 const state = {};
@@ -160,12 +174,17 @@ check(`the plugin installs from GitHub at ${TO} and a conversation earns a 55-mi
   await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'reservation');
   state.sessionId = (await fixture.refresh(state.id)).persistence.sessionId;
 });
-check('the Android app installs and connects to the isolated daemon by direct connection', async () => {
-  await bootEmulator();
+check('the Android app installs and connects to the isolated daemon by direct connection', async (scope) => {
+  await bootEmulator(scope);
   await adb(['install', '-r', apk], 1_200_000);
-  report.appVersion = (await shell('dumpsys', 'package', PACKAGE)).match(/versionName=(\S+)/)?.[1] ?? null;
+  const installed = await shell('dumpsys', 'package', PACKAGE);
+  report.appVersion = installed.match(/versionName=(\S+)/)?.[1] ?? null;
   assert.equal(report.appVersion, PASEO, 'the app must match the requested Paseo version');
-  await shell('pm', 'grant', PACKAGE, 'android.permission.POST_NOTIFICATIONS').catch(() => {});
+  // Granted where there is something to grant: the permission exists from Android 13 (SDK 33),
+  // and only for an app that requests it.
+  const grantable = Number.isInteger(report.androidSdk) && report.androidSdk >= 33 && installed.includes(NOTIFICATIONS);
+  if (grantable) await shell('pm', 'grant', PACKAGE, NOTIFICATIONS);
+  report.notificationPermission = grantable ? 'granted' : 'not applicable';
   // The device's 127.0.0.1:<port> reaches this host's daemon; the daemon sees a loopback client.
   const port = fixture.target.split(':').at(-1);
   await adb(['reverse', `tcp:${port}`, `tcp:${port}`]);
@@ -221,13 +240,12 @@ check('force-stopping and reopening the app shows the last result and sends noth
   assert.deepEqual((await fixture.rpc('operation', { operationId: state.operation.id })).operation, state.operation);
   assert.equal(model.count, requests);
 });
-check('daemon log has no plugin errors', async () => {
-  report.pluginErrorLines = await pluginStderr();
-  assert.deepEqual(report.pluginErrorLines, []);
+check('the plugin log has no plugin errors', async () => {
+  checkPluginReports(stderrOf(await fixture.pluginLog()), [], report);
 });
 
 // ---- run ----------------------------------------------------------------------------------------
-try {
+await runProcess(async scope => {
   assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
   for (const path of [apk, tool('platform-tools', 'adb'), tool('emulator', 'emulator')]) await access(path);
   const tools = createRequire(join(resolve(arg('--tools')), 'package.json'));
@@ -243,46 +261,17 @@ try {
   console.log(`Android E2E on ${process.platform}/${process.arch}; Paseo ${PASEO} app ${apk}; ${report.emulatorVersion}; Claude ${report.claude}; ${TO}`);
 
   report.blocked = [];
-  proxy = createServer((req, res) => { report.blocked.push(`HTTP ${req.method} ${req.headers.host}`); res.writeHead(502).end(); });
-  proxy.on('connect', (req, socket) => { report.blocked.push(`CONNECT ${req.url}`); socket.end('HTTP/1.1 502 Blocked\r\n\r\n'); });
-  proxy.listen(0, '127.0.0.1'); await once(proxy, 'listening');
-  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
-  model = await startModel();
-  fixture = await startFixture({ root, plugin: null, cliPackage, appVersion: report.paseo, binary, model, reportDir,
-    readyTimeoutMs: 240_000,
-    providerEnv: { HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl, https_proxy: proxyUrl, http_proxy: proxyUrl,
-      NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' },
+  const proxy = await scope.use('refusing proxy', () => refusingProxy(report.blocked), started => started.close());
+  model = await scope.use('model', () => startModel(), started => started.close());
+  fixture = await startFixture({ scope, root, plugin: null, cliPackage, appVersion: report.paseo, binary, model, reportDir,
+    readyTimeoutMs: 240_000, providerEnv: proxy.env,
     install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', TO, '--json'); } });
-  for (const { name, run: fn } of checks) {
-    const started = Date.now();
-    console.log(`RUN  ${name}`);
-    try {
-      await fn();
-      report.checks.push({ name, result: 'passed', durationMs: Date.now() - started });
-      console.log(`PASS ${name}`);
-    } catch (error) {
-      report.checks.push({ name, result: 'failed', durationMs: Date.now() - started, error: String(error.stack ?? error) });
-      if (emulator) await shot('failure').catch(() => {});
-      throw error;
-    }
-  }
-  report.result = 'passed';
-} catch (error) {
-  report.result = 'failed'; report.error = String(error.stack ?? error);
-  console.error(report.error); process.exitCode = 1;
-} finally {
-  report.requests = model?.count ?? 0;
-  try {
-    await stopEmulator(); await model?.close(); await fixture?.close();
-    if (proxy?.listening) await new Promise(done => proxy.close(done));
-  } catch (error) { report.cleanupError = String(error); report.result = 'failed'; process.exitCode = 1; }
-  if (report.result === 'passed') {
-    try { await fixture.remove(); delete report.root; }
-    catch (error) { report.cleanupError = String(error); report.result = 'failed'; process.exitCode = 1; }
-  }
-  report.finishedAt = new Date().toISOString();
-  report.checks.push(...checks.slice(report.checks.length).map(({ name }) => ({ name, result: 'not-run' })));
-  await writeFile(join(reportDir, 'report.json'), JSON.stringify(report, null, 2) + '\n');
-  console.log(`${report.result.toUpperCase()}: ${report.checks.filter(c => c.result === 'passed').length}/${checks.length}; ` +
-    `${report.requests} synthetic model requests; ${report.blocked?.length ?? 0} refused connections; ${join(reportDir, 'report.json')}`);
-}
+  // What the device showed when a check failed, once there is a device.
+  await runChecks(checks, report, scope, { diagnose: async () => { if (emulator) await shot('failure'); } });
+}, {
+  // The temporary root goes only after a run with no failure; a failed run keeps it for inspection.
+  retention: async () => { await fixture.remove(); delete report.root; },
+  publish(outcome) {
+    publishReport(report, checks, outcome, { reportDir, model, fixture, refused: `${report.blocked?.length ?? 0} refused connections` });
+  },
+});

@@ -54,7 +54,7 @@ Each run writes `report.json` and the daemon logs to `<report-dir>/<platform>-pa
 | 4 | All native simulation scenarios (`tests/simulation/scenarios.mjs`) against the updated install |
 | 5 | Rollback to `--from` reads the state, keeps OFF, shows both compacted activities as completed, so its timer will not repeat them, and sends nothing |
 | 6 | Update to `--to` again keeps OFF and the compaction history without replay: v1.1.0 and later keep their operations; history v1.0.2 dropped comes back as `legacy` operations that still guard their activities |
-| 7 | No plugin errors in the daemon log |
+| 7 | The plugin log, read from each daemon before it is replaced and checked whole (as far as Paseo's in-memory log shows; see the [testing guide](../../docs/testing.md#reports-and-failure-handling)), holds exactly the reports the scenarios declared |
 
 Items 5 and 6 check that the update is reversible: the earlier release reads the state this version writes. Automation is off during the rollback so that a scenario reservation falling due there cannot be mistaken for a replay.
 
@@ -119,7 +119,7 @@ The run creates its own AVD under `--avd-home` (a temporary directory by default
 | 5 | Confirmed Compact now on the device compacts once, with an operation ID the device generated |
 | 6 | The sheet shows the last compaction |
 | 7 | Force-stopping and reopening the app shows the last result and sends nothing |
-| 8 | No plugin errors in the daemon log |
+| 8 | No plugin errors in the plugin log, read from the daemon and checked whole (see the [testing guide](../../docs/testing.md#reports-and-failure-handling)) |
 
 The report records the Android, app and emulator versions, and the screenshots.
 

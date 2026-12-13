@@ -29,6 +29,23 @@ jobs:
         run: npm install --ignore-scripts --no-save --package-lock=false @getpaseo/client@${{ matrix.paseo-sdk }} @getpaseo/plugin@${{ matrix.paseo-sdk }} @getpaseo/protocol@${{ matrix.paseo-sdk }}
       # check ends with lint, which reads the types of the SDK installed above.
       - run: npm run check
+  # Every pinned Paseo's own compiler builds the plugin and its bundle
+  # evaluator loads the server, as installing the plugin does.
+  bundle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            tests/simulation/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm ci --prefix tests/simulation --ignore-scripts --no-audit --no-fund
+      - run: npm run test:bundle
   simulation:
     strategy:
       fail-fast: false

@@ -1,4 +1,5 @@
-import type { PluginHandlerContext, PluginHookEvents } from "@getpaseo/plugin/server";
+import type { PluginHookEvents } from "@getpaseo/plugin/server";
+import type { GatewayPaseo, TimelineItem } from "./host";
 import { Refusal, readable, targetOf, unchanged, type AttemptEvidence, type CompactOutcome, type Gateway, type Observation, type DispatchGuard,
   type ExecutionContext, type LeftoverDecision, type StoredOperation } from "./model";
 import { claudeWorking, type createObserver, type ObserverReading } from "./observer";
@@ -10,11 +11,10 @@ import { createKeyedQueue } from "../shared/queue";
 import { waitAll } from "./group";
 export { claudeProvider } from "../shared/providers";
 
-type Api = PluginHandlerContext["paseo"];
+type Api = GatewayPaseo;
 type Agent = NonNullable<Awaited<ReturnType<ReturnType<Api["agents"]["ref"]>["refresh"]>>>["agent"];
 type End = PluginHookEvents["agent.turn.after"];
 type Observer = ReturnType<typeof createObserver>;
-type TimelineItem = { type: string; status?: string; trigger?: string; clientMessageId?: string };
 // The completed manual compaction of the /compact command's own turn.
 const commandBoundary = (item: TimelineItem, turnId: string | null | undefined, commandTurn: string | null) =>
   item.type === "compaction" && item.status === "completed" && item.trigger === "manual" &&
@@ -205,7 +205,7 @@ export function createGateway(options: {
     return {
       command: pinnedCommand(page.entries, operationId),
       changedSession: sessionChanged(page.agent?.persistence?.sessionId, preparedSession),
-      hasRetirements: Array.isArray((page as { retirements?: unknown }).retirements),
+      hasRetirements: Array.isArray(page.retirements),
     };
   };
   async function compact(agentId: string, expected: Observation | undefined, automatic: boolean,
@@ -328,7 +328,7 @@ export function createGateway(options: {
       subscription = ref.timeline.subscribe(({ event }) => {
         if (!armed) return;
         if (LOST_VIEW.has(event.type)) { losses++; pinned = null; }
-        if (event.type !== "timeline") return;
+        if (event.type !== "timeline" || !event.item) return;
         // Only the command's own message pins its turn; other input is not evidence.
         if (event.item.type === "user_message" && event.item.clientMessageId === id) {
           entry.turnId = event.turnId ?? null;

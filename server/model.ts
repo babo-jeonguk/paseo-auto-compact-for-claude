@@ -3,6 +3,7 @@ import { z } from "zod";
 import { CompactOperationSchema, StatusSchema, type Blocked, type BlockedReason, type CompactTarget, type Row } from "../shared/rpc";
 import type { CacheWindow } from './cache';
 import type { ObserverReading } from './observer';
+import type { ModFault } from "../shared/observer";
 
 export type Status = Row["status"];
 export interface Observation {
@@ -107,8 +108,16 @@ export class Refusal extends Error {
 }
 // A file or folder that is not there is the same as one with nothing to do;
 // any other error is a failure worth reporting.
-export const missing = (error: unknown): boolean =>
-  typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+export const missing = (error: unknown): boolean => filesystemErrorCode(error) === "ENOENT";
+// The file system codes the server acts on: a path that is not there, one
+// whose parent is not a folder, and a file that already exists. Every other
+// error is null, which its caller treats as a fault.
+export type FilesystemCode = "ENOENT" | "ENOTDIR" | "EEXIST";
+export function filesystemErrorCode(error: unknown): FilesystemCode | null {
+  if (!(error instanceof Error) || !("code" in error)) return null;
+  const { code } = error;
+  return code === "ENOENT" || code === "ENOTDIR" || code === "EEXIST" ? code : null;
+}
 // A file or folder of the observer's that cannot be used as one, which `path`
 // names. Each fault says which condition it is: by the underlying error it
 // keeps as its cause, or, when there is none, by its own `code`. So two kinds
@@ -128,6 +137,51 @@ export class ObserverFileFault extends Error {
     this.path = path;
     if (options.code !== undefined) this.code = options.code;
     if (options.modifiedAt !== undefined) this.modifiedAt = options.modifiedAt;
+  }
+}
+
+// A fault the Claude observer (the Mod) recorded in a launch's ledger, as the
+// Mod fault intake (server/mod-faults.ts) reports it: once per launch and
+// fault ID. Its message names the launch, stage, kind, the Mod's own message,
+// the fault ID and `called`, so two faults never share a reporter signature.
+export class ObserverModFault extends Error {
+  readonly launchId: string;
+  readonly generation: string;
+  readonly faultId: string;
+  readonly stage: string;
+  readonly kind: string;
+  readonly at: number;
+  declare readonly operationId?: string;
+  declare readonly preparation?: string;
+  declare readonly called?: boolean;
+  constructor(launchId: string, fault: ModFault) {
+    // The launch comes from the folder, not the fault, so the same fault under
+    // two launches gets two messages and the reporter keeps both.
+    const called = fault.called === undefined ? "" : `, called: ${fault.called}`;
+    super(`Claude observer fault in launch ${launchId}: ${fault.stage} ${fault.kind}: ${fault.message} (fault ${fault.id}${called})`);
+    this.launchId = launchId;
+    this.generation = fault.generation;
+    this.faultId = fault.id;
+    this.stage = fault.stage;
+    this.kind = fault.kind;
+    this.at = fault.at;
+    if (fault.operationId !== undefined) this.operationId = fault.operationId;
+    if (fault.preparation !== undefined) this.preparation = fault.preparation;
+    if (fault.called !== undefined) this.called = fault.called;
+  }
+}
+// The Mod dropped faults past its limit: `increase` more than the intake had
+// reported for the count the generation `since` started, `total` in all.
+export class ObserverModFaultsDropped extends Error {
+  constructor(readonly launchId: string, readonly since: string, readonly increase: number, readonly total: number) {
+    super(`Claude observer dropped ${increase} of ${total} faults in launch ${launchId} since generation ${since}`);
+  }
+}
+// A launch's ledger carries a fault list that is not valid, found by the
+// server's reader or by the Mod's own restore.
+export class ObserverFaultRecordInvalid extends Error {
+  constructor(readonly launchId: string) {
+    super(`Claude observer fault record in launch ${launchId} is invalid`);
   }
 }
 

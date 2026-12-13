@@ -1,4 +1,5 @@
-import type { PluginHandlerContext, PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginServerContribution } from "@getpaseo/plugin/server";
+import type { HandlerContext, HookContext, ServerHost } from "./server/host";
 import { createGateway } from "./server/gateway";
 import { createScheduler, TICK_INTERVAL_MS } from "./server/scheduler";
 import { createCachedStore, createStore } from "./server/store";
@@ -21,6 +22,7 @@ import {
   toggleRpc,
 } from "./shared/rpc";
 import { compactSettings } from "./shared/settings";
+import { createModFaultIntake } from "./server/mod-faults";
 
 // The plugin's one log sink: the error object itself, printed with its stack and causes.
 const consoleLog = (subject: string, error: unknown) => console.error(logLine(subject, error));
@@ -42,10 +44,14 @@ export class RequestFailed extends Error {
   }
 }
 
-// Paseo passes only the server; tests hold file steps through `files` and
-// record what is logged through `log`.
-export default function contribute(server: PluginServerContext,
-  options: { files?: DurableFiles; log?: (subject: string, error: unknown) => void } = {}) {
+// Paseo passes only the server; tests hold file steps through `files`, read
+// the wall clock from `now`, and record what is logged through `log`. The
+// default export is this declaration itself: Paseo 0.16.2 bundles the entry
+// with an esbuild that copies a CommonJS default export before the module's
+// later statements run, so only a hoisted function is there to copy.
+export default function contribute(server: ServerHost,
+  options: { files?: DurableFiles; now?: () => number; log?: (subject: string, error: unknown) => void } = {}) {
+  const now = options.now ?? Date.now;
   // Work cut off by shutdown recovers from durable state on next start; see
   // server/report.ts for how its errors are told apart from real ones. The
   // reporter is created first because it owns every release failure.
@@ -76,10 +82,11 @@ export default function contribute(server: PluginServerContext,
     // Stored times and Claude's own records are wall-clock times, so the
     // components compare them with the wall clock; how long something lasted is
     // measured on the elapsed clock.
-    const observer = createObserver({ writes, now: Date.now });
+    // One intake for the process, so each Mod fault is logged once per launch.
+    const observer = createObserver({ writes, now, intake: createModFaultIntake({ reporter }) });
     // The entry point wires in the one real implementation of the injected
     // timers; every unit test passes its own.
-    const host = createGateway({ observer, now: Date.now, timers: systemTimers, answered: () => reporter.hostAnswered() });
+    const host = createGateway({ observer, now, timers: systemTimers, answered: () => reporter.hostAnswered() });
     releases.push(() => host.stop());
     // The one path every state save takes also feeds this, so screens hear about
     // changes no matter which part of the plugin saved them.
@@ -87,7 +94,7 @@ export default function contribute(server: PluginServerContext,
     releases.push(() => changes.stop());
     const scheduler = createScheduler({
       store: createCachedStore(createStore(undefined, writes), changes.saved),
-      now: Date.now,
+      now,
       timers: systemTimers,
       gateway: host.gateway,
       receipts: { remove: observer.removeReceipt, sweep: observer.sweepReceipts },
@@ -127,7 +134,7 @@ export default function contribute(server: PluginServerContext,
       "agent.archive.after",
       "agent.close.after",
     ] as const)
-      releases.push(server.addHook(name, async (event: { agent: { id: string } }, { paseo }: PluginHookContext) => {
+      releases.push(server.addHook(name, async (event: { agent: { id: string } }, { paseo }: HookContext) => {
         host.attach(paseo);
         const subject = conversationSubject(event.agent.id);
         scheduler.invalidate(event.agent.id).catch(reportAs(subject));
@@ -135,11 +142,16 @@ export default function contribute(server: PluginServerContext,
     releases.push(server.addHook("agent.create.after", async (_event, { paseo }) => host.attach(paseo)));
     releases.push(server.addHook("agent.open.before", async ({ request }, { paseo }) => {
       host.attach(paseo);
+      // A history-only open starts no session: it neither revokes the session's
+      // authorization nor sets an observer up.
+      if (request.purpose !== "interactive") return request;
       const subject = conversationSubject(request.agentId);
+      // The open begins before the hook's first await, so a send cannot reach a
+      // launch an open in progress may replace.
+      const open = observer.beginOpen(request.agentId);
       // Plugin failures must not keep a conversation from opening; without an
       // observer the controls ask the user to reopen the session.
-      if (request.purpose === "interactive")
-        await scheduler.invalidate(request.agentId).catch(reportAs(subject));
+      await scheduler.invalidate(request.agentId).catch(reportAs(subject));
       // Add a Claude Mod to this session's environment; never rewrite provider
       // commands or configure, discover, adopt or share another plugin's runtime.
       // A failure of either step is reported under the conversation.
@@ -148,19 +160,28 @@ export default function contribute(server: PluginServerContext,
         const { config } = await paseo.config.get();
         providers = config.providers;
       } catch (error) {
+        observer.failOpen(request.agentId, open);
         reporter.report(subject, error);
         return request;
       }
       reporter.hostAnswered();
-      try {
-        const prepared = await observer.prepareSession(request, claudeProvider(providers, request.provider));
-        // Faults that did not stop the observer from being set up still reach
-        // the user, once, under the conversation.
-        if (prepared.failures.length) reporter.report(subject, failureOf(prepared.failures));
-        return prepared.request;
-      } catch (error) {
-        reporter.report(subject, error);
-        return request;
+      const outcome = await observer.prepareSession(request, claudeProvider(providers, request.provider), open);
+      // Faults that did not stop the observer from being set up still reach
+      // the user, once, under the conversation.
+      if (outcome.reuseFaults.length) reporter.report(subject, failureOf(outcome.reuseFaults));
+      switch (outcome.kind) {
+        case 'failed':
+          reporter.report(subject, outcome.error);
+          return request;
+        case 'superseded':
+          // A newer open decides the session; this request goes through as it
+          // was, with its own setup failure, if any, reported.
+          if (outcome.failed) reporter.report(subject, outcome.error);
+          return request;
+        case 'stopped':
+          return request;
+        case 'opened':
+          return outcome.request;
       }
     }));
     releases.push(settings.subscribe(() => {
@@ -173,7 +194,7 @@ export default function contribute(server: PluginServerContext,
     // the request and its conversation, and rejects with the fixed message. A
     // subscription's work stays pending while it is open, so a failed push closes
     // it with the fixed message, and an abort or a stop ends it quietly.
-    const guarded = async <T>(name: string, agentId: string | undefined, { paseo }: PluginHandlerContext,
+    const guarded = async <T>(name: string, agentId: string | undefined, { paseo }: HandlerContext,
       work: () => T | Promise<T>): Promise<T> => {
       host.attach(paseo);
       const subject = agentId === undefined ? name : `${conversationSubject(agentId)} ${name}`;
@@ -237,3 +258,6 @@ export default function contribute(server: PluginServerContext,
     throw error;
   }
 }
+
+// The host seam is honest only while the SDK's server context assigns to it.
+contribute satisfies PluginServerContribution;

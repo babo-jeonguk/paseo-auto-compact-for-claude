@@ -112,3 +112,63 @@ export function reusedHandleTimers() {
     },
   };
 }
+
+// The clock Claude's Mod runtime gives an observer (`$.clock`), measured on
+// Claude Code 2.1.337 and 2.1.339, built on the shared test clock
+// (tests/support/test-clock.ts) so observer tests move time as every other
+// test does:
+// - `now()` is an awaited read of the wall clock, so a wall-only step
+//   (`stepWall`) moves it and nothing else;
+// - `after` and `every` return a `{ cancel() }` handle synchronously, and
+//   `cancel()` is synchronous and idempotent;
+// - `every` re-arms at a fixed interval from when it was armed, whether or not
+//   the previous callback has finished, so slow callbacks overlap;
+// - a callback that throws or rejects stops nothing. The runtime keeps the
+//   error to itself, so the adapter keeps it in `failures`, where a test checks
+//   that the observer handled its own errors.
+export type ModHandle = { cancel(): void };
+type ModClockSource = {
+  now(): number;
+  timers: { setTimeout(callback: () => void, ms: number): unknown; clearTimeout(handle: unknown): void; now(): number };
+};
+export function modClock(clock: ModClockSource) {
+  const failures: unknown[] = [];
+  // Runs one callback as the runtime does: its outcome is never awaited, and
+  // its error is kept rather than raised.
+  const run = (callback: () => unknown) => {
+    try {
+      Promise.resolve(callback()).catch((error: unknown) => { failures.push(error); });
+    } catch (error) {
+      failures.push(error);
+    }
+  };
+  return {
+    failures,
+    now: async (): Promise<number> => clock.now(),
+    after(ms: number, callback: () => unknown): ModHandle {
+      let pending = true;
+      const handle = clock.timers.setTimeout(() => { pending = false; run(callback); }, ms);
+      return { cancel() { if (pending) { pending = false; clock.timers.clearTimeout(handle); } } };
+    },
+    every(ms: number, callback: () => unknown): ModHandle {
+      const armedAt = clock.timers.now();
+      let ticks = 0;
+      let cancelled = false;
+      let handle: unknown;
+      // The next run is due a whole number of intervals after arming, however
+      // late the clock reached this one.
+      const arm = () => {
+        ticks++;
+        handle = clock.timers.setTimeout(fire, Math.max(0, armedAt + ticks * ms - clock.timers.now()));
+      };
+      const fire = () => {
+        if (cancelled) return;
+        arm();
+        run(callback);
+      };
+      arm();
+      return { cancel() { if (!cancelled) { cancelled = true; clock.timers.clearTimeout(handle); } } };
+    },
+  };
+}
+export type ModClock = ReturnType<typeof modClock>;

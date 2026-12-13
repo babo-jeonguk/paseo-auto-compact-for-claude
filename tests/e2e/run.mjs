@@ -3,20 +3,19 @@
 // installed plugin's timers, RPCs, state and observer receipts. Simulated: model responses only
 // (tests/simulation/model.mjs); other Claude traffic goes to a refusing proxy. See README.md.
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { createServer } from 'node:http';
-import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
-import { access, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir, release } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { scenarios } from '../simulation/scenarios.mjs';
-import { cliPackagePath, filterPluginStderr, installedPlugin, parseOptions, pluginStderr, PLUGIN, remoteRevision, revisionOf, shutdownNoise, SOURCE as DEFAULT_SOURCE } from './common.mjs';
+import { runCommand } from '../simulation/process-tree.mjs';
+import { runProcess } from '../simulation/scope.mjs';
+import { cliPackagePath, checkPluginReports, installedPlugin, parseOptions, PLUGIN, publishReport, refusingProxy, remoteRevision,
+  revisionOf, runChecks, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
@@ -37,15 +36,7 @@ const report = { startedAt: new Date().toISOString(), result: 'running', platfor
   model: 'synthetic-loopback; no paid model requests', root };
 const checks = [];
 const check = (name, run) => checks.push({ name, run });
-let fixture, model, proxy, context, stopped = false;
-const stop = async () => {
-  if (stopped) return; stopped = true;
-  await model?.close(); await fixture?.close();
-  if (proxy?.listening) { proxy.closeAllConnections?.(); await new Promise(done => proxy.close(done)); }
-};
-for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
-  report.result = 'interrupted'; report.error = signal; void stop().finally(() => { process.exitCode = 1; });
-});
+let fixture, model, context;
 
 // ---- helpers --------------------------------------------------------------------------------------
 const statePath = () => join(fixture.home, 'plugin-data', PLUGIN, 'state.json');
@@ -63,7 +54,6 @@ async function moveTo(ref, key) {
   if (expected) assert.equal(report.revisions[key], expected, `installed revision for ${ref}`);
   return output;
 }
-const pluginLog = () => pluginStderr([1, 2, 3, 4].map(n => join(reportDir, `daemon-${n}.log`)));
 
 // ---- 1. install the release a user has ------------------------------------------------------------
 const legacy = {};
@@ -164,7 +154,9 @@ check(`update to ${TO} keeps state v1, settings, policy, reservation and compact
 });
 
 // ---- 4. main features on the updated install --------------------------------------------------------
-for (const scenario of selected) check(scenario.name, () => scenario.run(context));
+// What a scenario registers with its scope is released when it ends, however it ends.
+for (const scenario of selected)
+  check(scenario.name, scope => scope.within(own => { context.scope = own; return scenario.run(context); }));
 
 // ---- 5. rollback and roll forward ----------------------------------------------------------------
 check(`rollback to ${FROM} keeps working on this state and sees what was compacted`, async () => {
@@ -172,7 +164,7 @@ check(`rollback to ${FROM} keeps working on this state and sees what was compact
   await fixture.settings({ enabled: false });
   const requests = model.count;
   await moveTo(FROM, 'rollback');
-  await waitFor(async () => (await fixture.rpc('list').catch(() => null))?.rows, `${FROM} reads the state`);
+  assert(Array.isArray((await fixture.rpc('list')).rows), `${FROM} reads the state`);
   // The daemon restart scenario left these conversations unopened; open them like a user would.
   const row = async id => { await fixture.client.refreshAgent(id); return waitFor(() => fixture.row(id), `${FROM} row ${id}`); };
   assert.equal((await row(legacy.off)).enabled, false, 'conversation OFF survives rollback');
@@ -184,7 +176,7 @@ check(`rollback to ${FROM} keeps working on this state and sees what was compact
 check(`updating to ${TO} again restores operation without replay`, async () => {
   const requests = model.count;
   await moveTo(TO, 'forward');
-  await waitFor(async () => (await fixture.rpc('list').catch(() => null))?.rows, 'list after roll forward');
+  assert(Array.isArray((await fixture.rpc('list')).rows), 'list after roll forward');
   assert((await readState()).disabled.includes(legacy.off), 'conversation OFF survives rollback');
   // The daemon restart scenario left this conversation unopened; open it like a user would.
   await fixture.client.refreshAgent(legacy.off);
@@ -201,20 +193,13 @@ check(`updating to ${TO} again restores operation without replay`, async () => {
   await fixture.settings({ enabled: true });
 });
 
-// ---- 6. daemon log ------------------------------------------------------------------------------
-check('daemon log has no plugin errors', async () => {
-  const lines = await pluginLog();
-  const { unexpected, unmatched } = filterPluginStderr(lines, {
-    ignore: [shutdownNoise],
-    expectedClientDefects: context.expectedClientDefects,
-  });
-  report.pluginErrorLines = unexpected.slice(0, 40);
-  assert.deepEqual(unmatched, [], 'every deliberate simulation defect report must appear in the daemon log');
-  assert.deepEqual(unexpected, []);
+// ---- 6. plugin log ------------------------------------------------------------------------------
+check('the plugin log holds exactly the reports the scenarios declared', async () => {
+  checkPluginReports(stderrOf(await fixture.pluginLog()), context.expectedReports, report);
 });
 
 // ---- run ----------------------------------------------------------------------------------------
-try {
+await runProcess(async scope => {
   assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
   assert.equal(process.platform, arg('--expect-platform'), 'Native OS mismatch: run this using that OS\'s Node executable');
   const tools = createRequire(join(resolve(arg('--tools')), 'package.json'));
@@ -225,49 +210,24 @@ try {
   if (!binary) binary = join(dirname(tools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
     process.platform === 'win32' ? 'claude.exe' : 'claude');
   await access(binary);
-  report.claude = (await promisify(execFile)(binary, ['--version'], { timeout: 30_000, windowsHide: true })).stdout.trim();
-  report.git = (await promisify(execFile)('git', ['--version'], { windowsHide: true })).stdout.trim();
+  const version = (name, command) => runCommand(scope.run, name, command, ['--version'], { timeout: 30_000, signal: scope.signal });
+  report.claude = (await version('claude --version', binary)).stdout.trim();
+  report.git = (await version('git --version', 'git')).stdout.trim();
   console.log(`E2E ${process.platform}/${process.arch}; Node ${process.version}; Paseo ${report.paseo}; Claude ${report.claude}; ${FROM} -> ${TO}`);
 
   report.blocked = [];
-  proxy = createServer((req, res) => { report.blocked.push(`HTTP ${req.method} ${req.headers.host}`); res.writeHead(502).end(); });
-  proxy.on('connect', (req, socket) => { report.blocked.push(`CONNECT ${req.url}`); socket.end('HTTP/1.1 502 Blocked\r\n\r\n'); });
-  proxy.listen(0, '127.0.0.1'); await once(proxy, 'listening');
-  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
-  model = await startModel();
+  const proxy = await scope.use('refusing proxy', () => refusingProxy(report.blocked), started => started.close());
+  model = await scope.use('model', () => startModel(), started => started.close());
   // A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
-  fixture = await startFixture({ root, plugin: null, cliPackage, appVersion: report.paseo, binary, model, reportDir,
-    readyTimeoutMs: 240_000,
-    providerEnv: { HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl, https_proxy: proxyUrl, http_proxy: proxyUrl,
-      NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' },
+  fixture = await startFixture({ scope, root, plugin: null, cliPackage, appVersion: report.paseo, binary, model, reportDir,
+    readyTimeoutMs: 240_000, providerEnv: proxy.env,
     install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', FROM, '--json'); } });
-  context = { fixture, model, expectedClientDefects: [] };
-  for (const { name, run } of checks) {
-    const started = Date.now();
-    console.log(`RUN  ${name}`);
-    try {
-      await run();
-      report.checks.push({ name, result: 'passed', durationMs: Date.now() - started });
-      console.log(`PASS ${name}`);
-    } catch (error) {
-      report.checks.push({ name, result: 'failed', durationMs: Date.now() - started, error: String(error.stack ?? error) });
-      throw error;
-    }
-  }
-  report.result = 'passed';
-} catch (error) {
-  report.result = 'failed'; report.error = String(error.stack ?? error);
-  console.error(report.error); process.exitCode = 1;
-} finally {
-  report.requests = model?.count ?? 0;
-  await stop().catch(error => { report.cleanupError = String(error); report.result = 'failed'; process.exitCode = 1; });
-  if (report.result === 'passed') {
-    try { await fixture.remove(); delete report.root; }
-    catch (error) { report.cleanupError = String(error); report.result = 'failed'; process.exitCode = 1; }
-  }
-  report.finishedAt = new Date().toISOString();
-  report.checks.push(...checks.slice(report.checks.length).map(({ name }) => ({ name, result: 'not-run' })));
-  await writeFile(join(reportDir, 'report.json'), JSON.stringify(report, null, 2) + '\n');
-  console.log(`${report.result.toUpperCase()}: ${report.checks.filter(c => c.result === 'passed').length}/${checks.length}; ` +
-    `${report.requests} synthetic model requests; ${report.blocked?.length ?? 0} refused connections; ${join(reportDir, 'report.json')}`);
-}
+  context = { fixture, model, expectedReports: [] };
+  await runChecks(checks, report, scope);
+}, {
+  // The temporary root goes only after a run with no failure; a failed run keeps it for inspection.
+  retention: async () => { await fixture.remove(); delete report.root; },
+  publish(outcome) {
+    publishReport(report, checks, outcome, { reportDir, model, fixture, refused: `${report.blocked?.length ?? 0} refused connections` });
+  },
+});

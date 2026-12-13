@@ -4,11 +4,13 @@
 // with a grandchild), prints the PIDs of that process tree, and then waits
 // until the runner's bound stops it. Only the scope's release can then let the
 // run exit and leave its temp directory empty.
+import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { createObserver } from "../../server/observer";
+import { createModFaultIntake } from "../../server/mod-faults";
 import { createScheduler } from "../../server/scheduler";
 import { createStore } from "../../server/store";
 import { DEFAULT_SETTINGS } from "../../shared/settings";
@@ -28,12 +30,16 @@ test("holds what a unit test acquires until the runner's bound stops it", async 
   const home = await scope.folder("compact-bound-observer-");
   // Nothing here compares times, so the clocks never move.
   const now = () => 1_000_000;
-  await createObserver({ home, now }).prepareSession(claudeOpenRequest(home), true);
+  const reporter = testReporter(scope);
+  const observer = createObserver({ home, now, intake: createModFaultIntake({ reporter }) });
+  const opened = await observer.prepareSession(claudeOpenRequest(home), true, observer.beginOpen("a"));
+  // The launch was set up before anything is cleaned up.
+  assert.equal(opened.kind, "opened");
   const store = createStore(join(await scope.folder("compact-bound-store-"), "state.json"));
   const scheduler = createScheduler({
     store, now, timers: fakeTimers(), settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }),
     gateway: { list: async () => {}, refresh: async () => null, compact: async () => ({ status: "completed", detail: "" }) },
-    reporter: testReporter(scope),
+    reporter,
   });
   scope.defer(() => scheduler.stop());
   await scheduler.ready;

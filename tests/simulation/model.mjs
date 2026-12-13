@@ -23,6 +23,7 @@ function isCompactionPrompt(messages) {
 
 // Only the external model is simulated. Paseo, Claude, the installed plugin,
 // native transcripts and the automatic timer remain real.
+// `scope` is a unit test's cleanup scope (tests/support/scope.ts), which closes the model when the test ends.
 export async function startModel({ scope } = {}) {
   let ttl = '1h', nextGate, nextAgentBatch = false, nextBackgroundShell = false, notificationStep = 0, count = 0;
   const held = new Set();
@@ -123,7 +124,7 @@ export async function startModel({ scope } = {}) {
   const close = async () => {
     for (const gate of held) gate.release();
     server.closeAllConnections();
-    if (server.listening) await new Promise(resolve => server.close(resolve));
+    if (server.listening) await new Promise((done, failed) => { server.close(error => (error ? failed(error) : done())); });
   };
   scope?.defer(close);
   server.listen(0, '127.0.0.1'); await once(server, 'listening');

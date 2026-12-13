@@ -1,0 +1,336 @@
+// Process stop in the harness (tests/simulation/process-tree.mjs): request, a
+// bounded wait for the direct child, force, a bounded wait, and one outcome; a
+// stop with a failed step, or a child that survives it, is a StopFailed.
+// Driven through a fake host; one real detached child pins the POSIX group path.
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { test } from 'node:test';
+import { CommandFailed, StopFailed, runCommand, spawnTracked, stopPid, stopTree } from './simulation/process-tree.mjs';
+import { Interrupted, TimedOut, realTimers } from './simulation/scope.mjs';
+import { drainer } from './support/drained.ts';
+import { held } from './support/gate.ts';
+import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
+import { cleanupScope } from './support/scope.ts';
+import { fakeTimers } from './support/timers.ts';
+
+const coded = (code) => Object.assign(new Error(code), { code });
+function fakeChild(pid) {
+  const child = new EventEmitter();
+  Object.assign(child, { pid, exitCode: null, signalCode: null, unrefs: 0,
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  child.stdio = [child.stdin, child.stdout, child.stderr];
+  child.unref = () => { child.unrefs += 1; };
+  child.finish = (code, signal = null) => {
+    child.exitCode = code; child.signalCode = signal;
+    child.stdout.end(); child.stderr.end();
+    child.emit('exit', code, signal); child.emit('close', code, signal);
+  };
+  return child;
+}
+// A host whose spawn hands back fake children and whose kill is scripted.
+function fakeHost({ platform = 'linux', kill = () => {}, spawnSync } = {}) {
+  const children = [], kills = [];
+  return {
+    children, kills, platform, spawnSync,
+    spawn: (command, args, options) => {
+      const child = fakeChild(1000 + children.length);
+      Object.assign(child, { command, args, options });
+      children.push(child);
+      queueMicrotask(() => child.emit('spawn'));
+      return child;
+    },
+    kill: (pid, signal) => { kills.push([pid, signal]); return kill(pid, signal); },
+  };
+}
+// What the stop functions need of a run: its timers, its sink for failures
+// with no caller, and the list its leak check reads.
+const setup = (hostOptions) => {
+  const timers = fakeTimers();
+  const notes = [];
+  const run = { timers, note: failure => notes.push(failure), leaks: [] };
+  return { timers, notes, run, host: fakeHost(hostOptions) };
+};
+const killsGroup = host => (pid, signal) => { if (signal === 'SIGKILL') host.children[0].finish(null, 'SIGKILL'); };
+
+test('a POSIX child is spawned in its own group and registered for the leak check', async () => {
+  const { run, host } = setup();
+  const tracked = await spawnTracked(run, 'daemon', 'paseo', ['daemon', 'run'], { host });
+  assert.equal(host.children[0].options.detached, true);
+  assert.equal(tracked.pid, 1000);
+  assert.equal(run.leaks.length, 1);
+  assert.equal(run.leaks[0].group, tracked);
+});
+
+test('a spawn that fails rejects with its error, and an error after the spawn is noted', async () => {
+  const { run, host, notes } = setup();
+  const failure = coded('ENOENT'), later = coded('EPIPE');
+  const failing = { ...host, spawn: () => { const child = fakeChild(1); queueMicrotask(() => child.emit('error', failure)); return child; } };
+  await assert.rejects(spawnTracked(run, 'adb', 'adb', [], { host: failing }), sameAs(failure));
+  assert.deepEqual(run.leaks, []);
+  await spawnTracked(run, 'daemon', 'paseo', [], { host });
+  host.children[0].emit('error', later);
+  assertSame(notes, [{ phase: 'spawn', name: 'daemon', error: later }]);
+});
+
+test('a child that exits on request within its grace is stopped gracefully; POSIX still signals its group', async () => {
+  const { run, host } = setup({ kill: () => { throw coded('ESRCH'); } });
+  const tracked = await spawnTracked(run, 'daemon', 'paseo', [], { host });
+  const outcome = await stopTree(run, 'daemon', tracked, { request: async () => { host.children[0].finish(0); }, graceMs: 30_000, host });
+  assertSame(outcome, { requested: 'ok', graceful: true, forced: 'gone', exited: true });
+  assert.deepEqual(host.kills, [[-1000, 'SIGKILL']]);
+});
+
+test('the request and the wait for exit share one grace, then force runs and the outcome says so', async (t) => {
+  const drained = drainer();
+  const { run, host, timers } = setup();
+  host.kill = (pid, signal) => { host.kills.push([pid, signal, timers.now()]); host.children[0].finish(null, 'SIGKILL'); };
+  const tracked = await spawnTracked(run, 'daemon', 'paseo', [], { host });
+  const request = held(cleanupScope(t));
+  let outcome;
+  const stopping = stopTree(run, 'daemon', tracked, { request: () => request.promise, graceMs: 1000, forceMs: 500, host })
+    .then(() => assert.fail('a request that did not answer fails the stop'), error => { outcome = error; });
+  await drained();
+  await timers.tick(999);
+  await drained();
+  assert.deepEqual(host.kills, []);
+  await timers.tick(1);
+  await stopping;
+  assert.deepEqual(host.kills, [[-1000, 'SIGKILL', 1000]], 'force ran at the grace limit, not after a second grace');
+  assertSame(outcome, anInstanceOf(StopFailed, { what: 'daemon',
+    outcome: { requested: anInstanceOf(TimedOut, { ms: 1000 }), graceful: false, forced: 'sent', exited: true } }));
+});
+
+test('a child that survives force fails the stop at the force limit and is let go', async () => {
+  const drained = drainer();
+  const { run, host, timers } = setup();
+  const tracked = await spawnTracked(run, 'daemon', 'paseo', [], { host });
+  let outcome;
+  const stopping = stopTree(run, 'daemon', tracked, { graceMs: 0, forceMs: 1000, host })
+    .then(() => assert.fail('a survivor fails the stop'), error => { outcome = { error, at: timers.now() }; });
+  await drained();
+  assert.deepEqual(host.kills, [[-1000, 'SIGKILL']], 'the stop has forced and waits for the exit');
+  await timers.tick(999);
+  await drained();
+  assert.equal(outcome, undefined);
+  await timers.tick(1);
+  await stopping;
+  assertSame(outcome, { at: 1000, error: anInstanceOf(StopFailed, { outcome: { requested: 'none', graceful: false, forced: 'sent', exited: false } }) });
+  assert.equal(host.children[0].unrefs, 1);
+  assert(host.children[0].stdout.destroyed);
+});
+
+test('a force that the host refuses is the stop\'s failure', async () => {
+  const refused = coded('EPERM');
+  const { run, host, timers } = setup({ kill: () => { throw refused; } });
+  const tracked = await spawnTracked(run, 'daemon', 'paseo', [], { host });
+  const stopping = assert.rejects(stopTree(run, 'daemon', tracked, { graceMs: 0, forceMs: 100, host }),
+    sameAs(anInstanceOf(StopFailed, { outcome: { requested: 'none', graceful: false, forced: refused, exited: false } })));
+  await timers.jump(100);
+  await stopping;
+});
+
+test('Windows force runs taskkill on the tree only while the child is unexited', async () => {
+  const calls = [];
+  const { run, host, timers } = setup({ platform: 'win32',
+    spawnSync: (command, args) => { calls.push([command, ...args]); return { status: 1, stderr: 'Access is denied.' }; } });
+  host.kill = () => true;
+  const tracked = await spawnTracked(run, 'app', 'Paseo.exe', [], { host });
+  assert.equal(host.children[0].options.detached, false);
+  assert.equal(run.leaks[0].child, tracked);
+  const stopping = stopTree(run, 'app', tracked, { graceMs: 0, forceMs: 1000, host })
+    .then(() => assert.fail('a failed taskkill fails the stop'), error => error);
+  await timers.jump(1000);
+  const failed = await stopping;
+  assert.deepEqual(calls, [['taskkill', '/pid', '1000', '/T', '/F']]);
+  assertSame(failed.outcome, { requested: 'none', graceful: false, forced: anInstanceOf(Error), exited: false });
+  const gone = await spawnTracked(run, 'app', 'Paseo.exe', [], { host });
+  host.children[1].finish(0);
+  assertSame(await stopTree(run, 'app', gone, { graceMs: 0, host }), { requested: 'none', graceful: true, forced: 'skipped', exited: true });
+  assert.equal(calls.length, 1);
+});
+
+test('stopPid leaves a pid that is gone or no longer the one meant alone: no request, no force', async () => {
+  const { run } = setup();
+  const kills = [], asked = [];
+  const gone = { platform: 'linux', kill: (pid, signal) => { kills.push(signal); throw coded('ESRCH'); } };
+  assertSame(await stopPid(run, 'desktop daemon', 4242, { owned: async () => true, request: async () => { asked.push('gone'); }, graceMs: 100, host: gone }),
+    { requested: 'none', graceful: true, forced: 'skipped', exited: true });
+  // EPERM says the pid is alive; it now belongs to another program.
+  const taken = { platform: 'linux', kill: (pid, signal) => { kills.push(signal); throw coded('EPERM'); } };
+  assertSame(await stopPid(run, 'desktop daemon', 4242, { owned: async () => false, request: async () => { asked.push('taken'); }, graceMs: 100, host: taken }),
+    { requested: 'none', graceful: true, forced: 'skipped', exited: true });
+  assert.deepEqual(asked, []);
+  assert(!kills.includes('SIGKILL'));
+});
+
+test('stopPid asks an owned pid, ends its grace within a poll of the pid going, and forces one that stays only while still owned', async () => {
+  const { run, timers } = setup();
+  let alive = true, mine = true;
+  const kills = [];
+  const host = { platform: 'linux', kill: (pid, signal) => {
+    if (signal === 'SIGKILL') { kills.push(timers.now()); alive = false; } else if (!alive) throw coded('ESRCH');
+  } };
+  const asked = [];
+  let outcome;
+  const first = stopPid(run, 'desktop daemon', 4242, { owned: async () => mine, request: async () => { asked.push(timers.now()); }, graceMs: 10_000, forceMs: 100, host })
+    .then(value => { outcome = { value, at: timers.now() }; });
+  await timers.tick(0);
+  await timers.tick(50);
+  alive = false;
+  await timers.jump(100);
+  await first;
+  assert.deepEqual(asked, [0]);
+  assertSame(outcome, { value: { requested: 'ok', graceful: true, forced: 'skipped', exited: true }, at: 100 });
+  alive = true;
+  const second = stopPid(run, 'desktop daemon', 4242, { owned: async () => mine, graceMs: 200, forceMs: 1000, host });
+  await timers.jump(400);
+  assertSame(await second, { requested: 'none', graceful: false, forced: 'sent', exited: true });
+  assert.deepEqual(kills, [350], 'force ran once the grace had passed');
+  alive = true;
+  const third = stopPid(run, 'desktop daemon', 4242, { owned: async () => mine, request: async () => { mine = false; }, graceMs: 200, forceMs: 1000, host });
+  await timers.jump(400);
+  assertSame(await third, { requested: 'ok', graceful: false, forced: 'skipped', exited: true });
+  assert.deepEqual(kills, [350], 'a pid that passed to another program during the grace is not forced');
+});
+
+test('stopPid waits for its request before it asks again whose the pid is or forces', async (t) => {
+  const drained = drainer();
+  const { run, timers } = setup();
+  const kills = [];
+  let polls = 0;
+  const host = { platform: 'linux', kill: (pid, signal) => { if (signal === 'SIGKILL') kills.push(timers.now()); else polls += 1; } };
+  const request = held(cleanupScope(t));
+  let identities = 0;
+  const stopping = stopPid(run, 'desktop daemon', 4242, { owned: async () => { identities += 1; return true; },
+    request: () => request.promise, graceMs: 1000, forceMs: 500, host })
+    .then(() => assert.fail('a pid that stays fails the stop'), error => error);
+  await drained();
+  await timers.tick(900);
+  await drained();
+  assert.equal(identities, 1, 'the pid is not asked about again while the request is pending');
+  assert.equal(polls, 1, 'nor polled: the wait for it to go starts once the request has answered');
+  assert.deepEqual(kills, []);
+  request.resolve();
+  await drained();
+  await timers.jump(600);
+  assertSame((await stopping).outcome,
+    { requested: 'ok', graceful: false, forced: 'sent', exited: false });
+  assert.deepEqual(kills, [1000], 'force ran at the end of the grace the request shared');
+  assert.equal(identities, 2);
+});
+
+test('stopPid bounds its identity check, and a check that fails is the stop\'s failure', async (t) => {
+  const drained = drainer();
+  const { run, timers } = setup();
+  const host = { platform: 'linux', kill: () => {} };
+  const identity = held(cleanupScope(t));
+  const asked = [];
+  let outcome;
+  const stopping = stopPid(run, 'desktop daemon', 4242, { owned: () => identity.promise, request: async () => { asked.push('request'); }, graceMs: 0, forceMs: 1000, host })
+    .then(() => assert.fail('an unverified pid fails the stop'), error => { outcome = { error, at: timers.now() }; });
+  await drained();
+  await timers.tick(999);
+  await drained();
+  assert.equal(outcome, undefined);
+  await timers.tick(1);
+  await stopping;
+  assertSame(outcome, { at: 1000, error: anInstanceOf(StopFailed,
+    { outcome: { requested: 'none', graceful: false, forced: anInstanceOf(TimedOut, { ms: 1000 }), exited: false } }) });
+  assert.deepEqual(asked, [], 'nothing is asked of a pid whose identity is not known');
+});
+
+test('a command returns its output once it exits 0 and its output has ended', async () => {
+  const { run, host, timers, notes } = setup();
+  const running = runCommand(run, 'npm pack', 'npm', ['pack', '--json'], { host });
+  await timers.jump(60_000);
+  host.children[0].stdout.write('[]');
+  host.children[0].finish(0);
+  assert.deepEqual(await running, { stdout: '[]', stderr: '' });
+  assert.deepEqual(host.kills, [], 'a command without a timeout runs as long as it needs');
+  assert.deepEqual(notes, []);
+  assert.equal(timers.pending, 0);
+});
+
+test('a failed command reaches its caller alone, with its code and output', async () => {
+  const { run, host, timers, notes } = setup();
+  const running = runCommand(run, 'adb', 'adb', ['shell', 'getprop'], { timeout: 1000, host });
+  await timers.tick(0);
+  host.children[0].stderr.write('device offline');
+  host.children[0].finish(1);
+  await assert.rejects(running, sameAs(anInstanceOf(CommandFailed, { what: 'adb', code: 1, signal: null, stdout: '', stderr: 'device offline', cause: undefined })));
+  assert.deepEqual(notes, []);
+});
+
+test('a command whose stdin fails fails, even when it exits 0', async () => {
+  const { run, host, timers } = setup();
+  const broken = coded('EPIPE');
+  const running = runCommand(run, 'avdmanager', 'avdmanager', ['create', 'avd'], { input: 'no\n', timeout: 60_000, host });
+  await timers.tick(0);
+  host.children[0].stdin.destroy(broken);
+  host.children[0].finish(0);
+  await assert.rejects(running, sameAs(anInstanceOf(CommandFailed, { code: 0, cause: broken })));
+});
+
+test('a command that times out or is interrupted is stopped, and fails with that reason as its cause', async () => {
+  const drained = drainer();
+  const { run, host, timers } = setup();
+  host.kill = (pid, signal) => { host.kills.push([pid, signal, timers.now()]); killsGroup(host)(pid, signal); };
+  let outcome;
+  const timedOut = runCommand(run, 'adb', 'adb', ['shell', 'getprop'], { timeout: 1000, host })
+    .then(() => assert.fail('the command timed out'), error => { outcome = error; });
+  await drained();
+  await timers.tick(999);
+  await drained();
+  assert.deepEqual(host.kills, []);
+  assert.equal(outcome, undefined);
+  await timers.tick(1);
+  await timedOut;
+  assert.deepEqual(host.kills, [[-1000, 'SIGKILL', 1000]], 'the command is stopped at its limit');
+  assertSame(outcome, anInstanceOf(CommandFailed, { signal: 'SIGKILL', cause: anInstanceOf(TimedOut, { what: 'adb', ms: 1000 }) }));
+  const controller = new AbortController();
+  const reason = new Interrupted('SIGINT');
+  host.kill = (pid, signal) => { if (signal === 'SIGKILL') host.children[1].finish(null, 'SIGKILL'); };
+  const interrupted = runCommand(run, 'adb', 'adb', ['logcat'], { signal: controller.signal, host })
+    .then(() => assert.fail('the command was interrupted'), error => error);
+  await timers.tick(0);
+  controller.abort(reason);
+  assertSame(await interrupted, anInstanceOf(CommandFailed, { cause: reason }));
+});
+
+test('output a descendant still holds open fails the command at the output limit', async () => {
+  const drained = drainer();
+  const { run, host, timers } = setup();
+  let outcome;
+  const running = runCommand(run, 'gradle', 'gradle', ['assemble'], { host, forceMs: 1000 })
+    .then(() => assert.fail('output that did not end fails the command'), error => { outcome = { error, at: timers.now() }; });
+  await timers.tick(0);
+  const child = host.children[0];
+  child.exitCode = 0;
+  child.emit('exit', 0, null);
+  // A pipe closed without reaching its end is not output that ended.
+  child.stdout.destroy();
+  child.stderr.end();
+  await drained();
+  await timers.tick(999);
+  await drained();
+  assert.equal(outcome, undefined);
+  await timers.tick(1);
+  await running;
+  assertSame(outcome, { at: 1000, error: anInstanceOf(CommandFailed, { code: 0, cause: anInstanceOf(TimedOut, { ms: 1000 }) }) });
+  assert(child.stdout.destroyed);
+});
+
+test('a shell command takes a fixed string and no arguments', async () => {
+  const { run, host } = setup();
+  await assert.rejects(runCommand(run, 'npm pack', 'npm pack --json', ['--extra'], { shell: true, timeout: 1000, host }),
+    sameAs(anInstanceOf(TypeError)));
+});
+
+test('a real detached child is stopped through its group', { skip: process.platform === 'win32' }, async (t) => {
+  const child = await cleanupScope(t).spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { timeout: 30_000, stdio: 'ignore' });
+  const tracked = { child, pid: child.pid, exited: new Promise(resolve => { child.once('exit', resolve); }) };
+  const outcome = await stopTree({ timers: realTimers, note: failure => assert.fail(failure.error), leaks: [] }, 'sleeper', tracked,
+    { graceMs: 0, forceMs: 5000 });
+  assertSame(outcome, { requested: 'none', graceful: false, forced: 'sent', exited: true });
+});

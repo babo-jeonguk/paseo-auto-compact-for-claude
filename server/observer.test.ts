@@ -3,26 +3,36 @@ import { test } from 'node:test';
 import { chmod, mkdir, readFile, readdir, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { basename, join, delimiter, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { createObserver, ObserverStarting, QUERY_RESTARTED_REFUSAL } from './observer';
-import { CLOCK_STEP_TOLERANCE_MS } from './deadline';
+import { createObserver, ObserverStarting } from './observer';
+import { CACHE_DEADLINE_MARGIN_MS, CLOCK_STEP_TOLERANCE_MS, InvalidObserverRequest, parseObserverRequest,
+  OBSERVER_FILE_MAX_BYTES, QUERY_RESTARTED_REFUSAL, type ModFault } from '../shared/observer';
+import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { observerAsset } from './observer-assets.generated';
-import type { ExecutionContext, Observation, StoredOperation } from './model';
+import type { PluginSessionOpenRequest } from '@getpaseo/plugin/server';
+import type { ExecutionContext, Observation } from './model';
 import { cleanupScope, type CleanupScope } from '../tests/support/scope';
 import { createDurableWrites, type DurableFiles } from './durable';
 import { createGateway } from './gateway';
 import { waitAll } from './group';
-import { ObserverFileFault, Refusal } from './model';
+import { ObserverFaultRecordInvalid, ObserverFileFault, ObserverModFault, ObserverModFaultsDropped, Refusal } from './model';
 import { Stopped } from './deadline';
 import { heldFiles } from '../tests/support/files';
+import { gate } from '../tests/support/gate';
 import { fakeTimers } from '../tests/support/timers';
+import { modRuntime } from '../tests/support/mod';
+import { testReporter } from '../tests/support/report';
+import { createModFaultIntake } from './mod-faults';
+import { testClock } from '../tests/support/test-clock';
 import { drainer } from '../tests/support/drained';
 import { failuresOf } from '../tests/support/failures';
 import { changes } from '../tests/support/changes';
 import { present } from '../tests/support/present';
 import { claudeOpenRequest } from '../tests/support/open-request';
 import { anInstanceOf, assertSame, sameAs } from '../tests/support/same';
-import type { PluginHandlerContext } from '@getpaseo/plugin/server';
+import type { GatewayAgent } from './host';
+import { paseoHost } from '../tests/support/plugin-host';
+import { storedOperation } from '../tests/support/builders';
 
 // Orders delivered failures by the file each concerns, for checks whose folders
 // the file system lists in no fixed order. Where a file system error and the
@@ -58,11 +68,15 @@ async function fixture(scope: CleanupScope, files?: DurableFiles) {
   const home = await scope.folder('compact-observer-');
   let time = 1_000_000;
   const writes = createDurableWrites(files);
-  const observer = createObserver({ home, now: () => time, writes });
+  // One intake for the process: every instance a test makes shares it, as
+  // each reports to this test's reporter.
+  const reporter = testReporter(scope);
+  const intake = createModFaultIntake({ reporter });
+  const observer = createObserver({ home, now: () => time, writes, intake });
   // A complete session-open request, which the observer must preserve.
   const request = claudeOpenRequest(home, { labels: { retained: 'yes' },
     env: { CLAUDE_CODE_PLUGIN_DIRS: '/existing', OTHER: 'preserved' } });
-  const { request: prepared } = await observer.prepareSession(request, true);
+  const { request: prepared } = await setUp(observer, request);
   const parent = join(home, 'plugin-data/auto-compact-for-claude/observers',
     (await readdir(join(home, 'plugin-data/auto-compact-for-claude/observers')))[0]);
   const manifest = JSON.parse(await readFile(join(parent, 'current.json'), 'utf8'));
@@ -71,7 +85,9 @@ async function fixture(scope: CleanupScope, files?: DurableFiles) {
     updatedAt: time, revision: 1, activeTurns: [] as string[], pendingInputs: 0,
     ordinaryEndedAt: time as number | null, ordinaryRevision: 1, clockEpoch: 0, transcriptPath: join(home, 'native-a.jsonl'),
     cacheRequest: { startedAt: time, model: 'claude-sonnet-4-6', policy: { ttl: null, source: 'default' } } as object | null,
-    compact: null as null | { id: string; revision: number; status: string }, closed: false };
+    compact: null as null | { id: string; revision: number; status: string }, closed: false,
+    // Every observer build since the per-preparation check writes its checked state.
+    checkedPreparation: null as string | null };
   const save = () => writeFile(join(directory, 'ledger.json'), JSON.stringify(ledger));
   await writeFile(ledger.transcriptPath, JSON.stringify({ type: 'assistant', sessionId: 'native-a',
     timestamp: new Date(time).toISOString(), message: { model: 'claude-sonnet-4-6', usage: {
@@ -82,6 +98,7 @@ async function fixture(scope: CleanupScope, files?: DurableFiles) {
   // Failures the writes hand over once closed, as the plugin's teardown would get them.
   const torndown: unknown[] = [];
   return { home, request, prepared, observer, agent, ledger, save, directory, parent, manifest, writes, torndown,
+    reporter, intake,
     close: () => writes.close(error => { torndown.push(error); }),
     now: () => time, advance(ms: number) { time += ms; } };
 }
@@ -90,6 +107,18 @@ async function fixture(scope: CleanupScope, files?: DurableFiles) {
 // not look at it: admitted at once.
 const admitted = async () => {};
 
+type Observer = ReturnType<typeof createObserver>;
+// An interactive open as the plugin entry makes it: the open begins, then its
+// session is prepared (design 2.4, table S).
+const openSession = (observer: Observer, request: PluginSessionOpenRequest, eligible = true) =>
+  observer.prepareSession(request, eligible, observer.beginOpen(request.agentId));
+// The same open, which the test requires to set the observer up.
+async function setUp(observer: Observer, request: PluginSessionOpenRequest) {
+  const outcome = await openSession(observer, request);
+  assert.ok(outcome.kind === 'opened', `the open set the observer up, not ${outcome.kind}`);
+  return outcome;
+}
+
 test('observer session preparation preserves provider environment and ignores history/non-Claude sessions', async (t) => {
   const f = await fixture(cleanupScope(t));
   assert.equal(f.prepared.env.OTHER, 'preserved');
@@ -97,13 +126,11 @@ test('observer session preparation preserves provider environment and ignores hi
   assert.deepEqual(f.prepared.labels, { retained: 'yes' });
   const launch = (await ledgerOf(f.observer)).launchId;
   assert.equal(f.observer.startedHere('a', launch), true);
-  assert.equal(createObserver({ home: f.home, now: () => 1_000_000 }).startedHere('a', launch), false,
+  assert.equal(createObserver({ intake: f.intake, home: f.home, now: () => 1_000_000 }).startedHere('a', launch), false,
     'a later plugin instance did not start this launch');
   assert.equal(f.observer.startedHere('missing', launch), false);
   assert(f.prepared.env.CLAUDE_CODE_PLUGIN_DIRS.startsWith('/existing' + delimiter));
-  assert.deepEqual(await f.observer.prepareSession(f.request, false), { request: f.request, failures: [] });
-  const history = claudeOpenRequest(f.home, { purpose: 'history', labels: { ...f.request.labels }, env: f.request.env });
-  assert.deepEqual(await f.observer.prepareSession(history, true), { request: history, failures: [] });
+  assert.deepEqual(await openSession(f.observer, f.request, false), { kind: 'opened', request: f.request, reuseFaults: [] });
   assert.equal(await ready(f.observer, f.agent, 1_060_000), null);
   assert.equal((await ready(f.observer, f.agent, 4_600_000))?.reason, 'idle_delay_exceeds_cache');
   f.advance(61_000);
@@ -132,7 +159,9 @@ const READABLE_BUILDS = ['f8a02403e4f6c17e010ddda4d0385109fe8c480dfc379c9bb91d30
   // main after the lint cleanup: why-comments and a named heartbeat only
   '4ab2a02a0d279eb0db390fa1462b83db78aa1dea74c8e12af7f07174eb7789b5',
   // main after per-preparation /compact checks (#35)
-  '5a63cf937b60c41787f011a1384a22e8cabb02a67249d86b17f22fa6c1f2afe6'];
+  '5a63cf937b60c41787f011a1384a22e8cabb02a67249d86b17f22fa6c1f2afe6',
+  // built from shared code (#78)
+  '8133edd13facc417b236ef1a9b23fdd7189fdfc84e4180ac4edb5f09e4b4e628'];
 
 test('the current observer build is listed, so the build it replaces stays checked', () => {
   assert(READABLE_BUILDS.includes(observerAsset.version),
@@ -189,11 +218,70 @@ test('a ledger written just before a WSL clock step back stays readable; a far-f
   assert.equal(await kindOf(f.observer), 'none');
 });
 
-test('the observer and the server use the same clock-step tolerance', async () => {
-  const source = await readFile(new URL('./observer-source.mjs', import.meta.url), 'utf8');
-  assert.equal(Number(/const CLOCK_STEP_TOLERANCE_MS = ([\d_]+);/.exec(source)?.[1].replaceAll('_', '')),
-    CLOCK_STEP_TOLERANCE_MS);
-  assert.equal(/const QUERY_RESTARTED_REFUSAL = '([^']+)';/.exec(source)?.[1], QUERY_RESTARTED_REFUSAL);
+// The Mod a session open installed, loaded from the launch folder's own
+// register.mjs as Claude loads it, on the fake Mod runtime (tests/support/mod.ts)
+// over copies of the launch's files. Its clock starts at the fixture's time.
+async function installedObserver(f: Awaited<ReturnType<typeof fixture>>, scope: CleanupScope) {
+  const module: unknown = await import(pathToFileURL(join(f.directory, 'mod', 'hooks', 'register.mjs')).href);
+  const clock = testClock(f.now());
+  const runtime = modRuntime(clock, scope);
+  const ledgerPath = join(f.directory, 'ledger.json'), requestPath = join(f.directory, 'request.json');
+  for (const path of [ledgerPath, requestPath]) runtime.files.set(path, await readFile(path, 'utf8'));
+  assert.ok(typeof module === 'object' && module !== null && 'register' in module && typeof module.register === 'function',
+    'the launch\'s register.mjs exports register');
+  module.register(runtime.on);
+  await runtime.run('session.start', {}).answer;
+  const ledger = () => JSON.parse(present(runtime.files.get(ledgerPath), 'the ledger'));
+  // Runs /compact against a request prepared on the Mod's current ledger with
+  // `overrides`, and tells whether Claude's command ran.
+  let preparations = 0;
+  const compact = async (overrides: object) => {
+    const state = ledger();
+    runtime.files.set(requestPath, JSON.stringify({ id: 'operation',
+      preparation: `preparation-${++preparations}`, launchId: state.launchId, generation: state.generation,
+      sessionId: state.sessionId, revision: state.revision, preparedAt: clock.now(), expiresAt: clock.now() + 30_000,
+      requireCache: false, cacheDeadline: null, clockEpoch: state.clockEpoch, status: 'prepared', ...overrides }));
+    let ran = false;
+    await runtime.run('command.run', { command: 'compact', args: '' }, async () => { ran = true; return {}; }).answer;
+    await clock.drained();
+    return ran;
+  };
+  return { wall: clock.now(), ledger, compact };
+}
+
+test('the installed observer applies the agreed clock-step tolerance, cache margin and query-restart refusal', async (t) => {
+  // The agreed values, written out so a change to a shared value fails here.
+  assert.equal(CLOCK_STEP_TOLERANCE_MS, 10_000);
+  assert.equal(CACHE_DEADLINE_MARGIN_MS, 30_000);
+  assert.equal(QUERY_RESTARTED_REFUSAL, 'query_restarted');
+  const scope = cleanupScope(t);
+  const mod = await installedObserver(await fixture(scope), scope);
+  const wall = mod.wall;
+  assert.equal(await mod.compact({ preparedAt: wall + 10_000 }), true,
+    'a preparation stamped up to ten seconds ahead of the observer\'s clock is admitted');
+  assert.equal(await mod.compact({ preparedAt: wall + 10_001 }), false, 'one stamped further ahead is refused');
+  assert.equal(await mod.compact({ requireCache: true, cacheDeadline: wall + 30_001 }), true,
+    'a cache deadline more than thirty seconds away admits the command');
+  assert.equal(await mod.compact({ requireCache: true, cacheDeadline: wall + 30_000 }), false,
+    'one thirty seconds away refuses it');
+  assert.equal(await mod.compact({ generation: 'an earlier generation' }), false);
+  assert.equal(mod.ledger().compact.refusal, 'query_restarted',
+    'a request prepared on an earlier generation of the launch is refused with the agreed code');
+});
+
+test('a request the server publishes or retires reads through the parser the observer uses', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const read = async () => parseObserverRequest(await readFile(join(f.directory, 'request.json'), 'utf8'));
+  for (const requireCache of [true, false]) {
+    const operation = await f.observer.prepare(f.agent, requireCache, 1_030_000, `operation-${requireCache}`).ready;
+    assertSame(await read(), { kind: 'prepared', request: { id: operation.id, preparation: operation.preparation,
+      launchId: operation.launchId, generation: operation.generation, sessionId: operation.sessionId,
+      revision: operation.revision, preparedAt: operation.preparedAt, expiresAt: operation.expiresAt,
+      clockEpoch: operation.clockEpoch, requireCache, cacheDeadline: operation.cacheDeadline } }, `requireCache ${requireCache}`);
+    await f.observer.cancel(operation, requireCache);
+    assertSame(await read(), { kind: requireCache ? 'cancelled' : 'settled', id: operation.id, preparation: operation.preparation },
+      'a retirement leaves the identity it retired');
+  }
 });
 
 test('native receipt must match operation and revision; settling preserves subsequent manual compact', async (t) => {
@@ -271,8 +359,8 @@ test('cleanup removes closed or long-idle launches, judges an unreadable one by 
   await mkdir(join(f.parent, 'preparing'));
   await mkdir(join(f.parent, 'abandoned'));
   await utimes(join(f.parent, 'abandoned'), ago(day + 1), ago(day + 1));
-  const { request: other } = await f.observer.prepareSession({ ...f.request, agentId: 'b' }, true);
-  await f.observer.prepareSession(f.request, true);
+  const { request: other } = await setUp(f.observer, { ...f.request, agentId: 'b' });
+  await setUp(f.observer, f.request);
   assert.equal((await manifestOf(f.parent)).launchId, f.manifest.launchId, 'the open kept the running launch');
   const everything = (await readdir(f.parent)).filter(name => name !== 'current.json').sort();
   assert(everything.includes('closed') && everything.includes('idle'), 'opening a session prunes nothing');
@@ -292,7 +380,7 @@ test('cleanup removes closed or long-idle launches, judges an unreadable one by 
 test('a conversation whose active launch cannot be read is left alone, and its fault is delivered', async (t) => {
   const f = await fixture(cleanupScope(t));
   f.ledger.closed = true; await f.save();
-  await f.observer.prepareSession(f.request, true);
+  await setUp(f.observer, f.request);
   await writeFile(join(f.parent, 'current.json'), '{"launchId":');
   const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
   assertSame(failuresOf(failure), [[`observer folder ${basename(f.parent)}`, anInstanceOf(ObserverFileFault,
@@ -308,7 +396,7 @@ test('a launch still being opened is never pruned, even once it reads as closed'
   // After an update, so the open prepares a new launch.
   await writeFile(join(f.parent, 'current.json'), JSON.stringify({ ...f.manifest, build: OLDER_BUILD }));
   const held = holdRename(join(f.parent, 'current.json'));
-  const opening = f.observer.prepareSession(f.request, true);
+  const opening = setUp(f.observer, f.request);
   await held.reached;
   // The publication's temp file sits beside `current.json` while its rename is held.
   const fresh = (await readdir(f.parent))
@@ -327,7 +415,7 @@ test('launch folders that cannot be removed are delivered once pruning has gone 
   const ended = join(f.parent, 'ended');
   await mkdir(ended);
   await writeFile(join(ended, 'ledger.json'), JSON.stringify({ ...f.ledger, launchId: 'ended', closed: true }));
-  await f.observer.prepareSession({ ...f.request, agentId: 'b' }, true);
+  await setUp(f.observer, { ...f.request, agentId: 'b' });
   // b's folder can no longer have entries removed.
   const bParent = (await readdir(join(f.home, 'plugin-data/auto-compact-for-claude/observers')))
     .map(name => join(f.home, 'plugin-data/auto-compact-for-claude/observers', name)).find(path => path !== f.parent);
@@ -353,7 +441,7 @@ test('a launch whose activity file and its file time cannot be read is judged by
   // File times before 1970 are not applied on Windows; use a fixed present-day clock.
   const present = Date.UTC(2026, 0, 1);
   f.advance(present);
-  await f.observer.prepareSession(f.request, true);
+  await setUp(f.observer, f.request);
   const sealed = async (id: string, ageMs: number) => {
     const directory = join(f.parent, id);
     await mkdir(directory);
@@ -385,7 +473,7 @@ test('a sweep delivers every folder\'s failure and still sweeps the other folder
     revision: 1, status: 'completed', reason: null, observedAt: 100 };
   const folders = [];
   for (const agentId of ['b', 'c', 'd']) {
-    await f.observer.prepareSession({ ...f.request, agentId }, true);
+    await setUp(f.observer, { ...f.request, agentId });
   }
   const observers = join(f.home, 'plugin-data/auto-compact-for-claude/observers');
   for (const name of await readdir(observers)) folders.push(join(observers, name));
@@ -418,7 +506,7 @@ test('durable receipts survive closed-launch pruning and require every native id
     sessionId: operation.sessionId, revision: operation.revision, status: 'completed', reason: null, observedAt: 1_000_001 };
   await writeFile(path, JSON.stringify(receipt));
   f.ledger.closed = true; await f.save();
-  await f.observer.prepareSession(f.request, true);
+  await setUp(f.observer, f.request);
   await f.observer.pruneLaunches();
   assert.equal((await f.observer.receipt('a', operation))?.status, 'completed');
   for (const patch of [{ id: 'foreign' }, { launchId: 'foreign' }, { generation: 'foreign' },
@@ -442,7 +530,7 @@ test('receipt cleanup protects retained work, collects old orphans and never fol
   await writeFile(join(receipts, 'partial.json'), '{');
   await writeFile(join(receipts, 'recent.json'), JSON.stringify({ ...old, id: 'recent', observedAt: 1001 }));
   for (const file of ['pending.json', 'partial.json']) await utimes(join(receipts, file), 0, 0);
-  const retained = [{ id: 'pending', agentId: 'a' }] as StoredOperation[];
+  const retained = [storedOperation({ id: 'pending', agentId: 'a' })];
   await f.observer.sweepReceipts(retained, 1000);
   assert.deepEqual((await readdir(receipts)).sort(), ['pending.json', 'recent.json']);
   // A late save from an older observer is collected using observedAt, not its fresh mtime.
@@ -501,8 +589,11 @@ test('a ledger caught mid-write is waited for, a malformed one is a fault, and a
   assert.equal(await kindOf(f.observer), 'ledger');
   await assert.rejects(f.observer.prepare({ ...f.agent, sessionId: 'native-other' }, false, f.now() + 30_000, 'op-1').ready,
     (error: unknown) => error instanceof Refusal && error.code === 'observer_other_session');
-  // A genuinely missing or stale observer is absence, and a refusal at dispatch.
-  f.advance(60_001);
+  // A genuinely missing or stale observer is absence, and a refusal at dispatch:
+  // a ledger a minute old is still live, a millisecond more is stale.
+  f.advance(60_000);
+  assert.equal(await kindOf(f.observer), 'ledger');
+  f.advance(1);
   assert.equal(await kindOf(f.observer), 'none');
   await assert.rejects(f.observer.prepare(f.agent, false, f.now() + 30_000, 'op-1').ready,
     (error: unknown) => error instanceof Refusal && error.code === 'observer_unavailable');
@@ -544,10 +635,17 @@ test('the active-launch manifest and the native request are replaced whole, so a
 test('an observer file that is a link or over the size limit is a fault, not absence', async (t) => {
   const f = await fixture(cleanupScope(t));
   const ledger = join(f.directory, 'ledger.json');
-  await writeFile(ledger, JSON.stringify({ ...f.ledger, padding: 'x'.repeat(40_000) }));
   // Each kind of fault has its own code, so two kinds at one path are two causes.
   const ledgerFault = (code: string) => anInstanceOf(ObserverFileFault, { path: ledger, code });
   const readFault = () => f.observer.read('a').then(() => null, (error: unknown) => error);
+  // A ledger of exactly the size limit is read; a byte more is a fault.
+  const sized = (bytes: number) => {
+    const text = JSON.stringify({ ...f.ledger, padding: '' });
+    return JSON.stringify({ ...f.ledger, padding: 'x'.repeat(bytes - Buffer.byteLength(text)) });
+  };
+  await writeFile(ledger, sized(OBSERVER_FILE_MAX_BYTES));
+  assert.equal(await readFault(), null, 'a ledger at the limit');
+  await writeFile(ledger, sized(OBSERVER_FILE_MAX_BYTES + 1));
   assertSame(await readFault(), ledgerFault('over_size_limit'), 'an oversized ledger');
   await rm(ledger);
   await f.save();
@@ -599,16 +697,16 @@ test('a session whose observer could not be set up reads so until it opens again
   await writeFile(receipts, 'not a folder');
   // Creating a folder where a file is fails with the file system's own error, whose
   // code (EEXIST or ENOTDIR) depends on the platform.
-  assertSame(await f.observer.prepareSession(f.request, true).then(() => null, (error: unknown) => error),
-    anInstanceOf(Error, { syscall: 'mkdir', path: receipts }));
+  assertSame(await openSession(f.observer, f.request),
+    { kind: 'failed', error: anInstanceOf(Error, { syscall: 'mkdir', path: receipts }), reuseFaults: [] });
   assert.equal(await kindOf(f.observer), 'setup', 'the failure wins over the earlier launch still on disk');
   assert.equal((await ready(f.observer, f.agent))?.reason, 'observer_fault');
   await assert.rejects(f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready,
     (error: unknown) => error instanceof Refusal && error.code === 'observer_not_set_up',
     'a request there is refused at once: a running Claude cannot load the observer afterwards');
-  assert.equal(await kindOf(createObserver({ home: f.home, now: f.now })), 'ledger', 'another instance did not see it fail');
+  assert.equal(await kindOf(createObserver({ intake: f.intake, home: f.home, now: f.now })), 'ledger', 'another instance did not see it fail');
   await rm(receipts);
-  await f.observer.prepareSession(f.request, true);
+  await setUp(f.observer, f.request);
   assert.equal(await kindOf(f.observer), 'ledger', 'a successful open forgets the failure, and the running observer is read');
 });
 
@@ -639,7 +737,7 @@ test('a placeholder ledger is a starting observer until a turn completes after t
   // not written its first ledger yet.
   f.ledger.closed = true; await f.save();
   f.advance(5_000);
-  await f.observer.prepareSession(f.request, true);
+  await setUp(f.observer, f.request);
   const launch = join(f.parent, JSON.parse(await readFile(join(f.parent, 'current.json'), 'utf8')).launchId);
   const preparedAt = 1_005_000;
   const before = { ...f.agent, revision: new Date(preparedAt - 1).toISOString() };
@@ -658,7 +756,7 @@ test('a placeholder ledger is a starting observer until a turn completes after t
   await assert.rejects(f.observer.prepare(finished, false, 1_100_000).ready,
     sameAs(anInstanceOf(Refusal, { code: 'observer_missing' })));
   // The decision is read from disk, so a restarted plugin gives the same answers.
-  const restarted = createObserver({ home: f.home, now: () => 1_035_000 });
+  const restarted = createObserver({ intake: f.intake, home: f.home, now: () => 1_035_000 });
   assert.equal((await ready(restarted, before))?.reason, 'observer_starting');
   assert.equal((await ready(restarted, finished))?.reason, 'observer_missing');
 });
@@ -671,7 +769,7 @@ test('a placeholder from a launch prepared before preparation times were recorde
   // A present-day time, as file times before 1970 are not applied on Windows.
   const present = Date.UTC(2026, 0, 1);
   await utimes(join(f.directory, 'ledger.json'), new Date(present), new Date(present));
-  const reader = createObserver({ home: f.home, now: () => present + 1_000 });
+  const reader = createObserver({ intake: f.intake, home: f.home, now: () => present + 1_000 });
   assert.equal((await ready(reader, { ...f.agent, revision: new Date(present - 1_000).toISOString() }))?.reason,
     'observer_starting');
   assert.equal((await ready(reader, { ...f.agent, revision: new Date(present + 500).toISOString() }))?.reason,
@@ -816,19 +914,20 @@ test('a delayed publication of an earlier launch cannot replace a newer active l
   // After an update, so the earlier open prepares a new launch.
   await writeFile(manifestPath, JSON.stringify({ ...f.manifest, build: OLDER_BUILD }));
   const held = holdRename(manifestPath);
-  const earlier = f.observer.prepareSession(f.request, true);
+  const earlier = openSession(f.observer, f.request);
   await held.reached;
-  let opened = false;
-  const later = f.observer.prepareSession(f.request, true).then(value => { opened = true; return value.request; });
+  let laterOpened = false;
+  const later = setUp(f.observer, f.request).then(value => { laterOpened = true; return value.request; });
   await drained();
-  assert.equal(opened, false, 'the later launch waits for the earlier publication');
+  assert.equal(laterOpened, false, 'the later launch waits for the earlier publication');
   held.release();
-  await earlier;
-  const newest = await later;
-  const launch = launchOf(newest.env);
-  assert.equal(launch, launchOf((await earlier).request.env), 'the later open reused the launch the earlier one published');
+  // A newer open began while the earlier one published: the earlier is
+  // superseded and leaves the session's request as it was (S7).
+  assert.deepEqual(await earlier, { kind: 'superseded', request: f.request, reuseFaults: [], failed: false });
+  const published = JSON.parse(await readFile(manifestPath, 'utf8')).launchId;
+  const launch = launchOf((await later).env);
+  assert.equal(launch, published, 'the later open reused the launch the earlier one published');
   assert.notEqual(launch, f.manifest.launchId);
-  assert.equal(JSON.parse(await readFile(manifestPath, 'utf8')).launchId, launch);
   assert.equal(f.observer.startedHere('a', launch), true);
 });
 
@@ -837,7 +936,7 @@ test('once durable writes close, no launch, preparation or retirement is written
   const prepared = await f.observer.prepare(f.agent, false, 1_030_000, 'operation').ready;
   const manifest = await readFile(join(f.parent, 'current.json'), 'utf8');
   f.close();
-  await assert.rejects(f.observer.prepareSession(f.request, true), Stopped);
+  assert.deepEqual(await openSession(f.observer, f.request), { kind: 'stopped', reuseFaults: [] });
   assert.equal(await kindOf(f.observer), 'ledger', 'a stop is not a session whose observer failed to set up');
   await assert.rejects(f.observer.prepare(f.agent, false, 1_030_000, 'another').ready, Stopped);
   await assert.rejects(f.observer.cancel(prepared, false), Stopped);
@@ -852,17 +951,17 @@ test('after a reload the gateway sends nothing to the running launch until this 
   const scope = cleanupScope(t);
   const f = await fixture(scope);
   // The next plugin instance, on the same data directory.
-  const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
   const host = createGateway({ observer: next, now: f.now, timers: fakeTimers(), answered: () => {} });
   scope.defer(() => host.stop());
   let sends = 0;
   const sent = changes();
-  const agent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
+  const agent: GatewayAgent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
     pendingPermissions: [], lastUserMessageAt: f.agent.revision, persistence: { sessionId: 'native-a' } };
-  host.attach({ config: { get: async () => ({ config: { providers: {} } }) },
+  host.attach(paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => ({ agent }), send: async () => { sends++; sent.changed(); },
-      timeline: { subscribe: () => ({ ready: Promise.resolve(), release() {} }) } }) },
-  } as unknown as PluginHandlerContext['paseo']);
+      timeline: { subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }) } }) },
+  }));
   // The worker's part in each attempt; nothing here is late, so its owner is handed nothing.
   const faults: unknown[] = [];
   const execution = (id: string): ExecutionContext => ({ id, sendBy: f.now() + 10_000, dispatch: admitted, checkpoint: async () => {},
@@ -872,7 +971,7 @@ test('after a reload the gateway sends nothing to the running launch until this 
     sameAs(anInstanceOf(Refusal, { code: 'resume_required' })));
   // An ordinary message has Paseo open the session again, which keeps the
   // running launch, so no reopen is needed.
-  const { request: reopened } = await next.prepareSession(f.request, true);
+  const { request: reopened } = await setUp(next, f.request);
   const launchId = launchOf(reopened.env);
   assert.equal(launchId, f.manifest.launchId);
   assert.equal(present(await host.gateway.refresh('a'), "a's observation").resumeRequired, undefined);
@@ -894,7 +993,7 @@ test('requests an earlier instance left prepared are retired as decided, once, a
   const f = await fixture(cleanupScope(t));
   // Left prepared by the instance before a reload.
   const left = await f.observer.prepare(f.agent, false, 1_030_000, 'left').ready;
-  const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
   const offered: unknown[] = [];
   await next.recoverPrepared(request => { offered.push(request); return { sent: false }; });
   assert.deepEqual(offered, [{ id: 'left', preparation: left.preparation }]);
@@ -907,7 +1006,7 @@ test('requests an earlier instance left prepared are retired as decided, once, a
   // A leftover still needed for observation stays prepared; one that may have
   // been sent is retired as sent, here without any record that Claude consumed it.
   const kept = await f.observer.prepare(f.agent, false, 1_030_000, 'observed').ready;
-  const later = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
+  const later = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
   await later.recoverPrepared(() => null);
   assert.equal((await requestFile(f.directory)).status, 'prepared');
   await later.recoverPrepared(() => ({ sent: true }));
@@ -951,7 +1050,7 @@ test('a retirement counts only a record of its own preparation as Claude having 
   assert.deepEqual(await requestFile(f.directory), { id: 'operation', preparation: second.preparation, status: 'cancelled' });
   // Startup recovery retires a leftover by the same rule.
   const third = await f.observer.prepare(f.agent, true, 1_030_000, 'operation').ready;
-  const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
   await next.recoverPrepared(() => ({ sent: true }));
   assert.deepEqual(await requestFile(f.directory), { id: 'operation', preparation: third.preparation, status: 'cancelled' });
 });
@@ -983,23 +1082,29 @@ test('a request that does not validate is never rewritten by a retirement or rec
   const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'operation').ready;
   const malformed = JSON.stringify({ ...await requestFile(f.directory), preparation: 5 });
   await writeFile(join(f.directory, 'request.json'), malformed);
+  // The parser the observer itself uses says why.
+  const invalid = anInstanceOf(InvalidObserverRequest, { field: 'preparation' });
   await assert.rejects(f.observer.cancel(operation, false), sameAs(anInstanceOf(ObserverFileFault,
-    { path: join(f.directory, 'request.json'), cause: anInstanceOf(z.ZodError) })));
+    { path: join(f.directory, 'request.json'), cause: invalid })));
   assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), malformed);
-  const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
   const failure = await next.recoverPrepared(() => ({ sent: false })).then(() => null, (error: unknown) => error);
   assertSame(failuresOf(failure), [[`observer folder ${basename(dirname(f.directory))}`,
-    anInstanceOf(ObserverFileFault, { path: join(f.directory, 'request.json'), cause: anInstanceOf(z.ZodError) })]],
+    anInstanceOf(ObserverFileFault, { path: join(f.directory, 'request.json'), cause: invalid })]],
   'the conversation\'s failure is delivered, naming its observer folder');
   assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), malformed);
 });
 
+// A complete prepared request, as an earlier instance publishes one.
+const leftoverRequest = (id: string, preparation: string) => JSON.stringify({ id, preparation, launchId: 'launch',
+  generation: 'generation', sessionId: 'native-a', revision: 1, preparedAt: 0, expiresAt: 60_000,
+  requireCache: false, cacheDeadline: null, clockEpoch: 0, status: 'prepared' });
+
 // A leftover prepared request in conversation `agentId`'s active launch.
 async function leftover(f: Awaited<ReturnType<typeof fixture>>, agentId: string) {
-  const { request: opened } = await f.observer.prepareSession({ ...f.request, agentId }, true);
+  const { request: opened } = await setUp(f.observer, { ...f.request, agentId });
   const directory = pluginDirectory(opened.env).split(/[\\/]mod$/)[0];
-  await writeFile(join(directory, 'request.json'), JSON.stringify({ id: `${agentId}-operation`,
-    preparation: `${agentId}-preparation`, status: 'prepared' }));
+  await writeFile(join(directory, 'request.json'), leftoverRequest(`${agentId}-operation`, `${agentId}-preparation`));
   return directory;
 }
 
@@ -1012,7 +1117,7 @@ test('recovery tries every conversation, then delivers each one it could not rea
     folders.push(directory);
     await writeFile(join(directory, '..', 'current.json'), '{ unreadable');
   }
-  const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
   const failure = await next.recoverPrepared(() => ({ sent: false })).then(() => null, (error: unknown) => error);
   // Each conversation's own unreadable manifest, under its own folder.
   const unreadable = (directory: string): [string, unknown[]] => {
@@ -1031,7 +1136,7 @@ test('a conversation whose retirement is held does not hold another conversation
   const f = await fixture(cleanupScope(t));
   const first = await leftover(f, 'b');
   const second = await leftover(f, 'c');
-  const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites(files) });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites(files) });
   const heldFirst = holdRename(join(first, 'request.json'));
   const heldSecond = holdRename(join(second, 'request.json'));
   const recovering = next.recoverPrepared(() => ({ sent: false }));
@@ -1067,7 +1172,7 @@ test('across a reload, a retirement the stopped instance had issued lands before
   await stopping;
   assert.equal(await cancelling, undefined, 'the issued retirement landed');
   assertSame(f.torndown, [], 'and handed its owner nothing');
-  const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
   await next.recoverPrepared(() => assert.fail('the stopped instance already retired its request'));
   const second = await next.prepare(f.agent, false, 1_030_000, 'operation').ready;
   const request = await requestFile(f.directory);
@@ -1084,7 +1189,7 @@ test('across a reload, a launch publication the stopped instance had issued land
   // After an update, so the open prepares a new launch.
   await writeFile(manifestPath, JSON.stringify({ ...f.manifest, build: OLDER_BUILD }));
   const held = holdRename(manifestPath);
-  const opening = f.observer.prepareSession(f.request, true);
+  const opening = setUp(f.observer, f.request);
   await held.reached;
   f.close();
   let stopped = false;
@@ -1099,8 +1204,8 @@ test('across a reload, a launch publication the stopped instance had issued land
   assertSame(f.torndown, [], 'and handed its owner nothing');
   // Another update before the next instance opens the session.
   await writeFile(manifestPath, JSON.stringify({ ...await manifestOf(f.parent), build: OLDER_BUILD }));
-  const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
-  const { request: reopened } = await next.prepareSession(f.request, true);
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
+  const { request: reopened } = await setUp(next, f.request);
   const launchId = launchOf(reopened.env);
   assert.notEqual(launchId, basename(dirname(opened[opened.length - 1])));
   assert.equal(JSON.parse(await readFile(manifestPath, 'utf8')).launchId, launchId,
@@ -1110,13 +1215,25 @@ test('across a reload, a launch publication the stopped instance had issued land
 test('a retirement leaves a request that is no longer prepared, or in a state it does not know, as it is', async (t) => {
   const f = await fixture(cleanupScope(t));
   const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'operation').ready;
-  for (const status of ['settled', 'future-state', undefined]) {
-    const record = JSON.stringify({ id: 'operation', preparation: operation.preparation, ...(status ? { status } : {}) });
+  for (const record of ['{}', ...['settled', 'cancelled', 'future-state']
+    .map(status => JSON.stringify({ id: 'operation', preparation: operation.preparation, status }))]) {
     await writeFile(join(f.directory, 'request.json'), record);
     await f.observer.cancel(operation, true);
     await f.observer.release('a', operation, true);
-    assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), record, `${status}`);
+    assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), record, record);
   }
+});
+
+test('a request without a status has no state, so its retirement fails with the parser\'s cause and leaves it', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'operation').ready;
+  const record = JSON.stringify({ id: 'operation', preparation: operation.preparation });
+  await writeFile(join(f.directory, 'request.json'), record);
+  const fault = sameAs(anInstanceOf(ObserverFileFault, { path: join(f.directory, 'request.json'),
+    cause: anInstanceOf(InvalidObserverRequest, { field: 'status' }) }));
+  await assert.rejects(f.observer.cancel(operation, true), fault);
+  await assert.rejects(f.observer.release('a', operation, true), fault);
+  assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), record);
 });
 
 // A preparation retires its own request: whenever its file work ends, and
@@ -1276,7 +1393,7 @@ const manifestOf = async (parent: string) => JSON.parse(await readFile(join(pare
 async function openAfterUpdate(f: Awaited<ReturnType<typeof fixture>>, build = OLDER_BUILD) {
   await writeFile(join(f.parent, 'current.json'), JSON.stringify({ ...await manifestOf(f.parent), build }));
   f.advance(1_000);
-  const { request: opened } = await f.observer.prepareSession(f.request, true);
+  const { request: opened } = await setUp(f.observer, f.request);
   return join(f.parent, launchOf(opened.env));
 }
 
@@ -1303,16 +1420,16 @@ test('a newer launch Paseo has not started yet reads the live launch it was open
   assert.equal(await ready(f.observer, f.agent, 1_060_000), null, 'its state is the conversation\'s');
   // One clock reading decides each read.
   let clockReads = 0;
-  await createObserver({ home: f.home, now: () => { clockReads++; return f.now(); } }).read('a');
+  await createObserver({ intake: f.intake, home: f.home, now: () => { clockReads++; return f.now(); } }).read('a');
   assert.equal(clockReads, 1);
   // A request goes to the launch that is running.
   const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'running-op').ready;
   assert.equal(operation.directory, f.directory);
   assert.equal(operation.launchId, f.manifest.launchId);
   // Startup recovery retires leftovers in both launches.
-  await writeFile(join(newer, 'request.json'), JSON.stringify({ id: 'newer-op', preparation: 'newer-preparation', status: 'prepared' }));
+  await writeFile(join(newer, 'request.json'), leftoverRequest('newer-op', 'newer-preparation'));
   const offered: { id: string }[] = [];
-  await createObserver({ home: f.home, now: f.now, writes: createDurableWrites() })
+  await createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() })
     .recoverPrepared(request => { offered.push(request); return { sent: false }; });
   assert.deepEqual(offered.sort((left, right) => left.id.localeCompare(right.id)),
     [{ id: 'newer-op', preparation: 'newer-preparation' }, { id: 'running-op', preparation: operation.preparation }]);
@@ -1372,7 +1489,7 @@ test('a new launch remembers the last launch that ran before it, until it has ru
   await openAfterUpdate(f);
   assert.deepEqual((await manifestOf(f.parent)).previous, { launchId: third, build: OLDER_BUILD });
   // A conversation's first launch is opened over nothing.
-  const { request: opened } = await f.observer.prepareSession({ ...f.request, agentId: 'b' }, true);
+  const { request: opened } = await setUp(f.observer, { ...f.request, agentId: 'b' });
   const first = await manifestOf(dirname(dirname(pluginDirectory(opened.env))));
   assert.equal('previous' in first, false);
   assert.equal(first.preparedOver, null);
@@ -1424,7 +1541,7 @@ test('a launch prepared again after its process ended reads as starting until a 
   await assert.rejects(f.observer.prepare(before, false, 1_100_000).ready,
     sameAs(anInstanceOf(ObserverStarting, { path: f.directory })));
   assert.equal((await ready(f.observer, after))?.reason, 'observer_missing', 'no process wrote through a completed turn');
-  assert.equal((await ready(createObserver({ home: f.home, now: f.now }), before))?.reason, 'observer_starting',
+  assert.equal((await ready(createObserver({ intake: f.intake, home: f.home, now: f.now }), before))?.reason, 'observer_starting',
     'a restarted plugin reads the same');
   // A generation the preparation was not published over, or no recorded
   // generation, is an observer that ended: absence, as before.
@@ -1491,12 +1608,12 @@ test('while Paseo has not started this instance\'s newer launch, the gateway sen
   const host = createGateway({ observer: f.observer, now: f.now, timers: fakeTimers(), answered: () => {} });
   scope.defer(() => host.stop());
   let sends = 0;
-  const agent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
+  const agent: GatewayAgent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
     pendingPermissions: [], lastUserMessageAt: f.agent.revision, persistence: { sessionId: 'native-a' } };
-  host.attach({ config: { get: async () => ({ config: { providers: {} } }) },
+  host.attach(paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => ({ agent }), send: async () => { sends++; },
-      timeline: { subscribe: () => ({ ready: Promise.resolve(), release() {} }) } }) },
-  } as unknown as PluginHandlerContext['paseo']);
+      timeline: { subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }) } }) },
+  }));
   const faults: unknown[] = [];
   const execution: ExecutionContext = { id: 'pending', sendBy: f.now() + 10_000, dispatch: admitted,
     checkpoint: async () => {}, current: () => true, fault: error => { faults.push(error); },
@@ -1526,7 +1643,7 @@ test('an open of a conversation whose newest launch has this build reuses it and
   const before = await contents();
   assert.equal(JSON.parse(before[4]).preparation, prepared.preparation);
   f.advance(5_000);
-  assert.deepEqual(await f.observer.prepareSession(f.request, true), { request: f.prepared, failures: [] },
+  assert.deepEqual(await openSession(f.observer, f.request), { kind: 'opened', request: f.prepared, reuseFaults: [] },
     'the same request, so Paseo sees an unchanged launch');
   assert.deepEqual((await readdir(f.parent)).sort(), ['current.json', f.manifest.launchId, 'receipts'].sort());
   assert.deepEqual(await manifestOf(f.parent), { launchId: f.manifest.launchId, build: observerAsset.version,
@@ -1534,9 +1651,9 @@ test('an open of a conversation whose newest launch has this build reuses it and
   assert.deepEqual(await contents(), before, 'nothing but the manifest is written');
   assert.equal((await ledgerOf(f.observer)).generation, 'generation-1', 'the running process is still read');
   // A restarted plugin owns the launch once it has opened the session.
-  const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites() });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
   assert.equal(next.startedHere('a', f.manifest.launchId), false);
-  assert.deepEqual(await next.prepareSession(f.request, true), { request: f.prepared, failures: [] });
+  assert.deepEqual(await openSession(next, f.request), { kind: 'opened', request: f.prepared, reuseFaults: [] });
   assert.equal(next.startedHere('a', f.manifest.launchId), true);
   // A reopen closes the process after the open: the launch reads as starting
   // until the new process writes there, a new generation.
@@ -1556,26 +1673,18 @@ test('a newest launch that ended or never ran is reused too, and remembers the e
   const ran = { launchId: f.manifest.launchId, build: OLDER_BUILD };
   // The newer launch has not run: reusing it keeps the earlier launch.
   f.advance(1_000);
-  const reopened = await f.observer.prepareSession(f.request, true);
+  const reopened = await setUp(f.observer, f.request);
   assert.equal(launchOf(reopened.request.env), basename(newer));
-  assert.deepEqual(reopened.failures, []);
+  assert.deepEqual(reopened.reuseFaults, []);
   assert.deepEqual(await manifestOf(f.parent), { launchId: basename(newer), build: observerAsset.version,
     preparedAt: 1_002_000, previous: ran, preparedOver: null });
   assert.equal((await ledgerOf(f.observer)).launchId, f.manifest.launchId, 'the earlier launch is still the running one');
   // Once it has written, reusing it forgets the earlier launch.
   const ledger = { ...f.ledger, launchId: basename(newer), generation: 'newer-generation', updatedAt: f.now() };
   await writeFile(join(newer, 'ledger.json'), JSON.stringify(ledger));
-  await f.observer.prepareSession(f.request, true);
+  await setUp(f.observer, f.request);
   assert.deepEqual(await manifestOf(f.parent), { launchId: basename(newer), build: observerAsset.version,
     preparedAt: 1_002_000, preparedOver: 'newer-generation' });
-  // A generation is recorded only from a ledger of this launch that names one.
-  for (const [name, text] of [['another launch\'s', JSON.stringify({ ...ledger, launchId: randomUUID() })],
-    ['no generation', JSON.stringify({ ...ledger, generation: 5 })], ['torn', '{"version":1,']] as const) {
-    await writeFile(join(newer, 'ledger.json'), text);
-    const opened = await f.observer.prepareSession(f.request, true);
-    assert.equal(launchOf(opened.request.env), basename(newer), name);
-    assert.equal((await manifestOf(f.parent)).preparedOver, null, name);
-  }
 });
 
 // The parts of a launch Claude loads or the observer writes, relative to its folder.
@@ -1586,9 +1695,9 @@ test('a newest launch with a missing part is not reused, and nothing is reported
   for (const part of LAUNCH_PARTS) {
     const f = await fixture(cleanupScope(t));
     await rm(join(f.directory, part), { recursive: true });
-    const opened = await f.observer.prepareSession(f.request, true);
+    const opened = await setUp(f.observer, f.request);
     assert.notEqual(launchOf(opened.request.env), f.manifest.launchId, part || 'the launch folder');
-    assert.deepEqual(opened.failures, [], part || 'the launch folder');
+    assert.deepEqual(opened.reuseFaults, [], part || 'the launch folder');
     // A launch whose ledger is gone never ran, so nothing is remembered.
     const ranBefore = part !== '' && part !== 'ledger.json';
     assert.deepEqual((await manifestOf(f.parent)).previous,
@@ -1603,10 +1712,10 @@ test('a newest launch with a linked part is not reused, and the link is reported
     const directory = !/\.(json|mjs)$/.test(part);
     await rename(path, `${path}.target`);
     await symlink(`${path}.target`, path, directory ? process.platform === 'win32' ? 'junction' : 'dir' : 'file');
-    const opened = await f.observer.prepareSession(f.request, true);
+    const opened = await setUp(f.observer, f.request);
     const name = part || 'the launch folder';
     assert.notEqual(launchOf(opened.request.env), f.manifest.launchId, name);
-    assertSame(opened.failures, [anInstanceOf(ObserverFileFault, { path })], name);
+    assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path })], name);
     // The linked launch may have run, so the new one is opened over it.
     assert.deepEqual((await manifestOf(f.parent)).previous,
       { launchId: f.manifest.launchId, build: observerAsset.version }, name);
@@ -1621,10 +1730,10 @@ test('a newest launch with a part of the wrong kind is not reused, and only that
     // A folder becomes a file and a file a folder; nothing below it is a second fault.
     if (/\.(json|mjs)$/.test(part)) await mkdir(path);
     else await writeFile(path, '{}');
-    const opened = await f.observer.prepareSession(f.request, true);
+    const opened = await setUp(f.observer, f.request);
     const name = part || 'the launch folder';
     assert.notEqual(launchOf(opened.request.env), f.manifest.launchId, name);
-    assertSame(opened.failures, [anInstanceOf(ObserverFileFault, { path })], name);
+    assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path })], name);
     // The broken launch may have run, so the new one is opened over it.
     assert.deepEqual((await manifestOf(f.parent)).previous,
       { launchId: f.manifest.launchId, build: observerAsset.version }, name);
@@ -1639,8 +1748,8 @@ test('a never-run newest launch with a broken part keeps remembering the launch 
     await rm(path, { recursive: true });
     if (/\.(json|mjs)$/.test(part)) await mkdir(path);
     else await writeFile(path, '{}');
-    const opened = await f.observer.prepareSession(f.request, true);
-    assertSame(opened.failures, [anInstanceOf(ObserverFileFault, { path })], part);
+    const opened = await setUp(f.observer, f.request);
+    assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path })], part);
     // Its ledger still says it never ran, so the launch it was opened over is carried.
     assert.deepEqual((await manifestOf(f.parent)).previous, { launchId: f.manifest.launchId, build: OLDER_BUILD }, part);
     assert.equal((await ledgerOf(f.observer)).launchId, f.manifest.launchId, `${part}: the running launch is still read`);
@@ -1653,8 +1762,8 @@ test('a newest launch whose folder cannot be searched is one fault, the same one
   await chmod(f.directory, 0o600);
   scope.defer(() => chmod(f.directory, 0o700));
   const ledger = join(f.directory, 'ledger.json');
-  const opened = await f.observer.prepareSession(f.request, true);
-  assertSame(opened.failures, [anInstanceOf(ObserverFileFault, { path: ledger })]);
+  const opened = await setUp(f.observer, f.request);
+  assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path: ledger })]);
   assert.deepEqual((await manifestOf(f.parent)).previous, { launchId: f.manifest.launchId, build: observerAsset.version });
   assertSame(await f.observer.read('a').then(() => null, (error: unknown) => error),
     anInstanceOf(ObserverFileFault, { path: ledger }));
@@ -1663,9 +1772,9 @@ test('a newest launch whose folder cannot be searched is one fault, the same one
 test('an unreadable manifest is reported with the open, which still sets up a new launch', async (t) => {
   const f = await fixture(cleanupScope(t));
   await writeFile(join(f.parent, 'current.json'), '{"launchId":');
-  const opened = await f.observer.prepareSession(f.request, true);
+  const opened = await setUp(f.observer, f.request);
   assert.notEqual(launchOf(opened.request.env), f.manifest.launchId);
-  assertSame(opened.failures, [anInstanceOf(ObserverFileFault, { path: join(f.parent, 'current.json'), cause: anInstanceOf(SyntaxError) })]);
+  assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path: join(f.parent, 'current.json'), cause: anInstanceOf(SyntaxError) })]);
   const manifest = await manifestOf(f.parent);
   assert.equal(manifest.launchId, launchOf(opened.request.env));
   assert.equal('previous' in manifest, false);
@@ -1677,10 +1786,11 @@ test('a manifest that cannot be read or replaced is one failure, and the open fa
   const manifestPath = join(f.parent, 'current.json');
   await rm(manifestPath);
   await mkdir(manifestPath);
-  const failure = await f.observer.prepareSession(f.request, true).then(() => null, (error: unknown) => error);
-  // The file system's own error, whose code (EISDIR or EPERM) depends on the platform.
-  assertSame(failure, anInstanceOf(Error, { syscall: 'rename', dest: manifestPath }),
-    'the fault reading the manifest concerns the same file, so it is not delivered twice');
+  // The write's own error, whose code (EISDIR or EPERM) depends on the
+  // platform, and the fault reading the manifest, met on the way, once each.
+  assertSame(await openSession(f.observer, f.request), { kind: 'failed',
+    error: anInstanceOf(Error, { syscall: 'rename', dest: manifestPath }),
+    reuseFaults: [anInstanceOf(ObserverFileFault, { path: manifestPath })] });
   assert.equal(await kindOf(f.observer), 'setup');
 });
 
@@ -1691,9 +1801,344 @@ test('a linked observer, conversation or receipt folder fails the open before an
     await rename(path, `${path}.target`);
     await symlink(`${path}.target`, path, process.platform === 'win32' ? 'junction' : 'dir');
     const before = await readdir(`${path}.target`);
-    const failure = await f.observer.prepareSession({ ...f.request, agentId: shared === 'observers' ? 'b' : 'a' }, true)
-      .then(() => null, (error: unknown) => error);
-    assertSame(failure, anInstanceOf(ObserverFileFault, { path, code: 'not_a_directory' }), shared);
+    assertSame(await openSession(f.observer, { ...f.request, agentId: shared === 'observers' ? 'b' : 'a' }),
+      { kind: 'failed', error: anInstanceOf(ObserverFileFault, { path, code: 'not_a_directory' }), reuseFaults: [] }, shared);
     assert.deepEqual(await readdir(`${path}.target`), before, `nothing was created through the linked ${shared} folder`);
+  }
+});
+
+// Reuse needs a request that parses, and a newest ledger of this launch that
+// says what its observer checked (design 2.4 "Reuse").
+
+test('a newest launch whose request cannot be read is not reused, and the parser\'s cause is reported once', async (t) => {
+  const cases = [
+    ['bad JSON', '{ torn', anInstanceOf(SyntaxError)],
+    ['a prepared request missing a field', JSON.stringify({ id: 'operation', status: 'prepared' }),
+      anInstanceOf(InvalidObserverRequest, { field: 'launchId' })],
+  ] as const;
+  for (const [name, text, cause] of cases) {
+    const f = await fixture(cleanupScope(t));
+    await writeFile(join(f.directory, 'request.json'), text);
+    const opened = await setUp(f.observer, f.request);
+    assert.notEqual(launchOf(opened.request.env), f.manifest.launchId, name);
+    assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path: join(f.directory, 'request.json'), cause })], name);
+  }
+});
+
+test('a newest launch whose request is in any state the parser reads is reused', async (t) => {
+  const records = ['{}', leftoverRequest('operation', 'preparation'),
+    ...['settled', 'cancelled', 'future-state'].map(status => JSON.stringify({ id: 'operation', status }))];
+  for (const record of records) {
+    const f = await fixture(cleanupScope(t));
+    await writeFile(join(f.directory, 'request.json'), record);
+    const opened = await setUp(f.observer, f.request);
+    assert.equal(launchOf(opened.request.env), f.manifest.launchId, record);
+    assert.deepEqual(opened.reuseFaults, [], record);
+  }
+});
+
+test('a newest ledger that cannot say what its observer checked, that this build cannot read, or is another launch\'s or torn, is not reused', async (t) => {
+  const cases = [
+    ['checked state unknown', (ledger: object) => JSON.stringify({ ...ledger, checkedUnknown: true })],
+    ['an invalid checked preparation', (ledger: object) => JSON.stringify({ ...ledger, checkedPreparation: 5 })],
+    ['no checked preparation', (ledger: object) => JSON.stringify({ ...ledger, checkedPreparation: undefined })],
+    ['another launch\'s', (ledger: object) => JSON.stringify({ ...ledger, launchId: randomUUID() })],
+    ['torn', () => '{"version":1,'],
+  ] as const;
+  for (const [name, text] of cases) {
+    const f = await fixture(cleanupScope(t));
+    await writeFile(join(f.directory, 'ledger.json'), text(f.ledger));
+    const opened = await setUp(f.observer, f.request);
+    assert.notEqual(launchOf(opened.request.env), f.manifest.launchId, name);
+    assert.deepEqual(opened.reuseFaults, [], `${name}: nothing is reported`);
+    assert.deepEqual((await manifestOf(f.parent)).previous,
+      { launchId: f.manifest.launchId, build: observerAsset.version }, `${name}: the launch may have run`);
+  }
+  // A ledger this build's reader refuses is a fault, reported once, though its
+  // checked state is valid: the launch would only read as broken.
+  for (const [name, fields] of [['a revision that is not a count', { revision: 'one' }],
+    ['no active turns', { activeTurns: undefined }], ['a generation that is not a string', { generation: 5 }]] as const) {
+    const f = await fixture(cleanupScope(t));
+    const ledger = join(f.directory, 'ledger.json');
+    await writeFile(ledger, JSON.stringify({ ...f.ledger, ...fields, checkedPreparation: 'preparation-1', checkedUnknown: false }));
+    const opened = await setUp(f.observer, f.request);
+    assert.notEqual(launchOf(opened.request.env), f.manifest.launchId, name);
+    assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path: ledger, cause: anInstanceOf(z.ZodError) })], name);
+  }
+  // What a ledger says it checked, known and valid, is reused.
+  const f = await fixture(cleanupScope(t));
+  await writeFile(join(f.directory, 'ledger.json'),
+    JSON.stringify({ ...f.ledger, checkedPreparation: 'preparation-1', checkedUnknown: false }));
+  assert.equal(launchOf((await setUp(f.observer, f.request)).request.env), f.manifest.launchId);
+});
+
+// Ownership is per launch (design 2.4 "Launch ownership").
+
+test('a request this instance issued in each of a conversation\'s launches stays its own', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const first = await f.observer.prepare(f.agent, false, 1_030_000, 'first').ready;
+  // The running launch cannot say what it checked, so the next open publishes
+  // a new launch over it, and the new launch runs.
+  await writeFile(join(f.directory, 'ledger.json'), JSON.stringify({ ...f.ledger, checkedUnknown: true }));
+  const newer = pluginDirectory((await setUp(f.observer, f.request)).request.env).split(/[\\/]mod$/)[0];
+  assert.notEqual(newer, f.directory);
+  await writeFile(join(newer, 'ledger.json'),
+    JSON.stringify({ ...f.ledger, launchId: basename(newer), generation: 'generation-2', updatedAt: f.now() }));
+  const second = await f.observer.prepare(f.agent, false, 1_030_000, 'second').ready;
+  assert.equal(second.directory, newer);
+  await f.observer.recoverPrepared(() => assert.fail('a request this instance issued is not a leftover'));
+  assert.deepEqual([(await requestFile(f.directory)).preparation, (await requestFile(newer)).preparation],
+    [first.preparation, second.preparation], 'both stay prepared');
+});
+
+// Every ledger read hands the ledger's diagnostics to the Mod fault intake as
+// soon as the ledger decodes (design 2.4 "Ledger decode and the intake").
+
+const modFault = (id: string, fields: Partial<ModFault> = {}): ModFault => ({ id, generation: 'generation-1',
+  at: 1_000_000, stage: 'request.read', kind: 'rejected', message: 'EACCES: permission denied', ...fields });
+
+test('a ledger read hands its faults to the intake, which reports each once under the conversation', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  Object.assign(f.ledger, { faults: [modFault('fault-1')] });
+  await f.save();
+  await ledgerOf(f.observer);
+  await ledgerOf(f.observer);
+  // A ledger read after it went stale still hands over what it carries.
+  Object.assign(f.ledger, { faults: [modFault('fault-1'), modFault('fault-2')], faultsDropped: 3,
+    faultsDroppedSince: 'generation-1' });
+  await f.save();
+  f.advance(60_001);
+  assert.equal(await kindOf(f.observer), 'none');
+  const launchId = f.manifest.launchId;
+  f.reporter.assertReports([
+    { subject: 'conversation a', error: anInstanceOf(ObserverModFault, { launchId, faultId: 'fault-1' }) },
+    { subject: 'conversation a', error: anInstanceOf(ObserverModFault, { launchId, faultId: 'fault-2' }) },
+    { subject: 'conversation a', error: anInstanceOf(ObserverModFaultsDropped,
+      { launchId, since: 'generation-1', increase: 3, total: 3 }) },
+  ]);
+});
+
+test('an invalid fault list never makes a ledger a fault, and a ledger whose core fails still hands over its faults', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  Object.assign(f.ledger, { faults: 'broken' });
+  await f.save();
+  await ledgerOf(f.observer);
+  await ledgerOf(f.observer);
+  Object.assign(f.ledger, { faults: [modFault('fault-1')], revision: -1 });
+  await f.save();
+  assertSame(await f.observer.read('a').then(() => null, (error: unknown) => error),
+    anInstanceOf(ObserverFileFault, { path: join(f.directory, 'ledger.json'), cause: anInstanceOf(z.ZodError) }));
+  const launchId = f.manifest.launchId;
+  f.reporter.assertReports([
+    { subject: 'conversation a', error: anInstanceOf(ObserverFaultRecordInvalid, { launchId }) },
+    { subject: 'conversation a', error: anInstanceOf(ObserverModFault, { launchId, faultId: 'fault-1' }) },
+  ]);
+});
+
+test('pruning reads a launch under its observer folder, and the intake forgets a launch pruning removed', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const ended = f.manifest.launchId;
+  // The running launch ends with a fault recorded and cannot say what it
+  // checked, so the next open publishes a new launch over it, which runs.
+  await writeFile(join(f.directory, 'ledger.json'),
+    JSON.stringify({ ...f.ledger, closed: true, checkedUnknown: true, faults: [modFault('fault-1')] }));
+  const newer = pluginDirectory((await setUp(f.observer, f.request)).request.env).split(/[\\/]mod$/)[0];
+  await writeFile(join(newer, 'ledger.json'),
+    JSON.stringify({ ...f.ledger, launchId: basename(newer), generation: 'generation-2', updatedAt: f.now() }));
+  // Another instance, which never opened this conversation, prunes.
+  const forgotten: string[] = [];
+  const intake = createModFaultIntake({ reporter: f.reporter });
+  const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites(),
+    intake: { take: intake.take, forget(launchId) { forgotten.push(launchId); intake.forget(launchId); } } });
+  await next.pruneLaunches();
+  assert.deepEqual((await readdir(f.parent)).sort(), ['current.json', basename(newer), 'receipts'].sort());
+  assert.deepEqual(forgotten, [ended]);
+  f.reporter.assertReports([
+    { subject: 'conversation a', error: anInstanceOf(ObserverModFault, { launchId: ended, faultId: 'fault-1' }) },
+    { subject: `observer folder ${basename(f.parent)}`,
+      error: anInstanceOf(ObserverModFault, { launchId: ended, faultId: 'fault-1' }) },
+  ], 'the opening instance reported it when it read the ended launch; the pruning one under the folder');
+});
+
+// Opens (design 2.4, table S). An interactive open begins synchronously, which
+// revokes the conversation's authorization; only the newest open's own
+// publication or reuse grants it again.
+
+test('S1: an open revokes the conversation\'s authorization at once, before any file is read', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const { request: other } = await setUp(f.observer, { ...f.request, agentId: 'b' });
+  assert.equal(f.observer.startedHere('a', f.manifest.launchId), true);
+  f.observer.beginOpen('a');
+  assert.equal(f.observer.startedHere('a', f.manifest.launchId), false);
+  assert.equal(f.observer.startedHere('b', launchOf(other.env)), true, 'another conversation keeps its own');
+});
+
+test('S2 and S3: a failed config read records a setup failure only for the newest open', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const older = f.observer.beginOpen('a');
+  const newer = f.observer.beginOpen('a');
+  f.observer.failOpen('a', older);
+  assert.equal(await kindOf(f.observer), 'ledger', 'S3: an open a newer one followed records nothing');
+  f.observer.failOpen('a', newer);
+  assert.equal(await kindOf(f.observer), 'setup', 'S2');
+});
+
+test('S4: an open a newer one followed does nothing once its turn comes', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const manifest = await readFile(join(f.parent, 'current.json'), 'utf8');
+  const older = f.observer.beginOpen('a');
+  f.observer.beginOpen('a');
+  assert.deepEqual(await f.observer.prepareSession(f.request, true, older),
+    { kind: 'superseded', request: f.request, reuseFaults: [], failed: false });
+  assert.equal(await readFile(join(f.parent, 'current.json'), 'utf8'), manifest, 'nothing was published');
+});
+
+test('S5: an ineligible newest open installs nothing, leaves the session unauthorized and clears a setup failure', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const manifest = await readFile(join(f.parent, 'current.json'), 'utf8');
+  f.observer.failOpen('a', f.observer.beginOpen('a'));
+  assert.deepEqual(await openSession(f.observer, f.request, false), { kind: 'opened', request: f.request, reuseFaults: [] });
+  assert.equal(await kindOf(f.observer), 'ledger', 'the setup failure is cleared');
+  assert.equal(f.observer.startedHere('a', f.manifest.launchId), false);
+  assert.equal(await readFile(join(f.parent, 'current.json'), 'utf8'), manifest);
+});
+
+test('S6: the newest open authorizes the launch it reused or published and clears a setup failure', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  f.observer.failOpen('a', f.observer.beginOpen('a'));
+  const reused = await setUp(f.observer, f.request);
+  assert.equal(launchOf(reused.request.env), f.manifest.launchId);
+  assert.equal(f.observer.startedHere('a', f.manifest.launchId), true);
+  assert.equal(await kindOf(f.observer), 'ledger');
+  // A launch that cannot say what it checked is replaced, and the new one is authorized.
+  await writeFile(join(f.directory, 'ledger.json'), JSON.stringify({ ...f.ledger, checkedUnknown: true }));
+  const published = launchOf((await setUp(f.observer, f.request)).request.env);
+  assert.notEqual(published, f.manifest.launchId);
+  assert.deepEqual([f.observer.startedHere('a', published), f.observer.startedHere('a', f.manifest.launchId)], [true, false]);
+});
+
+test('S7: an open a newer one followed while it published leaves the authorization to the newer open', async (t) => {
+  const scope = cleanupScope(t);
+  const { files, holdRename } = heldFiles(scope);
+  const f = await fixture(scope, files);
+  const manifestPath = join(f.parent, 'current.json');
+  const held = holdRename(manifestPath);
+  const earlier = openSession(f.observer, f.request);
+  await held.reached;
+  const newer = f.observer.beginOpen('a');
+  held.release();
+  assert.deepEqual(await earlier, { kind: 'superseded', request: f.request, reuseFaults: [], failed: false });
+  assert.equal(f.observer.startedHere('a', f.manifest.launchId), false, 'the reused launch is not authorized');
+  // The newer open then fails: the session stays unauthorized and shows it.
+  f.observer.failOpen('a', newer);
+  assert.equal(await kindOf(f.observer), 'setup');
+});
+
+test('S8: a manifest that lands but whose temporary file cannot be removed fails the open, which stays unauthorized', async (t) => {
+  const cleanup = new Error('EACCES: rm');
+  let failNext = false;
+  const files: DurableFiles = { writeFile, rename,
+    rm: async (path, options) => {
+      if (failNext) { failNext = false; throw cleanup; }
+      return rm(path, options);
+    } };
+  const f = await fixture(cleanupScope(t), files);
+  failNext = true;
+  assert.deepEqual(await openSession(f.observer, f.request), { kind: 'failed', error: cleanup, reuseFaults: [] });
+  assert.equal(f.observer.startedHere('a', f.manifest.launchId), false);
+  assert.equal(await kindOf(f.observer), 'setup');
+});
+
+test('S9: the setup failure of an open a newer one followed is returned, not recorded', async (t) => {
+  const scope = cleanupScope(t);
+  const { files, holdWrite } = heldFiles(scope);
+  const f = await fixture(scope, files);
+  // A manifest that cannot be read or replaced: the open meets a reuse fault,
+  // sets up a new launch, and its publication then fails.
+  const manifestPath = join(f.parent, 'current.json');
+  await rm(manifestPath);
+  await mkdir(manifestPath);
+  const held = holdWrite(manifestPath);
+  const earlier = openSession(f.observer, f.request);
+  await held.reached;
+  f.observer.beginOpen('a');
+  held.release();
+  assertSame(await earlier, { kind: 'superseded', request: f.request,
+    reuseFaults: [anInstanceOf(ObserverFileFault, { path: manifestPath })],
+    failed: true, error: anInstanceOf(Error, { syscall: 'rename', dest: manifestPath }) });
+  assertSame(await f.observer.read('a').then(() => null, (error: unknown) => error),
+    anInstanceOf(ObserverFileFault, { path: manifestPath }), 'not the setup failure');
+});
+
+test('S10: the plugin\'s stop ends an open with nothing more', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const manifest = await readFile(join(f.parent, 'current.json'), 'utf8');
+  f.close();
+  assert.deepEqual(await openSession(f.observer, f.request), { kind: 'stopped', reuseFaults: [] });
+  assert.equal(await readFile(join(f.parent, 'current.json'), 'utf8'), manifest);
+  assert.equal(await kindOf(f.observer), 'ledger', 'a stop is not a session whose observer failed to set up');
+});
+
+// A send whose dispatch marker is being saved when the session is opened again
+// is never sent unless the newest open authorized its launch (issue test seam 6).
+
+test('a send whose marker is held across a reopen that fails, is ineligible or is superseded is never sent and ends unknown', async (t) => {
+  const reopens: [string, (f: Awaited<ReturnType<typeof fixture>>) => Promise<unknown>][] = [
+    ['the config read fails', async f => { f.observer.failOpen('a', f.observer.beginOpen('a')); }],
+    ['the setup fails', async f => {
+      await rm(join(f.parent, 'receipts'), { recursive: true });
+      await writeFile(join(f.parent, 'receipts'), 'not a folder');
+      assert.equal((await openSession(f.observer, f.request)).kind, 'failed');
+    }],
+    ['the session is not eligible', async f => { await openSession(f.observer, f.request, false); }],
+    ['a newer open is still pending', async f => {
+      const older = f.observer.beginOpen('a');
+      f.observer.beginOpen('a');
+      assert.equal((await f.observer.prepareSession(f.request, true, older)).kind, 'superseded');
+    }],
+    ['a newer open fails', async f => {
+      const older = f.observer.beginOpen('a');
+      const newer = f.observer.beginOpen('a');
+      assert.equal((await f.observer.prepareSession(f.request, true, older)).kind, 'superseded');
+      f.observer.failOpen('a', newer);
+    }],
+    ['a newer open publishes another launch', async f => {
+      const older = f.observer.beginOpen('a');
+      const newer = f.observer.beginOpen('a');
+      assert.equal((await f.observer.prepareSession(f.request, true, older)).kind, 'superseded');
+      await writeFile(join(f.directory, 'ledger.json'), JSON.stringify({ ...f.ledger, checkedUnknown: true }));
+      const outcome = await f.observer.prepareSession(f.request, true, newer);
+      assert.ok(outcome.kind === 'opened' && launchOf(outcome.request.env) !== f.manifest.launchId);
+    }],
+  ];
+  for (const [name, reopen] of reopens) {
+    const scope = cleanupScope(t);
+    const f = await fixture(scope);
+    const host = createGateway({ observer: f.observer, now: f.now, timers: fakeTimers(), answered: () => {} });
+    scope.defer(() => host.stop());
+    let sends = 0;
+    const sent = changes();
+    const agent: GatewayAgent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle',
+      activeTurn: null, pendingPermissions: [], lastUserMessageAt: f.agent.revision, persistence: { sessionId: 'native-a' } };
+    host.attach(paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
+      agents: { ref: () => ({ refresh: async () => ({ agent }), send: async () => { sends++; sent.changed(); },
+        timeline: { subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }) } }) },
+    }));
+    const marker = gate(scope);
+    const faults: unknown[] = [];
+    const execution: ExecutionContext = { id: 'operation', sendBy: f.now() + 10_000, dispatch: () => marker.pass(),
+      checkpoint: async () => {}, current: () => true, fault: error => { faults.push(error); },
+      cleanupFault: error => { faults.push(error); } };
+    let settled = false;
+    const compacting = host.gateway.compact('a', undefined, execution)
+      .finally(() => { settled = true; sent.changed(); });
+    await marker.reached;
+    await reopen(f);
+    marker.release();
+    // A send fails the case at once; the scope's stop then ends its observation.
+    await sent.until(() => settled || sends > 0);
+    assert.equal(sends, 0, `${name}: nothing is sent`);
+    assert.equal((await compacting).status, 'unknown', name);
+    assert.deepEqual(faults, [], name);
   }
 });

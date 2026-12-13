@@ -396,7 +396,7 @@ test('server code and unit tests combine waits only through waitAll', () => {
 
 // A handler that takes no error cannot classify one, so it drops every
 // failure that reaches it, whatever comment stands beside it.
-test('product code and unit tests drop no error', () => {
+test('product code, unit tests and the process suites drop no error', () => {
   const dropped = /drops an error[^]*CODING_STANDARDS\.md "Errors are classified"/;
   const shapes = [
     'try { await run(); } catch { await report(); }',
@@ -416,7 +416,7 @@ test('product code and unit tests drop no error', () => {
   const files = ['client/a.ts', 'client/nested/a.tsx', 'index.client.tsx', 'server/a.ts', 'shared/a.ts', 'scripts/a.mjs',
     'index.server.ts', 'server/deadline.ts', 'server/a.test.ts', 'server/nested/a.test.ts', 'scripts/a.test.ts',
     'tests/a.test.mjs', 'tests/nested/a.test.mjs', 'client/nested/a.test.tsx', 'tests/support/a.ts',
-    'tests/support/scope.ts', 'tests/fixtures/a.generate.mts', 'tests/unit.mjs'];
+    'tests/support/scope.ts', 'tests/fixtures/a.generate.mts', 'tests/unit.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'];
   for (const file of files) {
     for (const code of shapes) flags(file, code, dropped);
     for (const code of [
@@ -432,14 +432,15 @@ test('product code and unit tests drop no error', () => {
   }
   // Where the combinators are allowed, a discarded allSettled is its own
   // finding: it keeps every outcome and then drops them all.
-  for (const file of ['client/a.ts', 'index.client.tsx', 'scripts/a.mjs', 'tests/unit.mjs']) {
+  for (const file of ['client/a.ts', 'index.client.tsx', 'scripts/a.mjs', 'tests/unit.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs']) {
     for (const code of ['await Promise.allSettled(works);', 'Promise.allSettled(works);', 'void Promise.allSettled(works);'])
       flags(file, code, dropped);
     passes(file, 'const outcomes = await Promise.allSettled(works);');
   }
-  // The observer source runs inside Claude; its sub-issue turns these on.
-  for (const code of shapes) passes('server/observer-source.mjs', code);
-  for (const code of shapes) passes('tests/simulation/a.mjs', code);
+  // The observer inside Claude drops none either; its hook catch takes the
+  // runtime's arguments, so it is a handler that takes them.
+  for (const code of shapes) flags('server/observer-source.mjs', code, dropped);
+  passes('server/observer-source.mjs', "on('command.run', run).catch(async ($, e, next) => refuse(next.error));");
 });
 
 // An error told apart only by its wording can be classified, tested and
@@ -495,6 +496,40 @@ test('product code outside the client asserts no value present', () => {
   }
   for (const file of ['client/a.tsx', 'index.client.tsx'])
     for (const code of ['const sendBy = operation.sendBy!;', 'let release!: () => void;']) passes(file, code);
+});
+
+// A double type assertion tells the type checker a value is any type at all,
+// so a fake or a fixture built that way can drift from what it stands in for
+// without a type error. Product code and every test build a real value of the
+// type, narrow it, or type the seam instead.
+test('product code and every test reject a double type assertion', () => {
+  const double = /double type assertion[^]*CODING_STANDARDS\.md "General path first"/;
+  for (const file of ['server/a.ts', 'shared/a.ts', 'scripts/a.ts', 'index.server.ts', 'server/deadline.ts',
+    'client/a.tsx', 'index.client.tsx', 'server/a.test.ts', 'scripts/a.test.ts', 'client/nested/a.test.tsx',
+    'tests/a.test.mjs', 'tests/support/a.ts', 'tests/support/scope.ts', 'tests/support/gate.ts',
+    'tests/fixtures/a.generate.mts', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs']) {
+    // An angle-bracket assertion parses only in a .ts file; elsewhere the
+    // parser reads it as JSX.
+    const angle = file.endsWith('.ts');
+    for (const [code, count] of [
+      ['const paseo = { agents } as unknown as PluginHandlerContext["paseo"];', 1],
+      ['const host = fake as any as PluginServerContext;', 1],
+      ['const operation = finished as never as StoredOperation;', 1],
+      ['const operation = (finished as unknown) as StoredOperation;', 1],
+      ['use(registered as unknown as Handler, other as unknown as Handler);', 2],
+      ...angle ? [
+        ['const handler = <Handler><unknown>registered;', 1],
+        ['const handler = <Handler>(registered as unknown);', 1],
+        ['const handler = (<unknown>registered) as Handler;', 1],
+      ] : [],
+    ]) flags(file, code, ...Array.from({ length: count }, () => double));
+    for (const code of [
+      'const paseo = fake satisfies GatewayPaseo;',
+      'const status = value as "prepared";',
+      'const count = (reply as Reply).count as number;',
+      'const id = String(value as string);',
+    ]) passes(file, code);
+  }
 });
 
 // A value a test asserts present fails, when it is not, with a TypeError far
@@ -741,10 +776,12 @@ test('product timer and deadline arguments are named constants', () => {
       'bounded(work, 5_000);',
       'await $.clock.every(5_000, save);',
       'clock.every(500, read);',
+      '$.clock.after(10_000, cutoff);',
     ]) flags(file, code, /CODING_STANDARDS\.md "Named timings"/);
     for (const code of [
       'timers.setTimeout(fire, POLL_MS);',
       'timers.setTimeout(fire, 0);',
+      '$.clock.after(CONFIRMATION_WINDOW_MS, cutoff);',
       'bounded(work, Math.min(INSPECT_TIMEOUT_MS, deadline - now));',
       'clock.every(HEARTBEAT_MS, save);',
       'items.every(item => item.size > 1000);',
@@ -887,7 +924,9 @@ test('each group of files ends with every selector it is meant to have', async (
     'server/a.ts': [...server, ...g.droppedErrorRules],
     'shared/a.ts': [...server, ...g.droppedErrorRules],
     'server/deadline.ts': [...server, ...g.droppedErrorRules].filter(rule => rule !== g.globalTimeout),
-    'server/observer-source.mjs': server,
+    'server/observer-source.mjs': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
+    'shared/observer.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
+    'shared/queue.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
     'index.server.ts': [...g.namedTimingRules, ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
       ...g.droppedErrorRules],
     'client/a.tsx': [...g.namedTimingRules, ...g.droppedErrorRules, ...g.discardedOutcomeRules],
@@ -906,18 +945,61 @@ test('each group of files ends with every selector it is meant to have', async (
     'tests/support/a.ts': testSupport,
     'tests/support/scope.ts': testSupport.filter(rule => rule !== g.delayedTimeout),
     'tests/support/gate.ts': testSupport.filter(rule => rule !== g.capturedResolver),
-    'tests/simulation/a.mjs': [],
-    'tests/e2e/a.mjs': [],
+    'tests/simulation/a.mjs': [...g.droppedErrorRules, ...g.discardedOutcomeRules],
+    'tests/e2e/a.mjs': [...g.droppedErrorRules, ...g.discardedOutcomeRules],
   };
   const eslint = new ESLint({ cwd: root });
   for (const [file, rules] of Object.entries(expected)) {
     const config = await eslint.calculateConfigForFile(join(root, file));
     const [, ...entries] = config.rules['no-restricted-syntax'] ?? [0];
-    assert.deepEqual(entries.map(entry => entry.selector).sort(), rules.map(rule => rule.selector).sort(), file);
+    // Every group, the process suites included, also rejects a double type
+    // assertion.
+    assert.deepEqual(entries.map(entry => entry.selector).sort(),
+      [...rules, ...g.doubleAssertionRules].map(rule => rule.selector).sort(), file);
     // Every unit test, support module and the generator, and the product
     // outside the client, reject a non-null assertion.
     const nonNull = !['client/a.tsx', 'index.client.tsx', 'tests/unit.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs']
       .includes(file);
     assert.equal(config.rules['@typescript-eslint/no-non-null-assertion']?.[0] === 2, nonNull, `${file}: non-null`);
   }
+});
+
+// Claude's Mod loader reads which environment variables a Mod uses and which
+// hooks it registers from the call itself, and refuses to load a Mod that
+// names one any other way (measured on Claude Code 2.1.337).
+test('the observer names each environment variable and hook it registers literally, as Claude\'s Mod loader requires', () => {
+  const loader = /Claude's Mod loader/;
+  for (const file of ['server/observer-source.mjs', 'shared/observer.ts', 'shared/queue.ts']) {
+    for (const code of ['$.env.get(name);', '$.env.get(`CLAUDE_${name}`);', "$.env.get('CLAUDE_' + name);",
+      '$.env.get(names.ttl);', '$.env.get();', '$.env.get(...names);', '$.env.get(1);', "$.env.set(name, '1');",
+      'on(name, hook);', 'on(`hook.${name}`, hook);', "on(names.start, hook);", 'on();',
+      "on('session.start', ...rest);", "on(...registration);", "on('session.start');", "on('session.start', hook, options, extra);",
+      "on('command.run', run).catch();", "on('command.run', run).catch(first, second);",
+      "on('command.run', run).catch(...handlers);", "on('command.run', run).catch(handle).then(next);",
+      "on('command.run', run).then(next);", "const handler = on('command.run', run).catch;", "on('command.run', run).catch(null);"])
+      flags(file, code, loader);
+    for (const code of ["$.env.get('FORCE_PROMPT_CACHING_5M');", '$.env.get(`FORCE_PROMPT_CACHING_5M`);',
+      "$.env.set('FORCE_PROMPT_CACHING_5M', value);", "on('session.start', start);", 'on(`session.start`, start, options);',
+      "$.fs.read(path);", "other.on(name, hook);", "on('command.run', run).catch(handle);"])
+      passes(file, code);
+  }
+  passes('server/a.ts', '$.env.get(name);');
+  passes('server/a.ts', 'on(name, hook);');
+});
+
+// The observer runs inside Claude's Mod sandbox, which has the ECMAScript
+// built-ins and a measured set of globals; Node's others are absent there.
+test('the observer and the shared modules it embeds use only the globals Claude\'s Mod runtime has', () => {
+  const absent = /Claude's Mod runtime has no such global/;
+  for (const file of ['server/observer-source.mjs', 'shared/observer.ts', 'shared/queue.ts']) {
+    for (const code of ['process.env.HOME;', 'Buffer.from(text);', "await fetch('https://example.com');",
+      "require('node:fs');", 'queueMicrotask(run);', "new Event('x');", 'new EventTarget();',
+      "new DOMException('x');", 'setTimeout(run, POLL_MS);'])
+      flags(file, code, ...findings('server/a.ts', code).filter(message => !absent.test(message)).map(() => /./), absent);
+    for (const code of ['crypto.randomUUID();', 'Temporal.Now.instant();', "new URL('https://example.com');",
+      'new TextEncoder().encode(text);', 'structuredClone(value);', 'console.log(text);', 'performance.now();',
+      "atob('eA==');", 'new AbortController();', 'JSON.parse(text);', 'Number.isSafeInteger(value);'])
+      passes(file, code);
+  }
+  passes('server/a.ts', 'process.env.HOME;');
 });

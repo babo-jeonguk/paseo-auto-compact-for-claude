@@ -1,5 +1,11 @@
 import { createServer, request } from 'node:http';
 import { connect } from 'node:net';
+import { failureOf } from '../../shared/wait-all.ts';
+
+// How a connection that was cut, or whose other end went away, reports it. The
+// scenarios cut connections and restart the daemon on purpose, so these are an
+// outcome the client under test must handle, not a failure of the proxy.
+const CONNECTION_ENDED = new Set(['ECONNRESET', 'EPIPE', 'ECONNREFUSED', 'ERR_STREAM_PREMATURE_CLOSE']);
 
 // A forwarding proxy to the daemon at `target`. A client (a browser, or a
 // fixture client from connect()) stays on its URL; cutting its sockets leaves
@@ -8,6 +14,9 @@ import { connect } from 'node:net';
 export async function connectionProxy(target) {
   let online = true, disconnects = 0;
   const sockets = new Set(), tunnels = new Set();
+  // Any other error of a connection is kept, and fails the proxy's close.
+  const failures = [];
+  const ended = error => { if (!CONNECTION_ENDED.has(error.code)) failures.push(error); };
   const [host, port] = target.split(':');
   const server = createServer((incoming, outgoing) => {
     if (!online) { outgoing.writeHead(503).end(); return; }
@@ -15,8 +24,9 @@ export async function connectionProxy(target) {
       headers: incoming.headers }, response => {
       outgoing.writeHead(response.statusCode, response.headers); response.pipe(outgoing);
     });
-    forward.on('error', () => outgoing.destroy()); incoming.pipe(forward);
+    forward.on('error', error => { ended(error); outgoing.destroy(); }); incoming.pipe(forward);
   });
+  server.on('error', error => failures.push(error));
   server.on('connection', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
   server.on('upgrade', (req, socket, head) => {
     if (!online) { socket.destroy(); return; }
@@ -27,15 +37,20 @@ export async function connectionProxy(target) {
       socket.pipe(upstream); upstream.pipe(socket);
     });
     tunnels.add(upstream); upstream.on('close', () => tunnels.delete(upstream));
-    upstream.on('error', () => socket.destroy()); socket.on('error', () => upstream.destroy());
+    upstream.on('error', error => { ended(error); socket.destroy(); });
+    socket.on('error', error => { ended(error); upstream.destroy(); });
     socket.on('close', () => upstream.destroy());
   });
-  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  await new Promise((done, failed) => { server.once('error', failed); server.listen(0, '127.0.0.1', done); });
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     get disconnects() { return disconnects; },
     offline() { online = false; disconnects++; for (const socket of [...sockets, ...tunnels]) socket.destroy(); },
     online() { online = true; },
-    async close() { for (const socket of [...sockets, ...tunnels]) socket.destroy(); await new Promise(done => server.close(done)); },
+    async close() {
+      for (const socket of [...sockets, ...tunnels]) socket.destroy();
+      await new Promise(done => { server.close(error => { if (error) failures.push(error); done(); }); });
+      if (failures.length > 0) throw failureOf(failures);
+    },
   };
 }

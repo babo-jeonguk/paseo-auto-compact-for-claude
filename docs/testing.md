@@ -120,11 +120,21 @@ node --no-maglev tests/simulation/lifecycle.mjs cleanup
 
 Results are written under `test-results/<platform>-<arch>/paseo-<version>/`:
 
-- `report.json`: OS/version/source fingerprints, per-scenario pass/fail/duration, model-request metadata, failure state, retained temporary path and, for an OS or Claude Code version mismatch, `mismatch` with the failed check and the found and expected values.
+- `report.json`: OS/version/source fingerprints, per-scenario pass/fail/duration, model-request metadata, failure state, retained temporary path, the first plugin log lines no scenario declared and, for an OS or Claude Code version mismatch, `mismatch` with the failed check and the found and expected values.
 - `junit.xml`: CI-compatible failures and explicit not-run cases.
 - `daemon-1.log`, `daemon-2.log`: initial daemon and restart diagnostics.
 
-The command exits nonzero for failed setup, a failed scenario, an OS or Claude Code version mismatch or failed cleanup. It never turns missing tools or unsupported native execution into a pass. Report files are ignored by Git and excluded from npm packages. Save a run's directory elsewhere if you want to compare multiple runs locally.
+After the scenarios, the run reads the plugin's log. Paseo keeps it in each daemon's memory, numbered from 1, so a restart first reads the outgoing daemon's log and the final check reads the running one (`pluginLogOfRun` in `tests/e2e/common.mjs`); a log with a missing, repeated or lost first entry fails the run. What a daemon logs while it stops is not covered, and neither is a worker Paseo's supervisor replaced on its own: the new worker numbers its log from 1, so the check cannot tell it from the first. Then each scenario declares the reports it causes by subject and kind (`matchPluginReports` in `tests/e2e/common.mjs`, which the E2E runs use too), and any other report, or a declared one that never came, fails the run. The command exits nonzero for failed setup, a failed scenario, a plugin log that does not match its declared reports, an OS or Claude Code version mismatch or failed cleanup. It never turns missing tools or unsupported native execution into a pass. Report files are ignored by Git and excluded from npm packages. Save a run's directory elsewhere if you want to compare multiple runs locally.
+
+### The run
+
+Every simulation and E2E script runs as one sequential run (`runProcess` in `tests/simulation/scope.mjs`), so nothing it starts outlives the step that owns it:
+
+- What a script starts is registered with its scope as it is started and released in reverse order when the run ends, however it ends. A scenario gets a scope of its own, released when the scenario ends. A release that fails is kept as a failure and the next one still runs.
+- A wait has a limit and retries only what its caller names as "not yet" (`waitFor`'s `retry`); any other error ends the wait as that error. Lint rejects a handler that drops an error in these suites as it does in product code.
+- A process is stopped in a straight line: ask, wait up to the grace, force the tree, wait again, and report one outcome (`tests/simulation/process-tree.mjs`). A process, process group or port still there after the releases fails the run as a leak.
+- The first SIGINT or SIGTERM ends the work and the run still releases everything and writes its reports; a second one exits at once with 130.
+- The reports are written once, synchronously, after the releases; a failure of setup, a release or the leak check appears in `report.json` under `failures`, and how each daemon the fixture spawned was stopped under `daemonStops`. The native simulation's `junit.xml` carries those failures together as one failing case; the other scripts write `report.json` only. One limit covers everything after the work, so a hung release ends as a failed report and not as a hung job. The temporary root is removed only after a run with no failure.
 
 ## Options and version updates
 
@@ -146,11 +156,13 @@ To change a tested Paseo version, edit its exact alias in `tests/simulation/pack
 
 ## CI
 
-[Check workflow](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/blob/main/.github/workflows/check.yml) has native simulation jobs for Paseo 0.16.2, 0.17.6, 0.18.2, 0.19.3, 0.20.3 and 0.21.1 on **ubuntu-latest** and **windows-latest**, in addition to fast SDK checks for the same versions on Linux, macOS and Windows. Pull requests, main-branch pushes and manual workflow dispatch run them and upload their reports/logs even when a test fails. No API secret is needed. [View workflow runs](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/actions/workflows/check.yml). Native macOS execution is not covered by the fast macOS checks.
+[Check workflow](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/blob/main/.github/workflows/check.yml) has native simulation jobs for Paseo 0.16.2, 0.17.6, 0.18.2, 0.19.3, 0.20.3 and 0.21.1 on **ubuntu-latest** and **windows-latest**, a `bundle` job that builds the plugin with every pinned Paseo's compiler, in addition to fast SDK checks for the same versions on Linux, macOS and Windows. Pull requests, main-branch pushes and manual workflow dispatch run them and upload their reports/logs even when a test fails. No API secret is needed. [View workflow runs](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/actions/workflows/check.yml). Native macOS execution is not covered by the fast macOS checks.
 
 [Claude Code update workflow](https://github.com/babo-jeonguk/paseo-auto-compact-for-claude/blob/main/.github/workflows/claude-code-update.yml) runs weekly (and on manual dispatch from `main`) to test a newer `@anthropic-ai/claude-code` release across the full Linux and Windows simulation matrix, each lane checking that the native executable reports the candidate version. A pass can become a pull request bumping `tests/simulation/package.json` and its lockfile, and a failure a record on a `claude-code-update` issue; which release it picks and when it writes are described once in [development](development.md).
 
 ## Fast feedback and isolated runs
+
+`npm run test:bundle` builds the plugin (its manifest, client and server entries) with the compiler of every pinned Paseo version, the 0.17.0 beta included, and loads the server bundle with that version's bundle evaluator, as installing the plugin does; it takes seconds and needs the simulation packages (`npm --prefix tests/simulation ci --ignore-scripts`). Run it after changing the manifest, an entry or what it bundles, `tsconfig.json` or the Paseo pins; CI's `bundle` job runs it on every pull request.
 
 `npm run test:focused -- server/cache.test.ts` runs just the named test file. `npm run test:update` runs only the fast checks; it no longer starts native daemons. `npm run test:release` explicitly runs the fast checks and the full native matrix from one committed snapshot.
 

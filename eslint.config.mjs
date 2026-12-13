@@ -20,6 +20,18 @@ const product = ["index.server.ts", "index.client.tsx", "client/**", "server/**"
 // Code the unit tests run with fakes. The plugin's entry point, the client and
 // the scripts run on real time.
 const server = ["server/**", "shared/**"];
+// What runs inside Claude's Mod sandbox: the observer and the shared modules
+// scripts/build-observer.mjs embeds into it.
+const mod = ["server/observer-source.mjs", "shared/observer.ts", "shared/queue.ts"];
+// The globals Claude's Mod runtime provides beyond the ECMAScript built-ins,
+// measured on Claude Code 2.1.337. Every other Node global is absent there.
+const modGlobals = new Set(["Temporal", "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController",
+  "AbortSignal", "crypto", "structuredClone", "console", "performance", "atob", "btoa"]);
+const absentInMod = 'Claude\'s Mod runtime has no such global (measured on Claude Code 2.1.337): the observer and ' +
+  'the shared modules it embeds use only the ECMAScript built-ins and the globals the runtime provides ' +
+  '(eslint.config.mjs modGlobals), and reach everything else through the capabilities `$` gives a hook.';
+const modGlobalRules = Object.keys(globals.node).filter(name => !modGlobals.has(name)).sort()
+  .map(name => ({ name, message: absentInMod }));
 
 const realTime = 'Unit tests start no real timer with a delay. Move the injected timers on (fakeTimers() in ' +
   'tests/support/timers.ts) and wait on observable state such as a fake being called; the test runner bounds every test, so a wait needs ' +
@@ -297,7 +309,7 @@ const turnWaitRules = [
 const namedTimingRules = [{
   selector: [
     literal(`CallExpression:matches([callee.name=${timer}], [callee.property.name=${timer}], [callee.name='bounded'])`, 2),
-    literal("CallExpression[callee.property.name='every']:matches([callee.object.name='clock'], " +
+    literal("CallExpression[callee.property.name=/^(every|after)$/]:matches([callee.object.name='clock'], " +
       "[callee.object.property.name='clock'])", 1),
     literal("CallExpression[callee.object.name='AbortSignal'][callee.property.name='timeout']", 1),
   ].join(", "),
@@ -443,14 +455,54 @@ const directives = {
   },
 };
 
+// A double type assertion: an assertion whose value is itself an assertion,
+// parentheses included, since they make no node. It tells the type checker a
+// value is any type at all (#78).
+const doubleAssertion = 'A double type assertion lets any value pass as the type, so a fake or fixture built with one can ' +
+  'drift from what it stands in for without a type error. Build a real value of the type, narrow it, or type the seam ' +
+  '(CODING_STANDARDS.md "General path first").';
+const doubleAssertionRules = [{
+  selector: ":matches(TSAsExpression, TSTypeAssertion):has(> :matches(TSAsExpression, TSTypeAssertion))",
+  message: doubleAssertion,
+}];
+
 // The selectors of each group of files, listed once so a boundary below takes
 // the same list less the one rule it is the boundary for.
 const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules, ...droppedErrorRules, ...combinatorRules,
-  ...definiteRules, ...capturedResolverRules, ...voidRules];
+  ...definiteRules, ...capturedResolverRules, ...voidRules, ...doubleAssertionRules];
+// Claude's Mod loader reads the environment variables a Mod uses and the hooks
+// it registers from the calls themselves, and refuses to load a Mod that names
+// one any other way (measured on Claude Code 2.1.337): `$.env.get` and
+// `$.env.set` take a written name, `on` a written hook name and a handler or
+// two, and a registration's `.catch` one handler and nothing else, with nothing
+// chained after it. A written name is a string or a template with no substitution. These
+// read the spellings `$` and `on`; a renamed binding is left to the native run.
+const modLoader = "Claude's Mod loader refuses this, so the observer never loads (Host compatibility by " +
+  "capability): name an environment variable or hook with a written string, register a hook with a name and " +
+  "one or two more arguments, none spread, and give its .catch one handler with nothing chained after it.";
+const writtenName = ":not([arguments.0.value=type(string)], [arguments.0.type='TemplateLiteral'][arguments.0.expressions.length=0])";
+const registration = "CallExpression[callee.type='Identifier'][callee.name='on']";
+const registrationCatch = `CallExpression[callee.type='MemberExpression'][callee.property.name='catch']` +
+  `[callee.object.type='CallExpression'][callee.object.callee.type='Identifier'][callee.object.callee.name='on']`;
+const modLoaderRules = [
+  { selector: "CallExpression[callee.type='MemberExpression'][callee.object.type='MemberExpression']" +
+    "[callee.object.object.name='$'][callee.object.property.name='env'][callee.property.name=/^(get|set)$/]" + writtenName,
+  message: modLoader },
+  { selector: `${registration}:matches(${writtenName}, [arguments.length<2], [arguments.length>3], ` +
+    "[arguments.1.type='SpreadElement'], [arguments.2.type='SpreadElement'])", message: modLoader },
+  { selector: `${registrationCatch}:matches([arguments.length!=1], [arguments.0.type='SpreadElement'], ` +
+    "[arguments.0.type='Literal'])", message: modLoader },
+  { selector: `MemberExpression[object.type='CallExpression'][object.callee.type='Identifier'][object.callee.name='on']` +
+    ":matches(:not([property.name='catch']), :not(CallExpression > MemberExpression.callee))", message: modLoader },
+  { selector: `MemberExpression[object.type='CallExpression'][object.callee.type='MemberExpression']` +
+    `[object.callee.property.name='catch'][object.callee.object.type='CallExpression']` +
+    `[object.callee.object.callee.type='Identifier'][object.callee.object.callee.name='on']`, message: modLoader },
+];
+
 const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
-  ...definiteRules, ...ambientRules];
+  ...definiteRules, ...ambientRules, ...doubleAssertionRules];
 const scriptSyntax = [...namedTimingRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
-  ...discardedOutcomeRules];
+  ...discardedOutcomeRules, ...doubleAssertionRules];
 const without = (rules, boundary) => rules.filter(rule => rule !== boundary);
 
 // A later entry's no-restricted-syntax replaces an earlier one's for the same
@@ -476,7 +528,8 @@ export const projectRules = [
     files: unitTests,
     ignores: [...testSupport, ...processSuites],
     rules: { "no-restricted-syntax": ["error", ...unitTestRules, ...mockTimersRules, ...ownTimerFakeRules, ...turnWaitRules,
-      ...scopeRules, ...droppedErrorRules, ...combinatorRules, ...definiteRules, ...capturedResolverRules, ...voidRules] },
+      ...scopeRules, ...droppedErrorRules, ...combinatorRules, ...definiteRules, ...capturedResolverRules, ...voidRules,
+      ...doubleAssertionRules] },
   },
   {
     files: testSupport,
@@ -505,7 +558,8 @@ export const projectRules = [
     // The client's own plain errors go with the sub-issue that rewrites them.
     files: product,
     ignores: [...tests, ...server],
-    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...droppedErrorRules, ...discardedOutcomeRules] },
+    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...droppedErrorRules, ...discardedOutcomeRules,
+      ...doubleAssertionRules] },
   },
   {
     files: ["scripts/**"],
@@ -522,7 +576,7 @@ export const projectRules = [
     // server work and throws as server code does.
     files: ["index.server.ts"],
     rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...combinatorRules, ...plainErrorRules,
-      ...definiteRules, ...droppedErrorRules] },
+      ...definiteRules, ...droppedErrorRules, ...doubleAssertionRules] },
   },
   {
     files: server,
@@ -530,10 +584,10 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...serverSyntax, ...droppedErrorRules] },
   },
   {
-    // The observer runs inside Claude's Mod sandbox; its dropped errors go
-    // with the sub-issue that rewrites it, so it keeps the server rules only.
-    files: ["server/observer-source.mjs"],
-    rules: { "no-restricted-syntax": ["error", ...serverSyntax] },
+    // The observer and what it embeds run inside Claude's Mod sandbox.
+    files: mod,
+    rules: { "no-restricted-globals": ["error", ...modGlobalRules],
+      "no-restricted-syntax": ["error", ...serverSyntax, ...droppedErrorRules, ...modLoaderRules] },
   },
   {
     // A value asserted present hides the case where it is not. The client's
@@ -549,6 +603,12 @@ export const projectRules = [
     files: ["server/deadline.ts"],
     rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], globalTimeout)] },
   },
+  {
+    // The simulation and E2E suites drive real processes; a fake built with a
+    // double assertion there still drifts from what it stands in for.
+    files: processSuites,
+    rules: { "no-restricted-syntax": ["error", ...doubleAssertionRules, ...droppedErrorRules, ...discardedOutcomeRules] },
+  },
 ];
 
 // Each group's selectors, for the test that pins what every group of files
@@ -556,7 +616,7 @@ export const projectRules = [
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
   sharedMockTimersRules, namedTimingRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
   ambientRules, globalTimeout, delayedTimeout, droppedErrorRules, discardedOutcomeRules, capturedResolverRules,
-  capturedResolver, voidRules };
+  capturedResolver, voidRules, doubleAssertionRules, modGlobalRules, modLoaderRules };
 
 // Rules that read types, so they apply where type information is: every
 // TypeScript file.

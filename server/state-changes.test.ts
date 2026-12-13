@@ -6,16 +6,13 @@ import type { Job, State, StoredOperation } from "./model";
 import { changedConversations } from "./state-changes";
 import { cleanupScope } from "../tests/support/scope";
 import { drainer } from "../tests/support/drained";
-import { paseoHome, pluginHost } from "../tests/support/plugin-host";
+import { paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
 import { held } from "../tests/support/gate";
 import { anInstanceOf, assertSame } from "../tests/support/same";
 
 type Event = { agentId: string | null; revision: number };
-type Subscribe = (input: { agentId?: string },
-  context: { paseo: unknown; signal: AbortSignal; push(event: Event): Promise<void> }) => unknown;
-type Toggle = (input: { agentId: string; enabled: boolean }, context: { paseo: unknown }) => Promise<{ changed: boolean }>;
-const paseo = {};
+const paseo = paseoHost();
 
 // The plugin started on its own Paseo home and the real state store, with the
 // host's view of its handlers. `stop()` stops it the way the host does, once.
@@ -31,16 +28,16 @@ async function plugin(t: TestContext, prefix: string) {
   const stop = async () => { if (!stopped) { stopped = true; await stopPlugin(); } };
   scope.defer(stop);
   const toggle = (agentId: string, enabled: boolean) =>
-    host.handler<Toggle>(toggleRpc.name)({ agentId, enabled }, { paseo });
+    host.handler(toggleRpc)({ agentId, enabled }, { paseo });
   // A subscriber as the host connects one: the events it pushed, in order,
-  // each checked against the contract the client parses them with.
-  // `push`, when given, is the host's delivery of each event instead.
+  // each parsed by the fake host with the contract the client parses them
+  // with. `push`, when given, is the host's delivery of each event instead.
   const subscribe = (input: { agentId?: string } = {}, push?: (event: Event) => Promise<void>) => {
     const events: Event[] = [];
     const controller = new AbortController();
-    const result = host.handler<Subscribe>(stateChangedSubscription.name)(input, {
+    const result = host.handler(stateChangedSubscription)(input, {
       paseo, signal: controller.signal,
-      push: push ?? (async event => { events.push(stateChangedSubscription.event.parse(event)); }),
+      push: push ?? (async event => { events.push(event); }),
     });
     // How the subscription ended, once it has; the host closes it then.
     const ended = Promise.resolve(result).then(() => null, (error: unknown) => error);
