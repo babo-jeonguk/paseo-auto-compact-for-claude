@@ -4,24 +4,22 @@
 // any other failure is the probe's own.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createServer } from 'node:net';
-import { EventEmitter, once } from 'node:events';
+import { createServer, Socket } from 'node:net';
+import { once } from 'node:events';
 import WebSocket from 'ws';
 import { accepting } from './simulation/fixture.mjs';
 import { cleanupScope } from './support/scope.ts';
 
 const coded = (code) => Object.assign(new Error(code), { code });
 
-// A WebSocket whose connection fails with `error` before any answer, as the
-// socket reports a port's refusal or another connect failure. It reports the
-// failure as soon as the probe listens for it, so the test waits on nothing.
-const failingWith = (error) => class extends EventEmitter {
-  on(event, listener) {
-    super.on(event, listener);
-    if (event === 'error') this.emit('error', error);
-    return this;
+// The real WebSocket, whose connection fails with `error` before any answer,
+// as a port's refusal or another connect failure reaches it: the socket it
+// connects through is destroyed with that error, which Node reports once the
+// request listens for it.
+const failingWith = (error) => class extends WebSocket {
+  constructor(url) {
+    super(url, { createConnection: () => new Socket().destroy(error) });
   }
-  terminate() {}
 };
 
 test('a connection the port accepts and then resets is not yet a daemon that accepts', async (t) => {
