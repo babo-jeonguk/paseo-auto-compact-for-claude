@@ -1,292 +1,262 @@
-// The harness's run scope (tests/simulation/scope.mjs): the one owner of what a
-// simulation or E2E run acquires, how it is released, and how every failure
-// reaches the run's reports. The contract (C1–C7) is in docs/testing.md.
+// The harness's run (tests/simulation/scope.mjs): a simulation or E2E runner is
+// sequential, a scope is the releases one function call registered, an
+// interrupt is an abort of the run's signal, and the run's end is one function
+// that always writes its reports and exits.
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { readFile, readdir } from 'node:fs/promises';
-import { join } from 'node:path';
 import { test } from 'node:test';
-import { Abandoned, ScopeClosed, TimedOut, createRun, publishReports, runScope } from './simulation/scope.mjs';
-import { held } from './support/gate.ts';
-import { anInstanceOf, sameAs } from './support/same.ts';
+import { DeadlineExceeded, Stopped } from '../server/deadline.ts';
+import { Interrupted, TimedOut, bounded, runHarness } from './simulation/scope.mjs';
+import { drainer } from './support/drained.ts';
+import { gate, held } from './support/gate.ts';
+import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
-import { waitFor } from './simulation/fixture.mjs';
 import { fakeTimers } from './support/timers.ts';
+import { waitAll } from '../shared/wait-all.ts';
 
-// A process stand-in: signals are emitted by the test, and exit is recorded.
+// A process stand-in: the test emits its signals, and its exits and stderr are
+// recorded. An exit ends nothing here, so a test reads what the run did next.
 function fakeProcess() {
   const host = new EventEmitter();
-  host.exitCode = undefined;
-  host.exits = [];
+  Object.assign(host, { exitCode: undefined, exits: [], errors: [] });
   host.exit = code => { host.exits.push(code); };
+  host.stderr = { write: (text, done) => { if (text) host.errors.push(text); done?.(); } };
+  host.stdout = { write: (text, done) => { done?.(); } };
   return host;
 }
-const setup = () => {
+// Starts a run on fakes; `published` holds each outcome the run handed to its
+// reports, as the run's one synchronous write.
+function start(work, options = {}) {
   const timers = fakeTimers();
   const host = fakeProcess();
-  const run = createRun({ timers, process: host });
-  return { timers, host, run };
-};
+  const published = [];
+  const done = runHarness(work, { timers, process: host, publish: outcome => { published.push(outcome); }, ...options });
+  return { timers, host, published, done };
+}
 
-test('releases run in reverse registration order, and a failed release does not stop the rest (C2)', async () => {
-  const { run } = setup();
+test('releases run in reverse registration order, a failed release does not stop the rest, and every failure is reported', async () => {
   const order = [];
-  await run.acquire('a', async () => 'A', async () => { order.push('a'); });
-  run.defer('b', async () => { order.push('b'); throw new Error('b failed'); });
-  await run.acquire('c', async () => 'C', async () => { order.push('c'); });
-  const failures = await run.end();
-  assert.deepEqual(order, ['c', 'b', 'a']);
-  assert.deepEqual(failures.map(failure => failure.error.message), ['b failed']);
-  run.removeSignalHandlers();
-});
-
-test('a failed start registers nothing and its rejection reaches the caller (C1)', async () => {
-  const { run } = setup();
-  const failure = new Error('could not start');
-  await assert.rejects(run.acquire('x', async () => { throw failure; }, async () => assert.fail('nothing to release')),
-    sameAs(failure));
-  assert.deepEqual(await run.end(), []);
-  assert.deepEqual(run.failures, [], 'the caller received the failure, so the run does not record it again');
-  run.removeSignalHandlers();
-});
-
-test('own hands a failure that came before its deadline to the caller alone (C3)', async () => {
-  const { run } = setup();
-  const failure = new Error('ENOENT, which the caller treats as absent');
-  await assert.rejects(run.own('read', Promise.reject(failure), { ms: 1000 }), sameAs(failure));
-  assert.deepEqual(run.failures, []);
-  await run.end();
-  run.removeSignalHandlers();
-});
-
-test('a value that resolves after the scope began ending is released at once, and the acquirer gets ScopeClosed (C1, C6)', async (t) => {
-  const { run } = setup();
-  const start = held(cleanupScope(t));
-  const released = [];
-  const acquiring = run.acquire('late', () => start.promise, async value => { released.push(value); });
-  const ending = run.end();
-  start.resolve('L');
-  await assert.rejects(acquiring, sameAs(anInstanceOf(ScopeClosed, { what: 'late' })));
-  await ending;
-  assert.deepEqual(released, ['L']);
-  run.removeSignalHandlers();
-});
-
-test('replace releases the old value, calls onStopped, and keeps the position ahead of later registrations', async () => {
-  const { run } = setup();
-  const order = [];
-  const generation = await run.acquire('daemon', async () => 1, async value => { order.push(`daemon ${value}`); });
-  await run.acquire('browser', async () => 'B', async () => { order.push('browser'); });
-  await generation.replace(async () => 2, { onStopped: async () => { order.push('stopped'); } });
-  assert.equal(generation.value, 2);
-  await run.end();
-  assert.deepEqual(order, ['daemon 1', 'stopped', 'browser', 'daemon 2']);
-  run.removeSignalHandlers();
-});
-
-test('a failed old release rejects replace and starts nothing new', async () => {
-  const { run } = setup();
-  const failure = new Error('old would not stop');
-  const generation = await run.acquire('daemon', async () => 1, async () => { throw failure; });
-  await assert.rejects(generation.replace(async () => assert.fail('must not start')), sameAs(failure));
-  assert.deepEqual(await run.end(), []);
-  run.removeSignalHandlers();
-});
-
-test('after the first signal, replace and acquire are refused, and the run records the interrupt (C6)', async () => {
-  const { run, host } = setup();
-  const generation = await run.acquire('daemon', async () => 1, async () => {});
-  host.emit('SIGINT');
-  assert.equal(run.interrupted, 'SIGINT');
+  const workFailure = new Error('work failed'), releaseFailure = new Error('b failed');
+  const { done, host, published } = start(async scope => {
+    scope.add('a', () => { order.push('a'); });
+    scope.add('b', () => { order.push('b'); throw releaseFailure; });
+    assert.equal(await scope.use('c', async () => 'C', value => { order.push(value); }), 'C');
+    throw workFailure;
+  });
+  const outcome = await done;
+  assert.deepEqual(order, ['C', 'b', 'a']);
+  assertSame(outcome, { result: 'failed', interrupted: null,
+    failures: [{ phase: 'work', error: workFailure }, { phase: 'release', name: 'b', error: releaseFailure }] });
+  assertSame(published, [outcome]);
   assert.equal(host.exitCode, 1);
-  assert(run.signal.aborted);
-  await assert.rejects(generation.replace(async () => 2), sameAs(anInstanceOf(ScopeClosed)));
-  await assert.rejects(run.acquire('more', async () => 3, async () => {}), sameAs(anInstanceOf(ScopeClosed)));
-  await run.end();
-  run.removeSignalHandlers();
+  assert.deepEqual(host.exits, [1]);
 });
 
-test('a second signal exits at once with 130 (C6)', () => {
-  const { run, host } = setup();
+test('a run with no failure passes, publishes once and exits 0', async () => {
+  const { done, host, published } = start(async scope => { scope.add('a', () => {}); });
+  const outcome = await done;
+  assertSame(outcome, { result: 'passed', interrupted: null, failures: [] });
+  assert.equal(published.length, 1);
+  assert.deepEqual(host.exits, [0]);
+});
+
+test('a failed acquisition registers nothing and reaches its caller', async () => {
+  const failure = new Error('could not start');
+  const { done } = start(async scope => {
+    await assert.rejects(scope.use('x', async () => { throw failure; }, () => assert.fail('nothing to release')), sameAs(failure));
+  });
+  assert.equal((await done).result, 'passed');
+});
+
+test('a child scope releases before its caller goes on, and rethrows the work\'s failure with each release failure', async () => {
+  const order = [];
+  const workFailure = new Error('check failed'), releaseFailure = new Error('inner release failed');
+  const { done } = start(async scope => {
+    scope.add('outer', () => { order.push('outer'); });
+    await assert.rejects(scope.within(async child => {
+      child.add('inner', () => { order.push('inner'); throw releaseFailure; });
+      throw workFailure;
+    }), sameAs(anInstanceOf(AggregateError, { errors: [workFailure, releaseFailure] })));
+    order.push('next');
+    assert.equal(await scope.within(async () => 'value'), 'value');
+  });
+  assert.equal((await done).result, 'passed');
+  assert.deepEqual(order, ['inner', 'next', 'outer']);
+});
+
+test('a release that does not end fails at its limit and the next release still runs', async (t) => {
+  const drained = drainer();
+  const stuck = held(cleanupScope(t));
+  const order = [];
+  const { done, timers } = start(async scope => {
+    scope.add('first', () => { order.push('first'); });
+    scope.add('stuck', () => stuck.promise, { ms: 1000 });
+  });
+  await drained();
+  await timers.tick(999);
+  await drained();
+  assert.deepEqual(order, [], 'the release is still waited for one millisecond before its limit');
+  await timers.tick(1);
+  const outcome = await done;
+  assert.deepEqual(order, ['first']);
+  assertSame(outcome.failures, [{ phase: 'release', name: 'stuck', error: anInstanceOf(TimedOut, { what: 'release stuck', ms: 1000 }) }]);
+});
+
+test('the first signal aborts the run: a value still acquired is registered and released, and nothing new starts', async (t) => {
+  const drained = drainer();
+  const acquiring = gate(cleanupScope(t));
+  const order = [];
+  const { done, host } = start(async scope => {
+    await scope.use('slow', async () => { await acquiring.pass(); return 'v'; }, value => { order.push(`released ${value}`); });
+    order.push('after use');
+    await scope.use('next', async () => { order.push('started next'); }, () => {});
+  });
+  await acquiring.reached;
   host.emit('SIGINT');
+  acquiring.release();
+  const outcome = await done;
+  await drained();
+  assert.deepEqual(order, ['after use', 'released v']);
+  assertSame(outcome, { result: 'failed', interrupted: 'SIGINT',
+    failures: [{ phase: 'work', error: anInstanceOf(Interrupted, { signal: 'SIGINT' }) }] });
+  assert.deepEqual(host.exits, [1]);
+});
+
+test('an interrupt never cuts a release, and a second signal exits at once with 130', async (t) => {
+  const drained = drainer();
+  const releasing = gate(cleanupScope(t));
+  const waiting = gate(cleanupScope(t));
+  const { done, host } = start(async scope => {
+    scope.add('slow release', () => releasing.pass());
+    await bounded('step', () => waiting.pass(), { ms: 60_000, signal: scope.signal, timers: scope.run.timers, note: scope.run.note });
+  });
+  await waiting.reached;
+  host.emit('SIGTERM');
+  await releasing.reached;
+  await drained();
+  assert.deepEqual(host.exits, [], 'the release is still running after the interrupt');
   host.emit('SIGTERM');
   assert.deepEqual(host.exits, [130]);
-  run.removeSignalHandlers();
-  assert.equal(host.listenerCount('SIGINT'), 0);
-  assert.equal(host.listenerCount('SIGTERM'), 0);
+  releasing.release();
+  assert.equal((await done).interrupted, 'SIGTERM');
 });
 
-test('own rejects at its deadline, runs the timeout action, and keeps the late failure for the run (C3, C4)', async (t) => {
-  const { run, timers } = setup();
-  const work = held(cleanupScope(t));
-  const cancelled = [];
-  const owned = run.own('read', work.promise, { ms: 1000, onTimeout: () => { cancelled.push('cancel'); } });
-  const rejected = assert.rejects(owned, sameAs(anInstanceOf(TimedOut, { what: 'read', ms: 1000 })));
-  await timers.tick(1000);
-  await rejected;
-  assert.deepEqual(cancelled, ['cancel']);
-  const late = new Error('late read failure');
-  work.reject(late);
-  await timers.tick(0);
-  assert(run.failures.some(failure => failure.error === late), 'the late failure is kept for the reports');
-  await run.end();
-  run.removeSignalHandlers();
-});
-
-test('own on the foreground signal ends at the interrupt; a release is not cut by it (D29-01)', async (t) => {
-  const { run, host, timers } = setup();
-  const foreground = run.own('rpc', new Promise(() => {}), { ms: 60_000 });
-  const closing = held(cleanupScope(t));
-  const closed = [];
-  await run.acquire('client', async () => 'C', async () => { await closing.promise; closed.push('client'); });
-  await run.acquire('app', async () => 'A', async () => { closed.push('app'); });
+test('after an interrupt the post-release checks and retention are skipped, and the leak check still runs', async (t) => {
+  const waiting = gate(cleanupScope(t));
+  const ran = [];
+  const { done, host } = start(async scope => {
+    await bounded('step', () => waiting.pass(), { ms: 60_000, signal: scope.signal, timers: scope.run.timers, note: scope.run.note });
+  }, { postRelease: () => { ran.push('post-release'); }, leakCheck: () => { ran.push('leak'); }, retention: () => { ran.push('retention'); } });
+  await waiting.reached;
   host.emit('SIGINT');
-  await assert.rejects(foreground, sameAs(anInstanceOf(ScopeClosed)));
-  const ending = run.end();
-  await timers.tick(0);
-  assert.deepEqual(closed, ['app'], 'the app is released first, as registered last');
-  closing.resolve();
-  await ending;
-  assert.deepEqual(closed, ['app', 'client'], 'the client release finishes though the foreground signal aborted');
-  run.removeSignalHandlers();
+  await done;
+  assert.deepEqual(ran, ['leak']);
 });
 
-test('a hung release is bounded and the next release still runs (C2, C4)', async () => {
-  const { run, timers } = setup();
-  const order = [];
-  run.defer('first', async () => { order.push('first'); });
-  run.defer('hung', () => new Promise(() => {}));
-  const ending = run.end();
-  await timers.jump(30_000);
-  const failures = await ending;
-  assert.deepEqual(order, ['first']);
-  assert.equal(failures.length, 1);
-  sameAs(anInstanceOf(TimedOut, { what: 'hung' }))(failures[0].error);
-  run.removeSignalHandlers();
+test('the end runs post-release checks, the leak check and retention in order, and retention only for a run with no failure', async () => {
+  const ran = [];
+  const hooks = { postRelease: () => { ran.push('post-release'); }, leakCheck: () => { ran.push('leak'); }, retention: () => { ran.push('retention'); } };
+  await start(async scope => { scope.add('a', () => { ran.push('release'); }); }, hooks).done;
+  assert.deepEqual(ran, ['release', 'post-release', 'leak', 'retention']);
+  ran.length = 0;
+  const leak = new Error('port still open');
+  const outcome = await start(async () => {}, { ...hooks, leakCheck: () => { throw leak; } }).done;
+  assert.deepEqual(ran, ['post-release']);
+  assertSame(outcome.failures, [{ phase: 'leak', error: leak }]);
 });
 
-test('a child rethrows its work failure first, then its release failures (C3)', async () => {
-  const { run } = setup();
-  const work = new Error('scenario failed');
-  const release = new Error('proxy close failed');
-  await assert.rejects(run.child('scenario', async child => {
-    child.defer('proxy', async () => { throw release; });
-    throw work;
-  }), sameAs(anInstanceOf(AggregateError, { errors: [work, release] })));
-  await run.end();
-  run.removeSignalHandlers();
-});
-
-test('a child operation that fails after the child ended reaches the run (D29-02)', async (t) => {
-  const { run, timers } = setup();
-  const wait = held(cleanupScope(t));
-  const rpc = new Error('rpc failed');
-  await assert.rejects(run.child('scenario', async child => {
-    child.own('events', wait.promise, { ms: 60_000 });
-    throw rpc;
-  }), sameAs(rpc));
-  const late = new Error('event wait failed late');
-  wait.reject(late);
-  await timers.tick(0);
-  assert(run.failures.some(failure => failure.error === late));
-  await run.end();
-  run.removeSignalHandlers();
-});
-
-test('work a child left behind keeps its deadline after the child ended, and its cancel runs (C4)', async (t) => {
-  const { run, timers } = setup();
-  const wait = held(cleanupScope(t));
-  const cancelled = [];
-  await run.child('scenario', async child => {
-    child.own('events', wait.promise, { ms: 1000, onTimeout: () => { cancelled.push('events'); } });
-  });
-  await timers.tick(1000);
-  assert.deepEqual(cancelled, ['events']);
-  await run.end();
-  run.removeSignalHandlers();
-});
-
-test('a wait a child left behind that ends with the child is not a failure (C3)', async () => {
-  const { run, timers } = setup();
-  await run.child('scenario', async child => {
-    child.own('events', waitFor(async () => false, 'events', 60_000, { scope: child, timers }), { ms: 60_000 });
-  });
-  await timers.tick(0);
-  assert.deepEqual(run.failures, []);
-  await run.end();
-  run.removeSignalHandlers();
-});
-
-test('runScope orders work, release, post-release checks, leak check, retention and publication', async () => {
+test('work left behind at a deadline is not followed: its own failure is noted, the abort it honours is not', async (t) => {
   const timers = fakeTimers();
-  const host = fakeProcess();
-  const run = createRun({ timers, process: host });
-  const order = [];
-  const outcome = await runScope(async scope => {
-    scope.defer('fixture', async () => { order.push('release'); });
-    order.push('work');
-    throw new Error('check failed');
-  }, {
-    run,
-    postRelease: async () => { order.push('post-release'); },
-    retention: async () => { order.push('retention'); },
-    publish: async published => { order.push('publish'); assert.equal(published.failures[0].phase, 'work'); },
-  });
-  assert.deepEqual(order, ['work', 'release', 'post-release', 'retention', 'publish']);
-  assert.equal(outcome.failures[0].error.message, 'check failed');
-  run.removeSignalHandlers();
-});
-
-test('an owned operation still pending at the end is recorded as abandoned before publication', async () => {
-  const timers = fakeTimers();
-  const host = fakeProcess();
-  const run = createRun({ timers, process: host });
-  const outcome = runScope(async scope => {
-    const stuck = scope.own('stuck', new Promise(() => {}), { ms: 1000 });
-    const rejected = assert.rejects(stuck, sameAs(anInstanceOf(TimedOut)));
-    await timers.tick(1000);
-    await rejected;
-  }, { run, settleMs: 15_000, publish: async () => {} });
-  await timers.jump(15_000);
-  const published = await outcome;
-  assert(published.failures.some(failure => failure.error instanceof Abandoned && failure.error.what === 'stuck'));
-  run.removeSignalHandlers();
-});
-
-test('a failure after the snapshot is reported outside the reports and fails the exit code', async (t) => {
-  const timers = fakeTimers();
-  const host = fakeProcess();
-  const reported = [];
-  const run = createRun({ timers, process: host, onLateFailure: failure => { reported.push(failure.error); } });
-  const work = held(cleanupScope(t));
-  const read = run.own('read', work.promise, { ms: 10 });
-  const rejected = assert.rejects(read, sameAs(anInstanceOf(TimedOut)));
-  await timers.tick(10);
-  await rejected;
-  run.snapshot();
-  const late = new Error('after the reports');
-  work.reject(late);
+  const notes = [];
+  const options = { ms: 1000, timers, note: failure => notes.push(failure) };
+  const late = held(cleanupScope(t));
+  const failing = bounded('read', () => late.promise, options);
+  // Work that honours its signal rejects with the reason, or with an AbortError carrying it.
+  const honouring = wrap => bounded('poll', signal => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(wrap(signal.reason)), { once: true });
+  }), options);
+  const settled = waitAll([failing, honouring(reason => reason),
+    honouring(reason => Object.assign(new Error('aborted', { cause: reason }), { code: 'ABORT_ERR' }))]
+    .map(wait => wait.then(() => assert.fail('each wait ends at its limit'), error => error)));
   await timers.tick(0);
-  assert.equal(host.exitCode, 1);
-  assert.deepEqual(reported, [late]);
-  run.removeSignalHandlers();
+  await timers.tick(999);
+  await timers.tick(1);
+  const errors = await settled;
+  assertSame(errors, [anInstanceOf(TimedOut, { what: 'read', ms: 1000 }), anInstanceOf(TimedOut, { what: 'poll' }), anInstanceOf(TimedOut, { what: 'poll' })]);
+  const failure = new Error('the read failed after its deadline');
+  late.reject(failure);
+  await timers.tick(0);
+  assertSame(notes, [{ phase: 'late', name: 'read', error: failure }]);
 });
 
-test('publication writes every file from one snapshot, and a superseded write never lands (D29-03)', async (t) => {
-  const directory = await cleanupScope(t).folder('compact-publish-');
-  {
-    const { run, host } = setup();
-    const outcome = { result: 'passed', interrupted: null };
-    const files = [
-      { path: join(directory, 'report.json'), render: snapshot => JSON.stringify({ result: snapshot.interrupted ? 'interrupted' : snapshot.result }) },
-      { path: join(directory, 'junit.xml'), render: snapshot => `<testsuite interrupted="${Boolean(snapshot.interrupted)}"/>` },
-    ];
-    const publishing = publishReports(run, outcome, files);
-    host.emit('SIGTERM');
-    await publishing;
-    assert.equal(JSON.parse(await readFile(join(directory, 'report.json'), 'utf8')).result, 'interrupted');
-    assert.match(await readFile(join(directory, 'junit.xml'), 'utf8'), /interrupted="true"/);
-    assert.deepEqual((await readdir(directory)).sort(), ['junit.xml', 'report.json'], 'no temporary file is left');
-    run.removeSignalHandlers();
+test('work that fails in time reaches its caller alone, also when it fails with another wait\'s deadline', async () => {
+  const timers = fakeTimers();
+  // The plugin's own deadline and stop errors are what the wait underneath ends with, so they are the ones to tell apart.
+  for (const inner of [new TimedOut('inner', 5), new DeadlineExceeded(), new Stopped()]) {
+    await assert.rejects(bounded('outer', async () => { throw inner; }, { ms: 1000, timers, note: () => assert.fail('nothing is left behind') }),
+      sameAs(inner));
   }
+  assert.equal(timers.pending, 0);
+});
+
+test('a wait that starts after the interrupt rejects with it and never starts its work', async () => {
+  const timers = fakeTimers();
+  const controller = new AbortController();
+  const reason = new Interrupted('SIGINT');
+  controller.abort(reason);
+  await assert.rejects(bounded('step', () => assert.fail('not started'), { ms: 1000, signal: controller.signal, timers, note: () => {} }),
+    sameAs(reason));
+  assert.equal(timers.pending, 0);
+});
+
+test('a failure with no caller is reported: in the reports before they are written, on stderr with a failing exit code after', async (t) => {
+  const failure = new Error('socket error'), afterwards = new Error('failed after the reports');
+  let note;
+  const { done, host, published } = start(async scope => {
+    note = scope.run.note;
+    note({ phase: 'event', name: 'proxy', error: failure });
+  });
+  const outcome = await done;
+  assertSame(outcome.failures, [{ phase: 'event', name: 'proxy', error: failure }]);
+  note({ phase: 'late', name: 'read', error: afterwards });
+  assertSame(published, [outcome]);
+  assert.equal(outcome.failures.length, 1, 'the published outcome is not changed afterwards');
+  assert.equal(host.errors.length, 1);
+  assert.equal(host.exitCode, 1);
+  t.diagnostic(host.errors[0]);
+});
+
+test('an end that outlasts its one outer limit still publishes a failed outcome and exits 1', async (t) => {
+  const drained = drainer();
+  const stuck = held(cleanupScope(t));
+  const { timers, host, published } = start(async scope => {
+    scope.add('stuck', () => stuck.promise, { ms: 60_000 });
+  }, { teardownMs: 5000 });
+  await drained();
+  await timers.tick(4999);
+  await drained();
+  assert.deepEqual(published, []);
+  await timers.tick(1);
+  await drained();
+  assertSame(published, [{ result: 'failed', interrupted: null,
+    failures: [{ phase: 'teardown', error: anInstanceOf(TimedOut, { what: 'the run\'s end', ms: 5000 }) }] }]);
+  assert.deepEqual(host.exits, [1]);
+  assert.equal(timers.now(), 5000);
+});
+
+test('a report write that throws, or is not synchronous, fails the exit code on stderr', async () => {
+  const failure = new Error('disk full');
+  for (const publish of [() => { throw failure; }, async () => {}]) {
+    const { done, host } = start(async () => {}, { publish });
+    await done;
+    assert.equal(host.errors.length, 1);
+    assert.deepEqual(host.exits, [1]);
+  }
+});
+
+test('a signal after the reports are written exits at once with 130', async () => {
+  const { done, host } = start(async () => {});
+  await done;
+  host.emit('SIGINT');
+  assert.deepEqual(host.exits, [0, 130]);
 });
