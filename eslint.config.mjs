@@ -607,7 +607,7 @@ export const projectRules = [
     // The simulation and E2E suites drive real processes; a fake built with a
     // double assertion there still drifts from what it stands in for.
     files: processSuites,
-    rules: { "no-restricted-syntax": ["error", ...doubleAssertionRules] },
+    rules: { "no-restricted-syntax": ["error", ...doubleAssertionRules, ...droppedErrorRules, ...discardedOutcomeRules] },
   },
 ];
 

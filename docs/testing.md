@@ -126,6 +126,16 @@ Results are written under `test-results/<platform>-<arch>/paseo-<version>/`:
 
 After the scenarios, the run reads the plugin's log. Paseo keeps it in each daemon's memory, numbered from 1, so a restart first reads the outgoing daemon's log and the final check reads the running one (`pluginLogOfRun` in `tests/e2e/common.mjs`); a log with a missing, repeated or lost first entry fails the run. What a daemon logs while it stops is not covered, and neither is a worker Paseo's supervisor replaced on its own: the new worker numbers its log from 1, so the check cannot tell it from the first. Then each scenario declares the reports it causes by subject and kind (`matchPluginReports` in `tests/e2e/common.mjs`, which the E2E runs use too), and any other report, or a declared one that never came, fails the run. The command exits nonzero for failed setup, a failed scenario, a plugin log that does not match its declared reports, an OS or Claude Code version mismatch or failed cleanup. It never turns missing tools or unsupported native execution into a pass. Report files are ignored by Git and excluded from npm packages. Save a run's directory elsewhere if you want to compare multiple runs locally.
 
+### The run
+
+Every simulation and E2E script runs as one sequential run (`runProcess` in `tests/simulation/scope.mjs`), so nothing it starts outlives the step that owns it:
+
+- What a script starts is registered with its scope as it is started and released in reverse order when the run ends, however it ends. A scenario gets a scope of its own, released when the scenario ends. A release that fails is kept as a failure and the next one still runs.
+- A wait has a limit and retries only what its caller names as "not yet" (`waitFor`'s `retry`); any other error ends the wait as that error. Lint rejects a handler that drops an error in these suites as it does in product code.
+- A process is stopped in a straight line: ask, wait up to the grace, force the tree, wait again, and report one outcome (`tests/simulation/process-tree.mjs`). A process, process group or port still there after the releases fails the run as a leak.
+- The first SIGINT or SIGTERM ends the work and the run still releases everything and writes its reports; a second one exits at once with 130.
+- The reports are written once, synchronously, after the releases; a failure of setup, a release or the leak check appears in `report.json` under `failures` and in `junit.xml` as its own case. One limit covers everything after the work, so a hung release ends as a failed report and not as a hung job. The temporary root is removed only after a run with no failure.
+
 ## Options and version updates
 
 Run only the native simulation:

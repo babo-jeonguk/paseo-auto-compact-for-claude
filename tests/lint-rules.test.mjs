@@ -396,7 +396,7 @@ test('server code and unit tests combine waits only through waitAll', () => {
 
 // A handler that takes no error cannot classify one, so it drops every
 // failure that reaches it, whatever comment stands beside it.
-test('product code and unit tests drop no error', () => {
+test('product code, unit tests and the process suites drop no error', () => {
   const dropped = /drops an error[^]*CODING_STANDARDS\.md "Errors are classified"/;
   const shapes = [
     'try { await run(); } catch { await report(); }',
@@ -416,7 +416,7 @@ test('product code and unit tests drop no error', () => {
   const files = ['client/a.ts', 'client/nested/a.tsx', 'index.client.tsx', 'server/a.ts', 'shared/a.ts', 'scripts/a.mjs',
     'index.server.ts', 'server/deadline.ts', 'server/a.test.ts', 'server/nested/a.test.ts', 'scripts/a.test.ts',
     'tests/a.test.mjs', 'tests/nested/a.test.mjs', 'client/nested/a.test.tsx', 'tests/support/a.ts',
-    'tests/support/scope.ts', 'tests/fixtures/a.generate.mts', 'tests/unit.mjs'];
+    'tests/support/scope.ts', 'tests/fixtures/a.generate.mts', 'tests/unit.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'];
   for (const file of files) {
     for (const code of shapes) flags(file, code, dropped);
     for (const code of [
@@ -432,7 +432,7 @@ test('product code and unit tests drop no error', () => {
   }
   // Where the combinators are allowed, a discarded allSettled is its own
   // finding: it keeps every outcome and then drops them all.
-  for (const file of ['client/a.ts', 'index.client.tsx', 'scripts/a.mjs', 'tests/unit.mjs']) {
+  for (const file of ['client/a.ts', 'index.client.tsx', 'scripts/a.mjs', 'tests/unit.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs']) {
     for (const code of ['await Promise.allSettled(works);', 'Promise.allSettled(works);', 'void Promise.allSettled(works);'])
       flags(file, code, dropped);
     passes(file, 'const outcomes = await Promise.allSettled(works);');
@@ -441,7 +441,6 @@ test('product code and unit tests drop no error', () => {
   // runtime's arguments, so it is a handler that takes them.
   for (const code of shapes) flags('server/observer-source.mjs', code, dropped);
   passes('server/observer-source.mjs', "on('command.run', run).catch(async ($, e, next) => refuse(next.error));");
-  for (const code of shapes) passes('tests/simulation/a.mjs', code);
 });
 
 // An error told apart only by its wording can be classified, tested and
@@ -946,8 +945,8 @@ test('each group of files ends with every selector it is meant to have', async (
     'tests/support/a.ts': testSupport,
     'tests/support/scope.ts': testSupport.filter(rule => rule !== g.delayedTimeout),
     'tests/support/gate.ts': testSupport.filter(rule => rule !== g.capturedResolver),
-    'tests/simulation/a.mjs': [],
-    'tests/e2e/a.mjs': [],
+    'tests/simulation/a.mjs': [...g.droppedErrorRules, ...g.discardedOutcomeRules],
+    'tests/e2e/a.mjs': [...g.droppedErrorRules, ...g.discardedOutcomeRules],
   };
   const eslint = new ESLint({ cwd: root });
   for (const [file, rules] of Object.entries(expected)) {
