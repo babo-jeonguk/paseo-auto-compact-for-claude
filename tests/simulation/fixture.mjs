@@ -63,7 +63,7 @@ const CLOSE_MS = CLIENT_CLOSE_MS + GRACEFUL_MS + 15_000;
 // port refuses or it answers the upgrade with 503, as every pinned Paseo does
 // until it accepts connections. Any other answer is for the one real connect
 // to judge, and any other failure is the probe's own.
-function accepting(url, WebSocket, signal) {
+export function accepting(url, WebSocket, signal) {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(url);
     let settled = false;
