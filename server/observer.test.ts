@@ -102,7 +102,7 @@ test('observer session preparation preserves provider environment and ignores hi
   assert.equal(f.observer.startedHere('missing', launch), false);
   assert(f.prepared.env.CLAUDE_CODE_PLUGIN_DIRS.startsWith('/existing' + delimiter));
   assert.deepEqual(await f.observer.prepareSession(f.request, false), { request: f.request, failures: [] });
-  const history = claudeOpenRequest(f.home, { purpose: 'history' });
+  const history = claudeOpenRequest(f.home, { purpose: 'history', labels: { ...f.request.labels }, env: f.request.env });
   assert.deepEqual(await f.observer.prepareSession(history, true), { request: history, failures: [] });
   assert.equal(await ready(f.observer, f.agent, 1_060_000), null);
   assert.equal((await ready(f.observer, f.agent, 4_600_000))?.reason, 'idle_delay_exceeds_cache');
