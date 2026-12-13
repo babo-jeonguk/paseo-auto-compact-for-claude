@@ -59,10 +59,16 @@ const GRACEFUL_MS = STOP_COMMAND_MS + 30_000;
 // The fixture's whole release: the client's close and the slowest stop.
 const CLOSE_MS = CLIENT_CLOSE_MS + GRACEFUL_MS + 15_000;
 
+// The socket errors of a port that is not taking connections yet: it refuses,
+// or (on Windows) it accepts and then resets a connection that reaches a
+// force-stopped daemon's listener while it is torn down, or a daemon still
+// starting.
+const NOT_LISTENING_YET = new Set(['ECONNREFUSED', 'ECONNRESET']);
+
 // Whether the daemon at `url` takes WebSocket connections yet: null while its
-// port refuses or it answers the upgrade with 503, as every pinned Paseo does
-// until it accepts connections. Any other answer is for the one real connect
-// to judge, and any other failure is the probe's own.
+// port is not taking connections or it answers the upgrade with 503, as every
+// pinned Paseo does until it accepts connections. Any other answer is for the
+// one real connect to judge, and any other failure is the probe's own.
 export function accepting(url, WebSocket, signal) {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(url);
@@ -83,7 +89,11 @@ export function accepting(url, WebSocket, signal) {
     });
     // Ending the probe closes its socket before the connection is made, which
     // the socket reports as an error of its own once the probe has its answer.
-    socket.on('error', error => { if (!settled) settle(error.code === 'ECONNREFUSED' ? resolve : reject, error.code === 'ECONNREFUSED' ? null : error); });
+    socket.on('error', error => {
+      if (settled) return;
+      if (NOT_LISTENING_YET.has(error.code)) settle(resolve, null);
+      else settle(reject, error);
+    });
   });
 }
 
