@@ -715,15 +715,6 @@ export default defineConfig([
       // `async` on a fake or a wrapper turns a synchronous throw into a
       // rejection, which is the contract the caller handles.
       "@typescript-eslint/require-await": "off",
-      // Stored and remote data is validated with zod schemas at the boundary
-      // (CODING_STANDARDS.md "Durable state stays compatible"); the transcript
-      // scan checks each field it reads. Flagging every `any` from JSON.parse
-      // adds casts, not checks.
-      "@typescript-eslint/no-unsafe-argument": "off",
-      "@typescript-eslint/no-unsafe-assignment": "off",
-      "@typescript-eslint/no-unsafe-call": "off",
-      "@typescript-eslint/no-unsafe-member-access": "off",
-      "@typescript-eslint/no-unsafe-return": "off",
     },
   },
   {

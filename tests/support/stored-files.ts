@@ -17,8 +17,8 @@ export const readLegacyState = async (path: string) => LegacyStateSchema.parse(a
 // The launch manifest (`current.json`) of a conversation's observer folder.
 export const readManifest = async (parent: string) => ManifestSchema.parse(await json(join(parent, "current.json")));
 // A launch's ledger, from its folder or from the text the Mod wrote.
-export const ledgerOf = (text: string) => LedgerSchema.parse(JSON.parse(text));
-export const readLedger = async (launch: string) => ledgerOf(await readFile(join(launch, "ledger.json"), "utf8"));
+export const parseLedger = (text: string) => LedgerSchema.parse(JSON.parse(text));
+export const readLedger = async (launch: string) => parseLedger(await readFile(join(launch, "ledger.json"), "utf8"));
 
 type RequestKind = ParsedObserverRequest["kind"];
 // A launch's request file as the Mod reads it. Given `kind`, the read fails

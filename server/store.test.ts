@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { createCachedStore, createStore, StateUnreadable } from "./store";
 import type { State, StateStore } from "./model";
@@ -12,6 +13,7 @@ import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { held } from "../tests/support/gate";
 import { present } from "../tests/support/present";
 import { anInstanceOf, sameAs } from "../tests/support/same";
+import { readLegacyState, readState } from "../tests/support/stored-files";
 
 const released = new URL("../tests/fixtures/state-v1.0.2.json", import.meta.url);
 // v1.0.2's own state schema, verbatim: what a rollback reads.
@@ -107,7 +109,7 @@ test("migration expires old pending work while preserving settings-independent o
 test("the state v1.0.2 really wrote migrates to legacy history and keeps every guard", async (t) => {
   const root = await cleanupScope(t).folder("compact-v1.0.2-");
   const path = join(root, "state.json");
-  const legacy = JSON.parse(await readFile(released, "utf8"));
+  const legacy = await readLegacyState(fileURLToPath(released));
   await writeFile(path, JSON.stringify(legacy));
   const store = createStore(path), migrated = await store.read();
   assert.deepEqual(await store.read(), migrated, "migration IDs must be deterministic");
@@ -121,9 +123,10 @@ test("the state v1.0.2 really wrote migrates to legacy history and keeps every g
   assert.deepEqual(migrated.disabled, ["off"]);
   const job = (id: string) => present(migrated.jobs.find(entry => entry.agentId === id), `${id}'s job`);
   assert.equal(job("reserved").status, "scheduled");
-  assert.deepEqual(job("skipped").skip, legacy.jobs.find((entry: { agentId: string }) => entry.agentId === "skipped").skip);
+  assert.deepEqual(job("skipped").skip,
+    present(legacy.jobs.find(entry => entry.agentId === "skipped"), "the skipped legacy job").skip);
   await store.write(syncJobs(migrated));
-  const written = JSON.parse(await readFile(path, "utf8"));
+  const written = await readState(path);
   assert.equal(written.version, 1, "additive fields keep the version v1.0.2 reads");
   assert.deepEqual(await createStore(path).read(), migrated);
   await assert.rejects(store.write({ ...migrated, operations: [migrated.operations[0], migrated.operations[0]] }),

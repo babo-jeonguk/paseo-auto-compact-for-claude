@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createDurableWrites, type DurableFiles } from "./durable";
 import { createScheduler } from "./scheduler";
 import { Stopped } from "./deadline";
@@ -21,6 +21,7 @@ import { claudeOpenRequest } from "../tests/support/open-request";
 import { paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
 import contribute from "../index.server";
 import { createHash } from "node:crypto";
+import { readManifest, readState } from "../tests/support/stored-files";
 
 // A plugin reload under one daemon: the host stops the old instance, which
 // closes its durable writes and drains them, and starts the next one only once
@@ -51,7 +52,7 @@ function instance(scope: CleanupScope, path: string, files?: DurableFiles, gatew
   const stop = () => { writes.close(error => { torndown.push(error); }); scheduler.stop(); return writes.drain(); };
   return { writes, scheduler, stop, torndown };
 }
-const stored = async (path: string): Promise<State> => JSON.parse(await readFile(path, "utf8"));
+const stored = (path: string): Promise<State> => readState(path);
 
 test("a state write already issued when the plugin stops lands before the next instance starts", async (t) => {
   const scope = cleanupScope(t);
@@ -246,7 +247,7 @@ test("the plugin's stop resolves only once a write it had already issued has lan
   held.release();
   assert.equal(await stopped, true, "the stop waited for the issued rename");
   await opening;
-  assert.equal(typeof JSON.parse(await readFile(f.manifest, "utf8")).launchId, "string");
+  assert.equal(typeof (await readManifest(dirname(f.manifest))).launchId, "string");
 });
 
 test("the plugin's stop closes its writes first, so a publication not yet issued never lands", async (t) => {

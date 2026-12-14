@@ -1,5 +1,6 @@
 import { open } from 'node:fs/promises';
 import { MINUTE_MS, SECOND_MS } from '../shared/units';
+import { isRecord } from '../shared/records';
 
 // Claude's two cache-write lifetimes.
 const SHORT_TTL_MINUTES = 5;
@@ -29,30 +30,40 @@ interface Evidence { ttlMinutes: number; observedAt: number; mixed: boolean }
 const fileSystemError = (error: unknown) =>
   error instanceof Error && 'code' in error && typeof error.code === 'string';
 
+// A container that is not a record reads as having no fields.
+const fields = (value: unknown): Record<string, unknown> => isRecord(value) ? value : {};
+const count = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
 // Inspired by claude-cache's transcript approach. Keep metadata only, and stop
 // at a compact boundary instead of inheriting a TTL from discarded context.
 export function transcriptTtl(text: string, sessionId: string, model: string | null, now: number): Evidence | null {
   const lines = text.split('\n');
   for (let i = lines.length - 1; i >= 0; i--) {
-    let row;
+    let row: unknown;
     // Claude appends to the transcript, so its last line can be partial; a
     // line that is not JSON is skipped, and anything else is a defect.
     try { row = JSON.parse(lines[i]); } catch (error) {
       if (error instanceof SyntaxError) continue;
       throw error;
     }
-    if (!row || row.isSidechain || (row.sessionId && row.sessionId !== sessionId)) continue;
+    if (!isRecord(row)) continue;
+    if (row.isSidechain || (row.sessionId && row.sessionId !== sessionId)) continue;
     if (row.isCompactSummary || row.compactMetadata || row.subtype === 'compact_boundary') break;
     if (row.type !== 'assistant') continue;
-    const message = row.message;
-    if (model && message?.model !== model) continue;
+    const message = fields(row.message);
+    if (model && message.model !== model) continue;
+    if (typeof row.timestamp !== 'string') continue;
     const at = Date.parse(row.timestamp);
     if (!Number.isFinite(at) || at > now + TRANSCRIPT_CLOCK_TOLERANCE_MS || now - at > TRANSCRIPT_LOOKBACK_MS) continue;
-    const creation = message?.usage?.cache_creation;
-    const five = creation?.ephemeral_5m_input_tokens, hour = creation?.ephemeral_1h_input_tokens;
-    if ((five !== undefined && (!Number.isSafeInteger(five) || five < 0)) ||
-        (hour !== undefined && (!Number.isSafeInteger(hour) || hour < 0))) continue;
-    if (five > 0 || hour > 0) return { ttlMinutes: five > 0 ? SHORT_TTL_MINUTES : LONG_TTL_MINUTES, observedAt: at, mixed: five > 0 && hour > 0 };
+    const creation = fields(fields(message.usage).cache_creation);
+    const five = creation.ephemeral_5m_input_tokens, hour = creation.ephemeral_1h_input_tokens;
+    if (five !== undefined && !count(five)) continue;
+    if (hour !== undefined && !count(hour)) continue;
+    const fivePositive = five !== undefined && five > 0;
+    const hourPositive = hour !== undefined && hour > 0;
+    if (fivePositive || hourPositive)
+      return { ttlMinutes: fivePositive ? SHORT_TTL_MINUTES : LONG_TTL_MINUTES, observedAt: at, mixed: fivePositive && hourPositive };
     // Read-only responses refresh a previously observed prefix. Continue to its
     // latest write in the same context/model; absence falls back to policy.
   }

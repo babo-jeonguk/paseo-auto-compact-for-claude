@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readFile, readdir, writeFile } from "node:fs/promises";
+import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import contribute from "../index.server";
@@ -28,6 +28,7 @@ import { testReporter } from "../tests/support/report";
 import { SubjectFailure } from "./report";
 import { gate, held } from "../tests/support/gate";
 import { paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
+import { readManifest, readRequest as readStoredRequest } from "../tests/support/stored-files";
 import { observerFake, preparedRequest, storedOperation } from "../tests/support/builders";
 import type { GatewayAgent, GatewayAgentRefetch, GatewayTimelineEvent, TimelineItem } from "./host";
 import { waitAll } from "./group";
@@ -2461,8 +2462,8 @@ async function realObserverFixture(scope: CleanupScope, now: () => number) {
 async function observerFiles(home: string, now?: () => number) {
   const parent = join(home, "plugin-data/auto-compact-for-claude/observers",
     (await readdir(join(home, "plugin-data/auto-compact-for-claude/observers")))[0]);
-  const manifest = JSON.parse(await readFile(join(parent, "current.json"), "utf8"));
-  const recordedAt = now ?? (() => manifest.preparedAt);
+  const manifest = await readManifest(parent);
+  const recordedAt = now ?? (() => present(manifest.preparedAt, "the manifest's preparedAt"));
   const directory = join(parent, manifest.launchId);
   const ledger = {
     version: 1, launchId: manifest.launchId, generation: "gen-1", sessionId: "native-a",
@@ -2473,11 +2474,11 @@ async function observerFiles(home: string, now?: () => number) {
   };
   const saveLedger = () => writeFile(join(directory, "ledger.json"), JSON.stringify({ ...ledger, updatedAt: recordedAt() }));
   await saveLedger();
-  const readRequest = () => readFile(join(directory, "request.json"), "utf8").then(text => JSON.parse(text));
+  const readRequest = () => readStoredRequest(directory);
   const writeReceipt = (id: string, value: Record<string, unknown>) =>
     writeFile(join(parent, "receipts", `${encodeURIComponent(id)}.json`), JSON.stringify(value));
   return {
-    home, parent, directory, launchId: manifest.launchId as string, ledger,
+    home, parent, directory, launchId: manifest.launchId, ledger,
     saveLedger, readRequest, writeReceipt,
   };
 }
@@ -2511,7 +2512,9 @@ for (const failureOrder of ["before", "after"] as const) {
         return { agent };
       },
       send: async () => {
-        const request = await observer.readRequest();
+        const parsed = await observer.readRequest();
+        assert.ok(parsed.kind === "prepared", "the request sent is prepared");
+        const request = parsed.request;
         await observer.writeReceipt(operationId, {
           ...request, status: "completed", reason: "Native PostCompact", observedAt: request.preparedAt,
         });
@@ -2597,8 +2600,9 @@ test("live observation reports a confirmed query-restart refusal for both Compac
     await pollAt(host, attempt, sentAt);
     await pollAt(host, attempt, sentAt + 1);
     assert.equal(attempt.settled, false, `${kind}: a generation change alone does not end the attempt`);
-    const req = await obs.readRequest();
-    assert.equal(req.status, "prepared", `${kind}: live observation must not cancel request.json on generation change alone`);
+    const parsed = await obs.readRequest();
+    assert.ok(parsed.kind === "prepared", `${kind}: live observation must not cancel request.json on generation change alone`);
+    const req = parsed.request;
     // Then the restarted query refuses the request, while the attempt waits for its next poll.
     const prepared = { launchId: req.launchId, generation: req.generation, sessionId: req.sessionId, revision: req.revision };
     const record = {
@@ -2617,7 +2621,7 @@ test("live observation reports a confirmed query-restart refusal for both Compac
     assert.equal(outcome.status, "failed", kind);
     assert.equal(outcome.reason, "query_restarted", kind);
     assert.equal(host.sendCount(), 1, kind);
-    assert.equal((await obs.readRequest()).status, "settled", `${kind}: consumed refusal is settled on cleanup`);
+    assert.equal((await obs.readRequest()).kind, "settled", `${kind}: consumed refusal is settled on cleanup`);
     host.stop();
   }
 });
@@ -2648,20 +2652,20 @@ test("a generation change without a matching refusal leaves the request prepared
   await pollAt(host, attempt, sentAt);
   await pollAt(host, attempt, sentAt + 1);
   assert.equal(attempt.settled, false, "a bare generation change must not exit live observation early");
-  assert.equal((await obs.readRequest()).status, "prepared");
+  assert.equal((await obs.readRequest()).kind, "prepared");
   // Claude keeps the ledger fresh; the observer reads one older than a minute as stale.
   await pollAt(host, attempt, sentAt + 60_000);
   await obs.saveLedger();
   await pollAt(host, attempt, sentAt + 119_999);
   assert.equal(attempt.settled, false, "still observed a millisecond before the live budget ends");
-  assert.equal((await obs.readRequest()).status, "prepared");
+  assert.equal((await obs.readRequest()).kind, "prepared");
   // The budget's last millisecond is its own step; the request is cancelled as the attempt ends.
   await pollAt(host, attempt, sentAt + 120_000);
   assert.equal(attempt.settled, true, "ended by the live budget");
   assert.equal(attempt.at, sentAt + 120_000, "ended at the live budget");
   assert.equal((await attempt.outcome).status, "unknown");
   assert.equal(host.sendCount(), 1);
-  assert.equal((await obs.readRequest()).status, "cancelled");
+  assert.equal((await obs.readRequest()).kind, "cancelled");
 });
 
 test("stopping the plugin after dispatch preserves request.json so a query-restart refusal remains recoverable", async (t) => {
@@ -2686,8 +2690,9 @@ test("stopping the plugin after dispatch preserves request.json so a query-resta
   });
   assert.equal(outcome.status, "unknown");
   assert.equal(host.sendCount(), 1);
-  const req = await obs.readRequest();
-  assert.equal(req.status, "prepared", "plugin stop after dispatch must not overwrite prepared request with cancelled");
+  const parsed = await obs.readRequest();
+  assert.ok(parsed.kind === "prepared", "plugin stop after dispatch must not overwrite prepared request with cancelled");
+  const req = parsed.request;
 
   // Restarted query now admits and refuses the prepared request.
   const prepared = { launchId: req.launchId, generation: req.generation, sessionId: req.sessionId, revision: req.revision };

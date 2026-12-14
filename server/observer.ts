@@ -11,6 +11,7 @@ import { CACHE_DEADLINE_MARGIN_MS, CLOCK_STEP_TOLERANCE_MS, OBSERVER_FILE_MAX_BY
   parseCheckedState, parseModFaults, parseObserverRequest,
   type ParsedObserverRequest } from '../shared/observer';
 import { createCacheReader } from './cache';
+import { isRecord } from '../shared/records';
 import { Stopped } from './deadline';
 import { createDurableWrites, type DurableWrites } from './durable';
 import type { CompactOutcome, LeftoverDecision } from './model';
@@ -230,8 +231,6 @@ async function readObserverText(path: string): Promise<ObserverText> {
   }
   return { kind: 'text', text, modifiedAt };
 }
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
 // The one reader of the observer's JSON files. A fault keeps its cause so
 // nothing treats a permission error, a schema drift or a defect as "not written
 // yet", and names the file it concerns. `onValue` runs on any non-empty record

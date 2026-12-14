@@ -33,6 +33,7 @@ import { anInstanceOf, assertSame, sameAs } from '../tests/support/same';
 import type { GatewayAgent } from './host';
 import { paseoHost } from '../tests/support/plugin-host';
 import { storedOperation } from '../tests/support/builders';
+import { parseLedger, readManifest, readRequest } from '../tests/support/stored-files';
 
 // Orders delivered failures by the file each concerns, for checks whose folders
 // the file system lists in no fixed order. Where a file system error and the
@@ -79,7 +80,7 @@ async function fixture(scope: CleanupScope, files?: DurableFiles) {
   const { request: prepared } = await setUp(observer, request);
   const parent = join(home, 'plugin-data/auto-compact-for-claude/observers',
     (await readdir(join(home, 'plugin-data/auto-compact-for-claude/observers')))[0]);
-  const manifest = JSON.parse(await readFile(join(parent, 'current.json'), 'utf8'));
+  const manifest = await readManifest(parent);
   const directory = join(parent, manifest.launchId);
   const ledger = { version: 1, launchId: manifest.launchId, generation: 'generation-1', sessionId: 'native-a',
     updatedAt: time, revision: 1, activeTurns: [] as string[], pendingInputs: 0,
@@ -227,11 +228,11 @@ async function installedObserver(f: Awaited<ReturnType<typeof fixture>>, scope: 
   const runtime = modRuntime(clock, scope);
   const ledgerPath = join(f.directory, 'ledger.json'), requestPath = join(f.directory, 'request.json');
   for (const path of [ledgerPath, requestPath]) runtime.files.set(path, await readFile(path, 'utf8'));
-  assert.ok(typeof module === 'object' && module !== null && 'register' in module && typeof module.register === 'function',
-    'the launch\'s register.mjs exports register');
-  module.register(runtime.on);
+  // The launch's register.mjs exports register, which Claude calls with its runtime.
+  const ModModule = z.object({ register: z.custom<(on: typeof runtime.on) => void>(value => typeof value === 'function') });
+  ModModule.parse(module).register(runtime.on);
   await runtime.run('session.start', {}).answer;
-  const ledger = () => JSON.parse(present(runtime.files.get(ledgerPath), 'the ledger'));
+  const ledger = () => parseLedger(present(runtime.files.get(ledgerPath), 'the ledger'));
   // Runs /compact against a request prepared on the Mod's current ledger with
   // `overrides`, and tells whether Claude's command ran.
   let preparations = 0;
@@ -265,7 +266,7 @@ test('the installed observer applies the agreed clock-step tolerance, cache marg
   assert.equal(await mod.compact({ requireCache: true, cacheDeadline: wall + 30_000 }), false,
     'one thirty seconds away refuses it');
   assert.equal(await mod.compact({ generation: 'an earlier generation' }), false);
-  assert.equal(mod.ledger().compact.refusal, 'query_restarted',
+  assert.equal(present(mod.ledger().compact, 'the ledger compact').refusal, 'query_restarted',
     'a request prepared on an earlier generation of the launch is refused with the agreed code');
 });
 
@@ -292,7 +293,7 @@ test('native receipt must match operation and revision; settling preserves subse
   f.ledger.compact = { id: operation.id, revision: 1, status: 'completed' }; await f.save();
   assert.equal((await f.observer.result('a', operation))?.status, 'completed');
   await f.observer.cancel(operation);
-  assert.equal(JSON.parse(await readFile(join(f.directory, 'request.json'), 'utf8')).status, 'settled');
+  assert.equal((await readRequest(f.directory)).kind, 'settled');
   // Input after the command advances the ledger; the operation's own record still decides.
   f.ledger.revision++; await f.save();
   assert.equal((await f.observer.result('a', operation))?.status, 'completed');
@@ -301,7 +302,7 @@ test('native receipt must match operation and revision; settling preserves subse
   f.ledger.compact = { id: operation.id, revision: 1, status: 'completed' }; f.ledger.revision--; await f.save();
   const next = await f.observer.prepare(f.agent, true, 1_030_000).ready;
   await f.observer.cancel(operation);
-  assert.equal(JSON.parse(await readFile(join(f.directory, 'request.json'), 'utf8')).id, next.id);
+  assert.equal((await readRequest(f.directory, 'prepared')).request.id, next.id);
   // Once a durable receipt exists, release settles request.json even if later
   // activity replaced ledger.compact.
   await writeFile(join(f.parent, 'receipts', `${encodeURIComponent(next.id)}.json`), JSON.stringify({
@@ -312,13 +313,13 @@ test('native receipt must match operation and revision; settling preserves subse
   }));
   f.ledger.compact = null; await f.save();
   await f.observer.release('a', next, true);
-  assert.equal(JSON.parse(await readFile(join(f.directory, 'request.json'), 'utf8')).status, 'settled');
+  assert.equal((await readRequest(f.directory)).kind, 'settled');
 });
 
 test('release caught in the middle of a ledger write still retires the request', async (t) => {
   const f = await fixture(cleanupScope(t));
   const ledgerPath = join(f.directory, 'ledger.json');
-  const status = async () => JSON.parse(await readFile(join(f.directory, 'request.json'), 'utf8')).status;
+  const status = async () => (await readRequest(f.directory)).kind;
   // Without a receipt, a sent request whose ledger cannot be read is cancelled,
   // as an unobserved send is.
   const unrecorded = await f.observer.prepare(f.agent, true, 1_030_000).ready;
@@ -361,7 +362,7 @@ test('cleanup removes closed or long-idle launches, judges an unreadable one by 
   await utimes(join(f.parent, 'abandoned'), ago(day + 1), ago(day + 1));
   const { request: other } = await setUp(f.observer, { ...f.request, agentId: 'b' });
   await setUp(f.observer, f.request);
-  assert.equal((await manifestOf(f.parent)).launchId, f.manifest.launchId, 'the open kept the running launch');
+  assert.equal((await readManifest(f.parent)).launchId, f.manifest.launchId, 'the open kept the running launch');
   const everything = (await readdir(f.parent)).filter(name => name !== 'current.json').sort();
   assert(everything.includes('closed') && everything.includes('idle'), 'opening a session prunes nothing');
   const failure = await f.observer.pruneLaunches().then(() => null, (error: unknown) => error);
@@ -420,7 +421,7 @@ test('launch folders that cannot be removed are delivered once pruning has gone 
   const bParent = (await readdir(join(f.home, 'plugin-data/auto-compact-for-claude/observers')))
     .map(name => join(f.home, 'plugin-data/auto-compact-for-claude/observers', name)).find(path => path !== f.parent);
   assert.ok(bParent);
-  const bLaunch = JSON.parse(await readFile(join(bParent, 'current.json'), 'utf8')).launchId;
+  const bLaunch = (await readManifest(bParent)).launchId;
   const stale = join(bParent, 'stale');
   await mkdir(stale);
   await writeFile(join(stale, 'ledger.json'), JSON.stringify({ ...f.ledger, launchId: 'stale', closed: true }));
@@ -673,7 +674,7 @@ test('retiring a request that was never sent reads neither the ledger nor the re
   // A ledger that would fault if it were read.
   await writeFile(join(f.directory, 'ledger.json'), 'null');
   await f.observer.cancel(operation, false);
-  assert.equal((await requestFile(f.directory)).status, 'settled');
+  assert.equal((await readRequest(f.directory)).kind, 'settled');
 });
 
 test('a retirement proven by its receipt still delivers the fault of the ledger it could not read', async (t) => {
@@ -684,7 +685,7 @@ test('a retirement proven by its receipt still delivers the fault of the ledger 
     reason: null, observedAt: 1_000_050, preparation: operation.preparation }));
   await writeFile(join(f.directory, 'ledger.json'), 'null');
   const failure = await f.observer.cancel(operation, true).then(() => null, (error: unknown) => error);
-  assert.equal((await requestFile(f.directory)).status, 'settled', 'the receipt proves Claude consumed it');
+  assert.equal((await readRequest(f.directory)).kind, 'settled', 'the receipt proves Claude consumed it');
   assertSame(failure, anInstanceOf(ObserverFileFault, { path: join(f.directory, 'ledger.json'), cause: anInstanceOf(z.ZodError) }),
     'and the ledger fault still reaches the retirement\'s owner');
 });
@@ -738,7 +739,7 @@ test('a placeholder ledger is a starting observer until a turn completes after t
   f.ledger.closed = true; await f.save();
   f.advance(5_000);
   await setUp(f.observer, f.request);
-  const launch = join(f.parent, JSON.parse(await readFile(join(f.parent, 'current.json'), 'utf8')).launchId);
+  const launch = join(f.parent, (await readManifest(f.parent)).launchId);
   const preparedAt = 1_005_000;
   const before = { ...f.agent, revision: new Date(preparedAt - 1).toISOString() };
   f.advance(30_000);
@@ -842,23 +843,21 @@ test('a confirmed query-restart refusal is accepted by both receipt and result; 
   }
 });
 
-const requestFile = async (directory: string) => JSON.parse(await readFile(join(directory, 'request.json'), 'utf8'));
-
 test('each preparation of a request has its own identity, and retiring one never retires another', async (t) => {
   const f = await fixture(cleanupScope(t));
   const first = await f.observer.prepare(f.agent, false, 1_030_000, 'same-operation').ready;
   const second = await f.observer.prepare(f.agent, false, 1_030_000, 'same-operation').ready;
   assert.equal(typeof first.preparation, 'string');
   assert.notEqual(first.preparation, second.preparation, 'a retry of the same operation is a new preparation');
-  assert.equal((await requestFile(f.directory)).preparation, second.preparation);
+  assert.equal((await readRequest(f.directory, 'prepared')).request.preparation, second.preparation);
   // A late retirement of the earlier preparation, by the attempt or by release.
   await f.observer.cancel(first, false);
   await f.observer.release('a', { id: 'same-operation', launchId: first.launchId, preparation: first.preparation }, true);
-  assert.equal((await requestFile(f.directory)).status, 'prepared');
-  assert.equal((await requestFile(f.directory)).preparation, second.preparation);
+  assert.equal((await readRequest(f.directory)).kind, 'prepared');
+  assert.equal((await readRequest(f.directory, 'prepared')).request.preparation, second.preparation);
   await f.observer.cancel(second, false);
-  assert.deepEqual(await requestFile(f.directory),
-    { id: 'same-operation', preparation: second.preparation, status: 'settled' },
+  assert.deepEqual(await readRequest(f.directory),
+    { kind: 'settled', id: 'same-operation', preparation: second.preparation },
     'the retired request still names the preparation it retired');
 });
 
@@ -869,7 +868,7 @@ test('a request an earlier release prepared, without a preparation identity, is 
     requireCache: false, cacheDeadline: null, clockEpoch: 0, status: 'prepared' }));
   // Evidence an earlier release recorded names no preparation either.
   await f.observer.release('a', { id: 'earlier', launchId: f.manifest.launchId }, false);
-  assert.equal((await requestFile(f.directory)).status, 'settled');
+  assert.equal((await readRequest(f.directory)).kind, 'settled');
 });
 
 test('a retirement and a newer preparation of the same request land in the order they were asked for', async (t) => {
@@ -891,9 +890,9 @@ test('a retirement and a newer preparation of the same request land in the order
   held.release();
   const second = await preparing;
   await retiring;
-  const request = await requestFile(f.directory);
-  assert.equal(request.status, 'prepared', 'the retirement cannot replace the newer preparation');
-  assert.equal(request.preparation, second.preparation);
+  const parsed = await readRequest(f.directory);
+  assert.ok(parsed.kind === 'prepared', 'the retirement cannot replace the newer preparation');
+  assert.equal(parsed.request.preparation, second.preparation);
 });
 
 // The plugin directory a prepared session hands Claude: the last one listed.
@@ -924,7 +923,7 @@ test('a delayed publication of an earlier launch cannot replace a newer active l
   // A newer open began while the earlier one published: the earlier is
   // superseded and leaves the session's request as it was (S7).
   assert.deepEqual(await earlier, { kind: 'superseded', request: f.request, reuseFaults: [], failed: false });
-  const published = JSON.parse(await readFile(manifestPath, 'utf8')).launchId;
+  const published = (await readManifest(f.parent)).launchId;
   const launch = launchOf((await later).env);
   assert.equal(launch, published, 'the later open reused the launch the earlier one published');
   assert.notEqual(launch, f.manifest.launchId);
@@ -941,8 +940,8 @@ test('once durable writes close, no launch, preparation or retirement is written
   await assert.rejects(f.observer.prepare(f.agent, false, 1_030_000, 'another').ready, Stopped);
   await assert.rejects(f.observer.cancel(prepared, false), Stopped);
   assert.equal(await readFile(join(f.parent, 'current.json'), 'utf8'), manifest);
-  assert.equal((await requestFile(f.directory)).preparation, prepared.preparation);
-  assert.equal((await requestFile(f.directory)).status, 'prepared');
+  assert.equal((await readRequest(f.directory, 'prepared')).request.preparation, prepared.preparation);
+  assert.equal((await readRequest(f.directory)).kind, 'prepared');
   await f.writes.drain();
   assertSame(f.torndown, [], "a call refused at close was never in flight");
 });
@@ -980,9 +979,9 @@ test('after a reload the gateway sends nothing to the running launch until this 
   const compacting = host.gateway.compact('a', undefined, execution('fresh'));
   await sent.until(() => sends > 0);
   assert.equal(sends, 1);
-  const request = await requestFile(join(f.parent, launchId));
-  assert.equal(request.status, 'prepared');
-  assert.equal(request.launchId, launchId);
+  const parsed = await readRequest(join(f.parent, launchId));
+  assert.ok(parsed.kind === 'prepared', 'the request sent is prepared');
+  assert.equal(parsed.request.launchId, launchId);
   // Stopping ends the attempt's observation; what was sent stays unconfirmed.
   host.stop();
   assert.equal((await compacting).status, 'unknown');
@@ -997,20 +996,20 @@ test('requests an earlier instance left prepared are retired as decided, once, a
   const offered: unknown[] = [];
   await next.recoverPrepared(request => { offered.push(request); return { sent: false }; });
   assert.deepEqual(offered, [{ id: 'left', preparation: left.preparation }]);
-  assert.deepEqual(await requestFile(f.directory), { id: 'left', preparation: left.preparation, status: 'settled' });
+  assert.deepEqual(await readRequest(f.directory), { kind: 'settled', id: 'left', preparation: left.preparation });
   await next.recoverPrepared(() => assert.fail('a retired request is not offered again'));
   // A preparation this instance made is its own attempt's to retire.
   const own = await next.prepare(f.agent, false, 1_030_000, 'own').ready;
   await next.recoverPrepared(() => assert.fail('an own preparation is not a leftover'));
-  assert.equal((await requestFile(f.directory)).preparation, own.preparation);
+  assert.equal((await readRequest(f.directory, 'prepared')).request.preparation, own.preparation);
   // A leftover still needed for observation stays prepared; one that may have
   // been sent is retired as sent, here without any record that Claude consumed it.
   const kept = await f.observer.prepare(f.agent, false, 1_030_000, 'observed').ready;
   const later = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
   await later.recoverPrepared(() => null);
-  assert.equal((await requestFile(f.directory)).status, 'prepared');
+  assert.equal((await readRequest(f.directory)).kind, 'prepared');
   await later.recoverPrepared(() => ({ sent: true }));
-  assert.deepEqual(await requestFile(f.directory), { id: 'observed', preparation: kept.preparation, status: 'cancelled' });
+  assert.deepEqual(await readRequest(f.directory), { kind: 'cancelled', id: 'observed', preparation: kept.preparation });
 });
 
 test('a native record from another preparation of the same operation settles nothing; one naming none still does', async (t) => {
@@ -1047,12 +1046,12 @@ test('a retirement counts only a record of its own preparation as Claude having 
   // A retry, sent and never observed: its late /compact must stay refused.
   const second = await f.observer.prepare(f.agent, true, 1_030_000, 'operation').ready;
   await f.observer.cancel(second, true);
-  assert.deepEqual(await requestFile(f.directory), { id: 'operation', preparation: second.preparation, status: 'cancelled' });
+  assert.deepEqual(await readRequest(f.directory), { kind: 'cancelled', id: 'operation', preparation: second.preparation });
   // Startup recovery retires a leftover by the same rule.
   const third = await f.observer.prepare(f.agent, true, 1_030_000, 'operation').ready;
   const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
   await next.recoverPrepared(() => ({ sent: true }));
-  assert.deepEqual(await requestFile(f.directory), { id: 'operation', preparation: third.preparation, status: 'cancelled' });
+  assert.deepEqual(await readRequest(f.directory), { kind: 'cancelled', id: 'operation', preparation: third.preparation });
 });
 
 test('a live record of another preparation is no answer yet, whatever its revision', async (t) => {
@@ -1080,7 +1079,8 @@ test('evidence naming no preparation, as an earlier release or a rollback left i
 test('a request that does not validate is never rewritten by a retirement or recovery', async (t) => {
   const f = await fixture(cleanupScope(t));
   const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'operation').ready;
-  const malformed = JSON.stringify({ ...await requestFile(f.directory), preparation: 5 });
+  const parsed = await readRequest(f.directory, 'prepared');
+  const malformed = JSON.stringify({ ...parsed.request, status: 'prepared', preparation: 5 });
   await writeFile(join(f.directory, 'request.json'), malformed);
   // The parser the observer itself uses says why.
   const invalid = anInstanceOf(InvalidObserverRequest, { field: 'preparation' });
@@ -1127,7 +1127,7 @@ test('recovery tries every conversation, then delivers each one it could not rea
   };
   assertSame(failuresOf(failure).sort(byPath), inPathOrder(folders.map(unreadable)),
     'both conversations are delivered together, each under its own folder');
-  assert.equal((await requestFile(good)).status, 'settled', 'and the readable conversation was still retired');
+  assert.equal((await readRequest(good)).kind, 'settled', 'and the readable conversation was still retired');
 });
 
 test('a conversation whose retirement is held does not hold another conversation\'s', async (t) => {
@@ -1144,11 +1144,11 @@ test('a conversation whose retirement is held does not hold another conversation
   await waitAll([heldFirst.reached, heldSecond.reached]);
   heldSecond.release();
   await until(heldSecond.landed);
-  assert.equal((await requestFile(second)).status, 'settled');
-  assert.equal((await requestFile(first)).status, 'prepared');
+  assert.equal((await readRequest(second)).kind, 'settled');
+  assert.equal((await readRequest(first)).kind, 'prepared');
   heldFirst.release();
   await recovering;
-  assert.equal((await requestFile(first)).status, 'settled');
+  assert.equal((await readRequest(first)).kind, 'settled');
 });
 
 test('across a reload, a retirement the stopped instance had issued lands before the next instance prepares the same request', async (t) => {
@@ -1175,9 +1175,9 @@ test('across a reload, a retirement the stopped instance had issued lands before
   const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
   await next.recoverPrepared(() => assert.fail('the stopped instance already retired its request'));
   const second = await next.prepare(f.agent, false, 1_030_000, 'operation').ready;
-  const request = await requestFile(f.directory);
-  assert.equal(request.status, 'prepared', 'the next instance\'s preparation of the same request is intact');
-  assert.equal(request.preparation, second.preparation);
+  const parsed = await readRequest(f.directory);
+  assert.ok(parsed.kind === 'prepared', 'the next instance\'s preparation of the same request is intact');
+  assert.equal(parsed.request.preparation, second.preparation);
 });
 
 test('across a reload, a launch publication the stopped instance had issued lands before the next instance opens one', async (t) => {
@@ -1199,16 +1199,16 @@ test('across a reload, a launch publication the stopped instance had issued land
   held.release();
   await stopping;
   const opened = (await opening).request.env.CLAUDE_CODE_PLUGIN_DIRS.split(delimiter);
-  assert.equal(basename(dirname(opened[opened.length - 1])), JSON.parse(await readFile(manifestPath, 'utf8')).launchId,
+  assert.equal(basename(dirname(opened[opened.length - 1])), (await readManifest(f.parent)).launchId,
     'the issued publication landed, and the session opened with the launch it published');
   assertSame(f.torndown, [], 'and handed its owner nothing');
   // Another update before the next instance opens the session.
-  await writeFile(manifestPath, JSON.stringify({ ...await manifestOf(f.parent), build: OLDER_BUILD }));
+  await writeFile(manifestPath, JSON.stringify({ ...await readManifest(f.parent), build: OLDER_BUILD }));
   const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
   const { request: reopened } = await setUp(next, f.request);
   const launchId = launchOf(reopened.env);
   assert.notEqual(launchId, basename(dirname(opened[opened.length - 1])));
-  assert.equal(JSON.parse(await readFile(manifestPath, 'utf8')).launchId, launchId,
+  assert.equal((await readManifest(f.parent)).launchId, launchId,
     'the earlier publication cannot replace the next instance\'s launch');
 });
 
@@ -1254,8 +1254,8 @@ test('a retirement asked for before its preparation lands runs once it has, and 
   held.release();
   const prepared = await preparation.ready;
   await retiring;
-  assert.deepEqual(await requestFile(f.directory),
-    { id: 'operation', preparation: prepared.preparation, status: 'settled' });
+  assert.deepEqual(await readRequest(f.directory),
+    { kind: 'settled', id: 'operation', preparation: prepared.preparation });
 });
 
 test('retiring a preparation that never reached the request file changes nothing', async (t) => {
@@ -1269,7 +1269,7 @@ test('retiring a preparation that never reached the request file changes nothing
   await refused.retire(false);
   await refused.settled();
   assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), before, 'the earlier request is untouched');
-  assert.equal((await requestFile(f.directory)).preparation, earlier.preparation);
+  assert.equal((await readRequest(f.directory, 'prepared')).request.preparation, earlier.preparation);
 });
 
 test('a preparation that fails before it issues its request leaves even an unreadable request file alone', async (t) => {
@@ -1301,9 +1301,9 @@ test('a preparation whose rename failed leaves the earlier request, which its re
   const failed = f.observer.prepare(f.agent, false, 1_030_000, 'failed');
   assert.equal(await failed.ready.then(() => null, (error: unknown) => error), failure);
   await failed.retire(true);
-  const request = await requestFile(f.directory);
-  assert.equal(request.status, 'prepared');
-  assert.equal(request.preparation, earlier.preparation);
+  const parsed = await readRequest(f.directory);
+  assert.ok(parsed.kind === 'prepared');
+  assert.equal(parsed.request.preparation, earlier.preparation);
 });
 
 test('a request this instance issued stays its own after its retirement and a newer preparation both failed', async (t) => {
@@ -1324,9 +1324,9 @@ test('a request this instance issued stays its own after its retirement and a ne
   assert.equal(await second.ready.then(() => null, (error: unknown) => error), failure);
   await second.retire(false);
   await f.observer.recoverPrepared(() => assert.fail('a request this instance issued is not a leftover'));
-  const request = await requestFile(f.directory);
-  assert.equal(request.status, 'prepared');
-  assert.equal(request.preparation, issued.preparation);
+  const parsed = await readRequest(f.directory);
+  assert.ok(parsed.kind === 'prepared');
+  assert.equal(parsed.request.preparation, issued.preparation);
 });
 
 test('a preparation whose rename failed has nothing to retire, so its retirement reads nothing', async (t) => {
@@ -1361,18 +1361,18 @@ test('a preparation that published before its temporary file failed to go is sti
     const published = f.observer.prepare(f.agent, false, 1_030_000, 'published');
     assert.equal(await published.ready.then(() => null, (error: unknown) => error), cleanup,
       'the preparation fails, although its rename landed');
-    const landed = await requestFile(f.directory);
-    assert.equal(landed.status, 'prepared', 'its request is on disk');
+    const landed = await readRequest(f.directory);
+    assert.ok(landed.kind === 'prepared', 'its request is on disk');
     // Asked for after the failed one, so it lands before that one's retirement.
     const next = newer ? f.observer.prepare(f.agent, false, 1_030_000, 'newer') : null;
     await published.retire(false);
-    const request = await requestFile(f.directory);
+    const request = await readRequest(f.directory);
     if (next) {
       const prepared = await next.ready;
-      assert.equal(request.status, 'prepared', 'the newer preparation is not retired');
-      assert.equal(request.preparation, prepared.preparation);
+      assert.ok(request.kind === 'prepared', 'the newer preparation is not retired');
+      assert.equal(request.request.preparation, prepared.preparation);
     } else {
-      assert.deepEqual(request, { id: 'published', preparation: landed.preparation, status: 'settled' });
+      assert.deepEqual(request, { kind: 'settled', id: 'published', preparation: landed.request.preparation });
     }
   }
 });
@@ -1387,11 +1387,10 @@ test('a preparation that published before its temporary file failed to go is sti
 // launch with it is never reused and the next open prepares a new launch, as
 // after a plugin update.
 const OLDER_BUILD = '61b60834478e92325dc73fdb2b9235805997f990fe5ab8664bfef7ccc8f06d61';
-const manifestOf = async (parent: string) => JSON.parse(await readFile(join(parent, 'current.json'), 'utf8'));
 // The plugin updated: the conversation's newest launch runs the older build,
 // and the session opens once more. Returns the new launch's directory.
 async function openAfterUpdate(f: Awaited<ReturnType<typeof fixture>>, build = OLDER_BUILD) {
-  await writeFile(join(f.parent, 'current.json'), JSON.stringify({ ...await manifestOf(f.parent), build }));
+  await writeFile(join(f.parent, 'current.json'), JSON.stringify({ ...await readManifest(f.parent), build }));
   f.advance(1_000);
   const { request: opened } = await setUp(f.observer, f.request);
   return join(f.parent, launchOf(opened.env));
@@ -1409,7 +1408,7 @@ test('a session still running any released observer is read while its newer laun
 test('a newer launch Paseo has not started yet reads the live launch it was opened over', async (t) => {
   const f = await fixture(cleanupScope(t));
   const newer = await openAfterUpdate(f);
-  const manifest = await manifestOf(f.parent);
+  const manifest = await readManifest(f.parent);
   assert.equal(manifest.launchId, basename(newer));
   assert.deepEqual(manifest.previous, { launchId: f.manifest.launchId, build: OLDER_BUILD });
   assert.equal(manifest.preparedOver, null, 'a new launch is published over no generation');
@@ -1433,8 +1432,8 @@ test('a newer launch Paseo has not started yet reads the live launch it was open
     .recoverPrepared(request => { offered.push(request); return { sent: false }; });
   assert.deepEqual(offered.sort((left, right) => left.id.localeCompare(right.id)),
     [{ id: 'newer-op', preparation: 'newer-preparation' }, { id: 'running-op', preparation: operation.preparation }]);
-  assert.equal((await requestFile(f.directory)).status, 'settled');
-  assert.equal((await requestFile(newer)).status, 'settled');
+  assert.equal((await readRequest(f.directory)).kind, 'settled');
+  assert.equal((await readRequest(newer)).kind, 'settled');
   // An earlier launch that is not live leaves the newer one read as it is:
   // starting, until a turn completes after it was prepared.
   const preparedAt = 1_001_000;
@@ -1474,23 +1473,23 @@ test('a new launch remembers the last launch that ran before it, until it has ru
   const f = await fixture(cleanupScope(t));
   const ran = { launchId: f.manifest.launchId, build: OLDER_BUILD };
   await openAfterUpdate(f);
-  assert.deepEqual((await manifestOf(f.parent)).previous, ran);
+  assert.deepEqual((await readManifest(f.parent)).previous, ran);
   // The second launch never ran, so the third is opened over the first.
   await openAfterUpdate(f);
-  assert.deepEqual((await manifestOf(f.parent)).previous, ran, 'carried over a launch that never ran');
+  assert.deepEqual((await readManifest(f.parent)).previous, ran, 'carried over a launch that never ran');
   assert.equal((await f.observer.read('a')).kind, 'ledger', 'and the first launch is still read');
-  const third = present((await manifestOf(f.parent)).launchId as string | undefined, 'the third launch');
+  const third = present((await readManifest(f.parent)).launchId, 'the third launch');
   await writeFile(join(f.parent, third, 'ledger.json'), JSON.stringify({ ...f.ledger, launchId: third }));
   await openAfterUpdate(f);
-  assert.deepEqual((await manifestOf(f.parent)).previous, { launchId: third, build: OLDER_BUILD },
+  assert.deepEqual((await readManifest(f.parent)).previous, { launchId: third, build: OLDER_BUILD },
     'a launch that has written replaces it');
   // A newest launch whose ledger is gone never ran either.
-  await rm(join(f.parent, (await manifestOf(f.parent)).launchId, 'ledger.json'));
+  await rm(join(f.parent, (await readManifest(f.parent)).launchId, 'ledger.json'));
   await openAfterUpdate(f);
-  assert.deepEqual((await manifestOf(f.parent)).previous, { launchId: third, build: OLDER_BUILD });
+  assert.deepEqual((await readManifest(f.parent)).previous, { launchId: third, build: OLDER_BUILD });
   // A conversation's first launch is opened over nothing.
   const { request: opened } = await setUp(f.observer, { ...f.request, agentId: 'b' });
-  const first = await manifestOf(dirname(dirname(pluginDirectory(opened.env))));
+  const first = await readManifest(dirname(dirname(pluginDirectory(opened.env))));
   assert.equal('previous' in first, false);
   assert.equal(first.preparedOver, null);
 });
@@ -1577,7 +1576,7 @@ test('pruning keeps the launch a newer one was opened over until the newer one h
   await f.observer.pruneLaunches();
   assert.deepEqual(await launches(), [f.manifest.launchId, newer].sort(), 'both launches are kept, the other one goes');
   // Kept whatever either build is.
-  await writeFile(join(f.parent, 'current.json'), JSON.stringify({ ...await manifestOf(f.parent), build: 'unknown-build',
+  await writeFile(join(f.parent, 'current.json'), JSON.stringify({ ...await readManifest(f.parent), build: 'unknown-build',
     previous: { launchId: f.manifest.launchId, build: 'unknown-build' } }));
   await f.observer.pruneLaunches();
   assert.deepEqual(await launches(), [f.manifest.launchId, newer].sort());
@@ -1641,12 +1640,12 @@ test('an open of a conversation whose newest launch has this build reuses it and
   // follows, whose admission refuses it as a restarted query.
   const prepared = await f.observer.prepare(f.agent, false, 1_030_000).ready;
   const before = await contents();
-  assert.equal(JSON.parse(before[4]).preparation, prepared.preparation);
+  assert.equal((await readRequest(f.directory, 'prepared')).request.preparation, prepared.preparation);
   f.advance(5_000);
   assert.deepEqual(await openSession(f.observer, f.request), { kind: 'opened', request: f.prepared, reuseFaults: [] },
     'the same request, so Paseo sees an unchanged launch');
   assert.deepEqual((await readdir(f.parent)).sort(), ['current.json', f.manifest.launchId, 'receipts'].sort());
-  assert.deepEqual(await manifestOf(f.parent), { launchId: f.manifest.launchId, build: observerAsset.version,
+  assert.deepEqual(await readManifest(f.parent), { launchId: f.manifest.launchId, build: observerAsset.version,
     preparedAt: 1_005_000, preparedOver: 'generation-1' });
   assert.deepEqual(await contents(), before, 'nothing but the manifest is written');
   assert.equal((await ledgerOf(f.observer)).generation, 'generation-1', 'the running process is still read');
@@ -1676,14 +1675,14 @@ test('a newest launch that ended or never ran is reused too, and remembers the e
   const reopened = await setUp(f.observer, f.request);
   assert.equal(launchOf(reopened.request.env), basename(newer));
   assert.deepEqual(reopened.reuseFaults, []);
-  assert.deepEqual(await manifestOf(f.parent), { launchId: basename(newer), build: observerAsset.version,
+  assert.deepEqual(await readManifest(f.parent), { launchId: basename(newer), build: observerAsset.version,
     preparedAt: 1_002_000, previous: ran, preparedOver: null });
   assert.equal((await ledgerOf(f.observer)).launchId, f.manifest.launchId, 'the earlier launch is still the running one');
   // Once it has written, reusing it forgets the earlier launch.
   const ledger = { ...f.ledger, launchId: basename(newer), generation: 'newer-generation', updatedAt: f.now() };
   await writeFile(join(newer, 'ledger.json'), JSON.stringify(ledger));
   await setUp(f.observer, f.request);
-  assert.deepEqual(await manifestOf(f.parent), { launchId: basename(newer), build: observerAsset.version,
+  assert.deepEqual(await readManifest(f.parent), { launchId: basename(newer), build: observerAsset.version,
     preparedAt: 1_002_000, preparedOver: 'newer-generation' });
 });
 
@@ -1700,7 +1699,7 @@ test('a newest launch with a missing part is not reused, and nothing is reported
     assert.deepEqual(opened.reuseFaults, [], part || 'the launch folder');
     // A launch whose ledger is gone never ran, so nothing is remembered.
     const ranBefore = part !== '' && part !== 'ledger.json';
-    assert.deepEqual((await manifestOf(f.parent)).previous,
+    assert.deepEqual((await readManifest(f.parent)).previous,
       ranBefore ? { launchId: f.manifest.launchId, build: observerAsset.version } : undefined, part || 'the launch folder');
   }
 });
@@ -1717,7 +1716,7 @@ test('a newest launch with a linked part is not reused, and the link is reported
     assert.notEqual(launchOf(opened.request.env), f.manifest.launchId, name);
     assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path })], name);
     // The linked launch may have run, so the new one is opened over it.
-    assert.deepEqual((await manifestOf(f.parent)).previous,
+    assert.deepEqual((await readManifest(f.parent)).previous,
       { launchId: f.manifest.launchId, build: observerAsset.version }, name);
   }
 });
@@ -1735,7 +1734,7 @@ test('a newest launch with a part of the wrong kind is not reused, and only that
     assert.notEqual(launchOf(opened.request.env), f.manifest.launchId, name);
     assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path })], name);
     // The broken launch may have run, so the new one is opened over it.
-    assert.deepEqual((await manifestOf(f.parent)).previous,
+    assert.deepEqual((await readManifest(f.parent)).previous,
       { launchId: f.manifest.launchId, build: observerAsset.version }, name);
   }
 });
@@ -1751,7 +1750,7 @@ test('a never-run newest launch with a broken part keeps remembering the launch 
     const opened = await setUp(f.observer, f.request);
     assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path })], part);
     // Its ledger still says it never ran, so the launch it was opened over is carried.
-    assert.deepEqual((await manifestOf(f.parent)).previous, { launchId: f.manifest.launchId, build: OLDER_BUILD }, part);
+    assert.deepEqual((await readManifest(f.parent)).previous, { launchId: f.manifest.launchId, build: OLDER_BUILD }, part);
     assert.equal((await ledgerOf(f.observer)).launchId, f.manifest.launchId, `${part}: the running launch is still read`);
   }
 });
@@ -1764,7 +1763,7 @@ test('a newest launch whose folder cannot be searched is one fault, the same one
   const ledger = join(f.directory, 'ledger.json');
   const opened = await setUp(f.observer, f.request);
   assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path: ledger })]);
-  assert.deepEqual((await manifestOf(f.parent)).previous, { launchId: f.manifest.launchId, build: observerAsset.version });
+  assert.deepEqual((await readManifest(f.parent)).previous, { launchId: f.manifest.launchId, build: observerAsset.version });
   assertSame(await f.observer.read('a').then(() => null, (error: unknown) => error),
     anInstanceOf(ObserverFileFault, { path: ledger }));
 });
@@ -1775,7 +1774,7 @@ test('an unreadable manifest is reported with the open, which still sets up a ne
   const opened = await setUp(f.observer, f.request);
   assert.notEqual(launchOf(opened.request.env), f.manifest.launchId);
   assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path: join(f.parent, 'current.json'), cause: anInstanceOf(SyntaxError) })]);
-  const manifest = await manifestOf(f.parent);
+  const manifest = await readManifest(f.parent);
   assert.equal(manifest.launchId, launchOf(opened.request.env));
   assert.equal('previous' in manifest, false);
   assert.equal(await kindOf(f.observer), 'placeholder');
@@ -1851,7 +1850,7 @@ test('a newest ledger that cannot say what its observer checked, that this build
     const opened = await setUp(f.observer, f.request);
     assert.notEqual(launchOf(opened.request.env), f.manifest.launchId, name);
     assert.deepEqual(opened.reuseFaults, [], `${name}: nothing is reported`);
-    assert.deepEqual((await manifestOf(f.parent)).previous,
+    assert.deepEqual((await readManifest(f.parent)).previous,
       { launchId: f.manifest.launchId, build: observerAsset.version }, `${name}: the launch may have run`);
   }
   // A ledger this build's reader refuses is a fault, reported once, though its
@@ -1887,7 +1886,8 @@ test('a request this instance issued in each of a conversation\'s launches stays
   const second = await f.observer.prepare(f.agent, false, 1_030_000, 'second').ready;
   assert.equal(second.directory, newer);
   await f.observer.recoverPrepared(() => assert.fail('a request this instance issued is not a leftover'));
-  assert.deepEqual([(await requestFile(f.directory)).preparation, (await requestFile(newer)).preparation],
+  assert.deepEqual([(await readRequest(f.directory, 'prepared')).request.preparation,
+    (await readRequest(newer, 'prepared')).request.preparation],
     [first.preparation, second.preparation], 'both stay prepared');
 });
 
