@@ -1665,16 +1665,17 @@ test("a finished operation's release that fails after its run ended is still rep
 });
 
 test("a conversation that changed before sending fails unsent with the reason for that change", async (t) => {
-  const cases: [string, (f: Fixture) => void, string][] = [
-    ["not eligible", f => { f.agent.eligible = false; }, "conversation_unavailable"],
-    ["busy", f => { f.agent.idle = false; }, "conversation_busy"],
-    ["another revision", f => { f.agent.revision = "another"; }, "conversation_changed"],
-    ["automation off for an automatic reservation", f => { automatic(f); }, "automation_changed"],
+  const on = DEFAULT_SETTINGS, off = { ...DEFAULT_SETTINGS, enabled: false };
+  const cases: [string, (f: Fixture) => void, Settings, string][] = [
+    ["not eligible", f => { f.agent.eligible = false; }, on, "conversation_unavailable"],
+    ["busy", f => { f.agent.idle = false; }, on, "conversation_busy"],
+    ["another revision", f => { f.agent.revision = "another"; }, on, "conversation_changed"],
+    ["automation off for an automatic reservation", f => { automatic(f); }, off, "automation_changed"],
   ];
-  for (const [name, change, reason] of cases) {
+  for (const [name, change, settings, reason] of cases) {
     const f = fixture(t);
     change(f);
-    await f.make(async () => ({ ...DEFAULT_SETTINGS, enabled: name.startsWith("automation") ? false : true })).reconcile();
+    await f.make(async () => settings).reconcile();
     assert.equal(f.operation.result?.code, "failed_before_dispatch", name);
     assert.equal(f.operation.result?.reason, reason, name);
     assert.equal(f.sends, 0, name);

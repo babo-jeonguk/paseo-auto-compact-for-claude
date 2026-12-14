@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { canUndoSkip, commandFailureText, commandNotice, commandRefusalText, compactCompletionNotice, compactOutcomeNotice,
-  compactReasonText, controlsModel, outcomeText, sessionPresentation, pendingPresentation, sessionKey,
+  compactReasonText, compactReplyOutcome, controlsModel, outcomeText, sessionPresentation, pendingPresentation, sessionKey,
   INPUT_IDLE_GRACE_MS } from "../client/session-state.ts";
 import { STATUS_FRESH_MS } from "../client/cadence.ts";
 import { DEFAULT_SETTINGS } from "../shared/settings.ts";
-import { BLOCKED_REASONS, COMMAND_REFUSALS, COMPACT_REASONS, RowSchema } from "../shared/rpc.ts";
+import { BLOCKED_REASONS, COMMAND_REFUSALS, COMPACT_REASONS, compactRpc, operationRowStatus, RowSchema } from "../shared/rpc.ts";
 
 const now = 1_000_000;
 const row = {
@@ -260,22 +260,71 @@ test("the row tells a failure that sent nothing, and a session awaiting resume, 
       /Send a message to continue.*after a plugin update.*background work/, status);
 });
 
-test("the last compaction is described by its state and reason, never by its result message", () => {
-  const ended = (state, reason, message = "Compaction completed in the same Claude session") =>
-    outcomeText({ state, result: { code: state === "succeeded" ? "completed" : "failed_after_dispatch", message, reason } });
-  assert.equal(ended("succeeded", "completed"), "Conversation compacted");
-  for (const [state, reason] of [["succeeded", "completed"], ["failed", "query_restarted"], ["unknown", "unconfirmed"]]) {
-    assert.equal(ended(state, reason, "Settings unreadable"), ended(state, reason), `${state}/${reason}`);
-    assert.doesNotMatch(ended(state, reason), /same Claude session/);
+// Every outcome after sending, with the status and result code it ends with.
+const AFTER_SENDING = [["failed", "failed_after_dispatch", "query_restarted"], ["failed", "failed_after_dispatch", "session_changed"],
+  ["failed", "failed_after_dispatch", "compaction_failed"], ["unknown", "unknown", "observer_changed"],
+  ["unknown", "unknown", "unconfirmed"]];
+
+test("one text per outcome, and each status reads only its own reasons", () => {
+  const text = (status, code, reason) => outcomeText({ status, code, reason });
+  // After sending, each reason has its own text, the same in a notice as on the row.
+  distinct(AFTER_SENDING.map(([status, code, reason]) => text(status, code, reason)), "outcomes after sending");
+  for (const [status, code, reason] of AFTER_SENDING) {
+    assert.equal(text(status, code, reason), compactReasonText(reason), reason);
+    assert.equal(compactOutcomeNotice({ status, code, reason }).message, text(status, code, reason), reason);
   }
-  const afterSending = ["query_restarted", "session_changed", "observer_changed", "compaction_failed"];
-  distinct(afterSending.map(reason => ended("failed", reason)), "failures after sending");
-  // A result written before reasons, or with none, is described by its state.
-  const byState = ["succeeded", "failed", "unknown", "expired"].map(state => outcomeText({ state, result: null }));
-  distinct(byState, "results without a reason");
-  assert.equal(outcomeText({ state: "failed", result: { code: "failed_after_dispatch", message: "x" } }), byState[1]);
-  assert.equal(outcomeText({ state: "succeeded", result: { code: "legacy_outcome", message: "x", reason: "a_future_reason" } }),
-    byState[0]);
+  // A reason that belongs to another status reads as this status without one:
+  // never a success, and never "nothing was sent" for what may have been sent.
+  for (const reason of ["completed", "expired", ...BEFORE_SENDING, "a_future_reason"]) {
+    assert.equal(text("failed", "failed_after_dispatch", reason), text("failed", "failed_after_dispatch", undefined), reason);
+    assert.equal(text("unknown", "unknown", reason), text("unknown", "unknown", undefined), reason);
+  }
+  for (const reason of ["completed", "expired", "query_restarted", "unconfirmed", "a_future_reason"]) {
+    assert.equal(text("failed", "failed_before_dispatch", reason), text("failed", "failed_before_dispatch", undefined), reason);
+    assert.equal(text("blocked", "blocked", reason), text("blocked", "blocked", undefined), reason);
+  }
+  // Each sentence has one owner.
+  assert.equal(text("failed", "failed_after_dispatch", undefined), compactReasonText("compaction_failed"));
+  assert.equal(text("unknown", "unknown", undefined), compactReasonText("unconfirmed"));
+  for (const reason of ["completed", undefined]) assert.equal(text("completed", "completed", reason), compactReasonText("completed"));
+  for (const reason of ["expired", undefined]) assert.equal(text("expired", "expired_before_dispatch", reason), compactReasonText("expired"));
+  assert.match(compactReasonText("expired"), /nothing was sent/);
+  for (const status of ["running", "scheduled", "busy", "skipped", "disabled"]) assert.equal(text(status), null, status);
+});
+
+test("a Compact now reply is told by the operation it carries, as polling that operation tells it", () => {
+  const operation = (state, result) => ({ id: "operation-a", agentId: "a", revision: "rev",
+    target: { sessionId: "session", activityKey: "activity" }, kind: "manual", state, createdAt: 1, updatedAt: 2, result });
+  const reply = (fields) => compactRpc.output.parse({ detail: "The conversation is busy. Wait until it finishes",
+    operationId: null, operation: null, ...fields });
+  const polled = (op) => compactCompletionNotice({ operationId: op.id, status: operationRowStatus(op), code: op.result?.code,
+    reason: op.result?.reason }, op.id);
+  // A retried request answered with its earlier, finished operation.
+  const finished = [
+    operation("failed", { code: "failed_before_dispatch", message: "x", reason: "conversation_busy" }),
+    ...AFTER_SENDING.map(([status, code, reason]) => operation(status, { code, message: "x", reason })),
+    operation("succeeded", { code: "completed", message: "x", reason: "completed" }),
+    operation("expired", { code: "expired_before_dispatch", message: "x", reason: "expired" }),
+  ];
+  for (const op of finished) {
+    const existing = reply({ status: operationRowStatus(op), operationId: op.id, operation: op, code: "existing" });
+    assert.deepEqual(compactReplyOutcome(existing),
+      { status: operationRowStatus(op), code: op.result.code, reason: op.result.reason }, op.result.reason);
+    assert.deepEqual(compactOutcomeNotice(compactReplyOutcome(existing)), polled(op), op.result.reason);
+  }
+  assert.match(compactOutcomeNotice(compactReplyOutcome(reply({ status: "failed", operationId: "operation-a",
+    operation: finished[0], code: "existing" }))).message, /nothing was sent.*busy/);
+  // An accepted or still pending one is tracked, not announced.
+  for (const code of ["accepted", "existing"])
+    assert.equal(compactOutcomeNotice(compactReplyOutcome(reply({ status: "running", operationId: "operation-a",
+      operation: operation("requested", null), code }))), null, code);
+  // A refusal carries no operation: its own status, code and reason.
+  assert.deepEqual(compactReplyOutcome(reply({ status: "blocked", code: "blocked", reason: "conversation_busy" })),
+    { status: "blocked", code: "blocked", reason: "conversation_busy" });
+  assert.equal(compactOutcomeNotice(compactReplyOutcome(reply({ status: "blocked", code: "blocked",
+    reason: "conversation_busy" }))).message, compactReasonText("conversation_busy"));
+  assert.deepEqual(compactReplyOutcome(reply({ status: "blocked", code: "idempotency_conflict" })),
+    { status: "blocked", code: "idempotency_conflict", reason: undefined });
 });
 
 test("skip, undo skip and the switch tell their result by code, and a rejected call in one fixed sentence", () => {
@@ -364,6 +413,22 @@ test("the last compaction line is chosen from the operation's state and reason",
     "Compaction requested");
   const finished = { id: "operation-a", state: "succeeded",
     result: { code: "completed", message: "Compaction completed in the same Claude session", reason: "completed" } };
-  assert.equal(controls({}, { operation: finished }).lastCompaction, `Last compaction: ${outcomeText(finished)}`);
   assert.equal(controls({}, { operation: finished }).lastCompaction, "Last compaction: Conversation compacted");
+});
+
+test("the last compaction is told by its operation's status, code and reason, never by its result message", () => {
+  const line = (state, result) => controls({}, { operation: { id: "operation-a", state, result } }).lastCompaction;
+  const ops = [["succeeded", "completed", "completed"], ["failed", "failed_before_dispatch", "conversation_busy"],
+    ["expired", "expired_before_dispatch", "expired"],
+    ...AFTER_SENDING.map(([status, code, reason]) => [status, code, reason])];
+  for (const [state, code, reason] of ops) {
+    const expected = `Last compaction: ${outcomeText({ status: operationRowStatus({ state }), code, reason })}`;
+    assert.equal(line(state, { code, message: "Compaction completed in the same Claude session", reason }), expected, reason);
+    assert.equal(line(state, { code, message: "Settings unreadable", reason }), expected, reason);
+  }
+  distinct(AFTER_SENDING.map(([state, code, reason]) => line(state, { code, message: "x", reason })), "lines after sending");
+  // A result written before reasons, or none at all, is told by its status.
+  for (const state of ["succeeded", "failed", "unknown", "expired"])
+    assert.equal(line(state, null), `Last compaction: ${outcomeText({ status: operationRowStatus({ state }) })}`, state);
+  assert.equal(line("succeeded", { code: "completed", message: "x" }), "Last compaction: Conversation compacted");
 });

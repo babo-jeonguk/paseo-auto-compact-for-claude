@@ -580,18 +580,21 @@ test("an old undo request cannot undo a later skip of the same reservation", asy
 });
 
 test("expired, changed, busy, and attempted reservations cannot be unskipped", async (t) => {
-  const changes: Array<(f: ReturnType<typeof fixture>) => void | Promise<void>> = [
-    async (f: ReturnType<typeof fixture>) => { await f.clock.jump(55 * 60_000); },
-    (f: ReturnType<typeof fixture>) => { f.agents[0].revision = "new-revision"; },
-    (f: ReturnType<typeof fixture>) => { f.agents[0].sessionId = "other-session"; },
-    (f: ReturnType<typeof fixture>) => { f.agents[0].idle = false; },
-    (f: ReturnType<typeof fixture>) => { f.agents[0].eligible = false; },
-    (f: ReturnType<typeof fixture>) => { f.agents.splice(0); },
-    (f: ReturnType<typeof fixture>) => { present(f.config, "the settings").idleMinutes = 60; },
-    (f: ReturnType<typeof fixture>) => { f.config = null; },
-    (f: ReturnType<typeof fixture>) => { f.state.jobs[0].attemptedAt = f.time; },
+  // A conversation read at another revision no longer has this reservation,
+  // as skip says; every other change leaves a skip that cannot be reversed.
+  type Fixture = ReturnType<typeof fixture>;
+  const changes: Array<[(f: Fixture) => void | Promise<void>, "reservation_changed" | "undo_expired"]> = [
+    [async (f: Fixture) => { await f.clock.jump(55 * 60_000); }, "undo_expired"],
+    [(f: Fixture) => { f.agents[0].revision = "new-revision"; }, "reservation_changed"],
+    [(f: Fixture) => { f.agents[0].sessionId = "other-session"; }, "undo_expired"],
+    [(f: Fixture) => { f.agents[0].idle = false; }, "undo_expired"],
+    [(f: Fixture) => { f.agents[0].eligible = false; }, "undo_expired"],
+    [(f: Fixture) => { f.agents.splice(0); }, "undo_expired"],
+    [(f: Fixture) => { present(f.config, "the settings").idleMinutes = 60; }, "undo_expired"],
+    [(f: Fixture) => { f.config = null; }, "undo_expired"],
+    [(f: Fixture) => { f.state.jobs[0].attemptedAt = f.time; }, "undo_expired"],
   ];
-  for (const change of changes) {
+  for (const [change, refusal] of changes) {
     const f = fixture(t), s = f.make();
     await s.ready;
     await s.observedTurn(f.agents[0]);
@@ -599,7 +602,7 @@ test("expired, changed, busy, and attempted reservations cannot be unskipped", a
     await s.skip("a", revision);
     const id = present((await sessionOf(s, "a")).undoSkip, "the skip's undo").id;
     await change(f);
-    assert.equal(refusalOf(await s.undoSkip("a", revision, id)), "undo_expired");
+    assert.equal(refusalOf(await s.undoSkip("a", revision, id)), refusal);
     assert.equal((await s.session("a"))?.undoSkip ?? null, null);
     assert.equal(f.state.jobs[0].status, "skipped");
     assert.equal(f.calls, 0);
