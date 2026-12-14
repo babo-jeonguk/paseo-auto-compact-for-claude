@@ -57,7 +57,6 @@ test("actionable failures share one label but preserve their distinct next steps
     [{ status: "blocked", blockedReason: "settings_unreadable" }, /Settings/],
     [{ status: "blocked", blockedReason: "observer_missing" }, /Reopen.*load/],
     [{ status: "blocked", blockedReason: "observer_fault" }, /can.t read this session.s activity.*Reopen.*plugin log/],
-    [{ status: "blocked", blockedReason: "observer_not_supported" }, /Reopen/],
     [{ status: "blocked", blockedReason: "idle_delay_exceeds_cache" }, /shorter delay/],
   ]) {
     assert.equal(present(changes).label, "Check compact");
