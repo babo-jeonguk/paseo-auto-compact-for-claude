@@ -343,10 +343,22 @@ const definiteRules = [{
 // The real clock and a random number in server code: `Date.now` and
 // `Math.random`, called or taken as a value, by name or through the global
 // object with a written key. The plugin's entry point wires the real clock in.
-const ambientRules = [{
-  selector: `MemberExpression${globalObject("Date")}${writtenKey("now")}, ` +
-    `MemberExpression${globalObject("Math")}${writtenKey("random")}`,
+const realClockRules = [{
+  selector: `MemberExpression${globalObject("Date")}${writtenKey("now")}`,
   message: ambient,
+}];
+const randomRules = [{
+  selector: `MemberExpression${globalObject("Math")}${writtenKey("random")}`,
+  message: ambient,
+}];
+// The client reads time only through its shared clock, so one clock decides
+// every time-based display and a test drives it with fake timers.
+const clientClock = 'The client reads time only through its shared clock (sharedClock in client/clock.ts), so one ' +
+  'clock decides every time-based display and a test drives it with fake timers; systemClockTimers there is its one ' +
+  'real clock (CODING_STANDARDS.md "Decisions apart from effects").';
+const clientClockRules = [{
+  selector: `MemberExpression${globalObject("Date")}${writtenKey("now")}`,
+  message: clientClock,
 }];
 
 // A built-in promise combinator, by name or with a written key, called or
@@ -500,9 +512,13 @@ const modLoaderRules = [
 ];
 
 const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
-  ...definiteRules, ...ambientRules, ...doubleAssertionRules];
+  ...definiteRules, ...realClockRules, ...randomRules, ...doubleAssertionRules];
 const scriptSyntax = [...namedTimingRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
   ...discardedOutcomeRules, ...doubleAssertionRules];
+// What the client ends with; the client's one real clock takes this list less
+// its clock rule.
+const clientSyntax = [...namedTimingRules, ...droppedErrorRules, ...discardedOutcomeRules, ...plainErrorRules,
+  ...definiteRules, ...clientClockRules, ...doubleAssertionRules];
 const without = (rules, boundary) => rules.filter(rule => rule !== boundary);
 
 // A later entry's no-restricted-syntax replaces an earlier one's for the same
@@ -555,11 +571,18 @@ export const projectRules = [
     rules: { "@typescript-eslint/no-non-null-assertion": "error" },
   },
   {
-    // The client's own plain errors go with the sub-issue that rewrites them.
-    files: product,
-    ignores: [...tests, ...server],
-    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...droppedErrorRules, ...discardedOutcomeRules,
-      ...doubleAssertionRules] },
+    // The client reads time only through its shared clock, whose one real
+    // clock is in client/clock.ts (the entry below), and throws only its own
+    // error types.
+    files: ["client/**", "index.client.tsx"],
+    ignores: tests,
+    rules: { "no-restricted-syntax": ["error", ...clientSyntax] },
+  },
+  {
+    // systemClockTimers, the client's one real clock (CODING_STANDARDS.md
+    // "Decisions apart from effects").
+    files: ["client/clock.ts"],
+    rules: { "no-restricted-syntax": ["error", ...without(clientSyntax, clientClockRules[0])] },
   },
   {
     files: ["scripts/**"],
@@ -590,11 +613,10 @@ export const projectRules = [
       "no-restricted-syntax": ["error", ...serverSyntax, ...droppedErrorRules, ...modLoaderRules] },
   },
   {
-    // A value asserted present hides the case where it is not. The client's
-    // assertions go with the sub-issue that rewrites them; the unit tests'
+    // A value asserted present hides the case where it is not. The unit tests'
     // entry is above.
     files: product,
-    ignores: [...tests, "client/**", "index.client.tsx"],
+    ignores: tests,
     rules: { "@typescript-eslint/no-non-null-assertion": "error" },
   },
   {
@@ -615,8 +637,8 @@ export const projectRules = [
 // ends with.
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
   sharedMockTimersRules, namedTimingRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
-  ambientRules, globalTimeout, delayedTimeout, droppedErrorRules, discardedOutcomeRules, capturedResolverRules,
-  capturedResolver, voidRules, doubleAssertionRules, modGlobalRules, modLoaderRules };
+  realClockRules, randomRules, clientClockRules, globalTimeout, delayedTimeout, droppedErrorRules, discardedOutcomeRules,
+  capturedResolverRules, capturedResolver, voidRules, doubleAssertionRules, modGlobalRules, modLoaderRules };
 
 // Rules that read types, so they apply where type information is: every
 // TypeScript file.
@@ -624,10 +646,8 @@ export const typedRules = [
   {
     // A switch over a union names every member and has no default, so a new
     // member fails the type check where it must be handled. A switch over a
-    // wider type, such as a string, keeps its default. The client's switches
-    // go with the sub-issue that rewrites its texts.
+    // wider type, such as a string, keeps its default.
     files: typed,
-    ignores: ["client/**", "index.client.tsx"],
     rules: {
       "@typescript-eslint/switch-exhaustiveness-check": ["error", {
         considerDefaultExhaustiveForUnions: false,

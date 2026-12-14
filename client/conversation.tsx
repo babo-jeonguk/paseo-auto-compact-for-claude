@@ -15,9 +15,11 @@ import {
 } from "@tanstack/react-query";
 import { operationRowStatus, operationPending, compactRpc, operationRpc, sessionRpc, skipRpc, toggleRpc, undoSkipRpc } from "../shared/rpc";
 import { compactSettings } from "../shared/settings";
-import { canSkip, errorLabel, tokenLabel } from "./format";
-import { canUndoSkip, compactCompletionNotice, compactOutcomeNotice, INPUT_IDLE_GRACE_MS, operationKey, pendingPresentation,
-  sessionKey, sessionPresentation, type Presentation } from "./session-state";
+import { hostDisconnected } from "../shared/host";
+import { tokenLabel } from "./format";
+import { checkPresentation, commandFailureText, commandNotice, compactCompletionNotice, compactOutcomeNotice,
+  compactReasonText, controlsModel, INPUT_IDLE_GRACE_MS, operationKey, pendingPresentation, sessionKey,
+  sessionPresentation, type Presentation } from "./session-state";
 import { compactSubmissions } from "./compact-submission";
 import { OPERATION_LOOKUP_MS, nextRenderAt, operationPollDelay,
   sessionFailures, sessionPollDelay, STATUS_FRESH_MS } from "./cadence";
@@ -61,7 +63,9 @@ export function useConversation(hostId: string, agentId: string, subscribe: Agen
       failures.record("focus");
       // Time spent hidden is not a failed refresh: restart the grace window.
       pendingSince.current = null;
-      void queryClient.invalidateQueries({ queryKey: key });
+      queryClient.invalidateQueries({ queryKey: key }).catch((error: unknown) => {
+        report("conversation status", error);
+      });
       sharedClock.notify();
     }
     previousActive.current = active;
@@ -84,7 +88,7 @@ export function useConversation(hostId: string, agentId: string, subscribe: Agen
   }
   useClockRender(at => nextRenderAt({
     now: at,
-    dueAt: current?.label.startsWith("Compact in ") ? row?.dueAt ?? null : null,
+    dueAt: current?.kind === "countdown" ? row?.dueAt ?? null : null,
     deadlines: [
       fresh ? query.dataUpdatedAt + STATUS_FRESH_MS : null,
       pendingSince.current !== null ? pendingSince.current + STATUS_FRESH_MS : null,
@@ -92,18 +96,18 @@ export function useConversation(hostId: string, agentId: string, subscribe: Agen
       row?.inputIdleSince != null ? row.inputIdleSince + INPUT_IDLE_GRACE_MS : null,
     ],
   }));
-  const display = current?.label === "Compacting…"
+  const display = current?.kind === "compacting"
     ? { presentation: current, loading: false }
     : mutations
     ? pendingPresentation(previous.current, 0, true)
     : settings.status === "invalid" || settings.status === "error"
-    ? { presentation: { label: "Check compact", description: "Compact settings could not be read. Open Settings to check them." }, loading: false }
+    ? { presentation: checkPresentation("Compact settings could not be read. Open Settings to check them."), loading: false }
     : fresh && !row
-    ? { presentation: { label: "Check compact", description: "Automatic compaction is unavailable for this conversation. Refresh the status." }, loading: false }
+    ? { presentation: checkPresentation("Automatic compaction is unavailable for this conversation. Refresh the status."), loading: false }
     : current
     ? { presentation: current, loading: false }
     : pendingPresentation(previous.current, now - (pendingSince.current ?? now));
-  return { row, query, settings, ready, status: display.presentation?.label ?? null,
+  return { row, query, settings, ready, presentation: display.presentation,
     description: display.presentation?.description ?? "Loading compact status…",
     loading: display.loading, mutations, now, active };
 }
@@ -117,9 +121,10 @@ export function ConversationControls({
   onSettings,
 }: PluginButtonContentProps & { agentId: string; subscribe: AgentChanges; onSettings(): void }) {
   const state = useConversation(host.id, agentId, subscribe);
-  const { row, query, settings, ready, status } = state;
+  const { row, query, settings, ready, presentation } = state;
   const queryClient = useQueryClient();
   const toast = useToast();
+  const report = useReport();
   const toggle = useRpc(toggleRpc), skip = useRpc(skipRpc), compact = useRpc(compactRpc);
   const undoSkip = useRpc(undoSkipRpc);
   const readOperation = useRpc(operationRpc);
@@ -128,24 +133,24 @@ export function ConversationControls({
   const [compactOperationId, setCompactOperationId] = useState<string | null>(
     () => compactSubmissions.get(host.id, agentId)?.operationId ?? null);
   const trackedId = compactOperationId ?? row?.activeOperation?.id ?? null;
-  const trackedSince = useRef<{ id: string | null; at: number }>({ id: trackedId, at: Date.now() });
-  if (trackedSince.current.id !== trackedId) trackedSince.current = { id: trackedId, at: Date.now() };
+  const trackedSince = useRef<{ id: string | null; at: number }>({ id: trackedId, at: sharedClock.now() });
+  if (trackedSince.current.id !== trackedId) trackedSince.current = { id: trackedId, at: sharedClock.now() };
   const operationQuery = useQuery({
     queryKey: operationKey(host.id, agentId, trackedId),
-    queryFn: () => readOperation({ operationId: trackedId! }),
-    enabled: !!trackedId,
+    queryFn: async () => trackedId === null ? { operation: null } : readOperation({ operationId: trackedId }),
+    enabled: trackedId !== null,
     refetchInterval: query => operationPollDelay({
       active: state.active,
       failures: sessionFailures(key.join(":")).count(),
       found: !!query.state.data?.operation,
       pending: query.state.data?.operation ? operationPending(query.state.data.operation) : true,
-      elapsed: Date.now() - trackedSince.current.at,
+      elapsed: sharedClock.now() - trackedSince.current.at,
     }),
     retry: false,
   });
   const operation = operationQuery.data?.operation ?? row?.activeOperation ?? row?.latestOperation;
-  const lookupExpired = !!trackedId && !operationQuery.data?.operation && !row?.activeOperation &&
-    Date.now() - trackedSince.current.at >= OPERATION_LOOKUP_MS;
+  const lookupExpired = trackedId !== null && !operationQuery.data?.operation && !row?.activeOperation &&
+    sharedClock.now() - trackedSince.current.at >= OPERATION_LOOKUP_MS;
   useClockRender(at => {
     const deadline = trackedSince.current.at + OPERATION_LOOKUP_MS;
     return trackedId && !operationQuery.data?.operation && deadline > at ? Math.max(at, deadline) : null;
@@ -156,9 +161,16 @@ export function ConversationControls({
   useEffect(() => setConfirmRevision(null), [row?.revision]);
   useEffect(() => {
     const tracked = operationQuery.data?.operation;
-    if (tracked && !operationPending(tracked))
-      void queryClient.invalidateQueries({ queryKey: key });
+    if (!tracked || operationPending(tracked)) return;
+    queryClient.invalidateQueries({ queryKey: key }).catch((error: unknown) => {
+      report("conversation controls", error);
+    });
   }, [operationQuery.data?.operation?.id, operationQuery.data?.operation?.state]);
+
+  const controls = controlsModel({
+    row, presentation, ready, mutating: state.mutations > 0, now: state.now, operation: operation ?? null,
+    trackedId, lookupExpired, queryError: query.isError, queryPending: query.isPending,
+  });
 
   const action = useMutation({
     mutationKey: key,
@@ -172,18 +184,15 @@ export function ConversationControls({
       await queryClient.cancelQueries({ queryKey: key });
       if (input.kind === "toggle") {
         const result = await toggle({ agentId, enabled: input.enabled });
-        if (!result.changed) throw new Error("Couldn’t update this conversation. Try again.");
-        return { kind: input.kind, enabled: input.enabled } as const;
+        return { kind: input.kind, result } as const;
       }
       if (input.kind === "skip") {
         const result = await skip({ agentId, revision: input.revision });
-        if (!result.changed) throw new Error("This schedule changed. Refresh and try again.");
-        return { kind: input.kind } as const;
+        return { kind: input.kind, result } as const;
       }
       if (input.kind === "undo-skip") {
         const result = await undoSkip({ agentId, revision: input.revision, skipId: input.skipId });
-        if (!result.changed) throw new Error("This skipped schedule changed or expired. Refresh and try again.");
-        return { kind: input.kind } as const;
+        return { kind: input.kind, result } as const;
       }
       const submission = compactSubmissions.prepare(host.id, {
         agentId, revision: input.revision, target: row?.target,
@@ -194,46 +203,37 @@ export function ConversationControls({
       return { kind: input.kind, ...result } as const;
     },
     onSuccess: (result) => {
-      // These updates happen only after the server acknowledges the action.
-      queryClient.setQueryData<{ row: typeof row }>(key, (current) => {
-        if (!current?.row) return current;
-        return {
-          row: result.kind === "toggle"
-            ? { ...current.row, enabled: result.enabled }
-            : result.kind === "skip"
-            ? { ...current.row, status: "skipped", dueAt: null, undoSkip: null,
-                detail: "This reservation skipped; session policy unchanged" }
-            : result.kind === "undo-skip"
-            ? { ...current.row, status: "blocked", dueAt: null, undoSkip: null,
-                detail: "Waiting for refreshed schedule" }
-            : { ...current.row, status: result.status, detail: result.detail,
-                operationId: result.operationId, dueAt: null, undoSkip: null,
-                activeOperation: result.operation && operationPending(result.operation) ? result.operation : null,
-                latestOperation: result.operation ?? current.row.latestOperation },
-        };
-      });
-      if (result.kind === "skip") toast.show("Skipped this schedule");
-      if (result.kind === "undo-skip") toast.show("Skip undone");
       if (result.kind === "compact") {
         setConfirmRevision(null);
         if (result.status === "running") {
           setCompactOperationId(result.operationId);
           toast.show("Compaction requested");
-        } else {
-          setCompactOperationId(null);
-          const notice = compactOutcomeNotice({ status: result.status, detail: result.detail,
-            code: result.operation?.result?.code }) ??
-            { variant: "error", message: "Couldn’t compact. Check the conversation." };
-          if (notice.variant === "success") toast.show(notice.message, { variant: "success" });
-          else toast.error(notice.message);
+          return;
         }
+        setCompactOperationId(null);
+        const notice = compactOutcomeNotice({ status: result.status, code: result.code, reason: result.reason }) ??
+          { variant: "error", message: compactReasonText(undefined) };
+        if (notice.variant === "success") toast.show(notice.message, { variant: "success" });
+        else toast.error(notice.message);
+        return;
       }
+      // The server's row, changed or refused alike: the component builds none.
+      queryClient.setQueryData(key, { row: result.result.row });
+      const notice = commandNotice(result.kind, result.result);
+      if (!notice) return;
+      if (notice.variant === "success") toast.show(notice.message);
+      else toast.error(notice.message);
     },
     onError: (error, input) => {
+      if (!hostDisconnected(error)) report("conversation controls", error);
       if (input.kind === "compact") toast.show("Request status unconfirmed. Checking compaction status.");
-      else toast.error(errorLabel(error));
+      else toast.error(commandFailureText(input.kind));
     },
-    onSettled: () => queryClient.invalidateQueries({ queryKey: key }),
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: key }).catch((error: unknown) => {
+        report("conversation controls", error);
+      });
+    },
   });
   useEffect(() => {
     if (operation && operation.id === compactOperationId) {
@@ -244,16 +244,14 @@ export function ConversationControls({
     const notice = compactCompletionNotice(operation ? {
       operationId: operation.id,
       status: operationRowStatus(operation),
-      detail: operation.result?.message,
       code: operation.result?.code,
+      reason: operation.result?.reason,
     } : null, compactOperationId);
     if (!notice) return;
     setCompactOperationId(null);
     if (notice.variant === "success") toast.show(notice.message, { variant: "success" });
     else toast.error(notice.message);
   }, [compactOperationId, operation?.id, operation?.state, toast, host.id, agentId, action.isPending, action.isError]);
-  const busy = state.mutations > 0 || row?.status === "running" || !!operation && operationPending(operation);
-  const disabled = !ready || busy;
   const { colors } = theme;
   const textStyle = { color: colors.foreground, fontSize: 14 };
   const mutedStyle = { color: colors.foregroundMuted, fontSize: 13, lineHeight: 19 };
@@ -292,7 +290,7 @@ export function ConversationControls({
       contentContainerStyle={{ padding: 16, gap: 16 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
         <View style={{ flex: 1, gap: 4 }}>
-          <Text style={{ ...textStyle, fontSize: layout.compact ? 14 : 16, fontWeight: "600" }} accessibilityRole="header">{status ?? "Auto Compact"}</Text>
+          <Text style={{ ...textStyle, fontSize: layout.compact ? 14 : 16, fontWeight: "600" }} accessibilityRole="header">{state.presentation?.label ?? "Auto Compact"}</Text>
           <Text style={mutedStyle}>{state.description}</Text>
         </View>
         {state.loading ? <ActivityIndicator size="small" color={colors.foregroundMuted} /> : null}
@@ -304,54 +302,62 @@ export function ConversationControls({
           <Text style={textStyle}>Auto compact this conversation</Text>
           {automaticOff ? <Text style={mutedStyle}>Also enable automation in Settings.</Text> : null}
         </View>
-        <Toggle theme={theme} value={row?.enabled ?? false} disabled={disabled}
+        <Toggle theme={theme} value={row?.enabled ?? false} disabled={controls.locked}
           accessibilityLabel="Auto compact this conversation"
           onValueChange={(enabled) => action.mutate({ kind: "toggle", enabled })} />
       </View>
-      {action.isError ? <Text accessibilityRole="alert" style={{ ...mutedStyle, color: colors.statusDanger }}>
-        {action.variables?.kind === "toggle"
-          ? "Couldn’t update this conversation. Try again."
-          : action.variables?.kind === "compact"
-          ? "Request status unconfirmed. Refresh status or retry the same request."
-          : "This action failed. Refresh the status and try again."}
+      {action.isError && action.variables ? <Text accessibilityRole="alert" style={{ ...mutedStyle, color: colors.statusDanger }}>
+        {commandFailureText(action.variables.kind)}
       </Text> : null}
       {lookupExpired && !(action.isError && action.variables?.kind === "compact")
         ? <Text accessibilityRole="alert" style={{ ...mutedStyle, color: colors.statusDanger }}>
           Request status unconfirmed. Refresh status or retry the same request.
         </Text> : null}
-      {operation ? <Text style={mutedStyle}>
-        {operationPending(operation) ? "Compaction requested"
-          : `Last compaction: ${operation.result?.message ?? operation.state}`}
-      </Text> : null}
-      {button("Skip this time", () => action.mutate({ kind: "skip", revision: row!.revision! }),
-        disabled || !row || !canSkip(row) || !status?.startsWith("Compact in "), "SkipForward")}
-      {ready && row && canUndoSkip(row, state.now) ? <View style={{ gap: 6 }}>
-        {button("Undo skip", () => action.mutate({
-          kind: "undo-skip", revision: row.revision!, skipId: row.undoSkip!.id,
-        }), disabled, "Undo2")}
+      {controls.lastCompaction ? <Text style={mutedStyle}>{controls.lastCompaction}</Text> : null}
+      {button("Skip this time", () => {
+        const skip = controls.skip;
+        if (skip === null) return;
+        action.mutate({ kind: "skip", revision: skip.revision });
+      }, controls.locked || controls.skip === null, "SkipForward")}
+      {controls.undo ? <View style={{ gap: 6 }}>
+        {button("Undo skip", () => {
+          const undo = controls.undo;
+          if (undo === null) return;
+          action.mutate({ kind: "undo-skip", revision: undo.revision, skipId: undo.skipId });
+        }, controls.locked, "Undo2")}
         <Text style={mutedStyle}>Restores the skipped schedule.</Text>
       </View> : null}
-      {ready && row?.status === "skipped" && !canUndoSkip(row, state.now) &&
-       row.detail === "This reservation skipped; session policy unchanged"
-        ? <Text style={mutedStyle}>This skip can no longer be undone.</Text> : null}
+      {controls.undoGone ? <Text style={mutedStyle}>This skip can no longer be undone.</Text> : null}
       <View style={{ borderTopWidth: 1, borderColor: colors.border, paddingTop: 16 }}>
       {confirmRevision && confirmRevision === row?.revision ? <View style={{ gap: 10 }}>
         <Text style={textStyle}>Compact this conversation? Older messages will be summarized.</Text>
         <Text style={mutedStyle}>Keep this conversation idle until compaction finishes.</Text>
         <View style={{ flexDirection: "row", gap: 8 }}>
-          {button("Confirm compact", () => action.mutate({ kind: "compact", revision: confirmRevision }), disabled)}
+          {button("Confirm compact", () => action.mutate({ kind: "compact", revision: confirmRevision }), controls.locked)}
           {button("Cancel", () => setConfirmRevision(null), state.mutations > 0)}
         </View>
-      </View> : button("Compact now", () => setConfirmRevision(row!.revision),
-        disabled || !row?.revision || row.status === "busy", "Minimize2")}
+      </View> : button("Compact now", () => {
+        const compactNow = controls.compactNow;
+        if (compactNow === null) return;
+        setConfirmRevision(compactNow.revision);
+      }, controls.locked || controls.compactNow === null, "Minimize2")}
       </View>
-      {status === "Check compact" || query.isError || !ready && !query.isPending || lookupExpired
-        ? button("Refresh status", () => {
-          trackedSince.current = { id: trackedId, at: Date.now() };
-          void operationQuery.refetch();
-          void query.refetch();
-          void settings.reload();
-        }, query.isFetching, "RefreshCw") : null}
+      {controls.refresh ? button("Refresh status", () => {
+        const refresh = controls.refresh;
+        if (refresh === null) return;
+        trackedSince.current = { id: trackedId, at: sharedClock.now() };
+        if (refresh.operation) {
+          operationQuery.refetch().catch((error: unknown) => {
+            report("conversation controls", error);
+          });
+        }
+        query.refetch().catch((error: unknown) => {
+          report("conversation controls", error);
+        });
+        settings.reload().catch((error: unknown) => {
+          report("conversation controls", error);
+        });
+      }, query.isFetching, "RefreshCw") : null}
       {button("Settings", onSettings, false, "Settings2")}
     </ScrollView>
   );

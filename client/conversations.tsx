@@ -11,7 +11,6 @@ import { ConversationControls, useConversation } from "./conversation";
 import { installDiscovery, type DiscoveredAgent } from "./discovery";
 import { ReporterContext, type ClientReport } from "./report";
 import { onSurfaceChange } from "./surface";
-import { pillLabel } from "./session-state";
 import { systemClockTimers } from "./clock";
 
 export function installConversationControls(client: PluginClientContext, report: ClientReport) {
@@ -21,9 +20,9 @@ export function installConversationControls(client: PluginClientContext, report:
       const state = useConversation(props.host.id, agent.id, discovery.subscribe);
       useEffect(() => {
         registration?.update({
-          label: pillLabel(state.status),
+          label: state.presentation?.pill,
         });
-      }, [state.status]);
+      }, [state.presentation?.pill]);
       return state.loading ? <ActivityIndicator size="small" color={props.color} />
         : <Icon name="Minimize2" size={props.size} color={props.color} />;
     }
