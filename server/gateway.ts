@@ -298,7 +298,7 @@ export function createGateway(options: {
       turn = turns.hold(agentId);
       await read(turn.ready);
       const before = await read(gateway.refresh(agentId).then(readable));
-      // Each condition is its own refusal; the user reads one reason for all.
+      // Each condition is its own refusal code; the message is one log text for all.
       const unusable = "Claude session unavailable, busy or changed";
       if (!before) throw new Refusal(unusable, "session_unavailable");
       if (!before.sessionId) throw new Refusal(unusable, "session_unidentified");
