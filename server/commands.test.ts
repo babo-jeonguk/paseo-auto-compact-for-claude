@@ -2,114 +2,119 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { z } from "zod";
 import contribute from "../index.server";
 import { cleanupScope } from "../tests/support/scope";
+import { EARLIER_BLOCKED_REASONS, EarlierCommandResultSchema, EarlierCompactResultSchema,
+  EarlierSessionResultSchema } from "../tests/support/earlier-rpc";
 import { hostAgent, paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
 import { DEFAULT_SETTINGS } from "../shared/settings";
-import { BLOCKED_REASONS, CommandResultSchema, compactRpc, RowSchema, skipRpc, StatusSchema, toggleRpc,
-  undoSkipRpc } from "../shared/rpc";
-import type { Job } from "./model";
+import { BLOCKED_REASONS, compactRpc, skipRpc, toggleRpc, undoSkipRpc, type CompactTarget } from "../shared/rpc";
+import type { Job, StoredOperation } from "./model";
+import { inputFingerprint } from "./operations";
 
-// What a control mounted before this release parses a command's result with:
-// it reads only whether something changed.
-const EARLIER_COMMAND_RESULT = z.object({ changed: z.boolean() });
-// The blocked reasons a control mounted before this release parses as an enum
-// (shared/rpc.ts as of 1.3.1). A row carrying any other code would fail there.
-const EARLIER_BLOCKED_REASONS = ["settings_unreadable", "context_usage_unknown", "observer_not_supported",
-  "observer_starting", "observer_unreadable", "observer_missing", "observer_fault", "resume_required", "claude_working",
-  "waiting_for_reply", "cache_window_passed", "idle_delay_exceeds_cache", "policy_changed", "waiting_for_turn"] as const;
-// The row and Compact now reply as that control parses them: no skip cause,
-// the blocked reason as an enum, an operation result without a reason and a
-// reply without one.
-const EARLIER_ROW = RowSchema.omit({ skipCause: true })
-  .extend({ blockedReason: z.enum(EARLIER_BLOCKED_REASONS).optional() });
-const EARLIER_COMPACT_RESULT = z.object({
-  status: StatusSchema, detail: z.string(), operationId: z.string().nullable().default(null),
-  operation: z.object({ id: z.string(), state: z.string(), result: z.object({ code: z.string(), message: z.string() }).nullable() })
-    .nullable(),
-  code: z.enum(["accepted", "existing", "blocked", "idempotency_conflict"]),
-});
-// The plugin's wall clock in these tests, and the revision the host fake's
-// conversation "a" reads at.
+// The plugin's wall clock in these tests, and the revision, session and
+// target the host fake's conversation "a" reads at (it has no observer, so no
+// activity key).
 const NOW = 10_000_000;
 const REVISION = new Date(1000).toISOString();
+const TARGET: CompactTarget = { sessionId: "native-a", activityKey: null };
 
-// The plugin on its own Paseo home, with conversation "a" on the host and the
-// default settings. `call` runs a command as the host runs it, and its result
-// is parsed with the contract the client parses it with.
-async function plugin(t: TestContext, prefix: string, jobs: Job[] = []) {
+// The plugin on its own Paseo home, with conversation "a" on the host, the
+// default settings and the given stored reservations and operations. Each
+// command runs as the host runs it. Its result is parsed with the contract
+// this release's controls parse it with, and also with the one a control
+// mounted before this release (1.3.1) still parses it with: a command's result
+// as its command result, and the row it carries as that control reads a row.
+async function plugin(t: TestContext, prefix: string,
+  { jobs = [], operations = [] }: { jobs?: Job[]; operations?: StoredOperation[] } = {}) {
   const scope = cleanupScope(t);
   const home = await paseoHome(scope, prefix);
   const data = join(home, "plugin-data", "auto-compact-for-claude");
   await mkdir(data, { recursive: true });
-  await writeFile(join(data, "state.json"), JSON.stringify({ version: 1, disabled: [], jobs, operations: [] }));
+  await writeFile(join(data, "state.json"), JSON.stringify({ version: 1, disabled: [], jobs, operations }));
   const logged = testReporter(scope);
   const host = pluginHost(DEFAULT_SETTINGS);
   scope.defer(contribute(host.server, { log: logged.log, now: () => NOW }));
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => hostAgent(home) }) } });
+  const command = <T extends { changed: boolean; row: unknown }>(result: T) => {
+    assert.deepEqual(EarlierCommandResultSchema.parse(result), { changed: result.changed }, "an earlier control reads it");
+    EarlierSessionResultSchema.parse({ row: result.row });
+    return result;
+  };
   return {
-    toggle: async (enabled: boolean) =>
-      CommandResultSchema.parse(await host.handler(toggleRpc)({ agentId: "a", enabled }, { paseo })),
-    skip: async (revision: string) =>
-      CommandResultSchema.parse(await host.handler(skipRpc)({ agentId: "a", revision }, { paseo })),
+    toggle: async (enabled: boolean) => command(await host.handler(toggleRpc)({ agentId: "a", enabled }, { paseo })),
+    skip: async (revision: string) => command(await host.handler(skipRpc)({ agentId: "a", revision }, { paseo })),
     undo: async (revision: string, skipId: string) =>
-      CommandResultSchema.parse(await host.handler(undoSkipRpc)({ agentId: "a", revision, skipId }, { paseo })),
-    compact: async (revision: string) =>
-      host.handler(compactRpc)({ agentId: "a", revision, operationId: "00000000-0000-4000-8000-000000000001",
-        target: { sessionId: "native-a", activityKey: null } }, { paseo }),
+      command(await host.handler(undoSkipRpc)({ agentId: "a", revision, skipId }, { paseo })),
+    compact: async (revision: string, operationId: string) => {
+      const reply = await host.handler(compactRpc)({ agentId: "a", revision, operationId, target: TARGET }, { paseo });
+      EarlierCompactResultSchema.parse(reply);
+      return reply;
+    },
   };
 }
+
+// A reservation of conversation "a" at the host's revision, due after NOW.
+const reservation = (changes: Partial<Job> = {}): Job => ({ agentId: "a", revision: REVISION, endedAt: NOW - 60_000,
+  status: "scheduled", detail: "Scheduled", activityKey: "activity-a", sessionId: "native-a", ...changes });
+const OPERATION_ID = "00000000-0000-4000-8000-000000000001";
 
 test("the conversation switch never refuses and returns the conversation's row as it now reads", async (t) => {
   const f = await plugin(t, "compact-command-switch-");
   const off = await f.toggle(false);
   assert.deepEqual([off.changed, off.row?.agentId, off.row?.enabled], [true, "a", false]);
-  assert.deepEqual(EARLIER_COMMAND_RESULT.parse(off), { changed: true }, "an earlier control still reads it");
   const on = await f.toggle(true);
   assert.deepEqual([on.changed, on.row?.enabled], [true, true]);
 });
 
 test("a skip or an undo with no reservation to act on is refused by code, with the current row", async (t) => {
   const f = await plugin(t, "compact-command-refused-");
-  const revision = new Date(1000).toISOString();
-  for (const [name, result] of [["skip", await f.skip(revision)], ["undo", await f.undo(revision, "skip-1")]] as const) {
+  for (const [name, result] of [["skip", await f.skip(REVISION)], ["undo", await f.undo(REVISION, "skip-1")]] as const)
     assert.deepEqual([result.changed, result.changed ? null : result.refusal, result.row?.agentId],
       [false, "reservation_changed", "a"], name);
-    assert.deepEqual(EARLIER_COMMAND_RESULT.parse(result), { changed: false }, `${name}: an earlier control still reads it`);
-  }
 });
 
 test("every blocked reason this server writes is one a control mounted before this release parses", () => {
   for (const reason of BLOCKED_REASONS) assert.ok(EARLIER_BLOCKED_REASONS.includes(reason), reason);
 });
 
-// A reservation of conversation "a" at the host's revision, due after NOW.
-const reservation = (changes: Partial<Job> = {}): Job => ({ agentId: "a", revision: REVISION, endedAt: NOW - 60_000,
-  status: "scheduled", detail: "Scheduled", activityKey: "activity-a", sessionId: "native-a", ...changes });
-
-test("a skip returns the skipped row with its cause, which an earlier control still reads", async (t) => {
-  const f = await plugin(t, "compact-command-skip-", [reservation()]);
+test("a skip returns the skipped row with its cause", async (t) => {
+  const f = await plugin(t, "compact-command-skip-", { jobs: [reservation()] });
   const result = await f.skip(REVISION);
   assert.deepEqual([result.changed, result.row?.status, result.row?.skipCause], [true, "skipped", "user"]);
-  assert.deepEqual(EARLIER_COMMAND_RESULT.parse(result), { changed: true }, "an earlier control still reads it");
-  assert.equal(EARLIER_ROW.parse(result.row).status, "skipped", "an earlier control still reads the row");
 });
 
-test("an undo of a skip that can no longer be reversed is refused as undo_expired, with the current row", async (t) => {
-  const f = await plugin(t, "compact-command-undo-expired-", [reservation({ status: "skipped", skipCause: "user",
-    skip: { id: "skip-1", dueAt: NOW - 1, sessionId: "native-a" } })]);
+// The refusal's shape at the plugin's entry. Which skips can still be undone,
+// and that one whose undo window has passed cannot, is the scheduler's test.
+test("an undo the scheduler cannot reverse is refused as undo_expired, with the current row", async (t) => {
+  const f = await plugin(t, "compact-command-undo-expired-", { jobs: [reservation({ status: "skipped", skipCause: "user",
+    skip: { id: "skip-1", dueAt: NOW - 1, sessionId: "native-a" } })] });
   const result = await f.undo(REVISION, "skip-1");
   assert.deepEqual([result.changed, result.changed ? null : result.refusal, result.row?.status],
     [false, "undo_expired", "skipped"]);
-  assert.deepEqual(EARLIER_COMMAND_RESULT.parse(result), { changed: false }, "an earlier control still reads it");
 });
 
-test("a refused Compact now names its reason, and an earlier control still reads the reply", async (t) => {
+test("a refused Compact now names its reason", async (t) => {
   const f = await plugin(t, "compact-command-now-refused-");
-  const reply = await f.compact("another-revision");
+  const reply = await f.compact("another-revision", OPERATION_ID);
   assert.deepEqual([reply.code, reply.reason, reply.operation], ["blocked", "conversation_changed", null]);
-  assert.deepEqual(EARLIER_COMPACT_RESULT.parse(reply).code, "blocked");
+});
+
+test("an accepted Compact now returns its operation", async (t) => {
+  const f = await plugin(t, "compact-command-now-accepted-");
+  const reply = await f.compact(REVISION, OPERATION_ID);
+  assert.deepEqual([reply.code, reply.status, reply.operation?.id, reply.operation?.state],
+    ["accepted", "running", OPERATION_ID, "requested"]);
+});
+
+test("a retried Compact now returns its finished operation with the result's reason", async (t) => {
+  const finished: StoredOperation = { id: OPERATION_ID, agentId: "a", revision: REVISION, target: TARGET, kind: "manual",
+    state: "failed", createdAt: NOW - 30_000, updatedAt: NOW - 20_000, inputFingerprint: inputFingerprint("a", REVISION, TARGET),
+    result: { code: "failed_before_dispatch", message: "The conversation is busy", reason: "conversation_busy" } };
+  const f = await plugin(t, "compact-command-now-retried-", { operations: [finished] });
+  const reply = await f.compact(REVISION, OPERATION_ID);
+  assert.deepEqual([reply.code, reply.operation?.state, reply.operation?.result?.code, reply.operation?.result?.reason],
+    ["existing", "failed", "failed_before_dispatch", "conversation_busy"]);
 });
