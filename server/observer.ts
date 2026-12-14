@@ -91,7 +91,9 @@ function matchNativeRecord(record: NativeRecord, operation: NativeOperation): Co
   if (!samePreparation(record.preparation, operation.preparation)) return null;
   if (record.launchId === operation.launchId && record.generation === operation.generation &&
       record.sessionId === operation.sessionId && record.revision === operation.revision) {
-    return { status: record.status, detail: record.reason ??
+    const reason = record.status === 'completed' ? 'completed'
+      : record.status === 'failed' ? 'compaction_failed' : 'unconfirmed';
+    return { status: record.status, reason, detail: record.reason ??
       (record.status === 'completed' ? 'Claude observed compaction completion' : 'Compaction did not complete') };
   }
   if (record.status === 'failed' && record.refusal === QUERY_RESTARTED_REFUSAL &&
@@ -101,7 +103,7 @@ function matchNativeRecord(record: NativeRecord, operation: NativeOperation): Co
       record.prepared.generation === operation.generation &&
       record.prepared.sessionId === operation.sessionId &&
       record.prepared.revision === operation.revision) {
-    return { status: 'failed' as const, detail: record.reason ?? QUERY_RESTARTED_DETAIL };
+    return { status: 'failed' as const, reason: 'query_restarted' as const, detail: record.reason ?? QUERY_RESTARTED_DETAIL };
   }
   return null;
 }
@@ -958,7 +960,7 @@ export function createObserver(options: { home?: string; now: () => number; writ
       if (current.kind !== 'ledger') return null;
       const { ledger } = current;
       if (ledger.launchId !== operation.launchId)
-        return { status: 'unknown' as const, detail: 'Claude observer changed or became unavailable' };
+        return { status: 'unknown' as const, reason: 'observer_changed' as const, detail: 'Claude observer changed or became unavailable' };
       // A new generation in the same launch may be restarting the Claude query
       // under this send. Wait for its matching restart refusal instead of
       // leaving live observation and cancelling request.json prematurely.
@@ -971,7 +973,7 @@ export function createObserver(options: { home?: string; now: () => number; writ
       // A record of another preparation is no answer yet, whatever its revision.
       if (!samePreparation(ledger.compact.preparation, operation.preparation)) return null;
       if (ledger.compact.revision !== operation.revision)
-        return { status: 'unknown' as const, detail: 'Compaction receipt belongs to another activity revision' };
+        return { status: 'unknown' as const, reason: 'unconfirmed' as const, detail: 'Compaction receipt belongs to another activity revision' };
       return matchNativeRecord({ ...ledger.compact, launchId: ledger.launchId,
         generation: ledger.generation, sessionId: ledger.sessionId }, operation);
     },

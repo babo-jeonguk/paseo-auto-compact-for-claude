@@ -35,8 +35,8 @@ function pinnedCommand(entries: ReadonlyArray<{ turnId?: string | null; item: Ti
 // releases the subscription. Refetch history to establish fresh proof.
 const LOST_VIEW = new Set(["subscription_restored", "replacement", "rewind", "error"]);
 const RECOVERED = "Recovered matching native completion and command boundary";
-const SESSION_CHANGED: CompactOutcome = { status: "failed", detail: "Claude session changed during compaction" };
-const UNCONFIRMED: CompactOutcome = { status: "unknown", detail: "Compaction completion unconfirmed; no automatic retry" };
+const SESSION_CHANGED: CompactOutcome = { status: "failed", reason: "session_changed", detail: "Claude session changed during compaction" };
+const UNCONFIRMED: CompactOutcome = { status: "unknown", reason: "unconfirmed", detail: "Compaction completion unconfirmed; no automatic retry" };
 const sessionChanged = (current: string | null | undefined, prepared: string | null) =>
   !!current && !!prepared && current !== prepared;
 // Unchanged evidence is still checkpointed this often, as a sign of progress.
@@ -175,7 +175,7 @@ export function createGateway(options: {
       const evidence = operation.evidence;
       // Set when the observer changed at the dispatch boundary, and by releases
       // that still treated later input as a change; neither can complete now.
-      if (evidence?.invalidated) return { status: "unknown", detail: "Compaction evidence no longer attributable; no automatic retry" };
+      if (evidence?.invalidated) return { status: "unknown", reason: "unconfirmed", detail: "Compaction evidence no longer attributable; no automatic retry" };
       if (!evidence?.native) return null;
       const prepared = evidence.native;
       const receiptRead = read(() => observer.receipt(operation.agentId, prepared));
@@ -196,7 +196,7 @@ export function createGateway(options: {
       // Older hosts can lose message and turn IDs on restart. Hosts that
       // expose retirements persist those IDs, so recovery requires fresh proof.
       if (page.command?.boundary || (!page.hasRetirements && evidence.boundary && evidence.turnId))
-        return { status: "completed", detail: RECOVERED };
+        return { status: "completed", reason: "completed", detail: RECOVERED };
       return null;
     },
   };
@@ -269,7 +269,7 @@ export function createGateway(options: {
     const failedTurns = new Set<string>();
     const turnFailure = (): CompactOutcome | undefined => {
       if (Array.from(commandTurns).some(turnId => failedTurns.has(turnId)))
-        return { status: "failed", detail: "Compact turn failed or was cancelled; no automatic retry" };
+        return { status: "failed", reason: "compaction_failed", detail: "Compact turn failed or was cancelled; no automatic retry" };
     };
     let boundaryCheckpointIssued = false;
     let saved = "", lastCheckpoint = -Infinity;
@@ -369,7 +369,7 @@ export function createGateway(options: {
       recordSaved(value);
       liveUntil = timers.now() + live;
       if (!currentWorker())
-        return { status: "unknown", detail: "Worker stopped at dispatch boundary; no automatic retry" };
+        return { status: "unknown", reason: "unconfirmed", detail: "Worker stopped at dispatch boundary; no automatic retry" };
       // The host may have reopened the session while the marker was written.
       // This check is in memory and cannot fail, and nothing is awaited after
       // it before the send. Nothing was sent, but the marker exists, and a
@@ -379,7 +379,7 @@ export function createGateway(options: {
       if (staleLaunch(agentId, operation.launchId)) {
         ownershipLost = true;
         await checkpoint(true);
-        return { status: "unknown", detail: "Observer changed at dispatch boundary; no automatic retry" };
+        return { status: "unknown", reason: "observer_changed", detail: "Observer changed at dispatch boundary; no automatic retry" };
       }
       armed = true;
       sent = true;
@@ -431,10 +431,10 @@ export function createGateway(options: {
             const finalFailure = turnFailure();
             if (finalFailure) return finalFailure;
             if (!currentWorker())
-              return { status: "unknown", detail: "Worker stopped during completion verification; no automatic retry" };
+              return { status: "unknown", reason: "unconfirmed", detail: "Worker stopped during completion verification; no automatic retry" };
             // A view lost during verification voids the proof read before it; the
             // next poll proves the command's turn and boundary again from history.
-            if (losses === at) return { status: "completed", detail: "Compaction completed in the same Claude session" };
+            if (losses === at) return { status: "completed", reason: "completed", detail: "Compaction completed in the same Claude session" };
           }
         }
         // The next check, or the deadline if it comes first; the loop then ends.

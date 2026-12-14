@@ -3,7 +3,7 @@ import { createLifetime, DeadlineExceeded, INSPECT_TIMEOUT_MS, SEND_DEADLINE_MS,
   type Timers } from "./deadline";
 import type { Settings } from "../shared/settings";
 import { knownBlockedReason, operationPending, operationRowStatus, SESSION_RESUME_REQUIRED, type Blocked, type BlockedReason,
-  type CompactResult, type CompactTarget, type Row } from "../shared/rpc";
+  type CompactReason, type CompactResult, type CompactTarget, type Row } from "../shared/rpc";
 import { OBSERVER_FAULT, observerFaulted, targetOf, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
   type StoredOperation } from "./model";
 import { createOperationWorker, leftoverRetirement, recoverOperations, inputFingerprint, mayHaveSent,
@@ -873,9 +873,13 @@ export function createScheduler(options: {
       // slow inspection must not delay another conversation's state changes.
       const [config, agent] = await waitAll([settings(), refresh(agentId)]);
       type CompactAnswer = NonNullable<ReturnType<typeof storedAnswer>> |
-        { status: "blocked"; detail: string; operationId: null; operation: null; code: "blocked" } |
+        { status: "blocked"; detail: string; reason: CompactReason; operationId: null; operation: null; code: "blocked" } |
         { status: Job["status"]; detail: string; operationId: string | null;
           operation: null; code: "existing" };
+      // A blocked answer names its reason and its detail together, one object
+      // per condition.
+      const blockedAnswer = (answer: { reason: CompactReason; detail: string }): CompactAnswer =>
+        ({ status: "blocked" as const, operationId: null, operation: null, code: "blocked" as const, ...answer });
       const prepared = await serialize(async (): Promise<
         { result: CompactAnswer } | { job: Job; agent: Observation; operation: StoredOperation }
       > => {
@@ -883,19 +887,17 @@ export function createScheduler(options: {
         const answered = storedAnswer(state);
         if (answered) return { result: answered };
         // First, which activity the request is about: without it nothing can be answered.
-        if (!agent)
-          return { result: { status: "blocked" as const, detail: UNAVAILABLE, operationId: null,
-            operation: null, code: "blocked" as const } };
-        const unidentified = agent.observer?.kind === "torn" || agent.observer?.kind === "fault"
-          ? "Claude observer status unavailable. Try again"
+        if (!agent) return { result: blockedAnswer({ reason: "conversation_unavailable", detail: UNAVAILABLE }) };
+        const unidentified = agent.observer?.kind === "torn"
+          ? { reason: "observer_unreadable" as const, detail: "Claude observer status unavailable. Try again" }
+          : agent.observer?.kind === "fault"
+          ? { reason: "observer_fault" as const, detail: "Claude observer status unavailable. Try again" }
           : agent.revision !== revision
-          ? "The conversation changed. Refresh and try again"
+          ? { reason: "conversation_changed" as const, detail: "The conversation changed. Refresh and try again" }
           : target && !unchanged({ revision, target }, agent)
-          ? "The conversation session or activity changed. Refresh and try again"
+          ? { reason: "conversation_changed" as const, detail: "The conversation session or activity changed. Refresh and try again" }
           : null;
-        if (unidentified)
-          return { result: { status: "blocked" as const, detail: unidentified, operationId: null,
-            operation: null, code: "blocked" as const } };
+        if (unidentified) return { result: blockedAnswer(unidentified) };
         // Then what already happened to that activity. History sends nothing, so
         // it is answered whatever the live state, such as a session that must
         // resume first. An explicit request repeats only work that sent nothing.
@@ -914,17 +916,15 @@ export function createScheduler(options: {
         // Last, whether sending may start now. An explicit request is independent
         // of automation switches, like the threshold.
         const refused = !config
-          ? "Compact settings could not be read"
+          ? { reason: "settings_unreadable" as const, detail: "Compact settings could not be read" }
           : !agent.eligible
-          ? UNAVAILABLE
+          ? { reason: "conversation_unavailable" as const, detail: UNAVAILABLE }
           : agent.resumeRequired
-          ? SESSION_RESUME_REQUIRED
+          ? { reason: "resume_required" as const, detail: SESSION_RESUME_REQUIRED }
           : !agent.idle
-          ? "The conversation is busy. Wait until it finishes"
+          ? { reason: "conversation_busy" as const, detail: "The conversation is busy. Wait until it finishes" }
           : null;
-        if (refused)
-          return { result: { status: "blocked" as const, detail: refused, operationId: null,
-            operation: null, code: "blocked" as const } };
+        if (refused) return { result: blockedAnswer(refused) };
         const at = now();
         job = {
           agentId,

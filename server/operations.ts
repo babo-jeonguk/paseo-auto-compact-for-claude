@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { finishedState, operationRowStatus, operationPending, type CompactOperation, type CompactTarget,
-  type ResultCode } from "../shared/rpc";
-import { Refusal, readable, samePreparation, unchanged, type AttemptEvidence, type CompactOutcome, type ExecutionContext, type Gateway,
-  type InspectionRead, type LeftoverRequest, type Observation, type OperationEvidence, type State, type StateStore, type StoredOperation } from "./model";
+import { finishedState, operationRowStatus, operationPending, type CompactOperation, type CompactReason,
+  type CompactTarget, type ResultCode } from "../shared/rpc";
+import { Refusal, readable, refusalReason, samePreparation, unchanged, type AttemptEvidence, type CompactOutcome,
+  type ExecutionContext, type Gateway, type InspectionRead, type LeftoverRequest, type Observation,
+  type OperationEvidence, type State, type StateStore, type StoredOperation } from "./model";
 import type { Settings } from "../shared/settings";
 import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, readWithin, sendByOf, Stopped,
   type Timers } from "./deadline";
@@ -105,11 +106,12 @@ const RETRY_BASE_MS = 1_000;
 const RETRY_JITTER_MS = 500;
 
 type Ending = CompactOutcome | "expired";
-function resultOf(ending: Ending, dispatched: boolean): { code: ResultCode; message: string } {
-  if (ending === "expired") return { code: "expired_before_dispatch", message: "Compaction request expired before dispatch" };
+function resultOf(ending: Ending, dispatched: boolean): { code: ResultCode; message: string; reason: CompactReason } {
+  if (ending === "expired")
+    return { code: "expired_before_dispatch", message: "Compaction request expired before dispatch", reason: "expired" };
   const code = ending.status === "completed" ? "completed" : ending.status === "unknown" ? "unknown"
     : dispatched ? "failed_after_dispatch" : "failed_before_dispatch";
-  return { code, message: ending.detail };
+  return { code, message: ending.detail, reason: ending.reason };
 }
 const stateOf = (ending: Ending): StoredOperation["state"] =>
   finishedState(ending === "expired" ? "expired" : ending.status);
@@ -342,7 +344,7 @@ export function createOperationWorker(options: {
         }
         if (result) return await finishRun(operation.id, result);
         if (now() >= deadlineOf(operation)) return await finishRun(operation.id,
-          { status: "unknown", detail: "Compaction deadline passed without matching completion evidence; no automatic retry" });
+          { status: "unknown", reason: "unconfirmed", detail: "Compaction deadline passed without matching completion evidence; no automatic retry" });
         return;
       }
       // Sending must start by this time; observation then has its own deadline.
@@ -371,10 +373,18 @@ export function createOperationWorker(options: {
         ? (target: Observation, execution: ExecutionContext) => gateway.compact(target.agentId, target, execution)
         : automatic && ((target: Observation, execution: ExecutionContext) => automatic(target,
           { expiresAt: Math.min(operation.deliveryExpiresAt ?? Infinity, sendBy), allowed }, execution));
-      if (!agent?.eligible || !agent.idle || !unchanged(operation, agent) || !send ||
-          (operation.kind === "automatic" && !await allowed()))
+      if (!agent?.eligible)
         return await finishRun(operation.id,
-          { status: "failed", detail: "Session, activity or policy changed before dispatch" });
+          { status: "failed", reason: "conversation_unavailable", detail: "Session, activity or policy changed before dispatch" });
+      if (!agent.idle)
+        return await finishRun(operation.id,
+          { status: "failed", reason: "conversation_busy", detail: "Session, activity or policy changed before dispatch" });
+      if (!unchanged(operation, agent))
+        return await finishRun(operation.id,
+          { status: "failed", reason: "conversation_changed", detail: "Session, activity or policy changed before dispatch" });
+      if (!send || (operation.kind === "automatic" && !await allowed()))
+        return await finishRun(operation.id,
+          { status: "failed", reason: "automation_changed", detail: "Session, activity or policy changed before dispatch" });
       let observeUntil: number | null = null;
       // What both saves write: the stored evidence, then what this attempt
       // found, with invalidation either already holds. The dispatch marker's
@@ -494,7 +504,7 @@ export function createOperationWorker(options: {
         if (next instanceof Refusal) {
           const settled = settle();
           if (settled && !bound(settled.cause)) reportError(settled.cause);
-          return await finishRun(id, { status: "failed", detail: next.message });
+          return await finishRun(id, { status: "failed", reason: refusalReason(next.code), detail: next.message });
         }
         // Handed over before the terminal write, so a failed save keeps it for
         // the expiry written again later. It is reported if the request

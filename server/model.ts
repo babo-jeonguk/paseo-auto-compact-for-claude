@@ -89,7 +89,7 @@ export interface ExecutionContext {
 }
 // "failed" never says whether anything was sent; the persisted dispatch marker does.
 // `reason` says why by code; `detail` is wording for the log only.
-export type CompactOutcome = { status: "completed" | "failed" | "unknown"; reason?: CompactReason; detail: string };
+export type CompactOutcome = { status: "completed" | "failed" | "unknown"; reason: CompactReason; detail: string };
 // One source of recovery evidence, read within the operation worker's shared
 // inspection window. The worker owns read faults. An unavailable source is null.
 export type InspectionRead = <T>(work: () => Promise<T>) => Promise<T | null>;
@@ -104,10 +104,43 @@ export const REFUSAL_CODES = [...BLOCKED_REASONS, "compaction_running", "session
 export type RefusalCode = typeof REFUSAL_CODES[number];
 // The public reason a refusal gives (Compact now's blocked reason, a finished
 // operation's result reason): the one translation of the refusal vocabulary.
+// Every member is named here, so a new refusal code cannot go untranslated.
 export function refusalReason(code: RefusalCode): CompactReason {
-  throw new NotImplemented(`refusalReason(${code})`);
+  switch (code) {
+    case "compaction_running":
+    case "session_busy":
+    case "claude_working":
+      return "conversation_busy";
+    case "session_unavailable":
+    case "session_unidentified":
+    case "session_ineligible":
+      return "conversation_unavailable";
+    case "session_changed":
+      return "conversation_changed";
+    case "resume_required":
+      return "resume_required";
+    case "settings_unreadable":
+      return "settings_unreadable";
+    case "observer_unreadable":
+    case "observer_starting":
+      return "observer_unreadable";
+    case "observer_unavailable":
+    case "observer_other_session":
+    case "observer_not_set_up":
+    case "observer_missing":
+    case "observer_not_supported":
+    case "observer_fault":
+      return "observer_fault";
+    case "reservation_cancelled":
+    case "policy_changed":
+    case "cache_window_passed":
+    case "idle_delay_exceeds_cache":
+    case "waiting_for_reply":
+    case "waiting_for_turn":
+    case "context_usage_unknown":
+      return "automation_changed";
+  }
 }
-class NotImplemented extends Error {}
 export class Refusal extends Error {
   readonly code: RefusalCode;
   constructor(message: string, code: RefusalCode) {
