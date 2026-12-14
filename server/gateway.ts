@@ -65,6 +65,20 @@ export class SendWindowPassed extends Error {
     this.operationId = operationId;
   }
 }
+// Paseo reported that the live timeline subscription of `agentId` failed
+// while `operationId` was being observed; `hostMessage` is Paseo's own text.
+export class TimelineViewFailed extends Error {
+  override readonly name = "TimelineViewFailed";
+  readonly agentId: string;
+  readonly operationId: string;
+  readonly hostMessage: string;
+  constructor(agentId: string, operationId: string, hostMessage: string) {
+    super(`Paseo's live timeline failed during compaction: ${hostMessage}`);
+    this.agentId = agentId;
+    this.operationId = operationId;
+    this.hostMessage = hostMessage;
+  }
+}
 export function createGateway(options: {
   observer: Observer; now: () => number; timers: Timers; timeoutMs?: number; pollMs?: number; dispatchTimeoutMs?: number;
   cleanupTimeoutMs?: number;
