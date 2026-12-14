@@ -34,7 +34,8 @@ function pinnedCommand(entries: ReadonlyArray<{ turnId?: string | null; item: Ti
 }
 // A reconnect (`subscription_restored`) may miss history, a `replacement`
 // invalidates the previous epoch, a `rewind` retires entries, and an `error`
-// releases the subscription. Refetch history to establish fresh proof.
+// releases the subscription and is also handed to the run. Refetch history to
+// establish fresh proof.
 const LOST_VIEW = new Set(["subscription_restored", "replacement", "rewind", "error"]);
 const RECOVERED = "Recovered matching native completion and command boundary";
 const SESSION_CHANGED: CompactOutcome = { status: "failed", reason: "session_changed", detail: "Claude session changed during compaction" };
@@ -342,6 +343,7 @@ export function createGateway(options: {
       subscription = ref.timeline.subscribe(({ event }) => {
         if (!armed) return;
         if (LOST_VIEW.has(event.type)) { losses++; pinned = null; }
+        if (event.type === "error") execution.fault(new TimelineViewFailed(agentId, id, event.error ?? ""));
         if (event.type !== "timeline" || !event.item) return;
         // Only the command's own message pins its turn; other input is not evidence.
         if (event.item.type === "user_message" && event.item.clientMessageId === id) {

@@ -40,10 +40,11 @@ export type GatewayTimelinePage = {
 };
 
 // One live event from the conversation's timeline stream: its type plus the
-// item and turn an attempt attributes. Other event types carry neither.
+// item and turn an attempt attributes, or, for an `error`, Paseo's message.
+// Other event types carry none of these.
 export type GatewayTimelineEvent = {
   agentId: string;
-  event: { type: string; turnId?: string | null; item?: TimelineItem };
+  event: { type: string; turnId?: string | null; item?: TimelineItem; error?: string };
 };
 
 export type GatewayTimelineSubscription = Pick<SdkTimelineSubscription, "ready" | "release">;
