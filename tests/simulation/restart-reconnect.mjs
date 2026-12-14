@@ -286,7 +286,7 @@ await runProcess(async scope => {
     proxy.online();
     await waitFor(async () => {
       const text = await panel.innerText();
-      return /Last compaction: Compaction completed in the same Claude session/.test(text) && !/Compacting…|Compaction requested/.test(text) ? text : null;
+      return /Last compaction: Conversation compacted/.test(text) && !/Compacting…|Compaction requested/.test(text) ? text : null;
     }, 'screen replaces progress with completed result', 60_000);
     assert.equal(await page.evaluate(() => window.__reconnectTestIdentity), 'same-document');
     const commands = compactCommands(await fixture.timeline(id)); assert.equal(commands.length, 1);

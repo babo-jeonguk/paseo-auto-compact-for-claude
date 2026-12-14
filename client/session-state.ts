@@ -1,4 +1,4 @@
-import { sentNothing, type Row } from "../shared/rpc";
+import { sentNothing, type CommandResult, type CompactOperation, type Row } from "../shared/rpc";
 import type { Settings } from "../shared/settings";
 import { STATUS_FRESH_MS } from "./cadence";
 import { formatTokenThreshold } from "./format";
@@ -158,4 +158,62 @@ export function pendingPresentation(previous: Presentation | null, elapsed: numb
     } : null,
     loading: true,
   };
+}
+
+// The fixed text for one of COMPACT_REASONS; the generic text for any other code.
+export function compactReasonText(reason: string | undefined): string {
+  return reason ?? "";
+}
+
+// How the last compaction ended, from its state and its result's reason code.
+export function outcomeText(operation: Pick<CompactOperation, "state" | "result">): string {
+  return operation.state;
+}
+
+// Why skip or undo skip changed nothing, from one of COMMAND_REFUSALS.
+export function commandRefusalText(refusal: string | undefined): string {
+  return refusal ?? "";
+}
+
+export type CommandKind = "toggle" | "skip" | "undo-skip";
+
+// The toast for a command's result: success, or its refusal's text.
+export function commandNotice(_kind: CommandKind, _result: CommandResult): CompactCompletionNotice | null {
+  return null;
+}
+
+// The one fixed sentence for a command whose call was rejected.
+export function commandFailureText(kind: CommandKind | "compact"): string {
+  return kind;
+}
+
+export interface ControlsInput {
+  row: Row | null;
+  presentation: Presentation | null;
+  // The row and settings are fresh and readable.
+  ready: boolean;
+  // A command on this conversation is in flight.
+  mutating: boolean;
+  now: number;
+  operation: Pick<CompactOperation, "id" | "state" | "result"> | null;
+  trackedId: string | null;
+  lookupExpired: boolean;
+  queryError: boolean;
+  queryPending: boolean;
+}
+
+// What the controls offer and show; the component only renders it. A null
+// action is not offered; `locked` disables every offered action.
+export interface Controls {
+  locked: boolean;
+  skip: { revision: string } | null;
+  undo: { revision: string; skipId: string } | null;
+  undoGone: boolean;
+  compactNow: { revision: string } | null;
+  refresh: { operation: boolean } | null;
+  lastCompaction: string | null;
+}
+
+export function controlsModel(_input: ControlsInput): Controls {
+  return { locked: false, skip: null, undo: null, undoGone: false, compactNow: null, refresh: null, lastCompaction: null };
 }

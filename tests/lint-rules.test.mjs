@@ -446,7 +446,7 @@ test('product code, unit tests and the process suites drop no error', () => {
 // An error told apart only by its wording can be classified, tested and
 // deduplicated only by reading its message, so code that throws gives each
 // condition its own type.
-test('server, shared and script code and the server entry point throw no plain Error', () => {
+test('product code throws no plain Error', () => {
   const plainError = /give each condition it throws for its own type or code[^]*CODING_STANDARDS\.md "Errors are classified"/;
   const plain = [
     "throw new Error('Plugin stopped');",
@@ -456,7 +456,8 @@ test('server, shared and script code and the server entry point throw no plain E
     "throw new globalThis.Error('Plugin stopped');",
     "throw globalThis['Error']('Plugin stopped');",
   ];
-  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'scripts/a.ts', 'scripts/a.mjs', 'index.server.ts', 'server/deadline.ts'])
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'scripts/a.ts', 'scripts/a.mjs', 'index.server.ts',
+    'server/deadline.ts', 'client/a.ts', 'client/nested/a.tsx', 'client/clock.ts', 'index.client.tsx'])
     for (const code of plain) flags(file, code, plainError);
   for (const code of [
     'throw new StateUnreadable(path, error);',
@@ -464,18 +465,19 @@ test('server, shared and script code and the server entry point throw no plain E
     "throw new AggregateError(failures, 'cleanup failed');",
     'if (error instanceof Error) report(error);',
   ]) passes('server/a.ts', code);
-  // The client, the tests and the suites are outside this rule.
-  for (const file of ['client/a.tsx', 'index.client.tsx', 'server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs',
+  // The tests and the suites are outside this rule.
+  for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs',
     'tests/support/a.ts', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'])
     passes(file, "throw new Error('Plugin stopped');");
 });
 
 // A value asserted present hides the case where it is not; product code
-// outside the client narrows it or handles that case.
-test('product code outside the client asserts no value present', () => {
+// narrows it or handles that case.
+test('product code asserts no value present', () => {
   const nonNull = /Forbidden non-null assertion/;
   const definite = /handle the case where it is not[^]*CODING_STANDARDS\.md "General path first"/;
-  for (const file of ['server/a.ts', 'shared/a.ts', 'scripts/a.ts', 'index.server.ts', 'server/deadline.ts']) {
+  for (const file of ['server/a.ts', 'shared/a.ts', 'scripts/a.ts', 'index.server.ts', 'server/deadline.ts', 'client/a.ts',
+    'client/nested/a.tsx', 'client/clock.ts', 'index.client.tsx']) {
     for (const code of [
       'const sendBy = operation.sendBy!;',
       'files.delete(files.keys().next().value!);',
@@ -494,8 +496,6 @@ test('product code outside the client asserts no value present', () => {
       'class Holder { value?: string; }',
     ]) passes(file, code);
   }
-  for (const file of ['client/a.tsx', 'index.client.tsx'])
-    for (const code of ['const sendBy = operation.sendBy!;', 'let release!: () => void;']) passes(file, code);
 });
 
 // A double type assertion tells the type checker a value is any type at all,
@@ -640,16 +640,37 @@ test('server code reads neither the real clock nor a random number', () => {
       'const bound = Math.min(a, b);',
     ]) passes(file, code);
   }
-  // The entry point wires the real clock in; the client and the tests are
-  // outside this rule.
-  for (const file of ['index.server.ts', 'client/a.tsx', 'scripts/a.mjs', 'tests/simulation/a.mjs'])
+  // The entry point wires the real clock in; the scripts and the suites are
+  // outside this rule, and the client's own rule follows.
+  for (const file of ['index.server.ts', 'scripts/a.mjs', 'tests/simulation/a.mjs'])
     for (const code of ['const now = Date.now;', 'const id = Math.random();']) passes(file, code);
 });
 
+// One clock decides every time-based display: the client reads time only
+// through its shared clock, whose one real clock is systemClockTimers in
+// client/clock.ts.
+test('the client reads time only through its shared clock', () => {
+  const clientClock = /reads time only through its shared clock[^]*CODING_STANDARDS\.md "Decisions apart from effects"/;
+  for (const file of ['client/a.ts', 'client/nested/a.tsx', 'index.client.tsx']) {
+    for (const code of [
+      'const at = Date.now();',
+      'const now = options.now ?? Date.now;',
+      'const at = globalThis.Date.now();',
+      'const at = Date[`now`]();',
+    ]) flags(file, code, clientClock);
+    for (const code of [
+      'const at = sharedClock.now();',
+      'const parsed = Date.parse(row.updatedAt);',
+      // The client's random fallback goes with a later change.
+      'const byte = Math.floor(Math.random() * 256);',
+    ]) passes(file, code);
+  }
+  passes('client/clock.ts', 'export const systemClockTimers = { now: () => Date.now() };');
+});
+
 // A default handles a new member of the union silently; naming every member
-// makes a new one fail the type check. The client's switches go with the
-// change that rewrites its texts.
-test('a switch over a union outside the client names every member, with no default', () => {
+// makes a new one fail the type check.
+test('a switch over a union names every member, with no default', () => {
   const union = 'type State = "requested" | "observing" | "succeeded";\n';
   const missed = `${union}export const status = (state: State) => { switch (state) { case "succeeded": return "done"; default: return "running"; } };\n`;
   const defaulted = `${union}export const status = (state: State) => { switch (state) { case "succeeded": return "done"; ` +
@@ -657,11 +678,12 @@ test('a switch over a union outside the client names every member, with no defau
   const named = `${union}export const status = (state: State) => { switch (state) { case "succeeded": return "done"; ` +
     'case "requested": case "observing": return "running"; } };\n';
   const text = 'export const label = (name: string) => { switch (name) { case "a": return 1; default: return 0; } };\n';
-  const inScope = ['server/lint-a.ts', 'shared/lint-a.ts', 'scripts/lint-a.ts', 'server/lint-a.test.ts'];
+  const inScope = ['server/lint-a.ts', 'shared/lint-a.ts', 'scripts/lint-a.ts', 'server/lint-a.test.ts', 'client/lint-a.tsx',
+    'client/nested/lint-a.ts'];
   const samples = [
     ...inScope.flatMap(file => [[file.replace('lint-a', 'lint-missed'), missed], [file.replace('lint-a', 'lint-defaulted'), defaulted],
       [file.replace('lint-a', 'lint-named'), named], [file.replace('lint-a', 'lint-text'), text]]),
-    ['client/lint-missed.tsx', missed], ['index.client.tsx', missed],
+    ['index.client.tsx', missed],
   ];
   const typed = typedSamples(samples);
   for (const file of inScope) {
@@ -678,7 +700,7 @@ test('a switch over a union outside the client names every member, with no defau
     assert.deepEqual(typed(at('lint-named')), [], at('lint-named'));
     assert.deepEqual(typed(at('lint-text')), [], `${at('lint-text')}: a switch over a string keeps its default`);
   }
-  for (const file of ['client/lint-missed.tsx', 'index.client.tsx']) assert.deepEqual(typed(file), [], file);
+  assert.equal(typed('index.client.tsx').length, 1, 'index.client.tsx');
 });
 
 // A deprecated call is one its library is removing; its current form is the
@@ -761,8 +783,8 @@ test('unit tests read no real clock', () => {
     ]) passes(file, code);
   }
   // The entry point wires the real clock in, and the simulation and E2E suites
-  // run real processes on real time.
-  for (const file of ['index.server.ts', 'client/a.tsx', 'scripts/a.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'])
+  // run real processes on real time; the client has its own rule.
+  for (const file of ['index.server.ts', 'scripts/a.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'])
     for (const code of realClock) passes(file, code);
 });
 
@@ -919,7 +941,9 @@ test('each group of files ends with every selector it is meant to have', async (
   const testSupport = [...g.unitTestRules, ...g.sharedMockTimersRules, ...g.droppedErrorRules, ...g.combinatorRules,
     ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules];
   const server = [...g.namedTimingRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules,
-    ...g.definiteRules, ...g.ambientRules];
+    ...g.definiteRules, ...g.realClockRules, ...g.randomRules];
+  const client = [...g.namedTimingRules, ...g.droppedErrorRules, ...g.discardedOutcomeRules, ...g.plainErrorRules,
+    ...g.definiteRules, ...g.clientClockRules];
   const expected = {
     'server/a.ts': [...server, ...g.droppedErrorRules],
     'shared/a.ts': [...server, ...g.droppedErrorRules],
@@ -929,8 +953,10 @@ test('each group of files ends with every selector it is meant to have', async (
     'shared/queue.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
     'index.server.ts': [...g.namedTimingRules, ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
       ...g.droppedErrorRules],
-    'client/a.tsx': [...g.namedTimingRules, ...g.droppedErrorRules, ...g.discardedOutcomeRules],
-    'index.client.tsx': [...g.namedTimingRules, ...g.droppedErrorRules, ...g.discardedOutcomeRules],
+    'client/a.tsx': client,
+    'client/nested/a.ts': client,
+    'index.client.tsx': client,
+    'client/clock.ts': client.filter(rule => !g.clientClockRules.includes(rule)),
     'scripts/a.mjs': [...g.namedTimingRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
       ...g.discardedOutcomeRules],
     'tests/unit.mjs': [...g.namedTimingRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
@@ -957,9 +983,8 @@ test('each group of files ends with every selector it is meant to have', async (
     assert.deepEqual(entries.map(entry => entry.selector).sort(),
       [...rules, ...g.doubleAssertionRules].map(rule => rule.selector).sort(), file);
     // Every unit test, support module and the generator, and the product
-    // outside the client, reject a non-null assertion.
-    const nonNull = !['client/a.tsx', 'index.client.tsx', 'tests/unit.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs']
-      .includes(file);
+    // reject a non-null assertion.
+    const nonNull = !['tests/unit.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'].includes(file);
     assert.equal(config.rules['@typescript-eslint/no-non-null-assertion']?.[0] === 2, nonNull, `${file}: non-null`);
   }
 });
