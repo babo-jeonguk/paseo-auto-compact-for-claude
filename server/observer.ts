@@ -112,7 +112,7 @@ function matchNativeRecord(record: NativeRecord, operation: NativeOperation): Co
 // and `preparedOver` from releases before the observer followed the running
 // Claude process. `previous` names the launch a new one was opened over,
 // `preparedOver` the generation the newest ledger carried at publication.
-const ManifestSchema = z.object({ launchId: z.uuid(), build: z.string(),
+export const ManifestSchema = z.object({ launchId: z.uuid(), build: z.string(),
   preparedAt: z.number().optional(),
   previous: z.object({ launchId: z.uuid(), build: z.string() }).optional(),
   preparedOver: z.string().nullable().optional() });

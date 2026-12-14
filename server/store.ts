@@ -19,13 +19,13 @@ export class StateUnreadable extends Error {
   }
 }
 
-const LegacyStateSchema = z.object({
+export const LegacyStateSchema = z.object({
   version: z.literal(1),
   disabled: z.array(z.string()),
   jobs: z.array(JobSchema),
 });
 // Additive: a file without `operations` is v1.0.2's, or rolled back through it.
-const StateSchema = LegacyStateSchema.extend({
+export const StateSchema = LegacyStateSchema.extend({
   operations: z.array(StoredOperationSchema),
 }).superRefine((state, context) => {
   const ids = state.operations.map(operation => operation.id);

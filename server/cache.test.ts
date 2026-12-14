@@ -59,3 +59,56 @@ test('read-only replies refresh a recent same-model observation; explicit change
   const changed = await read({ ...later, policy: { ttl: '5m', source: 'environment' } }, path, 'session', now + 60_000, now + 60_000);
   assert.equal(changed?.source, 'environment'); assert.equal(changed?.ttlMinutes, 5);
 });
+
+// Each case below is the newest line of a transcript whose older line is a
+// one-hour write. A row the scan skips leaves that write (60); a row it took
+// would give its own five-minute write (5); a scan that stopped gives null.
+const older = row(0, 10, { timestamp: new Date(now - 1_000).toISOString() });
+const newest = (change: Record<string, unknown>) => JSON.stringify({ ...JSON.parse(row(10, 0)) as object, ...change }) + '\n';
+const usage = (cacheCreation: unknown) => ({ message: { model: 'claude-sonnet-4-6', usage: { cache_creation: cacheCreation } } });
+
+test('a transcript line with a malformed field is skipped, and the scan goes on to older lines', () => {
+  for (const [why, line] of [
+    ['not a record', 'null\n'], ['a number', '42\n'], ['a string', '"assistant"\n'], ['a list', '[1]\n'],
+    ['a sidechain', newest({ isSidechain: 1 })],
+    ['another session', newest({ sessionId: 'other' })],
+    ['not an assistant row', newest({ type: 'user' })],
+    ['a number for a timestamp', newest({ timestamp: now })],
+    ['a timestamp inside a list', newest({ timestamp: [new Date(now).toISOString()] })],
+    ['an unreadable timestamp', newest({ timestamp: 'yesterday' })],
+    ['no timestamp', newest({ timestamp: undefined })],
+    ['a timestamp past the clock tolerance', newest({ timestamp: new Date(now + 1_001).toISOString() })],
+    ['a message that is not a record', newest({ message: 'claude-sonnet-4-6' })],
+    ['a negative token count', newest(usage({ ephemeral_5m_input_tokens: -1 }))],
+    ['a fraction of a token', newest(usage({ ephemeral_5m_input_tokens: 1.5 }))],
+    ['a token count written as text', newest(usage({ ephemeral_5m_input_tokens: '10' }))],
+    ['an unsafe token count', newest(usage({ ephemeral_5m_input_tokens: 10, ephemeral_1h_input_tokens: 2 ** 53 }))],
+  ] as const) assert.equal(transcriptTtl(older + line, 'session', request.model, now)?.ttlMinutes, 60, why);
+});
+
+test('a container that is not a record reads as one with no fields', () => {
+  for (const [why, change] of [
+    ['usage', { message: { model: 'claude-sonnet-4-6', usage: 'none' } }],
+    ['cache creation', usage(5)],
+    ['no usage', { message: { model: 'claude-sonnet-4-6' } }],
+  ] as const) assert.equal(transcriptTtl(older + newest(change), 'session', request.model, now)?.ttlMinutes, 60, why);
+});
+
+test('a compact marker stops the scan whatever its other fields hold', () => {
+  const readOnly = row(0, 0);
+  for (const [why, marker] of [
+    ['a summary without a timestamp', { isCompactSummary: true }],
+    ['metadata with an unreadable timestamp', { compactMetadata: {}, timestamp: 'yesterday' }],
+    ['a boundary of another type', { type: 'assistant', subtype: 'compact_boundary', timestamp: 5 }],
+  ] as const) assert.equal(transcriptTtl(older + JSON.stringify(marker) + '\n' + readOnly, 'session', request.model, now), null, why);
+});
+
+test('a row with no session, an absent token count or no requested model is read as it is', () => {
+  for (const sessionId of ['', null, undefined])
+    assert.equal(transcriptTtl(row(0, 10, { sessionId }), 'session', request.model, now)?.ttlMinutes, 60, `session ${sessionId}`);
+  assert.equal(transcriptTtl(newest(usage({ ephemeral_1h_input_tokens: 10 })), 'session', request.model, now)?.ttlMinutes, 60,
+    'an absent five-minute count');
+  const unnamed = newest({ message: { usage: { cache_creation: { ephemeral_5m_input_tokens: 10 } } } });
+  assert.equal(transcriptTtl(unnamed, 'session', null, now)?.ttlMinutes, 5, 'no model requested: any model is read');
+  assert.equal(transcriptTtl(unnamed, 'session', request.model, now), null, 'a requested model needs that model');
+});
