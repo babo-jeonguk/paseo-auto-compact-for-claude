@@ -14,7 +14,7 @@ import { CACHE_DEADLINE_MARGIN_MS, CLOCK_STEP_TOLERANCE_MS, OBSERVER_FILE_MAX_BY
 import { createCacheReader } from './cache';
 import { Stopped } from './deadline';
 import { createDurableWrites, type DurableWrites } from './durable';
-import type { LeftoverDecision } from './model';
+import type { CompactOutcome, LeftoverDecision } from './model';
 import { createKeyedQueue } from '../shared/queue';
 import { failureOf, waitAll } from './group';
 import { conversationSubject, SubjectFailure } from './report';
@@ -86,7 +86,7 @@ type NativeRecord = {
 // explicitly refused that exact prepared request because the query restarted.
 // Completion always requires the exact prepared identity. A record of another
 // preparation settles nothing: that was a different request, however it ended.
-function matchNativeRecord(record: NativeRecord, operation: NativeOperation) {
+function matchNativeRecord(record: NativeRecord, operation: NativeOperation): CompactOutcome | null {
   if (record.id !== operation.id || record.status === 'running') return null;
   if (!samePreparation(record.preparation, operation.preparation)) return null;
   if (record.launchId === operation.launchId && record.generation === operation.generation &&

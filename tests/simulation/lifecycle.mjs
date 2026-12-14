@@ -45,7 +45,7 @@ await runProcess(async scope => {
  const blockedRow = await lifecycleFixture.row(id);
  assert.equal(blocked.status, 'blocked'); assert.equal(blocked.code, 'blocked'); assert.equal(blocked.operation, null);
  assert.equal(blockedRow.status, 'blocked'); assert.equal(blockedRow.blockedReason, 'resume_required');
- assert.equal(blocked.detail, blockedRow.detail);
+ assert.equal(blocked.reason, 'resume_required');
  const timeline = await lifecycleFixture.timeline(id);
  // No receipt file is a valid outcome to report; any other failure of the read is not.
  let receipt = null; try { receipt = await lifecycleFixture.receipt(id, operationId); } catch (error) { if (error.code !== 'ENOENT') throw error; }

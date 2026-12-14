@@ -36,7 +36,7 @@ function instance(scope: CleanupScope, path: string, files?: DurableFiles, gatew
   const scheduler = createScheduler({
     store: createCachedStore(createStore(path, writes)),
     gateway: { list: async () => {}, refresh: async () => structuredClone(agent),
-      compact: async () => ({ status: "completed", detail: "done" }), ...gateway },
+      compact: async () => ({ status: "completed", reason: "completed", detail: "done" }), ...gateway },
     settings: async () => ({ ...DEFAULT_SETTINGS }),
     now: () => 1_000_000,
     timers: fakeTimers(),
@@ -111,7 +111,7 @@ for (const save of ["checkpoint", "marker"] as const) for (const phase of ["issu
         const evidence = { native: { ...native, id: execution.id } };
         saveEnded = await (save === "marker" ? execution.dispatch(evidence, new AbortController().signal)
           : execution.checkpoint(evidence)).then(() => "saved", (error: unknown) => error);
-        return { status: "unknown", detail: "stopped" };
+        return { status: "unknown", reason: "unconfirmed", detail: "stopped" };
       },
     });
     await old.scheduler.ready;
@@ -126,7 +126,7 @@ for (const save of ["checkpoint", "marker"] as const) for (const phase of ["issu
     assert.ok(saveEnded instanceof Stopped, `the stopped worker's wait on its save ends with the stop, not ${String(saveEnded)}`);
     // The next instance never sends work its predecessor may have sent.
     let sends = 0;
-    const next = instance(scope, path, undefined, { compact: async () => { sends++; return { status: "completed", detail: "done" }; } });
+    const next = instance(scope, path, undefined, { compact: async () => { sends++; return { status: "completed", reason: "completed", detail: "done" }; } });
     await next.scheduler.ready;
     await next.scheduler.toggle("new", false);
     const state = await stored(path);

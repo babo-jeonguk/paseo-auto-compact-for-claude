@@ -38,7 +38,7 @@ test("holds what a unit test acquires until the runner's bound stops it", async 
   const store = createStore(join(await scope.folder("compact-bound-store-"), "state.json"));
   const scheduler = createScheduler({
     store, now, timers: fakeTimers(), settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }),
-    gateway: { list: async () => {}, refresh: async () => null, compact: async () => ({ status: "completed", detail: "" }) },
+    gateway: { list: async () => {}, refresh: async () => null, compact: async () => ({ status: "completed", reason: "completed", detail: "" }) },
     reporter,
   });
   scope.defer(() => scheduler.stop());

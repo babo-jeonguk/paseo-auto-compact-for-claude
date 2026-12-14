@@ -685,10 +685,10 @@ export const scenarios = [
         await f.turn(id, `TTL_${ttl}: reply without tools.`);
         const row = await waitFor(async () => {
           const value = await f.row(id);
-          return value.status === 'blocked' && /5-minute/.test(value.detail) &&
+          return value.status === 'blocked' && value.blockedReason === 'idle_delay_exceeds_cache' &&
             value.cache?.source === 'transcript' && value.cache.ttlMinutes === 5 ? value : null;
         }, `${ttl} transcript TTL`);
-        assert.equal(row.status, 'blocked'); assert.match(row.detail, /5-minute/);
+        assert.equal(row.status, 'blocked'); assert.equal(row.blockedReason, 'idle_delay_exceeds_cache'); assert.equal(row.cache.ttlMinutes, 5);
         assert.equal((await f.settings()).idleMinutes, 55);
         if (ttl === 'mixed') assert.equal(row.cache.mixed, true);
       }
@@ -704,7 +704,7 @@ export const scenarios = [
       context.fallbackId = await f.agent();
       await f.turn(context.fallbackId, 'TTL_MISSING: reply without tools.');
       const fiftyFive = await scheduled(f, context.fallbackId, 'default');
-      assert.equal(fiftyFive.cache.ttlMinutes, 60); assert.match(fiftyFive.detail, /assumed/);
+      assert.equal(fiftyFive.cache.ttlMinutes, 60); assert.equal(fiftyFive.cache.source, 'default');
       await f.settings({ idleMinutes: 50 });
       const fifty = await scheduled(f, context.fallbackId, 'default');
       assert.equal(fiftyFive.dueAt - fifty.dueAt, 300_000);
@@ -1007,7 +1007,7 @@ export const scenarios = [
       }, 'prompt query-restart refusal for Compact now');
       assert.equal(operation.state, 'failed', JSON.stringify(operation));
       assert.equal(operation.result?.code, 'failed_after_dispatch', JSON.stringify(operation));
-      assert.match(operation.result?.message ?? '', /query restarted/i, JSON.stringify(operation));
+      assert.equal(operation.result?.reason, 'query_restarted', JSON.stringify(operation));
       const after = await f.ledger(id);
       assert.equal(after.launchId, before.launchId);
       assert.notEqual(after.generation, before.generation);
@@ -1036,7 +1036,7 @@ export const scenarios = [
       }, 'reconciled query-restart refusal after plugin restart');
       assert.equal(recovered.state, 'failed', JSON.stringify(recovered));
       assert.equal(recovered.result?.code, 'failed_after_dispatch', JSON.stringify(recovered));
-      assert.match(recovered.result?.message ?? '', /query restarted/i, JSON.stringify(recovered));
+      assert.equal(recovered.result?.reason, 'query_restarted', JSON.stringify(recovered));
       assert.equal(model.count, requestsBefore, 'reconciliation must not send compaction requests');
       assert.equal((await f.timeline(id)).filter(entry => entry.item.type === 'user_message' && entry.item.clientMessageId === operationId).length, 1,
         'reconciliation must not resend /compact');
@@ -1066,7 +1066,7 @@ export const scenarios = [
       assert.equal(settled.row.status, 'failed', JSON.stringify(settled));
       assert.equal(settled.op.state, 'failed', JSON.stringify(settled));
       assert.equal(settled.op.result?.code, 'failed_after_dispatch', JSON.stringify(settled));
-      assert.match(settled.op.result?.message ?? '', /query restarted/i, JSON.stringify(settled));
+      assert.equal(settled.op.result?.reason, 'query_restarted', JSON.stringify(settled));
       const after = await f.ledger(id);
       assert.equal(after.launchId, before.launchId);
       assert.notEqual(after.generation, before.generation);
@@ -1228,7 +1228,7 @@ export const scenarios = [
       }, 'rewind-aware recovery after plugin restart');
       assert.equal(recovered.state, 'failed', JSON.stringify(recovered));
       assert.equal(recovered.result?.code, 'failed_after_dispatch', JSON.stringify(recovered));
-      assert.equal(recovered.result?.message, 'Claude session changed during compaction', JSON.stringify(recovered));
+      assert.equal(recovered.result?.reason, 'session_changed', JSON.stringify(recovered));
       assert.equal(model.count, requestsBefore, 'recovery must not request another summary');
       assert.equal(commands.length, 1, 'recovery must not deliver /compact again');
 
@@ -1382,7 +1382,7 @@ return () => undefined;
         target: { sessionId: other.persistence?.sessionId ?? null, activityKey: null },
       });
       assert.equal(refused.code, 'blocked', JSON.stringify(refused));
-      assert.equal(refused.detail, 'This conversation is unavailable for compaction', JSON.stringify(refused));
+      assert.equal(refused.reason, 'conversation_unavailable', JSON.stringify(refused));
       assert.equal(refused.operation, null);
       assert.equal((await f.rpc('operation', { operationId: refusedId })).operation, null);
 

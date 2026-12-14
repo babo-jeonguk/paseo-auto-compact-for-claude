@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import contribute from "../index.server";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "./deadline";
-import { ObserverFileFault, Refusal, targetOf, type AttemptEvidence, type ExecutionContext, type Observation, type OperationEvidence, type State,
+import { ObserverFileFault, Refusal, targetOf, type AttemptEvidence, type CompactOutcome, type ExecutionContext, type Observation, type OperationEvidence, type State,
   type StoredOperation } from "./model";
 import { createGateway, HostNotAttached, SendWindowPassed } from "./gateway";
 import { createObserver } from "./observer";
@@ -72,7 +72,7 @@ function fixture(
   // A short live budget and a poll every millisecond unless the test gives its
   // own; a test that passes `undefined` gets the gateway's own default.
   const host = createGateway({ timeoutMs: 40, pollMs: 1, now: clock.now, timers: clock.timers, ...options,
-    observer: recordingObserver(options.observer ?? observer({ status: "completed", detail: "Native PostCompact" }), recorded),
+    observer: recordingObserver(options.observer ?? observer({ status: "completed", reason: "completed", detail: "Native PostCompact" }), recorded),
     answered: () => { answers++; } });
   // An attempt a test leaves polling waits on its timer, so the gateway stops
   // when the test ends, before anything it was given is released.
@@ -293,7 +293,7 @@ test("completed command ownership is released", async (t) => {
   host.stop();
 });
 
-type Receipt = { status: 'completed' | 'failed' | 'unknown'; detail: string };
+type Receipt = CompactOutcome;
 function observer(result: Receipt | null) {
   const operation = preparedRequest({ id: 'operation-1', preparedAt: START, expiresAt: START + 30000 });
   const native = observerFake({
@@ -347,8 +347,8 @@ test('automatic public dispatch requires both its own boundary and matching nati
   const boundary = [{ type: 'compaction', status: 'completed', trigger: 'manual' }];
   for (const [receipt, expected] of [
     [null, 'unknown'],
-    [{ status: 'completed', detail: 'Native PostCompact' }, 'completed'],
-    [{ status: 'unknown', detail: 'Overlapping input' }, 'unknown'],
+    [{ status: 'completed', reason: 'completed', detail: 'Native PostCompact' }, 'completed'],
+    [{ status: 'unknown', reason: 'unconfirmed', detail: 'Overlapping input' }, 'unknown'],
   ] as const) {
     const host = fixture(scope, boundary, undefined, false, boundary, { observer: observer(receipt), timeoutMs: 1_000 });
     const agent = (await observation(host.gateway, "a"));
@@ -358,7 +358,7 @@ test('automatic public dispatch requires both its own boundary and matching nati
   // Input after the command (a steered message, say) is not evidence either way.
   const foreign = [...boundary, { type: 'user_message', clientMessageId: 'unrelated' }];
   const host = fixture(scope, boundary, undefined, false, foreign, {
-    observer: observer({ status: 'completed', detail: 'Native PostCompact' }), timeoutMs: 1_000,
+    observer: observer({ status: 'completed', reason: 'completed', detail: 'Native PostCompact' }), timeoutMs: 1_000,
   });
   assert.equal((await host.clock.finish(host.gateway.automatic((await observation(host.gateway, "a"))), 1_000)).status, 'completed');
   assert.equal(host.sendCount(), 1);
@@ -427,7 +427,7 @@ test('just before sending, each reason the attempt must not send is its own refu
 // Another user message seen live after the send, in its own turn or in the
 // command's, followed by what Claude and the host report for the command.
 interface OverlapOptions { receipt?: Receipt | null; outcome?: unknown; events?: Array<{ turnId: string; item: TimelineItem }>; timeoutMs?: number }
-async function overlap(scope: CleanupScope, { receipt = { status: 'completed', detail: 'Native PostCompact' },
+async function overlap(scope: CleanupScope, { receipt = { status: 'completed', reason: 'completed', detail: 'Native PostCompact' },
   outcome = { kind: 'completed' }, events = [], timeoutMs = 1_000 }: OverlapOptions = {}) {
   const host = fixture(scope, [], outcome, false, [], { observer: observer(receipt), timeoutMs });
   const send = host.ref.send;
@@ -470,7 +470,7 @@ test('input after the command does not decide the outcome: Claude and the comman
 test('with input after the command, a failure Claude or the host reports is still a failure', async (t) => {
   const scope = cleanupScope(t);
   const events = [{ turnId: 'next-turn', item: STEERED }];
-  assert.equal((await overlap(scope, { events, receipt: { status: 'failed', detail: 'Cancelled' } })).result.status, 'failed');
+  assert.equal((await overlap(scope, { events, receipt: { status: 'failed', reason: 'compaction_failed', detail: 'Cancelled' } })).result.status, 'failed');
   assert.equal((await overlap(scope, { events, outcome: { kind: 'canceled' } })).result.status, 'failed');
 });
 
@@ -731,7 +731,7 @@ test('observer ownership is rechecked at the dispatch boundary, in memory, and e
     current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
   });
   assert.equal(result.status, 'unknown');
-  assert.match(result.detail, /observer changed.*no automatic retry/i);
+  assert.equal(result.reason, 'observer_changed');
   // Two observations before the marker, then the boundary check.
   assert.equal(ownershipChecks, 4);
   assert.equal(saved.at(-1)?.invalidated, true, 'invalidated, so the worker does not wait out the observation');
@@ -870,7 +870,7 @@ test("stopping the gateway ends a waiting attempt at once and leaves none of its
   assert.equal(before.clock.timers.pending, 0, "the read's deadline is cleared");
   // After sending, a history read that never ends is abandoned and the outcome
   // stays unknown for reconciliation.
-  const after = fixture(scope, [], undefined, false, [], { observer: observer({ status: "completed", detail: "Native PostCompact" }),
+  const after = fixture(scope, [], undefined, false, [], { observer: observer({ status: "completed", reason: "completed", detail: "Native PostCompact" }),
     timeoutMs: 120_000 });
   const send = after.ref.send;
   after.ref.send = async (text, options) => {
@@ -1012,7 +1012,7 @@ test("a preparation that fails after the attempt stopped waiting on it reaches t
 test("a failed retirement or subscription release goes to the attempt's owner and leaves its outcome alone", async (t) => {
   const scope = cleanupScope(t);
   const boundary = [{ type: "compaction", status: "completed", trigger: "manual" }];
-  const native = observer({ status: "completed", detail: "Native PostCompact" });
+  const native = observer({ status: "completed", reason: "completed", detail: "Native PostCompact" });
   const retirement = new Error("EIO: retiring the request"), release = new Error("EIO: releasing the subscription");
   native.prepare = (_agent, _cache, _expires, id = native.operation.id) =>
     native.preparation(async () => ({ ...native.operation, id }), async () => { throw retirement; });
@@ -1059,7 +1059,7 @@ test("a retirement or subscription release that fails after the cleanup wait sti
   const scope = cleanupScope(t);
   const drained = drainer();
   const boundary = [{ type: "compaction", status: "completed", trigger: "manual" }];
-  const native = observer({ status: "completed", detail: "Native PostCompact" });
+  const native = observer({ status: "completed", reason: "completed", detail: "Native PostCompact" });
   // Both cleanup steps, which the test fails once the cleanup wait has ended.
   const retiring = held<never>(scope), releasing = held<never>(scope);
   let retirementAsked = false, releaseAsked = false;
@@ -1303,7 +1303,7 @@ test("failed marker persistence never sends and late send rejection is consumed"
 
 test("recovery requires both the native receipt and the exact message's command boundary", async (t) => {
   const scope = cleanupScope(t);
-  const native = observer({ status: "completed", detail: "receipt" });
+  const native = observer({ status: "completed", reason: "completed", detail: "receipt" });
   const host = fixture(scope, [], undefined, false, [], { observer: native });
   const evidence: NonNullable<StoredOperation["evidence"]> = { dispatchStartedAt: 1, native: { id: "caller-request",
     launchId: "launch", generation: "gen", sessionId: "native-a", revision: 1 } };
@@ -1334,9 +1334,9 @@ test("recovery requires both the native receipt and the exact message's command 
   evidence.invalidated = false;
   // Observation runs three minutes from the marker: a receipt Claude
   // observed at that deadline still counts, one observed after it never does.
-  native.receipt = async () => ({ status: "completed", detail: "receipt at the deadline", observedAt: 1 + 180_000 });
+  native.receipt = async () => ({ status: "completed", reason: "completed", detail: "receipt at the deadline", observedAt: 1 + 180_000 });
   assert.equal((await host.inspect(operation))?.status, "completed", "a receipt at the observation deadline counts");
-  native.receipt = async () => ({ status: "completed", detail: "late receipt", observedAt: 1 + 180_000 + 1 });
+  native.receipt = async () => ({ status: "completed", reason: "completed", detail: "late receipt", observedAt: 1 + 180_000 + 1 });
   assert.equal(await host.inspect(operation), null, "late completion cannot extend the observation deadline");
 });
 
@@ -1623,7 +1623,7 @@ test("refreshing an ineligible agent does not read its ledger; an eligible one s
 // another lost view while that read is in flight. `reads` counts the refetches.
 test("recovery completes from stored boundary evidence when history no longer pins the command", async (t) => {
   const scope = cleanupScope(t);
-  const host = fixture(scope, [], undefined, false, [], { observer: observer({ status: "completed", detail: "receipt" }) });
+  const host = fixture(scope, [], undefined, false, [], { observer: observer({ status: "completed", reason: "completed", detail: "receipt" }) });
   const operation: StoredOperation = {
     id: "stored", agentId: "a", revision: "rev", target: { sessionId: "native-a", activityKey: null },
     kind: "manual", state: "observing", createdAt: 1, updatedAt: 1, result: null, inputFingerprint: null,
@@ -1640,7 +1640,7 @@ test("recovery completes from stored boundary evidence when history no longer pi
 
 test("a live view lost while completion is verified is proved again from history", async (t) => {
   const scope = cleanupScope(t);
-  const host = fixture(scope, [], undefined, false, [BOUNDARY_ITEM], { observer: observer({ status: "completed", detail: "Native PostCompact" }) });
+  const host = fixture(scope, [], undefined, false, [BOUNDARY_ITEM], { observer: observer({ status: "completed", reason: "completed", detail: "Native PostCompact" }) });
   const send = host.ref.send;
   let sent = false, lost = false;
   host.ref.send = async (text, options) => { await send(text, options); sent = true; };
@@ -1673,12 +1673,12 @@ const BOUNDARY = { type: "compaction", status: "completed", trigger: "manual" };
 interface LostViewOptions {
   live?: readonly TimelineItem[]; before?: readonly TimelineItem[];
   history?: (id: string, lose: () => void) => HistoryEntry[];
-  receipt?: { status: "completed" | "unknown"; detail: string } | null;
+  receipt?: CompactOutcome & { status: "completed" | "unknown" } | null;
   timeoutMs?: number;
 }
 async function lostView(scope: CleanupScope, lost: typeof LOST_VIEW[number], { live = [], before = [],
   history = (id: string) => [command(id), { turnId: "compact-1", item: BOUNDARY }],
-  receipt = { status: "completed", detail: "Native PostCompact" },
+  receipt = { status: "completed", reason: "completed", detail: "Native PostCompact" },
   timeoutMs = 1_000 }: LostViewOptions = {}) {
   const host = fixture(scope, [], undefined, false, [...before], { observer: observer(receipt), timeoutMs });
   const send = host.ref.send;
@@ -1883,7 +1883,7 @@ test("live rewind retiring the command in the same session prevents completion w
   for (const when of ["during-send", "during-refresh"] as const) {
     // A live budget long enough for the rewind's history to be read again.
     const host = fixture(scope, [], undefined, false, [BOUNDARY_ITEM], {
-      observer: observer({ status: "completed", detail: "Native PostCompact" }),
+      observer: observer({ status: "completed", reason: "completed", detail: "Native PostCompact" }),
       timeoutMs: 1_500,
     });
     const send = host.ref.send;
@@ -1923,7 +1923,7 @@ test("established failures take precedence over a rewind: forked session and fai
   // Forked session on rewind: refresh sees the new session ID, and the attempt fails.
   {
     const host = fixture(scope, [], undefined, true, [BOUNDARY_ITEM], {
-      observer: observer({ status: "completed", detail: "Native PostCompact" }),
+      observer: observer({ status: "completed", reason: "completed", detail: "Native PostCompact" }),
       timeoutMs: 80,
     });
     const refresh = host.ref.refresh;
@@ -2074,7 +2074,7 @@ test("rewind during a gated checkpoint clears stored boundary proof before recon
   const scope = cleanupScope(t);
   for (const mode of ["final-checkpoint", "timed-out-first-boundary", "late-revocation", "failed-late-revocation"] as const) {
     const host = fixture(scope, [], undefined, false, [BOUNDARY_ITEM], {
-      observer: observer({ status: "completed", detail: "Native PostCompact" }),
+      observer: observer({ status: "completed", reason: "completed", detail: "Native PostCompact" }),
       timeoutMs: 40,
     });
     host.ref.timeline.refetch = async () => ({ entries: [], retirements: [{ seq: 4, retireFromSeq: 2 }] } as { entries: HistoryEntry[] });
@@ -2248,7 +2248,7 @@ test("a host that attaches while recovery reads the receipt is read within the i
   const scope = cleanupScope(t);
   for (const side of ["inside", "at the end"] as const) {
     const clock = testClock(START);
-    const native = observer({ status: "completed", detail: "receipt" });
+    const native = observer({ status: "completed", reason: "completed", detail: "receipt" });
     const receiptRead = gate(scope);
     const receipt = native.receipt;
     native.receipt = async (...args) => { await receiptRead.pass(); return receipt(...args); };
@@ -2310,7 +2310,7 @@ test("recovery settles established failures independently of evidence read fault
   for (const mode of ["receipt-fault", "receipt-timeout", "host-timeout", "both-faults"] as const) {
     await t.test(mode, async t => {
       const scope = cleanupScope(t);
-      const nativeFailure = { status: "failed", detail: "Claude query restarted before compaction ran" } as const;
+      const nativeFailure = { status: "failed", reason: "compaction_failed", detail: "Claude query restarted before compaction ran" } as const;
       const native = observer(mode === "host-timeout" ? nativeFailure : null);
       const host = fixture(scope, [], undefined, false, [], { observer: native });
       const { clock } = host;
@@ -2361,7 +2361,7 @@ test("recovery settles established failures independently of evidence read fault
       await recovery.outcome;
       assert.equal(host.sendCount(), 0, "reconciliation never sends /compact");
       if (mode === "host-timeout") {
-        assert.equal(state.operations[0].result?.message, nativeFailure.detail, "native failure needs no host response");
+        assert.equal(state.operations[0].result?.reason, "compaction_failed", "native failure needs no host response");
         assert.equal(reads, 1, "the pending host read belongs to the same inspection");
         await clock.tick(INSPECT_TIMEOUT_MS);
         stalled.reject(hostFault);
@@ -2379,7 +2379,7 @@ test("recovery settles established failures independently of evidence read fault
       }
       assert.equal(reads, 1, "recovery reads the timeline independently of the receipt");
       assert.equal(state.operations[0].result?.code, mode === "both-faults" ? "unknown" : "failed_after_dispatch");
-      if (mode !== "both-faults") assert.match(state.operations[0].result?.message ?? "", /session changed/i);
+      assert.equal(state.operations[0].result?.reason, mode === "both-faults" ? "unconfirmed" : "session_changed");
     });
   }
 });
@@ -2416,10 +2416,10 @@ test("recovery verifies a completed receipt against history fetched after readin
   await changesInHistory.until(() => reads === 1);
   await drained();
   rewound = true;
-  receipt.resolve({ status: "completed", detail: "Native PostCompact", observedAt });
+  receipt.resolve({ status: "completed", reason: "completed", detail: "Native PostCompact", observedAt });
   const outcome = await inspection;
   assert.equal(outcome?.status, "failed", "a boundary retired while waiting for the receipt cannot complete recovery");
-  assert.match(outcome.detail, /session changed/i);
+  assert.equal(outcome.reason, "session_changed");
   assert.equal(reads, 2);
   assert.equal(host.sendCount(), 0);
 });
@@ -2589,7 +2589,7 @@ test("live observation reports a confirmed query-restart refusal for both Compac
     assert.equal(attempt.settled, true, `${kind}: the poll that read the refusal ended the attempt`);
     const outcome = await attempt.outcome;
     assert.equal(outcome.status, "failed", kind);
-    assert.match(outcome.detail, /query restarted/i, kind);
+    assert.equal(outcome.reason, "query_restarted", kind);
     assert.equal(host.sendCount(), 1, kind);
     assert.equal((await obs.readRequest()).status, "settled", `${kind}: consumed refusal is settled on cleanup`);
     host.stop();
@@ -2678,7 +2678,7 @@ test("stopping the plugin after dispatch preserves request.json so a query-resta
   };
   const recovered = await restarted.inspect(stored);
   assert.equal(recovered?.status, "failed");
-  assert.match(recovered.detail, /query restarted/i);
+  assert.equal(recovered.reason, "query_restarted");
   assert.equal(restarted.sendCount(), 0);
   restarted.stop();
 });
@@ -2702,7 +2702,7 @@ test("recovery accepts a confirmed query-restart refusal within the deadline and
   });
   const recovered = await host.inspect(operation);
   assert.equal(recovered?.status, "failed", "a refusal observed at the deadline is accepted");
-  assert.match(recovered.detail, /query restarted/i);
+  assert.equal(recovered.reason, "query_restarted");
 
   // A receipt a millisecond past the observation deadline is ignored.
   await obs.writeReceipt(native.id, {
@@ -2809,7 +2809,7 @@ test("by default, a send is waited on for 30 seconds before observation goes on 
 
 test("an observer result or receipt that cannot be read is kept while observation goes on to its evidence", async (t) => {
   const scope = cleanupScope(t);
-  const native = observer({ status: "completed", detail: "Native PostCompact" });
+  const native = observer({ status: "completed", reason: "completed", detail: "Native PostCompact" });
   const unreadable = new Error("Claude observer file could not be read: receipt");
   native.receipt = async () => { throw unreadable; };
   const host = fixture(scope, COMPLETED, undefined, false, undefined, { observer: native });
@@ -2820,7 +2820,7 @@ test("an observer result or receipt that cannot be read is kept while observatio
 
 test("history reads that fail after a lost live view hand over only their last fault", async (t) => {
   const scope = cleanupScope(t);
-  const native = observer({ status: "completed", detail: "Native PostCompact" });
+  const native = observer({ status: "completed", reason: "completed", detail: "Native PostCompact" });
   const host = fixture(scope, [], undefined, false, [], { observer: native, timeoutMs: 120_000 });
   const send = host.ref.send;
   const listeners: ((message: GatewayTimelineEvent) => void)[] = [];
@@ -2855,7 +2855,7 @@ test("history reads that fail after a lost live view hand over only their last f
 
 test("after sending, a failed checkpoint ends the attempt unconfirmed and reaches the attempt's owner", async (t) => {
   const scope = cleanupScope(t);
-  const native = observer({ status: "completed", detail: "Native PostCompact" });
+  const native = observer({ status: "completed", reason: "completed", detail: "Native PostCompact" });
   const host = fixture(scope, COMPLETED, undefined, false, undefined, { observer: native });
   const full = new Error("disk full");
   let checkpoints = 0;
@@ -2870,7 +2870,7 @@ test("after sending, a failed checkpoint ends the attempt unconfirmed and reache
 
 test("an observer fault in the refresh that verifies completion reaches the attempt's owner", async (t) => {
   const scope = cleanupScope(t);
-  const native = observer({ status: "completed", detail: "Native PostCompact" });
+  const native = observer({ status: "completed", reason: "completed", detail: "Native PostCompact" });
   const read = native.read;
   const unreadable = new Error("Claude observer file could not be read: ledger");
   let reads = 0;

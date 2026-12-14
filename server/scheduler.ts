@@ -3,7 +3,7 @@ import { createLifetime, DeadlineExceeded, INSPECT_TIMEOUT_MS, SEND_DEADLINE_MS,
   type Timers } from "./deadline";
 import type { Settings } from "../shared/settings";
 import { knownBlockedReason, operationPending, operationRowStatus, SESSION_RESUME_REQUIRED, type Blocked, type BlockedReason,
-  type CompactTarget, type Row } from "../shared/rpc";
+  type CompactResult, type CompactTarget, type Row } from "../shared/rpc";
 import { OBSERVER_FAULT, observerFaulted, targetOf, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
   type StoredOperation } from "./model";
 import { createOperationWorker, leftoverRetirement, recoverOperations, inputFingerprint, mayHaveSent,
@@ -853,7 +853,8 @@ export function createScheduler(options: {
       const operation = (await store.read()).operations.find(entry => entry.id === operationId);
       return operation ? publicOperation(operation) : null;
     }),
-    compactNow: async (agentId: string, revision: string, operationId: string = randomUUID(), target?: CompactTarget) => {
+    compactNow: async (agentId: string, revision: string, operationId: string = randomUUID(),
+      target?: CompactTarget): Promise<CompactResult> => {
       const fingerprint = inputFingerprint(agentId, revision, target);
       // Answers that depend only on stored state. Both phases check them: a
       // request may be saved while this one runs its external reads.

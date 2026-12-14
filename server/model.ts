@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { z } from "zod";
-import { CompactOperationSchema, StatusSchema, type Blocked, type BlockedReason, type CompactTarget, type Row } from "../shared/rpc";
+import { BLOCKED_REASONS, CompactOperationSchema, StatusSchema, type Blocked, type CompactReason, type CompactTarget,
+  type Row } from "../shared/rpc";
 import type { CacheWindow } from './cache';
 import type { ObserverReading } from './observer';
 import type { ModFault } from "../shared/observer";
@@ -87,7 +88,8 @@ export interface ExecutionContext {
   cleanupFault(error: unknown): void;
 }
 // "failed" never says whether anything was sent; the persisted dispatch marker does.
-export type CompactOutcome = { status: "completed" | "failed" | "unknown"; detail: string };
+// `reason` says why by code; `detail` is wording for the log only.
+export type CompactOutcome = { status: "completed" | "failed" | "unknown"; reason?: CompactReason; detail: string };
 // One source of recovery evidence, read within the operation worker's shared
 // inspection window. The worker owns read faults. An unavailable source is null.
 export type InspectionRead = <T>(work: () => Promise<T>) => Promise<T | null>;
@@ -96,9 +98,16 @@ export type InspectionRead = <T>(work: () => Promise<T>) => Promise<T | null>;
 // the send deadline. The worker alone makes this distinction.
 // Each refusal says which condition it is by its `code`, so nothing tells
 // refusals apart by their wording; its message is the reason shown to the user.
-export type RefusalCode = BlockedReason | "compaction_running" | "session_unavailable" | "session_unidentified" | "session_busy" |
-  "session_ineligible" | "session_changed" | "resume_required" | "reservation_cancelled" | "observer_unavailable" |
-  "observer_other_session" | "observer_not_set_up" | "claude_working";
+export const REFUSAL_CODES = [...BLOCKED_REASONS, "compaction_running", "session_unavailable", "session_unidentified",
+  "session_busy", "session_ineligible", "session_changed", "reservation_cancelled", "observer_unavailable",
+  "observer_other_session", "observer_not_set_up"] as const;
+export type RefusalCode = typeof REFUSAL_CODES[number];
+// The public reason a refusal gives (Compact now's blocked reason, a finished
+// operation's result reason): the one translation of the refusal vocabulary.
+export function refusalReason(code: RefusalCode): CompactReason {
+  throw new NotImplemented(`refusalReason(${code})`);
+}
+class NotImplemented extends Error {}
 export class Refusal extends Error {
   readonly code: RefusalCode;
   constructor(message: string, code: RefusalCode) {

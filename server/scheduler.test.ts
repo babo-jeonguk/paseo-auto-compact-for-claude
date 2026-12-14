@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import {
   DEFAULT_SETTINGS,
@@ -21,7 +22,7 @@ import { gate, held, type Gate } from "../tests/support/gate";
 import { present } from "../tests/support/present";
 import { cleanupScope, type ScopeContext } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
-import { SESSION_RESUME_REQUIRED, type Blocked } from "../shared/rpc";
+import { type Blocked, type CompactTarget } from "../shared/rpc";
 import { Refusal, type DispatchGuard, type ExecutionContext, type Gateway, type Observation, type State,
   type StateStore } from "./model";
 
@@ -131,7 +132,7 @@ function fixture(t: ScopeContext, automatic = true) {
     sent.push(agentId);
     clock.changed();
     await compactHolds.get(agentId)?.();
-    return { status: "completed", detail: "same session, completed boundary" };
+    return { status: "completed", reason: "completed", detail: "same session, completed boundary" };
   };
   // What the gateway returns for a conversation: the host's answer is a copy,
   // while the observer reading is the plugin's own read, whose fault is the
@@ -973,7 +974,7 @@ test("a live read taken during intake decides the request, not an earlier snapsh
   step.release();
   const result = await request;
   assert.equal(result.code, "blocked");
-  assert.match(result.detail, /conversation changed/);
+  assert.equal(result.reason, "conversation_changed");
   assert.equal(f.state.operations.length, 0);
   assert.deepEqual(f.sent, []);
 });
@@ -1015,7 +1016,7 @@ test("Compact now answers while the backend's send is still held", async (t) => 
   const step = gate(f.scope);
   f.use("compact", async () => {
     await step.pass();
-    return { status: "completed", detail: "Completed boundary" };
+    return { status: "completed", reason: "completed", detail: "Completed boundary" };
   });
   const scheduler = f.make();
   await scheduler.ready;
@@ -1179,15 +1180,26 @@ test("a refused Compact now explains why", async (t) => {
   const s = f.make();
   await s.ready;
   const revision = f.agents[0].revision;
-  assert.match((await s.compactNow("a", "stale")).detail, /changed/);
+  const reason = async (rev: string, target?: CompactTarget) => {
+    const result = await s.compactNow("a", rev, randomUUID(), target);
+    assert.equal(result.code, "blocked");
+    return result.reason;
+  };
+  assert.equal(await reason("stale"), "conversation_changed");
+  assert.equal(await reason(revision, { sessionId: "another", activityKey: null }), "conversation_changed");
   f.agents[0].idle = false;
-  assert.match((await s.compactNow("a", revision)).detail, /busy/);
+  assert.equal(await reason(revision), "conversation_busy");
   f.agents[0].idle = true;
   f.agents[0].eligible = false;
-  assert.match((await s.compactNow("a", revision)).detail, /unavailable/);
+  assert.equal(await reason(revision), "conversation_unavailable");
   f.agents[0].eligible = true;
   f.config = null;
-  assert.match((await s.compactNow("a", revision)).detail, /[Ss]ettings/);
+  assert.equal(await reason(revision), "settings_unreadable");
+  f.config = { ...DEFAULT_SETTINGS };
+  f.agents[0].observer = { kind: "torn", directory: "/unused" };
+  assert.equal(await reason(revision), "observer_unreadable");
+  f.agents[0].observer = { kind: "fault", error: new Error("EACCES: ledger") };
+  assert.equal(await reason(revision), "observer_fault");
   assert.equal(f.calls, 0);
 });
 
@@ -1219,7 +1231,7 @@ test("lost acknowledgement retries return the same operation before live eligibi
   f.use("compact", async () => {
     sends++;
     await step.pass();
-    return { status: "completed", detail: "Completed" };
+    return { status: "completed", reason: "completed", detail: "Completed" };
   });
   const revision = f.agents[0].revision;
   const target = { sessionId: "native-a", activityKey: null };
@@ -1274,7 +1286,7 @@ test("operation completion survives reservation replacement and remains queryabl
   const step = gate(f.scope);
   f.use("compact", async () => {
     await step.pass();
-    return { status: "completed", detail: "Completed" };
+    return { status: "completed", reason: "completed", detail: "Completed" };
   });
   await s.compactNow("a", f.agents[0].revision, "request-a");
   await step.reached;
@@ -1313,7 +1325,7 @@ test("restart observes a dispatched operation and an old worker cannot overwrite
   f.use("compact", async (_id, _agent, execution) => {
     await execution.dispatch({}, unabandoned);
     await step.pass();
-    return { status: "completed", detail: "Late completion" };
+    return { status: "completed", reason: "completed", detail: "Late completion" };
   });
   const revision = f.agents[0].revision;
   await first.compactNow("a", revision, "request-a");
@@ -1395,7 +1407,7 @@ test("every write derives the jobs' attempt fields from their operations", async
   f.use("compact", async (_id, _agent, execution) => {
     await execution.dispatch({}, unabandoned);
     await step.pass();
-    return { status: "completed", detail: "Completed" };
+    return { status: "completed", reason: "completed", detail: "Completed" };
   });
   await s.compactNow("a", f.agents[0].revision, "request-a");
   await step.reached;
@@ -1406,7 +1418,7 @@ test("every write derives the jobs' attempt fields from their operations", async
   assert.equal(f.state.jobs[0].detail, "Completed");
   // An attempt that sent nothing leaves no attemptedAt, which is what lets v1.0.2 retry it.
   const g = fixture(t), other = g.make(); await other.ready;
-  g.use("compact", async () => ({ status: "failed", detail: "Claude is still working" }));
+  g.use("compact", async () => ({ status: "failed", reason: "compaction_failed", detail: "Claude is still working" }));
   await other.compactNow("a", g.agents[0].revision, "request-a");
   await waitForStatus(g, "failed");
   assert.equal(g.state.jobs[0].attemptedAt, undefined);
@@ -1533,7 +1545,7 @@ test("a session awaiting resume is refused at once and holds its reservation, wi
   f.agents[0].resumeRequired = true;
   const refused = await s.compactNow("a", f.agents[0].revision, "request-a");
   assert.equal(refused.status, "blocked");
-  assert.equal(refused.detail, SESSION_RESUME_REQUIRED);
+  assert.equal(refused.reason, "resume_required");
   assert.equal(refused.operation, null);
   assert.equal((await s.session("a"))?.status, "blocked");
   await f.clock.jump(55 * 60_000);
@@ -1734,7 +1746,7 @@ test("periodic observation also watches a conversation with a pending operation"
   const f = fixture(t);
   f.agents.splice(0, 1, nativeAgent(f, "a"), nativeAgent(f, "b"));
   const step = gate(f.scope);
-  f.use("compact", async () => { await step.pass(); return { status: "completed", detail: "Completed boundary" }; });
+  f.use("compact", async () => { await step.pass(); return { status: "completed", reason: "completed", detail: "Completed boundary" }; });
   const s = f.make();
   await s.ready;
   await s.observe({ kind: "periodic" });
