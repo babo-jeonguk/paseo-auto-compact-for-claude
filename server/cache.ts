@@ -1,4 +1,14 @@
 import { open } from 'node:fs/promises';
+import { MINUTE_MS, SECOND_MS } from '../shared/units';
+
+// Claude's two cache-write lifetimes.
+const SHORT_TTL_MINUTES = 5;
+const LONG_TTL_MINUTES = 60;
+// No write older than the longest TTL can still be live.
+const TRANSCRIPT_LOOKBACK_MS = LONG_TTL_MINUTES * MINUTE_MS;
+// Claude stamps the transcript on its own clock, which may run slightly ahead
+// of or behind the observer's and the server's.
+const TRANSCRIPT_CLOCK_TOLERANCE_MS = SECOND_MS;
 
 export type CacheSource = 'transcript' | 'settings' | 'environment' | 'default';
 export interface CacheWindow {
@@ -37,12 +47,12 @@ export function transcriptTtl(text: string, sessionId: string, model: string | n
     const message = row.message;
     if (model && message?.model !== model) continue;
     const at = Date.parse(row.timestamp);
-    if (!Number.isFinite(at) || at > now + 1000 || now - at > 3_600_000) continue;
+    if (!Number.isFinite(at) || at > now + TRANSCRIPT_CLOCK_TOLERANCE_MS || now - at > TRANSCRIPT_LOOKBACK_MS) continue;
     const creation = message?.usage?.cache_creation;
     const five = creation?.ephemeral_5m_input_tokens, hour = creation?.ephemeral_1h_input_tokens;
     if ((five !== undefined && (!Number.isSafeInteger(five) || five < 0)) ||
         (hour !== undefined && (!Number.isSafeInteger(hour) || hour < 0))) continue;
-    if (five > 0 || hour > 0) return { ttlMinutes: five > 0 ? 5 : 60, observedAt: at, mixed: five > 0 && hour > 0 };
+    if (five > 0 || hour > 0) return { ttlMinutes: five > 0 ? SHORT_TTL_MINUTES : LONG_TTL_MINUTES, observedAt: at, mixed: five > 0 && hour > 0 };
     // Read-only responses refresh a previously observed prefix. Continue to its
     // latest write in the same context/model; absence falls back to policy.
   }
@@ -100,10 +110,12 @@ export function createCacheReader() {
     const policy = request?.policy;
     // Current writes describe what happened. An explicit policy takes priority
     // over an old write when the latest request only reports cache reads.
-    if (evidence && (evidence.observedAt >= startedAt - 1000 || !policy?.ttl)) {
-      return { ...evidence, source: 'transcript', deadline: startedAt + evidence.ttlMinutes * 60_000 };
-    }
-    const ttlMinutes = policy?.ttl === '5m' ? 5 : 60;
-    return { ttlMinutes, source: policy?.ttl ? policy.source : 'default', deadline: startedAt + ttlMinutes * 60_000 };
+    const current = evidence && (evidence.observedAt >= startedAt - TRANSCRIPT_CLOCK_TOLERANCE_MS || !policy?.ttl)
+      ? evidence : null;
+    const ttlMinutes = current ? current.ttlMinutes
+      : policy?.ttl === '5m' ? SHORT_TTL_MINUTES : LONG_TTL_MINUTES;
+    const source: CacheSource = current ? 'transcript' : policy?.ttl ? policy.source : 'default';
+    const deadline = startedAt + ttlMinutes * MINUTE_MS;
+    return { ...(current ?? { ttlMinutes }), source, deadline };
   };
 }

@@ -1,11 +1,12 @@
 import type { Settings } from "../shared/settings";
+import { MINUTE_MS } from "../shared/units";
 import type { Observation } from "./model";
 
 // This is a delivery grace period, never a claim about the provider cache TTL.
-export const DELIVERY_WINDOW_MS = 5 * 60_000;
+export const DELIVERY_WINDOW_MS = 5 * MINUTE_MS;
 
 export const dueAt = (endedAt: number, settings: Settings) =>
-  endedAt + settings.idleMinutes * 60_000;
+  endedAt + settings.idleMinutes * MINUTE_MS;
 
 export type AutomaticBlock = "late" | "off" | "early" | "ineligible";
 

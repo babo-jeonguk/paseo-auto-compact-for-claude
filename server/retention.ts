@@ -1,8 +1,14 @@
 import { operationPending } from "../shared/rpc";
+import { DAY_MS, HOUR_MS } from "../shared/units";
 import type { State, StoredOperation } from "./model";
 
-export const HISTORY_RETENTION_MS = 7 * 24 * 60 * 60_000;
-export const HISTORY_SWEEP_INTERVAL_MS = 60 * 60_000;
+// An operation's outcome and receipt stay readable for a week, so a screen
+// reopened or a request ID retried after a long absence still finds what
+// happened instead of reading a missing record as "nothing was sent".
+export const HISTORY_RETENTION_MS = 7 * DAY_MS;
+// Retention is counted in days, so an hourly sweep keeps a record at most an
+// hour past its window while costing one pass an hour.
+export const HISTORY_SWEEP_INTERVAL_MS = HOUR_MS;
 const BATCH_SIZE = 100;
 
 export interface OperationReceipts {

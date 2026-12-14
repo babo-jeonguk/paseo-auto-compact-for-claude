@@ -8,6 +8,7 @@ import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVA
 import { claudeProvider } from "../shared/providers";
 import { SESSION_RESUME_REQUIRED } from "../shared/rpc";
 import { createKeyedQueue } from "../shared/queue";
+import { SECOND_MS } from "../shared/units";
 import { waitAll } from "./group";
 export { claudeProvider } from "../shared/providers";
 
@@ -40,10 +41,10 @@ const UNCONFIRMED: CompactOutcome = { status: "unknown", reason: "unconfirmed", 
 const sessionChanged = (current: string | null | undefined, prepared: string | null) =>
   !!current && !!prepared && current !== prepared;
 // Unchanged evidence is still checkpointed this often, as a sign of progress.
-export const CHECKPOINT_INTERVAL_MS = 5_000;
+export const CHECKPOINT_INTERVAL_MS = 5 * SECOND_MS;
 // After a lost live view, one history page per second is enough to check for
 // failure or completion without loading the host on every observer poll.
-const HISTORY_REFETCH_INTERVAL_MS = 1_000;
+const HISTORY_REFETCH_INTERVAL_MS = SECOND_MS;
 // Between checks for completion evidence after sending. A check reads the
 // observer's local files and remembered live events, so polling often costs
 // little and notices completion soon after Claude reports it.

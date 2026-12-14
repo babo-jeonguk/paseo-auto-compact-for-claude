@@ -16,6 +16,7 @@ import { Stopped } from './deadline';
 import { createDurableWrites, type DurableWrites } from './durable';
 import type { CompactOutcome, LeftoverDecision } from './model';
 import { createKeyedQueue } from '../shared/queue';
+import { DAY_MS, MINUTE_MS } from '../shared/units';
 import { failureOf, waitAll } from './group';
 import { conversationSubject, SubjectFailure } from './report';
 import type { ModFaultIntake } from './mod-faults';
@@ -134,10 +135,10 @@ const LAUNCH_PARTS: readonly { name: string; kind: 'directory' | 'file' }[] = [
 ];
 // A running observer refreshes its ledger every few seconds, so a launch left
 // idle this long belongs to an ended process.
-const LAUNCH_IDLE_MS = 24 * 60 * 60_000;
+const LAUNCH_IDLE_MS = DAY_MS;
 // A running observer rewrites its ledger every five seconds, so one not written
 // for a minute belongs to a launch that has ended.
-const LEDGER_STALE_MS = 60_000;
+const LEDGER_STALE_MS = MINUTE_MS;
 // The input-counting, command-guard, cancellation, clock-step and restart-refusal
 // fixes keep the same ledger and reservation contract, as do comment-only edits.
 // The per-preparation check keeps that contract too: its new checkedPreparation

@@ -28,9 +28,11 @@ A rule lives in the module that owns it, and every caller asks that module. The 
 
 ## Named timings
 
-Every duration is a named constant with a unit suffix (`_MS`) and a comment that says why it has that value. Tests assert the agreed values. A bare number of milliseconds in logic is a finding.
+Every duration is a named constant with a unit suffix (`_MS`) and a comment that says why it has that value, declared where its policy lives. Tests assert the agreed values. A bare number of milliseconds in logic is a finding.
 
-Lint enforces this for the delay argument of timer calls in product code (`setTimeout`, `setInterval`, `bounded`, a clock's `every` or `after`, `AbortSignal.timeout`); other durations in logic are left to review.
+Durations and token counts are written through the units in `shared/units.ts` (`SECOND_MS`, `MINUTE_MS`, `HOUR_MS`, `DAY_MS`, and `TOKENS_PER_K`, `TOKENS_PER_M` for the "k" and "m" the screens show), declarations included: `10 * SECOND_MS`, not `10_000`; a duration under a second stays plain milliseconds. That module is the one place the numbers of a second, a minute and an hour appear: lint rejects 1 000, 60 000 and 3 600 000, in any spelling, everywhere else in product code. The Claude observer (`server/observer-source.mjs`) and the shared modules it embeds cannot import, so they keep named `_MS` constants of their own, with reasons, and none of those numbers.
+
+Lint also enforces a named constant for the delay argument of timer calls in product code (`setTimeout`, `setInterval`, `bounded`, a clock's `every` or `after`, `AbortSignal.timeout`); other durations in logic are left to review.
 
 ## Decisions apart from effects
 

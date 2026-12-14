@@ -12,6 +12,7 @@ import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "./policy";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
 import { createGroup, failureOf, waitAll } from "./group";
 import { createQueue } from "../shared/queue";
+import { MINUTE_MS, SECOND_MS } from "../shared/units";
 import { conversationSubject, hostUnavailable, SubjectFailure, type Reporter } from "./report";
 
 // A failure is the plugin's own stop, or a conversation's stop inside its subject.
@@ -47,8 +48,11 @@ type Decision = { candidate: Candidate; outcome: ReservationOutcome };
 // considered, small next to the 30 s margin kept before a cache deadline;
 // host reads within the pass can add more. Both intervals are elapsed time,
 // so a wall clock stepping back delays neither.
-export const TICK_INTERVAL_MS = 10_000;
-export const FULL_SCAN_INTERVAL_MS = 60_000;
+export const TICK_INTERVAL_MS = 10 * SECOND_MS;
+// The safety scan lists every agent, which costs the host more than reading the
+// conversations already held; once a minute still catches a missed turn end
+// long before any reservation is due.
+export const FULL_SCAN_INTERVAL_MS = MINUTE_MS;
 export type ObservationScope =
   | { kind: "agent"; agentId: string }
   | { kind: "periodic" }

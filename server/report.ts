@@ -4,6 +4,7 @@ import { CLIENT_DEFECT_LIMITS, type ClientDefectEntry } from "../shared/rpc";
 import { causeChain } from "../shared/causes";
 import { describe } from "../shared/describe";
 import { hostDisconnected } from "../shared/host";
+import { HOUR_MS, SECOND_MS } from "../shared/units";
 
 // How deep a logged error and its causes are printed: deep enough for every
 // cause a client report carries.
@@ -71,9 +72,9 @@ export const causesOf = (error: unknown): unknown[] =>
 // How long a logged cause stays quiet for the same subject before it is logged
 // again: a recurring failure is logged about 24 times a day at most, and a
 // recurrence after recovery shows within the hour.
-export const REPORT_REPEAT_MS = 60 * 60_000;
+export const REPORT_REPEAT_MS = HOUR_MS;
 // How long the host may stay unavailable before it is reported.
-export const REPORT_GRACE_MS = 30_000;
+export const REPORT_GRACE_MS = 30 * SECOND_MS;
 
 // A failure inside a group that belongs to another subject than the group's,
 // such as one conversation's read in an observation pass.

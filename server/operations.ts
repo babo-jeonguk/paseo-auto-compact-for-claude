@@ -5,6 +5,7 @@ import { Refusal, readable, refusalReason, samePreparation, unchanged, type Atte
   type ExecutionContext, type Gateway, type InspectionRead, type LeftoverRequest, type Observation,
   type OperationEvidence, type State, type StateStore, type StoredOperation } from "./model";
 import type { Settings } from "../shared/settings";
+import { SECOND_MS } from "../shared/units";
 import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, readWithin, sendByOf, Stopped,
   type Timers } from "./deadline";
 import { waitAll } from "./group";
@@ -98,9 +99,9 @@ export function syncJobs(state: State) {
 }
 
 // Retries of a fault before the marker; the send deadline bounds how many.
-const MAX_RETRY_DELAY_MS = 30_000;
+const MAX_RETRY_DELAY_MS = 30 * SECOND_MS;
 // The first retry waits a second, doubling with each attempt.
-const RETRY_BASE_MS = 1_000;
+const RETRY_BASE_MS = SECOND_MS;
 // Spreads requests whose faults began together, such as several conversations
 // after one outage, by up to half a second, as the random value did.
 const RETRY_JITTER_MS = 500;

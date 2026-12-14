@@ -11,6 +11,7 @@
 
 import { appendFile } from "node:fs/promises";
 import { z } from "zod";
+import { DAY_MS } from "../shared/units";
 import {
   PACKUMENT_TIMEOUT_MS,
   ensureLabel,
@@ -26,7 +27,6 @@ import { parsePullPages } from "./github-records";
 import {
   BASE_BRANCH,
   CLAUDE_CODE_PACKAGE,
-  DAY_MS,
   DEFAULT_MIN_RELEASE_AGE_DAYS,
   UPDATE_BRANCH,
   UPDATE_LABEL,
