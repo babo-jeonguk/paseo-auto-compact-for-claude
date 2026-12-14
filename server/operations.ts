@@ -366,13 +366,12 @@ export function createOperationWorker(options: {
           automaticBlock({ agentId: operation.agentId, endedAt: operation.reservationEndedAt,
             settings: latest, disabled: state.disabled, now: at, agent }) === null;
       };
-      // How this request is sent. Only a gateway with an observer dispatches
-      // automatic work, so without one an automatic request cannot be sent.
-      const automatic = gateway.automatic;
+      // How this request is sent. Automatic work goes through the gateway's
+      // observer-aware dispatch, guarded by the same policy the scheduler used.
       const send = operation.kind !== "automatic"
         ? (target: Observation, execution: ExecutionContext) => gateway.compact(target.agentId, target, execution)
-        : automatic && ((target: Observation, execution: ExecutionContext) => automatic(target,
-          { expiresAt: Math.min(operation.deliveryExpiresAt ?? Infinity, sendBy), allowed }, execution));
+        : (target: Observation, execution: ExecutionContext) => gateway.automatic(target,
+          { expiresAt: Math.min(operation.deliveryExpiresAt ?? Infinity, sendBy), allowed }, execution);
       if (!agent?.eligible)
         return await finishRun(operation.id,
           { status: "failed", reason: "conversation_unavailable", detail: "Session, activity or policy changed before dispatch" });
@@ -382,7 +381,7 @@ export function createOperationWorker(options: {
       if (!unchanged(operation, agent))
         return await finishRun(operation.id,
           { status: "failed", reason: "conversation_changed", detail: "Session, activity or policy changed before dispatch" });
-      if (!send || (operation.kind === "automatic" && !await allowed()))
+      if (operation.kind === "automatic" && !await allowed())
         return await finishRun(operation.id,
           { status: "failed", reason: "automation_changed", detail: "Session, activity or policy changed before dispatch" });
       let observeUntil: number | null = null;

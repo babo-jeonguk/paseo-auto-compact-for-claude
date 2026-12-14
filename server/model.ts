@@ -131,7 +131,6 @@ export function refusalReason(code: RefusalCode): CompactReason {
     case "observer_other_session":
     case "observer_not_set_up":
     case "observer_missing":
-    case "observer_not_supported":
     case "observer_fault":
       return "observer_fault";
     case "reservation_cancelled":

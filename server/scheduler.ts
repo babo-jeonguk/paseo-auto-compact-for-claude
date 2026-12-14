@@ -516,8 +516,6 @@ export function createScheduler(options: {
       } else if (!agent.idle) {
         status = "busy";
         detail = "Session running or waiting for permission";
-      } else if (!gateway.automatic) {
-        block({ reason: "observer_not_supported", detail: "A Claude observer is required for automatic compaction" });
       } else if (agent.resumeRequired) {
         block({ reason: "resume_required", detail: SESSION_RESUME_REQUIRED });
       } else if (gateway.readiness) {
@@ -637,18 +635,19 @@ export function createScheduler(options: {
       const agent = await refresh(candidate.agentId);
       // An unreadable observer is not a changed session: keep the reservation.
       if (unusableObserver(agent?.observer)) return null;
+      const phaseBlock = agent
+        ? policy({ agentId: candidate.agentId, endedAt: candidate.endedAt,
+          settings: phaseConfig, disabled, agent })
+        : null;
+      // A conversation switch that went off holds the reservation: no decision.
+      if (phaseBlock === "off") return null;
       if (
         !agent ||
         !unchanged({ revision: candidate.revision, target: jobTarget(candidate) }, agent) ||
-        policy({ agentId: candidate.agentId, endedAt: candidate.endedAt,
-          settings: phaseConfig, disabled, agent }) === "ineligible"
+        phaseBlock === "ineligible"
       ) {
         return { candidate, outcome: { kind: "skipped",
           detail: "Session changed or no longer eligible" } };
-      }
-      if (!gateway.automatic) {
-        return { candidate, outcome: { kind: "blocked", reason: "observer_not_supported",
-          detail: "Claude observer unavailable; nothing sent" } };
       }
       if (agent.resumeRequired) {
         return { candidate, outcome: { kind: "blocked", reason: "resume_required", detail: SESSION_RESUME_REQUIRED } };
@@ -666,6 +665,8 @@ export function createScheduler(options: {
       if (block === "late") {
         return { candidate, outcome: { kind: "expired", detail: LATE_DURING_INSPECTION } };
       }
+      // A switch turned off after inspection holds the reservation: no decision.
+      if (block === "off") return null;
       if (block) {
         return { candidate, outcome: { kind: "blocked", reason: "policy_changed", detail: POLICY_CHANGED } };
       }
@@ -698,13 +699,14 @@ export function createScheduler(options: {
           // A toggle or a closed delivery window during inspection wins.
           const block = policy({ agentId: job.agentId, endedAt: job.endedAt,
             settings: outcome.config, disabled: state.disabled, agent: outcome.agent }, at);
-          if (block) {
+          // A switch that is off holds the reservation, so it writes nothing here.
+          if (block && block !== "off") {
             job.status = block === "late" ? "expired" : "blocked";
             job.detail = block === "late" ? LATE_DURING_INSPECTION : POLICY_CHANGED;
             if (block === "late") delete job.blockedReason;
             else job.blockedReason = "policy_changed";
             changed = true;
-          } else {
+          } else if (!block) {
             // Automatic work never repeats an activity, even one whose attempt sent nothing.
             const attempted = state.operations.find(entry => sameActivity(entry, outcome.agent));
             if (attempted) {

@@ -19,9 +19,10 @@ export function automaticBlock(input: {
   const { agentId, endedAt, settings, disabled, now, agent } = input;
   const due = dueAt(endedAt, settings);
   if (now > due + DELIVERY_WINDOW_MS) return "late";
-  if (!settings.enabled || disabled.includes(agentId)) return "off";
+  if (!settings.enabled || disabled.includes(agentId) ||
+      (agent && settings.disabledProviders.includes(agent.provider))) return "off";
   if (now < due) return "early";
-  if (agent && (!agent.eligible || settings.disabledProviders.includes(agent.provider) || !agent.idle ||
+  if (agent && (!agent.eligible || !agent.idle ||
       agent.tokens === null || agent.tokens < settings.threshold)) return "ineligible";
   return null;
 }

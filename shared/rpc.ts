@@ -75,8 +75,6 @@ const knownCode = <T extends string>(codes: readonly T[]) => (code: string | und
 export const BLOCKED_REASONS = [
   "settings_unreadable",
   "context_usage_unknown",
-  // This host cannot run the observer at all, so nothing is automatic.
-  "observer_not_supported",
   // The session's observer has not written yet and no turn has finished since
   // its launch was prepared: normal startup.
   "observer_starting",
