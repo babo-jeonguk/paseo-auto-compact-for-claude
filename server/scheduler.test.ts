@@ -1011,7 +1011,7 @@ test("a slow host read for one conversation does not hold up other conversations
   const [session, changed, missing, compact] = await work;
   step.release();
   assert.equal(session?.agentId, "b");
-  assert.equal(changed, true);
+  assert.deepEqual([changed.changed, changed.row?.enabled], [true, false], "the switch returns b's row");
   assert.equal(missing, null);
   assert.equal(compact.code, "accepted");
   await waitForAgentStatus(f, "b", "completed");
@@ -2422,7 +2422,7 @@ test("a slow host read in a tick does not hold up other conversations' state cha
   const [changed, missing] = await work;
   step.release();
   await tick;
-  assert.equal(changed, true);
+  assert.deepEqual([changed.changed, changed.row?.enabled], [true, false], "the switch returns b's row");
   assert.equal(missing, null);
   assert.deepEqual(f.state.disabled, ["b"]);
   assert.equal(f.calls, 1);
