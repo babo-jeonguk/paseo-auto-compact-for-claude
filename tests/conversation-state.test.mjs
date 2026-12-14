@@ -312,8 +312,9 @@ test("a Compact now reply is told by the operation it carries, as polling that o
       { status: operationRowStatus(op), code: op.result.code, reason: op.result.reason }, op.result.reason);
     assert.deepEqual(compactOutcomeNotice(compactReplyOutcome(existing)), polled(op), op.result.reason);
   }
-  assert.match(compactOutcomeNotice(compactReplyOutcome(reply({ status: "failed", operationId: "operation-a",
-    operation: finished[0], code: "existing" }))).message, /nothing was sent.*busy/);
+  assert.deepEqual(compactOutcomeNotice(compactReplyOutcome(reply({ status: "failed", operationId: "operation-a",
+    operation: finished[0], code: "existing" }))), { variant: "error",
+    message: `Compaction didn’t start; nothing was sent. ${compactReasonText("conversation_busy")}` });
   // An accepted or still pending one is tracked, not announced.
   for (const code of ["accepted", "existing"])
     assert.equal(compactOutcomeNotice(compactReplyOutcome(reply({ status: "running", operationId: "operation-a",
