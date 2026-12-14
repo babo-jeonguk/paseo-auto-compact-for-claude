@@ -2,7 +2,6 @@ import type { PluginSessionOpenRequest } from '@getpaseo/plugin/server';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, writeFile, lstat, rm } from 'node:fs/promises';
 import { join, delimiter, sep, dirname, basename } from 'node:path';
-import { homedir } from 'node:os';
 import { z } from 'zod';
 import { observerAsset } from './observer-assets.generated';
 import { filesystemErrorCode, missing, OBSERVER_FAULT, observerFaulted, ObserverFileFault, Refusal, samePreparation, unusableObserver, type NativeOperation,
@@ -20,6 +19,7 @@ import { DAY_MS, MINUTE_MS } from '../shared/units';
 import { failureOf, waitAll } from './group';
 import { conversationSubject, SubjectFailure } from './report';
 import type { ModFaultIntake } from './mod-faults';
+import { dataLayout } from './data-layout';
 
 const QUERY_RESTARTED_DETAIL = 'Claude query restarted before compaction ran';
 
@@ -294,10 +294,9 @@ export type SessionOpenOutcome =
   | { kind: 'superseded'; request: PluginSessionOpenRequest; reuseFaults: unknown[]; failed: true; error: unknown }
   | { kind: 'stopped'; reuseFaults: unknown[] };
 // `intake` takes every ledger's diagnostics (design 2.4, 2.5).
-export function createObserver(options: { home?: string; now: () => number; writes?: DurableWrites;
+export function createObserver(options: { home: string; now: () => number; writes?: DurableWrites;
   intake: ModFaultIntake }) {
-  const base = join(options.home ?? process.env.PASEO_HOME ?? join(homedir(), '.paseo'),
-    'plugin-data', 'auto-compact-for-claude', 'observers');
+  const base = dataLayout(options.home).observers;
   const now = options.now;
   const writes = options.writes ?? createDurableWrites();
   // The newest interactive open of each conversation, by identity: only it

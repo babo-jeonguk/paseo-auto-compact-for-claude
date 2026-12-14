@@ -2,7 +2,9 @@ import type { PluginServerContribution } from "@getpaseo/plugin/server";
 import type { HandlerContext, HookContext, ServerHost } from "./server/host";
 import { createGateway } from "./server/gateway";
 import { createScheduler, TICK_INTERVAL_MS } from "./server/scheduler";
+import { homedir } from "node:os";
 import { createCachedStore, createStore } from "./server/store";
+import { dataLayout, paseoHome } from "./server/data-layout";
 import { createStateChanges } from "./server/state-changes";
 import { createObserver } from "./server/observer";
 import { createDurableWrites, type DurableFiles } from "./server/durable";
@@ -55,6 +57,9 @@ export default function contribute(server: ServerHost,
     log?: (subject: string, error: unknown) => void } = {}) {
   const now = options.now ?? Date.now;
   const timers = options.timers ?? systemTimers;
+  // Paseo's home is resolved once, here; the state store and the observer take
+  // it, so their files cannot end up under two different homes.
+  const home = paseoHome(process.env.PASEO_HOME, homedir());
   // Work cut off by shutdown recovers from durable state on next start; see
   // server/report.ts for how its errors are told apart from real ones. The
   // reporter is created first because it owns every release failure.
@@ -86,9 +91,9 @@ export default function contribute(server: ServerHost,
     // components compare them with the wall clock; how long something lasted is
     // measured on the elapsed clock.
     // One intake for the process, so each Mod fault is logged once per launch.
-    const observer = createObserver({ writes, now, intake: createModFaultIntake({ reporter }) });
-    // The entry point wires in the one real implementation of the injected
-    // timers; every unit test passes its own.
+    const observer = createObserver({ home, writes, now, intake: createModFaultIntake({ reporter }) });
+    // The entry point wires in the timers it was given: the one real
+    // implementation unless a test passes its own.
     const host = createGateway({ observer, now, timers, answered: () => reporter.hostAnswered() });
     releases.push(() => host.stop());
     // The one path every state save takes also feeds this, so screens hear about
@@ -96,7 +101,7 @@ export default function contribute(server: ServerHost,
     const changes = createStateChanges();
     releases.push(() => changes.stop());
     const scheduler = createScheduler({
-      store: createCachedStore(createStore(undefined, writes), changes.saved),
+      store: createCachedStore(createStore(dataLayout(home).state, writes), changes.saved),
       now,
       timers,
       gateway: host.gateway,

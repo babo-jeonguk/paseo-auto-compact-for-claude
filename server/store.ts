@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { homedir } from "node:os";
+import { dirname } from "node:path";
 import { z } from "zod";
 import { JobSchema, missing, StoredOperationSchema, type State, type StateStore } from "./model";
 import { finishedState } from "../shared/rpc";
@@ -101,12 +100,7 @@ export function createCachedStore(
 }
 
 export function createStore(
-  path = join(
-    process.env.PASEO_HOME || join(homedir(), ".paseo"),
-    "plugin-data",
-    "auto-compact-for-claude",
-    "state.json"
-  ),
+  path: string,
   writes: DurableWrites = createDurableWrites()
 ): StateStore {
   return {

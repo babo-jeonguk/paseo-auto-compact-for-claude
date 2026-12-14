@@ -1,9 +1,13 @@
 // Where Paseo's home is and where the plugin keeps its files under it.
+import { join } from "node:path";
 
+// `variable` is PASEO_HOME as the process has it. An empty one is unset, as
+// Paseo reads it, so the home is never a path relative to the working folder.
 export function paseoHome(variable: string | undefined, userHome: string): string {
-  throw new TypeError(`paseoHome is not written yet (${variable}, ${userHome})`);
+  return variable || join(userHome, ".paseo");
 }
 
 export function dataLayout(home: string): { state: string; observers: string } {
-  throw new TypeError(`dataLayout is not written yet (${home})`);
+  const data = join(home, "plugin-data", "auto-compact-for-claude");
+  return { state: join(data, "state.json"), observers: join(data, "observers") };
 }
