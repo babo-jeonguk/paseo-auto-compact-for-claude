@@ -23,16 +23,19 @@ import { compactSettings } from "../shared/settings";
 import { listRpc } from "../shared/rpc";
 import { formatTokenThreshold, parseTokenThreshold } from "./format";
 import { useReport } from "./report";
+import { settingsFields, type NumberField } from "./settings-fields";
 import { saveSetting } from "./settings-save";
 import { settingsListQuery } from "./settings-list";
 import { useStateChanges } from "./state-events";
 import { useSurfaceActive } from "./surface";
 
+const fields = settingsFields();
+
 function NumberSetting({
   label,
   hint,
   value,
-  max,
+  field,
   unit,
   tokenCount = false,
   disabled,
@@ -42,7 +45,7 @@ function NumberSetting({
   label: string;
   hint?: string;
   value: number;
-  max: number;
+  field: NumberField;
   unit?: string;
   tokenCount?: boolean;
   disabled: boolean;
@@ -67,8 +70,8 @@ function NumberSetting({
   const valid =
     parsed !== null &&
     Number.isSafeInteger(parsed) &&
-    parsed >= 1 &&
-    parsed <= max;
+    parsed >= field.min &&
+    parsed <= field.max;
   const { colors } = theme;
   const cancel = () => {
     setEditing(false);
@@ -102,14 +105,7 @@ function NumberSetting({
     <SettingsRow
       label={label}
       hint={hint}
-      error={
-        error ??
-        (editing && !valid
-          ? tokenCount
-            ? `Use 200k or 1.5m (1–${formatTokenThreshold(max)}).`
-            : `Enter a number from 1 to ${max.toLocaleString()}.`
-          : null)
-      }
+      error={error ?? (editing && !valid ? field.outOfRange : null)}
     >
       {editing ? (
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -273,7 +269,7 @@ export function CompactSettingsScreen({ theme, host }: PluginSurfaceProps) {
                 label="Token threshold"
                 tokenCount
                 value={settings.values.threshold}
-                max={10_000_000}
+                field={fields.threshold}
                 disabled={settings.saving}
                 theme={theme}
                 save={(threshold) =>
@@ -287,7 +283,7 @@ export function CompactSettingsScreen({ theme, host }: PluginSurfaceProps) {
                 label="Idle delay"
                 hint="After the last reply"
                 value={settings.values.idleMinutes}
-                max={1440}
+                field={fields.idleMinutes}
                 unit="min"
                 disabled={settings.saving}
                 theme={theme}
@@ -386,7 +382,7 @@ export function CompactSettingsScreen({ theme, host }: PluginSurfaceProps) {
             {settings.status === "invalid" ? (
               <SettingsAction
                 label="Reset settings"
-                hint="200,000 tokens · 55 min"
+                hint={fields.resetHint}
                 actionLabel="Reset"
                 disabled={settings.saving}
                 onPress={() => {
