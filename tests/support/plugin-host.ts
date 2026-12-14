@@ -23,6 +23,28 @@ export async function paseoHome(scope: CleanupScope, prefix: string) {
   return home;
 }
 
+// A user home for the plugin under test, with PASEO_HOME set but empty, which
+// Paseo reads as unset. HOME and USERPROFILE (what `os.homedir()` reads on
+// POSIX and on Windows) point at the returned folder, and the working
+// directory moves into another scope folder, so a path wrongly resolved
+// against it stays out of the checkout. Each goes back when the test ends.
+export async function userHome(scope: CleanupScope, prefix: string) {
+  const home = await scope.folder(prefix);
+  const cwd = await scope.folder(`${prefix}cwd-`);
+  for (const name of ["PASEO_HOME", "HOME", "USERPROFILE"] as const) {
+    const previous = process.env[name];
+    process.env[name] = name === "PASEO_HOME" ? "" : home;
+    scope.defer(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+  }
+  const previousCwd = process.cwd();
+  process.chdir(cwd);
+  scope.defer(() => process.chdir(previousCwd));
+  return home;
+}
+
 // A registration the host refuses, or a release it makes fail: `name` is a
 // hook's name or a handler's contract name, `error` what is thrown.
 export type HostFault = { name: string; error: unknown };
