@@ -7,7 +7,7 @@ import { createStateChanges } from "./server/state-changes";
 import { createObserver } from "./server/observer";
 import { createDurableWrites, type DurableFiles } from "./server/durable";
 import { createReporter, clientDefect, clientSubject, conversationSubject, logLine } from "./server/report";
-import { elapsedNow, systemTimers } from "./server/deadline";
+import { elapsedNow, systemTimers, type Timers } from "./server/deadline";
 import { failureOf } from "./server/group";
 import { claudeProvider } from "./shared/providers";
 import {
@@ -45,12 +45,14 @@ export class RequestFailed extends Error {
 }
 
 // Paseo passes only the server; tests hold file steps through `files`, read
-// the wall clock from `now`, and record what is logged through `log`. The
+// the wall clock from `now`, drive the timers through `timers`, and record what
+// is logged through `log`. The
 // default export is this declaration itself: Paseo 0.16.2 bundles the entry
 // with an esbuild that copies a CommonJS default export before the module's
 // later statements run, so only a hoisted function is there to copy.
 export default function contribute(server: ServerHost,
-  options: { files?: DurableFiles; now?: () => number; log?: (subject: string, error: unknown) => void } = {}) {
+  options: { files?: DurableFiles; now?: () => number; timers?: Timers;
+    log?: (subject: string, error: unknown) => void } = {}) {
   const now = options.now ?? Date.now;
   // Work cut off by shutdown recovers from durable state on next start; see
   // server/report.ts for how its errors are told apart from real ones. The

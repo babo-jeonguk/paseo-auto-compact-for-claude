@@ -50,12 +50,15 @@ type Call = (input: unknown, context: HandlerContext,
 // plugin's settings listeners, which `settingsChanged()` calls as the host does
 // when the settings change, and how often a listener's cleanup ran. With
 // `settings`, the plugin's settings read as ready with those values; without,
-// they are invalid, the SDK's other non-ready state. `refuse` makes the
+// they are invalid, the SDK's other non-ready state. It counts the plugin's
+// settings reads (`settingsReads`) and calls `changed` at each, so a test can
+// wait for one. `refuse` makes the
 // registration of one hook or handler throw, as a host that refuses it does;
 // `failRelease` makes one hook's cleanup throw once it has counted the call. As
 // in Paseo, a handler and the settings registration give the plugin no cleanup:
 // the host owns them.
-export function pluginHost(settings?: Settings, { refuse, failRelease }: { refuse?: HostFault; failRelease?: HostFault } = {}) {
+export function pluginHost(settings?: Settings, { refuse, failRelease, changed = () => {} }:
+  { refuse?: HostFault; failRelease?: HostFault; changed?: () => void } = {}) {
   // Each hook's cleanup count, in registration order, and its handler, keyed
   // by the hook so `hook(name)` gives back that hook's own type.
   const hooks = new Map<HookName, { stops: number }>();
@@ -63,6 +66,7 @@ export function pluginHost(settings?: Settings, { refuse, failRelease }: { refus
   const calls = new Map<string, Call>();
   const settingsListeners = new Set<(state: PluginSettingsState<typeof SettingsSchema>) => unknown>();
   let listenerReleases = 0;
+  let settingsReads = 0;
 
   function refused(name: string) {
     if (refuse?.name === name) throw refuse.error;
@@ -91,9 +95,13 @@ export function pluginHost(settings?: Settings, { refuse, failRelease }: { refus
   const server: ServerHost = {
     registerSettings(definition: SettingsDefinition<typeof SettingsSchema>) {
       return {
-        read: async () => settings
-          ? { status: "ready", revision: "1", values: definition.schema.parse(settings) }
-          : { status: "invalid", revision: "1", error: "settings not set" },
+        read: async () => {
+          settingsReads++;
+          changed();
+          return settings
+            ? { status: "ready", revision: "1", values: definition.schema.parse(settings) }
+            : { status: "invalid", revision: "1", error: "settings not set" };
+        },
         subscribe: (listener) => {
           settingsListeners.add(listener);
           return () => { settingsListeners.delete(listener); listenerReleases++; };
@@ -152,6 +160,7 @@ export function pluginHost(settings?: Settings, { refuse, failRelease }: { refus
     // Settings listeners still registered, and cleanups of one that ran.
     get settingsListeners() { return settingsListeners.size; },
     get listenerReleases() { return listenerReleases; },
+    get settingsReads() { return settingsReads; },
   };
 }
 

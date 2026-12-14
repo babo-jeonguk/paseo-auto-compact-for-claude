@@ -119,7 +119,6 @@ function fixture(
     }),
     send: async (_text: string, options: { messageId: string }) => {
       sends++;
-      host.started({ agent: hookAgent, turnId: "compact-1" });
       liveListener?.({ agentId: "a", event: { type: "timeline", turnId: "compact-1",
         item: { type: "user_message", clientMessageId: options.messageId } } });
       assert.equal(host.ownTurn("a", "compact-1"), true);

@@ -160,6 +160,66 @@ test('the handle fakes keep the forms bounded() must clear by: no handle, and a 
   assert.equal(reused.pending, 1);
   reused.fire(1);
   assert.deepEqual(ran, ['first', 'third']);
+  // Intervals take the same forms: no handle, and a number from the same pool.
+  assert.equal(none.setInterval(() => {}, 10), undefined);
+  none.clearInterval(undefined);
+  assert.deepEqual(none.cleared, [undefined, undefined]);
+  assert.equal(reused.setInterval(() => ran.push('interval'), 10), 1);
+  reused.clearInterval(1);
+  assert.equal(reused.pending, 0);
+});
+
+// An interval runs each time it comes due and is armed again for a whole
+// interval after the time it ran, before its callback runs, as Node's does.
+test('fake timers: an interval runs once per move that reaches it, and again an interval after it ran', async () => {
+  const timers = fakeTimers();
+  const ran = [];
+  timers.setInterval(() => ran.push(timers.now()), 10);
+  assert.deepEqual(timers.dueTimes, [10]);
+  await timers.tick(9);
+  assert.deepEqual(ran, []);
+  await timers.tick(1);
+  assert.deepEqual(ran, [10]);
+  assert.deepEqual(timers.dueTimes, [20], 'armed again a whole interval after it ran');
+  // A busy loop that finds it late runs it once, then counts from then.
+  await timers.tick(25);
+  assert.deepEqual(ran, [10, 35]);
+  assert.deepEqual(timers.dueTimes, [45]);
+});
+
+test('fake timers: a jump runs an interval at each time it comes due on the way', async () => {
+  const timers = fakeTimers();
+  const ran = [];
+  timers.setInterval(() => ran.push(timers.now()), 10);
+  await timers.jump(35);
+  assert.deepEqual(ran, [10, 20, 30]);
+  assert.deepEqual(timers.dueTimes, [40]);
+});
+
+test('fake timers: a cleared interval stops, also from inside its own callback', async () => {
+  const timers = fakeTimers();
+  const ran = [];
+  const outside = timers.setInterval(() => ran.push('outside'), 10);
+  const inside = timers.setInterval(() => { ran.push('inside'); timers.clearInterval(inside); }, 10);
+  await timers.tick(10);
+  assert.deepEqual(ran, ['outside', 'inside']);
+  timers.clearInterval(outside);
+  await timers.jump(50);
+  assert.deepEqual(ran, ['outside', 'inside']);
+  assert.equal(timers.pending, 0);
+});
+
+test('fake timers: a timeout and an interval due together run in the order they were armed', async () => {
+  const timers = fakeTimers();
+  const ran = [];
+  timers.setInterval(() => ran.push('interval'), 10);
+  const timeout = timers.setTimeout(() => ran.push('timeout'), 10);
+  await timers.tick(10);
+  assert.deepEqual(ran, ['interval', 'timeout']);
+  timers.setTimeout(() => ran.push('second timeout'), 10);
+  timers.clearTimeout(timeout);
+  await timers.tick(10);
+  assert.deepEqual(ran, ['interval', 'timeout', 'interval', 'second timeout']);
 });
 
 // The Mod clock adapter, on the shared test clock, as observer tests drive it.

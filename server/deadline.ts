@@ -37,6 +37,9 @@ export const CLEANUP_TIMEOUT_MS = SECOND_MS;
 export type Timers = {
   setTimeout(callback: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
+  // A callback run every `ms` until cleared, such as the server entry's pass.
+  setInterval(callback: () => void, ms: number): unknown;
+  clearInterval(handle: unknown): void;
   // Elapsed time on the clock these timers run by, for a bound or an interval
   // computed ahead: a wall-clock step moves neither.
   now(): number;
@@ -54,6 +57,8 @@ export const systemTimers: Timers = {
     return timer;
   },
   clearTimeout(handle) { clearTimeout(handle as ReturnType<typeof setTimeout>); },
+  setInterval() { throw new TypeError("not implemented"); },
+  clearInterval() { throw new TypeError("not implemented"); },
   now: elapsedNow,
 };
 

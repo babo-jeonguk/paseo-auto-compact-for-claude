@@ -314,7 +314,7 @@ test('the unit-test real-time rule leaves process suites and product code alone'
     passes(file, 'await new Promise(resolve => setTimeout(resolve, 50));');
     passes(file, 'await new Promise(resolve => setImmediate(resolve));');
   }
-  for (const file of ['index.server.ts', 'client/a.tsx', 'scripts/a.ts']) {
+  for (const file of ['client/a.tsx', 'scripts/a.ts']) {
     passes(file, 'setTimeout(fire, delay);');
     passes(file, 'setImmediate(fire);');
   }
@@ -789,8 +789,9 @@ test('unit tests read no real clock', () => {
 });
 
 test('product timer and deadline arguments are named constants', () => {
-  // Server code calls no global timer at all, so its timers are injected ones.
-  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs']) {
+  // Server code and the server entry call no global timer at all, so their
+  // timers are injected ones.
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'index.server.ts']) {
     for (const code of [
       'timers.setTimeout(fire, 50);',
       'timers.setTimeout(fire, options.pollMs ?? 50);',
@@ -810,7 +811,7 @@ test('product timer and deadline arguments are named constants', () => {
       'items.every(hasAtLeast(2000));',
     ]) passes(file, code);
   }
-  for (const file of ['client/a.tsx', 'index.server.ts', 'scripts/a.ts']) {
+  for (const file of ['client/a.tsx', 'scripts/a.ts']) {
     for (const code of [
       'setTimeout(fire, 50);',
       'setInterval(tick, 10_000);',
@@ -872,14 +873,15 @@ test('the timing rule leaves tests alone', () => {
 });
 
 // The one real Timers implementation is a boundary in the lint configuration:
-// its module may call the global setTimeout, and every other server rule still
-// applies to it.
-test('the real Timers module may call only the global setTimeout', () => {
+// its module may call the global setTimeout and setInterval, and every other
+// server rule still applies to it.
+test('the real Timers module may call only the global setTimeout and setInterval', () => {
   passes('server/deadline.ts', 'const timer = setTimeout(callback, milliseconds);');
+  passes('server/deadline.ts', 'const interval = setInterval(callback, milliseconds);');
   for (const code of [
     'setTimeout(fire, 50);',
     'timers.setTimeout(fire, 50);',
-    'setInterval(tick, TICK_MS);',
+    'setInterval(tick, 50);',
     'setImmediate(fire);',
     'globalThis.setImmediate(fire);',
     'AbortSignal.timeout(REGISTRY_TIMEOUT_MS);',
@@ -887,6 +889,26 @@ test('the real Timers module may call only the global setTimeout', () => {
     "await import('node:timers');",
   ]) flags('server/deadline.ts', code, /CODING_STANDARDS\.md "(Decisions apart from effects|Named timings)"/);
   flags('server/a.ts', 'const timer = setTimeout(callback, milliseconds);', /CODING_STANDARDS\.md "Decisions apart from effects"/);
+  flags('server/a.ts', 'const interval = setInterval(callback, milliseconds);', /CODING_STANDARDS\.md "Decisions apart from effects"/);
+});
+
+// The server entry point takes its timers as an option, so it waits on time
+// only through them, as server code does; the wall clock it defaults stays.
+test('the server entry point waits on time only through its timers', () => {
+  for (const code of [
+    'const pass = setInterval(tick, TICK_INTERVAL_MS);',
+    'setTimeout(fire, POLL_MS);',
+    'globalThis.setInterval(tick, TICK_INTERVAL_MS);',
+    'setImmediate(fire);',
+    'AbortSignal.timeout(REGISTRY_TIMEOUT_MS);',
+    "import { setInterval } from 'node:timers';",
+  ]) flags('index.server.ts', code, /CODING_STANDARDS\.md "Decisions apart from effects"/);
+  for (const code of [
+    'const pass = timers.setInterval(tick, TICK_INTERVAL_MS);',
+    'timers.clearInterval(pass);',
+    'const now = options.now ?? Date.now;',
+    'const timers = options.timers ?? systemTimers;',
+  ]) passes('index.server.ts', code);
 });
 
 // The cleanup scope's process time limit is the boundary for real timers in
@@ -977,12 +999,12 @@ test('each group of files ends with every selector it is meant to have', async (
   const expected = {
     'server/a.ts': [...server, ...g.droppedErrorRules],
     'shared/a.ts': [...server, ...g.droppedErrorRules],
-    'server/deadline.ts': [...server, ...g.droppedErrorRules].filter(rule => rule !== g.globalTimeout),
+    'server/deadline.ts': [...server, ...g.droppedErrorRules].filter(rule => rule !== g.globalTimer),
     'shared/units.ts': [...server, ...g.droppedErrorRules].filter(rule => !g.unitLiteralRules.includes(rule)),
     'server/observer-source.mjs': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
     'shared/observer.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
     'shared/queue.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
-    'index.server.ts': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
+    'index.server.ts': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
       ...g.droppedErrorRules],
     'client/a.tsx': client,
     'client/nested/a.ts': client,

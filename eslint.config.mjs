@@ -328,11 +328,12 @@ const unitLiteralRules = [{
 
 // Real time reached in server code: a global timer, a timeout signal (also
 // through the global object), or the timer modules imported, re-exported,
-// required or loaded as a built-in by a written name. The global setTimeout is
-// its own rule: the one real implementation of Timers is the boundary for it.
-const globalTimeout = { selector: globalCall("/^setTimeout$/"), message: serverRealTime };
-const serverRealTimeRules = [globalTimeout, {
-  selector: `${globalCall("/^(setInterval|setImmediate)$/")}, ` +
+// required or loaded as a built-in by a written name. The global setTimeout and
+// setInterval are their own rule: the one real implementation of Timers is the
+// boundary for them.
+const globalTimer = { selector: globalCall("/^(setTimeout|setInterval)$/"), message: serverRealTime };
+const serverRealTimeRules = [globalTimer, {
+  selector: `${globalCall("/^setImmediate$/")}, ` +
     `${abortTimeout}, ` +
     `:matches(ImportDeclaration, ExportNamedDeclaration, ExportAllDeclaration)[source.value=${timersModule}], ` +
     timersLoad,
@@ -606,10 +607,13 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...scriptSyntax] },
   },
   {
-    // The plugin's server entry point runs on real time, but it combines
-    // server work and throws as server code does.
+    // The plugin's server entry point wires real time in: its timers and its
+    // wall clock are options it defaults to the one real implementation, so it
+    // waits on time only through them, and it combines server work and throws
+    // as server code does.
     files: ["index.server.ts"],
-    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...unitLiteralRules, ...combinatorRules,
+    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...unitLiteralRules, ...serverRealTimeRules,
+      ...combinatorRules,
       ...plainErrorRules, ...definiteRules, ...droppedErrorRules, ...doubleAssertionRules] },
   },
   {
@@ -640,7 +644,7 @@ export const projectRules = [
     // systemTimers, the one real implementation of the injected Timers
     // (CODING_STANDARDS.md "Decisions apart from effects").
     files: ["server/deadline.ts"],
-    rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], globalTimeout)] },
+    rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], globalTimer)] },
   },
   {
     // The simulation and E2E suites drive real processes; a fake built with a
@@ -654,7 +658,7 @@ export const projectRules = [
 // ends with.
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
   sharedMockTimersRules, namedTimingRules, unitLiteralRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
-  realClockRules, randomRules, clientClockRules, globalTimeout, delayedTimeout, droppedErrorRules, discardedOutcomeRules,
+  realClockRules, randomRules, clientClockRules, globalTimer, delayedTimeout, droppedErrorRules, discardedOutcomeRules,
   capturedResolverRules, capturedResolver, voidRules, doubleAssertionRules, modGlobalRules, modLoaderRules };
 
 // Rules that read types, so they apply where type information is: every
