@@ -794,7 +794,7 @@ test('product timer and deadline arguments are named constants', () => {
     for (const code of [
       'timers.setTimeout(fire, 50);',
       'timers.setTimeout(fire, options.pollMs ?? 50);',
-      'clock.setTimeout(fire, 1000);',
+      'clock.setTimeout(fire, 2000);',
       'bounded(work, 5_000);',
       'await $.clock.every(5_000, save);',
       'clock.every(500, read);',
@@ -806,17 +806,17 @@ test('product timer and deadline arguments are named constants', () => {
       '$.clock.after(CONFIRMATION_WINDOW_MS, cutoff);',
       'bounded(work, Math.min(INSPECT_TIMEOUT_MS, deadline - now));',
       'clock.every(HEARTBEAT_MS, save);',
-      'items.every(item => item.size > 1000);',
-      'items.every(hasAtLeast(1000));',
+      'items.every(item => item.size > 2000);',
+      'items.every(hasAtLeast(2000));',
     ]) passes(file, code);
   }
   for (const file of ['client/a.tsx', 'index.server.ts', 'scripts/a.ts']) {
     for (const code of [
       'setTimeout(fire, 50);',
       'setInterval(tick, 10_000);',
-      'globalThis.setTimeout(fire, 5 * 60_000);',
+      'globalThis.setTimeout(fire, 5 * 30_000);',
       'setTimeout(fire, options.pollMs ?? 50);',
-      'clock.setTimeout(fire, 1000);',
+      'clock.setTimeout(fire, 2000);',
       'bounded(work, 5_000);',
       'await $.clock.every(5_000, save);',
       'AbortSignal.timeout(15_000);',
@@ -829,11 +829,41 @@ test('product timer and deadline arguments are named constants', () => {
       'setTimeout(fire, 0);',
       'bounded(work, Math.min(INSPECT_TIMEOUT_MS, deadline - now));',
       'clock.every(HEARTBEAT_MS, save);',
-      'items.every(item => item.size > 1000);',
-      'items.every(hasAtLeast(1000));',
+      'items.every(item => item.size > 2000);',
+      'items.every(hasAtLeast(2000));',
       'AbortSignal.timeout(REGISTRY_TIMEOUT_MS);',
     ]) passes(file, code);
   }
+});
+
+// A duration or token count is written through the units module, so no
+// product file holds the numbers of a second, a minute or an hour, in any
+// spelling. The module itself names them; tests keep their own values.
+test('product code writes durations and token counts through the units module', () => {
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/deadline.ts', 'server/observer-source.mjs',
+    'shared/observer.ts', 'shared/queue.ts', 'index.server.ts', 'scripts/a.ts', 'scripts/a.mjs', 'tests/unit.mjs']) {
+    for (const code of [
+      'const TICK_MS = 10_000 / 10 * 1000;',
+      'const LOOKBACK_MS = 3_600_000;',
+      'const at = now - 60_000;',
+      'const ms = seconds * 1e3;',
+      'const ms = seconds * 1000.0;',
+      'const ms = minutes * 60000;',
+      'if (tokens < 1_000) return String(tokens);',
+      'const before = -1000;',
+    ]) flags(file, code, /CODING_STANDARDS\.md "Named timings"/);
+    for (const code of [
+      'const TICK_MS = 10 * SECOND_MS;',
+      'const LIMIT = 2_000;',
+      'const name = "1000";',
+      'const at = now - MINUTE_MS;',
+      'const big = 10_000_000;',
+      'const ms = 100;',
+    ]) passes(file, code);
+  }
+  passes('shared/units.ts', 'export const SECOND_MS = 1000; export const MINUTE_MS = 60_000; export const HOUR_MS = 3_600_000;');
+  for (const file of ['server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts', 'tests/simulation/run.mjs', 'tests/e2e/run.mjs'])
+    passes(file, 'const at = now - 60_000 + 1000;');
 });
 
 test('the timing rule leaves tests alone', () => {
@@ -940,7 +970,7 @@ test('each group of files ends with every selector it is meant to have', async (
     ...g.droppedErrorRules, ...g.combinatorRules, ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules];
   const testSupport = [...g.unitTestRules, ...g.sharedMockTimersRules, ...g.droppedErrorRules, ...g.combinatorRules,
     ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules];
-  const server = [...g.namedTimingRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules,
+  const server = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules,
     ...g.definiteRules, ...g.realClockRules, ...g.randomRules];
   const client = [...g.namedTimingRules, ...g.droppedErrorRules, ...g.discardedOutcomeRules, ...g.plainErrorRules,
     ...g.definiteRules, ...g.clientClockRules];
@@ -948,18 +978,19 @@ test('each group of files ends with every selector it is meant to have', async (
     'server/a.ts': [...server, ...g.droppedErrorRules],
     'shared/a.ts': [...server, ...g.droppedErrorRules],
     'server/deadline.ts': [...server, ...g.droppedErrorRules].filter(rule => rule !== g.globalTimeout),
+    'shared/units.ts': [...server, ...g.droppedErrorRules].filter(rule => !g.unitLiteralRules.includes(rule)),
     'server/observer-source.mjs': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
     'shared/observer.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
     'shared/queue.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
-    'index.server.ts': [...g.namedTimingRules, ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
+    'index.server.ts': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
       ...g.droppedErrorRules],
     'client/a.tsx': client,
     'client/nested/a.ts': client,
     'index.client.tsx': client,
     'client/clock.ts': client.filter(rule => !g.clientClockRules.includes(rule)),
-    'scripts/a.mjs': [...g.namedTimingRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
+    'scripts/a.mjs': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
       ...g.discardedOutcomeRules],
-    'tests/unit.mjs': [...g.namedTimingRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
+    'tests/unit.mjs': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
       ...g.discardedOutcomeRules],
     'server/a.test.ts': unitTest,
     'server/nested/a.test.ts': unitTest,

@@ -102,6 +102,9 @@ const ambient = 'Server code takes its clock as a required option and reads it o
   'and no random number (CODING_STANDARDS.md "Decisions apart from effects").';
 const namedTiming = 'A timer or deadline argument is a named constant with an _MS suffix and a comment ' +
   'that says why it has that value (CODING_STANDARDS.md "Named timings").';
+const unitLiteral = 'A duration or token count is written through the units in shared/units.ts (10 * SECOND_MS, ' +
+  'not 10_000; TOKENS_PER_K, not 1000), the one module where these numbers appear, so no value\'s unit is guessed ' +
+  '(CODING_STANDARDS.md "Named timings").';
 const timer = "/^(setTimeout|setInterval)$/";
 // A call of one of `names` (with or without `new`) by name or through the
 // global object with a written key. One reached through another name or a key
@@ -315,6 +318,14 @@ const namedTimingRules = [{
   ].join(", "),
   message: namedTiming,
 }];
+// The numbers of a second, a minute and an hour in milliseconds, and of the
+// token unit "k", by value, so every spelling (1_000, 1e3, 1000.0) matches and
+// a string does not. shared/units.ts names them once and is the boundary.
+const unitLiteralRules = [{
+  selector: "Literal[value=type(number)]:matches([value=1000], [value=60000], [value=3600000])",
+  message: unitLiteral,
+}];
+
 // Real time reached in server code: a global timer, a timeout signal (also
 // through the global object), or the timer modules imported, re-exported,
 // required or loaded as a built-in by a written name. The global setTimeout is
@@ -511,9 +522,9 @@ const modLoaderRules = [
     `[object.callee.object.callee.type='Identifier'][object.callee.object.callee.name='on']`, message: modLoader },
 ];
 
-const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
+const serverSyntax = [...namedTimingRules, ...unitLiteralRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
   ...definiteRules, ...realClockRules, ...randomRules, ...doubleAssertionRules];
-const scriptSyntax = [...namedTimingRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
+const scriptSyntax = [...namedTimingRules, ...unitLiteralRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
   ...discardedOutcomeRules, ...doubleAssertionRules];
 // What the client ends with; the client's one real clock takes this list less
 // its clock rule.
@@ -598,8 +609,8 @@ export const projectRules = [
     // The plugin's server entry point runs on real time, but it combines
     // server work and throws as server code does.
     files: ["index.server.ts"],
-    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...combinatorRules, ...plainErrorRules,
-      ...definiteRules, ...droppedErrorRules, ...doubleAssertionRules] },
+    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...unitLiteralRules, ...combinatorRules,
+      ...plainErrorRules, ...definiteRules, ...droppedErrorRules, ...doubleAssertionRules] },
   },
   {
     files: server,
@@ -620,6 +631,12 @@ export const projectRules = [
     rules: { "@typescript-eslint/no-non-null-assertion": "error" },
   },
   {
+    // The units module names the numbers every duration and token count is
+    // written through (CODING_STANDARDS.md "Named timings").
+    files: ["shared/units.ts"],
+    rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], unitLiteralRules[0])] },
+  },
+  {
     // systemTimers, the one real implementation of the injected Timers
     // (CODING_STANDARDS.md "Decisions apart from effects").
     files: ["server/deadline.ts"],
@@ -636,7 +653,7 @@ export const projectRules = [
 // Each group's selectors, for the test that pins what every group of files
 // ends with.
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
-  sharedMockTimersRules, namedTimingRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
+  sharedMockTimersRules, namedTimingRules, unitLiteralRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
   realClockRules, randomRules, clientClockRules, globalTimeout, delayedTimeout, droppedErrorRules, discardedOutcomeRules,
   capturedResolverRules, capturedResolver, voidRules, doubleAssertionRules, modGlobalRules, modLoaderRules };
 
