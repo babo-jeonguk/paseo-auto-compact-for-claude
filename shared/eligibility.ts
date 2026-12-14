@@ -1,4 +1,5 @@
 // Which conversations the plugin may compact, for the server and the screens.
+import { claudeProvider } from "./providers";
 
 export type EligibilityAgent = {
   provider: string;
@@ -10,6 +11,13 @@ export type EligibilityAgent = {
   status: string;
 };
 
+// True for a live, visible Claude conversation of the user's own.
 export function compactionEligible(agent: EligibilityAgent, providers: Record<string, unknown>): boolean {
-  throw new TypeError(`compactionEligible is not written yet (${agent.provider}, ${Object.keys(providers).length})`);
+  return claudeProvider(providers, agent.provider) &&
+    !agent.archivedAt &&
+    !agent.internal &&
+    agent.background !== true &&
+    !agent.providerUnavailable &&
+    !agent.labels["paseo.parent-agent-id"] &&
+    agent.status !== "closed";
 }

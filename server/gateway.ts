@@ -5,6 +5,7 @@ import { Refusal, readable, targetOf, unchanged, type AttemptEvidence, type Comp
 import { claudeWorking, type createObserver, type ObserverReading } from "./observer";
 import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVATION_MS, MARKER_SAVE_TIMEOUT_MS, observationEndBy,
   pause, readWithin, SEND_TIMEOUT_MS, Stopped, type Timers } from "./deadline";
+import { compactionEligible } from "../shared/eligibility";
 import { claudeProvider } from "../shared/providers";
 import { SESSION_RESUME_REQUIRED } from "../shared/rpc";
 import { createKeyedQueue } from "../shared/queue";
@@ -101,9 +102,7 @@ export function createGateway(options: {
   async function observation(agent: Agent, providers?: Record<string, unknown>): Promise<Observation> {
     providers ??= (await answered(requireApi().config.get())).config.providers;
     const tokens = agent.lastUsage?.contextWindowUsedTokens;
-    const eligible = claudeProvider(providers, agent.provider) && !agent.archivedAt && !agent.internal &&
-      agent.background !== true &&
-      !agent.providerUnavailable && !agent.labels["paseo.parent-agent-id"] && agent.status !== "closed";
+    const eligible = compactionEligible(agent, providers);
     // What reading the observer found; a read that fails travels on the
     // observation as that fault, with its error, for its consumer to own.
     let reading: ObserverReading | undefined;
