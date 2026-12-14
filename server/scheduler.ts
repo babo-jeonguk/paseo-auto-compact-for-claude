@@ -371,13 +371,14 @@ export function createScheduler(options: {
     return entry.promise;
   };
   const due = (job: Job, config: Settings) => dueAt(job.endedAt, config);
+  // Only the user's own skip keeps an undo window (`skip`): a skip caused by a
+  // change drops it, so the window alone says the skip can be reversed.
   function reversibleSkip(
     job: Job | undefined,
     agent: Observation,
     config: Settings | null
   ) {
     return config && job?.status === "skipped" && job.skip &&
-      knownSkipCause(job.skipCause) !== "changed" &&
       job.attemptedAt === undefined && agent.eligible && agent.idle &&
       job.revision === agent.revision && job.skip.sessionId === agent.sessionId &&
       job.activityKey === agent.activityKey &&
