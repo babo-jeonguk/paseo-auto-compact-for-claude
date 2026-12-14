@@ -18,7 +18,7 @@ import { compactSettings } from "../shared/settings";
 import { hostDisconnected } from "../shared/host";
 import { tokenLabel } from "./format";
 import { checkPresentation, commandFailureText, commandNotice, compactCompletionNotice, compactOutcomeNotice,
-  compactReasonText, controlsModel, INPUT_IDLE_GRACE_MS, operationKey, pendingPresentation, sessionKey,
+  compactReasonText, compactReplyOutcome, controlsModel, INPUT_IDLE_GRACE_MS, operationKey, pendingPresentation, sessionKey,
   sessionPresentation, type Presentation } from "./session-state";
 import { compactSubmissions } from "./compact-submission";
 import { OPERATION_LOOKUP_MS, nextRenderAt, operationPollDelay,
@@ -30,6 +30,25 @@ import { Toggle } from "./toggle";
 import { bindAgentStatus } from "./agent-status";
 import type { AgentChanges } from "./discovery";
 import { useReport } from "./report";
+
+// The host's own rejection of an RPC call, kept as its cause so the one error
+// path can tell it from this client's own failure and report what the host said.
+class HostRejection extends Error {
+  override readonly name = "HostRejection";
+  constructor(cause: unknown) {
+    super("The host rejected the call", { cause });
+  }
+}
+
+// Only the host's call is inside this: its rejection becomes a HostRejection,
+// while anything else that fails in the mutation stays this client's own.
+async function hostCall<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (error) {
+    throw new HostRejection(error);
+  }
+}
 
 export function useConversation(hostId: string, agentId: string, subscribe: AgentChanges) {
   const read = useRpc(sessionRpc);
@@ -133,8 +152,8 @@ export function ConversationControls({
   const [compactOperationId, setCompactOperationId] = useState<string | null>(
     () => compactSubmissions.get(host.id, agentId)?.operationId ?? null);
   const trackedId = compactOperationId ?? row?.activeOperation?.id ?? null;
-  const trackedSince = useRef<{ id: string | null; at: number }>({ id: trackedId, at: sharedClock.now() });
-  if (trackedSince.current.id !== trackedId) trackedSince.current = { id: trackedId, at: sharedClock.now() };
+  const trackedSince = useRef<{ id: string | null; at: number }>({ id: trackedId, at: state.now });
+  if (trackedSince.current.id !== trackedId) trackedSince.current = { id: trackedId, at: state.now };
   const operationQuery = useQuery({
     queryKey: operationKey(host.id, agentId, trackedId),
     queryFn: async () => trackedId === null ? { operation: null } : readOperation({ operationId: trackedId }),
@@ -150,7 +169,7 @@ export function ConversationControls({
   });
   const operation = operationQuery.data?.operation ?? row?.activeOperation ?? row?.latestOperation;
   const lookupExpired = trackedId !== null && !operationQuery.data?.operation && !row?.activeOperation &&
-    sharedClock.now() - trackedSince.current.at >= OPERATION_LOOKUP_MS;
+    state.now - trackedSince.current.at >= OPERATION_LOOKUP_MS;
   useClockRender(at => {
     const deadline = trackedSince.current.at + OPERATION_LOOKUP_MS;
     return trackedId && !operationQuery.data?.operation && deadline > at ? Math.max(at, deadline) : null;
@@ -183,36 +202,36 @@ export function ConversationControls({
       // Prevent a pre-mutation poll from overwriting the acknowledged result.
       await queryClient.cancelQueries({ queryKey: key });
       if (input.kind === "toggle") {
-        const result = await toggle({ agentId, enabled: input.enabled });
+        const result = await hostCall(() => toggle({ agentId, enabled: input.enabled }));
         return { kind: input.kind, result } as const;
       }
       if (input.kind === "skip") {
-        const result = await skip({ agentId, revision: input.revision });
+        const result = await hostCall(() => skip({ agentId, revision: input.revision }));
         return { kind: input.kind, result } as const;
       }
       if (input.kind === "undo-skip") {
-        const result = await undoSkip({ agentId, revision: input.revision, skipId: input.skipId });
+        const result = await hostCall(() => undoSkip({ agentId, revision: input.revision, skipId: input.skipId }));
         return { kind: input.kind, result } as const;
       }
       const submission = compactSubmissions.prepare(host.id, {
         agentId, revision: input.revision, target: row?.target,
       });
       setCompactOperationId(submission.operationId);
-      const result = await compact(submission);
+      const result = await hostCall(() => compact(submission));
       compactSubmissions.acknowledge(host.id, agentId, submission.operationId);
       return { kind: input.kind, ...result } as const;
     },
     onSuccess: (result) => {
       if (result.kind === "compact") {
         setConfirmRevision(null);
-        if (result.status === "running") {
+        const outcome = compactReplyOutcome(result);
+        if (outcome.status === "running") {
           setCompactOperationId(result.operationId);
           toast.show("Compaction requested");
           return;
         }
         setCompactOperationId(null);
-        const notice = compactOutcomeNotice({ status: result.status, code: result.code, reason: result.reason }) ??
-          { variant: "error", message: compactReasonText(undefined) };
+        const notice = compactOutcomeNotice(outcome) ?? { variant: "error", message: compactReasonText(undefined) };
         if (notice.variant === "success") toast.show(notice.message, { variant: "success" });
         else toast.error(notice.message);
         return;
@@ -225,7 +244,8 @@ export function ConversationControls({
       else toast.error(notice.message);
     },
     onError: (error, input) => {
-      if (!hostDisconnected(error)) report("conversation controls", error);
+      const host = error instanceof HostRejection ? error.cause : null;
+      if (!(host !== null && hostDisconnected(host))) report("conversation controls", host ?? error);
       if (input.kind === "compact") toast.show("Request status unconfirmed. Checking compaction status.");
       else toast.error(commandFailureText(input.kind));
     },
@@ -311,7 +331,7 @@ export function ConversationControls({
       </Text> : null}
       {lookupExpired && !(action.isError && action.variables?.kind === "compact")
         ? <Text accessibilityRole="alert" style={{ ...mutedStyle, color: colors.statusDanger }}>
-          Request status unconfirmed. Refresh status or retry the same request.
+          {commandFailureText("compact")}
         </Text> : null}
       {controls.lastCompaction ? <Text style={mutedStyle}>{controls.lastCompaction}</Text> : null}
       {button("Skip this time", () => {

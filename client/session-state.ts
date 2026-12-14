@@ -1,5 +1,5 @@
-import { knownBlockedReason, knownCommandRefusal, knownCompactReason, knownSkipCause, operationPending, sentNothing,
-  type CommandResult, type CompactOperation, type Row } from "../shared/rpc";
+import { knownBlockedReason, knownCommandRefusal, knownCompactReason, knownSkipCause, operationPending, operationRowStatus,
+  sentNothing, type CommandResult, type CompactOperation, type CompactReason, type CompactResult, type Row } from "../shared/rpc";
 import type { Settings } from "../shared/settings";
 import { STATUS_FRESH_MS } from "./cadence";
 import { formatTokenThreshold } from "./format";
@@ -33,23 +33,10 @@ export interface CompactOutcomeReport { status: Row["status"]; code?: string; re
 // One wording per outcome, whether it arrives in the request's reply or later
 // from polling the operation. Null while the outcome is still pending. The
 // reason code alone chooses what to say; the result message is for the log.
-export function compactOutcomeNotice({ status, code, reason }: CompactOutcomeReport): CompactCompletionNotice | null {
-  if (status === "completed")
-    return { variant: "success", message: "Conversation compacted" };
-  if (status === "unknown")
-    return { variant: "error", message: "Check the conversation before trying again." };
-  if (status === "expired")
-    return { variant: "error", message: "Compaction request expired before it could start; nothing was sent. Try again." };
-  if (status === "failed" && sentNothing(code))
-    return { variant: "error", message: `Compaction didn’t start; nothing was sent. ${compactReasonText(reason)}` };
-  if (status === "failed")
-    return { variant: "error", message: "Couldn’t compact. Check the conversation." };
-  if (status === "blocked") {
-    if (code === "idempotency_conflict")
-      return { variant: "error", message: "This operation ID was already used for another request. Refresh and try again." };
-    return { variant: "error", message: compactReasonText(reason) };
-  }
-  return null;
+export function compactOutcomeNotice(report: CompactOutcomeReport): CompactCompletionNotice | null {
+  const message = outcomeText(report);
+  if (message === null) return null;
+  return { variant: report.status === "completed" ? "success" : "error", message };
 }
 
 export function compactCompletionNotice(
@@ -107,15 +94,19 @@ export function sessionPresentation(row: Row, settings: Settings, now: number): 
     return off("Automatic compaction is off for this provider in Settings.");
   if (!row.enabled || row.status === "disabled")
     return off("Automatic compaction is off for this conversation.");
-  if (row.status === "unknown")
-    return check("Compaction could not be confirmed. Check the conversation before trying again.");
+  // One text for a failed row and for one whose outcome is unknown, from the
+  // operation that ended it; a missing text falls through (these statuses
+  // always have one). Computed once, above the resume check that sits between.
+  const outcome = row.status === "unknown" || row.status === "failed"
+    ? outcomeText({ status: row.status, code: row.latestOperation?.result?.code, reason: row.latestOperation?.result?.reason })
+    : null;
+  if (row.status === "unknown" && outcome !== null)
+    return check(outcome);
   // Ahead of any earlier result: until the session resumes nothing is compacted there.
   if (row.resumeRequired)
     return check("Paseo restarted this plugin. Send a message to continue; after a plugin update Paseo reopens the session once Claude’s background work ends, and the reply schedules compaction again.");
-  if (row.status === "failed" && sentNothing(row.latestOperation?.result?.code))
-    return check(`Compaction didn’t start; nothing was sent. ${compactReasonText(row.latestOperation?.result?.reason)}`);
-  if (row.status === "failed")
-    return check("Compaction failed. Check the conversation before trying again.");
+  if (row.status === "failed" && outcome !== null)
+    return check(outcome);
   if (row.status === "busy") {
     if (row.inputIdleSince != null && now - row.inputIdleSince >= INPUT_IDLE_GRACE_MS)
       return check("Claude still reports pending input after the reply ended. Check the conversation; reopen the session if no work is pending.");
@@ -207,7 +198,7 @@ export function compactReasonText(reason: string | undefined): string {
     case "automation_changed":
       return "Automatic compaction settings changed before it started. A new schedule is checked after the next reply finishes.";
     case "expired":
-      return "The request expired before it could start. Try again.";
+      return "Compaction request expired before it could start; nothing was sent. Try again.";
     case "query_restarted":
       return "Claude restarted this conversation. Check the conversation and compact again.";
     case "session_changed":
@@ -225,29 +216,61 @@ export function compactReasonText(reason: string | undefined): string {
   }
 }
 
-// How the last compaction ended, from its state and its result's reason code.
-export function outcomeText(operation: Pick<CompactOperation, "state" | "result">): string {
-  const code = operation.result?.code;
-  const reason = knownCompactReason(operation.result?.reason);
-  if (reason !== undefined)
-    return sentNothing(code) ? `Compaction didn’t start; nothing was sent. ${compactReasonText(reason)}` : compactReasonText(reason);
-  switch (operation.state) {
-    case "succeeded":
-      return "Conversation compacted";
+// The reasons each status reads; any other reason reads as that status without one.
+const NOTHING_SENT_REASONS: readonly CompactReason[] = ["conversation_changed", "conversation_busy", "conversation_unavailable",
+  "settings_unreadable", "resume_required", "observer_unreadable", "observer_fault", "automation_changed"];
+const AFTER_SENDING_REASONS: readonly CompactReason[] = ["query_restarted", "session_changed", "compaction_failed"];
+const UNCONFIRMED_REASONS: readonly CompactReason[] = ["observer_changed", "unconfirmed"];
+
+// A reason's text when this status admits it, and the status's own text otherwise.
+const admittedReasonText = (reason: string | undefined, admitted: readonly CompactReason[],
+  otherwise: CompactReason | undefined): string => {
+  const known = knownCompactReason(reason);
+  return compactReasonText(known !== undefined && admitted.includes(known) ? known : otherwise);
+};
+
+// The one text for an outcome, from the row status, the result code and the
+// reason code; null while the outcome is pending. Each status reads only its own
+// reasons, so another status's code never becomes a sentence that fits this one.
+export function outcomeText({ status, code, reason }: CompactOutcomeReport): string | null {
+  switch (status) {
+    case "completed":
+      return compactReasonText("completed");
+    case "expired":
+      return compactReasonText("expired");
     case "failed":
       return sentNothing(code)
-        ? `Compaction didn’t start; nothing was sent. ${compactReasonText(undefined)}`
-        : "Couldn’t compact. Check the conversation.";
+        ? `Compaction didn’t start; nothing was sent. ${admittedReasonText(reason, NOTHING_SENT_REASONS, undefined)}`
+        : admittedReasonText(reason, AFTER_SENDING_REASONS, "compaction_failed");
     case "unknown":
-      return "The outcome could not be confirmed. Check the conversation.";
-    case "expired":
-      return "Compaction request expired before it could start; nothing was sent. Try again.";
-    case "requested":
-    case "dispatching":
-    case "observing":
-      return "Compaction requested";
+      return admittedReasonText(reason, UNCONFIRMED_REASONS, "unconfirmed");
+    case "blocked":
+      return code === "idempotency_conflict"
+        ? "This operation ID was already used for another request. Refresh and try again."
+        : admittedReasonText(reason, NOTHING_SENT_REASONS, undefined);
+    case "scheduled":
+    case "disabled":
+    case "busy":
+    case "skipped":
+    case "running":
+      return null;
   }
 }
+
+// A Compact now reply as the outcome polling its operation reports.
+export function compactReplyOutcome(result: CompactResult): CompactOutcomeReport {
+  if (result.operation !== null)
+    return { status: operationRowStatus(result.operation), code: result.operation.result?.code,
+      reason: result.operation.result?.reason };
+  return { status: result.status, code: result.code, reason: result.reason };
+}
+
+// The last-compaction line for a finished operation, in the same words as its notice.
+const outcomeLine = (operation: Pick<CompactOperation, "state" | "result">): string | null => {
+  const text = outcomeText({ status: operationRowStatus(operation), code: operation.result?.code,
+    reason: operation.result?.reason });
+  return text === null ? null : `Last compaction: ${text}`;
+};
 
 // Why skip or undo skip changed nothing, from one of COMMAND_REFUSALS.
 export function commandRefusalText(refusal: string | undefined): string {
@@ -332,8 +355,8 @@ export function controlsModel(input: ControlsInput): Controls {
   const refresh = presentation?.kind === "check" || queryError || (!ready && !queryPending) || lookupExpired
     ? { operation: trackedId !== null }
     : null;
-  const lastCompaction = operation === null
-    ? null
-    : operationPending(operation) ? "Compaction requested" : `Last compaction: ${outcomeText(operation)}`;
+  const lastCompaction = operation === null ? null
+    : operationPending(operation) ? "Compaction requested"
+    : outcomeLine(operation);
   return { locked, skip, undo, undoGone, compactNow, refresh, lastCompaction };
 }
