@@ -320,7 +320,7 @@ export interface Gateway {
   ): Promise<CompactOutcome>;
   /** Automatic dispatch observes native activity; TTL may use the disclosed default. */
   readiness?: (expected: Observation, dueAt?: number) => Blocked | null;
-  automatic?: (
+  automatic: (
     expected: Observation,
     guard: DispatchGuard | undefined,
     execution: ExecutionContext

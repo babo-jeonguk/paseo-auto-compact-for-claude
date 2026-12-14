@@ -45,7 +45,7 @@ const refusalOf = (result: CommandResult) => result.changed ? null : result.refu
 type Replaceable = "list" | "refresh" | "compact" | "automatic";
 // The state store's functions a test may replace through the fixture (`use`).
 type StoreFunction = keyof StateStore;
-function fixture(t: ScopeContext, automatic = true) {
+function fixture(t: ScopeContext) {
   // The scheduler's and its worker's clock and timers, which move only when a
   // test moves them; stored states, recorded calls and reports wake the tests
   // waiting for them, an armed timer does not.
@@ -183,14 +183,14 @@ function fixture(t: ScopeContext, automatic = true) {
   const recordList = (fake: Gateway["list"]): Gateway["list"] =>
     record("list", (observe: Parameters<Gateway["list"]>[0]) =>
       fake((agentId, observation) => { record.event(`handover ${agentId}`); observe(agentId, observation); }));
-  const ownAutomatic: NonNullable<Gateway["automatic"]> = async (expected, _guard, execution) =>
+  const ownAutomatic: Gateway["automatic"] = async (expected, _guard, execution) =>
     compact(expected.agentId, expected, execution);
   const gateway: Gateway = {
     list: recordList(list),
     refresh: record.per("refresh", refresh),
     compact: record.per("send", compact),
-    ...(automatic ? { automatic: (expected: Observation, guard: DispatchGuard | undefined, execution: ExecutionContext) =>
-      record(`automatic ${expected.agentId}`, ownAutomatic)(expected, guard, execution) } : {}),
+    automatic: (expected: Observation, guard: DispatchGuard | undefined, execution: ExecutionContext) =>
+      record(`automatic ${expected.agentId}`, ownAutomatic)(expected, guard, execution),
   };
   // Passed to the scheduler only by a test that asks for history cleanup.
   const receipts: OperationReceipts = {
@@ -408,22 +408,6 @@ test("55-minute delay, one execution per ordinary revision, even if summary stay
   await s.tick();
   assert.equal(f.calls, 1);
   assert.equal(f.state.jobs[0].status, "completed");
-});
-
-test("stock host blocks automatic dispatch while preserving manual access", async (t) => {
-  const f = fixture(t, false);
-  const s = f.make();
-  await s.ready;
-  await s.observedTurn(f.agents[0]);
-  await f.clock.jump(55 * 60_000);
-  await s.tick();
-  assert.equal(f.calls, 0);
-  assert.equal((await s.list())[0].status, "blocked");
-  assert.equal(
-    (await s.compactNow("a", f.agents[0].revision)).status,
-    "running"
-  );
-  await waitForStatus(f, "completed");
 });
 
 test("threshold filtering and unknown context are distinct", async (t) => {
@@ -1115,17 +1099,19 @@ test("disconnected startup timers expire elapsed reservations without obtaining 
   assert.equal(f.calls, 0);
 });
 
-test("policy changes during asynchronous observation prevent an automatic reservation", async (t) => {
-  for (const config of [
-    null,
-    { ...DEFAULT_SETTINGS, enabled: false },
-    { ...DEFAULT_SETTINGS, threshold: 999999 },
-    { ...DEFAULT_SETTINGS, idleMinutes: 56 },
-    { ...DEFAULT_SETTINGS, disabledProviders: ["claude"] },
-  ]) {
+test("a switch turned off during inspection holds the reservation; a changed delay or threshold blocks it", async (t) => {
+  const cases: [string, Settings | null, "held" | "policy_changed"][] = [
+    ["unreadable settings", null, "held"],
+    ["automation off", { ...DEFAULT_SETTINGS, enabled: false }, "held"],
+    ["the provider off", { ...DEFAULT_SETTINGS, disabledProviders: ["claude"] }, "held"],
+    ["a higher threshold", { ...DEFAULT_SETTINGS, threshold: 999999 }, "policy_changed"],
+    ["a longer delay", { ...DEFAULT_SETTINGS, idleMinutes: 56 }, "policy_changed"],
+  ];
+  for (const [name, config, expected] of cases) {
     const f = fixture(t);
+    let changed = false;
     f.gateway.readiness = () => {
-      f.config = config;
+      if (!changed) { changed = true; f.config = config; }
       return null;
     };
     const scheduler = f.make();
@@ -1133,8 +1119,39 @@ test("policy changes during asynchronous observation prevent an automatic reserv
     await scheduler.observedTurn(f.agents[0]);
     await f.clock.jump(55 * 60000);
     await scheduler.tick();
-    assert.equal(f.calls, 0);
-    assert.equal(f.state.jobs[0].attemptedAt, undefined);
+    assert.equal(f.calls, 0, name);
+    assert.equal(f.state.jobs[0].attemptedAt, undefined, name);
+    const job = f.state.jobs[0];
+    assert.deepEqual([job.status, job.blockedReason], expected === "held" ? ["scheduled", undefined] : ["blocked", "policy_changed"], name);
+    if (expected !== "held") continue;
+    // Turned back on within the delivery window, the held reservation runs.
+    f.config = { ...DEFAULT_SETTINGS };
+    await f.clock.jump(60_000);
+    await scheduler.tick();
+    await waitForStatus(f, "completed");
+    assert.equal(f.calls, 1, `${name}: the held reservation runs once the switch is back on`);
+  }
+});
+
+test("the provider switch holds a due reservation like the other switches, until its delivery window ends", async (t) => {
+  for (const back of ["within the window", "after the window"] as const) {
+    const f = fixture(t), s = f.make(); await s.ready;
+    await s.observedTurn(f.agents[0]);
+    f.config = { ...DEFAULT_SETTINGS, disabledProviders: ["claude"] };
+    await f.clock.jump(55 * 60_000);
+    await s.tick();
+    assert.deepEqual([f.calls, f.state.jobs[0].status, f.state.jobs[0].skipCause], [0, "scheduled", undefined],
+      `${back}: the switch holds the reservation`);
+    assert.equal((await sessionOf(s, "a")).status, "disabled", `${back}: the row shows automation off`);
+    await f.clock.jump(back === "within the window" ? 4 * 60_000 : 5 * 60_000 + 1);
+    f.config = { ...DEFAULT_SETTINGS };
+    await s.tick();
+    if (back === "within the window") {
+      await waitForStatus(f, "completed");
+      assert.equal(f.calls, 1, back);
+    } else {
+      assert.deepEqual([f.calls, f.state.jobs[0].status], [0, "expired"], back);
+    }
   }
 });
 
@@ -2319,7 +2336,7 @@ test("a Compact now accepted during a tick's inspection wins over the automatic 
   assert.deepEqual(f.sent, ["a"]);
 });
 
-test("a toggle during a tick's inspection prevents the automatic reservation", async (t) => {
+test("a conversation switched off during a tick's inspection holds its reservation, and runs once switched back on", async (t) => {
   const f = fixture(t);
   const step = gate(f.scope);
   // Only the tick's read is held; the switch's own read of the row is not.
@@ -2341,9 +2358,12 @@ test("a toggle during a tick's inspection prevents the automatic reservation", a
   await tick;
   assert.equal(f.calls, 0);
   assert.equal(f.state.operations.length, 0);
-  assert.equal(f.state.jobs[0].status, "blocked");
-  assert.equal(f.state.jobs[0].detail,
-    "Automation policy or idle delay changed before dispatch");
+  assert.deepEqual([f.state.jobs[0].status, f.state.jobs[0].blockedReason], ["scheduled", undefined],
+    "a switch is not a policy change");
+  await s.toggle("a", true);
+  await s.tick();
+  await waitForStatus(f, "completed");
+  assert.equal(f.calls, 1);
 });
 
 test("a reservation that becomes late during a tick's inspection expires instead of blocking", async (t) => {
@@ -2547,10 +2567,14 @@ test("every blocked row the scheduler builds carries its reason code; other rows
   f.gateway.readiness = () => null;
   f.agents[0].idle = false;
   assert.deepEqual(await coded(), ["busy", undefined]);
+});
 
-  const stock = fixture(t, false), other = stock.make(); await other.ready;
-  await other.observedTurn(stock.agents[0]);
-  assert.equal((await other.session("a"))?.blockedReason, "observer_not_supported");
+test("a blocked reason this release retired, stored by an earlier one, reads as unknown", async (t) => {
+  const f = fixture(t), s = f.make(); await s.ready;
+  await s.observedTurn(f.agents[0]);
+  Object.assign(f.state.jobs[0], { status: "blocked", blockedReason: "observer_not_supported", detail: "worded freely" });
+  const row = await sessionOf(s, "a");
+  assert.deepEqual([row.status, row.blockedReason], ["blocked", undefined]);
 });
 
 test("a starting, briefly unreadable or faulty observer keeps an automatic reservation untouched", async (t) => {

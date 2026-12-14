@@ -15,7 +15,7 @@ import { gate, held, type Gate } from "../tests/support/gate";
 import { present } from "../tests/support/present";
 import { DEFAULT_SETTINGS, type Settings } from "../shared/settings";
 import { DeadlineExceeded, Stopped } from "./deadline";
-import { ObserverFileFault, Refusal, refusalReason, REFUSAL_CODES, type RefusalCode, type CompactOutcome, type ExecutionContext, type Gateway, type Observation,
+import { ObserverFileFault, Refusal, refusalReason, REFUSAL_CODES, type CompactOutcome, type ExecutionContext, type Gateway, type Observation,
   type State, type StoredOperation } from "./model";
 
 type Evidence = CompactOutcome | null | ((operation: StoredOperation) => CompactOutcome | null);
@@ -91,6 +91,9 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
     list: async (observe) => Object.values(observations).forEach(observation => observe(observation.agentId, Promise.resolve(observation))),
     refresh: record.per("refresh", refresh),
     compact: record.per("send", compact),
+    // Automatic work is sent as a manual request is; a test that needs the
+    // dispatch guard asked replaces it (`automatic(f)`).
+    automatic: (expected, _guard, execution) => record(`automatic ${expected.agentId}`, compact)(expected.agentId, expected, execution),
     inspect: (operation, read) => record(`inspect ${operation.id}`, inspect)(operation, read),
   };
   // The scheduler's state queue, as the worker gets it.
@@ -1679,7 +1682,9 @@ test("a conversation that changed before sending fails unsent with the reason fo
 });
 
 test("every refusal code gives one public reason", () => {
-  const expected: Record<RefusalCode, string> = {
+  // Keyed by text so the table can name exactly the codes this release has;
+  // the first assertion checks it names every one and nothing else.
+  const expected: Record<string, string> = {
     compaction_running: "conversation_busy", session_busy: "conversation_busy", claude_working: "conversation_busy",
     session_unavailable: "conversation_unavailable", session_unidentified: "conversation_unavailable",
     session_ineligible: "conversation_unavailable", session_changed: "conversation_changed",
@@ -1692,8 +1697,7 @@ test("every refusal code gives one public reason", () => {
     cache_window_passed: "automation_changed", idle_delay_exceeds_cache: "automation_changed",
     waiting_for_reply: "automation_changed", waiting_for_turn: "automation_changed",
     context_usage_unknown: "automation_changed",
-    // Retired with the gateway's optional automatic capability.
-    observer_not_supported: "observer_fault",
   };
+  assert.deepEqual([...new Set(REFUSAL_CODES)].sort(), Object.keys(expected).sort());
   for (const code of REFUSAL_CODES) assert.equal(refusalReason(code), expected[code], code);
 });

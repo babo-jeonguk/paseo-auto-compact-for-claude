@@ -36,7 +36,8 @@ function instance(scope: CleanupScope, path: string, files?: DurableFiles, gatew
   const scheduler = createScheduler({
     store: createCachedStore(createStore(path, writes)),
     gateway: { list: async () => {}, refresh: async () => structuredClone(agent),
-      compact: async () => ({ status: "completed", reason: "completed", detail: "done" }), ...gateway },
+      compact: async () => ({ status: "completed", reason: "completed", detail: "done" }),
+      automatic: async () => ({ status: "completed", reason: "completed", detail: "done" }), ...gateway },
     settings: async () => ({ ...DEFAULT_SETTINGS }),
     now: () => 1_000_000,
     timers: fakeTimers(),
