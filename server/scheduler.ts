@@ -3,7 +3,7 @@ import { createLifetime, DeadlineExceeded, INSPECT_TIMEOUT_MS, SEND_DEADLINE_MS,
   type Timers } from "./deadline";
 import type { Settings } from "../shared/settings";
 import { knownBlockedReason, operationPending, operationRowStatus, SESSION_RESUME_REQUIRED, type Blocked, type BlockedReason,
-  type CompactReason, type CompactResult, type CompactTarget, type Row } from "../shared/rpc";
+  type CommandResult, type CompactReason, type CompactResult, type CompactTarget, type Row } from "../shared/rpc";
 import { OBSERVER_FAULT, observerFaulted, targetOf, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
   type StoredOperation } from "./model";
 import { createOperationWorker, leftoverRetirement, recoverOperations, inputFingerprint, mayHaveSent,
@@ -808,22 +808,25 @@ export function createScheduler(options: {
           .map((agent) => view(agent, state, config))
       );
     },
-    toggle: (agentId: string, enabled: boolean) =>
+    toggle: (agentId: string, enabled: boolean): Promise<CommandResult> =>
       serialize(async () => {
         const state = await store.read();
         state.disabled = state.disabled.filter((id) => id !== agentId);
         if (!enabled) state.disabled.push(agentId);
         await store.write(state);
-        return true;
+        // Not implemented yet: the row the switch produced.
+        return { changed: true as const, row: null };
       }),
-    skip: async (agentId: string, revision: string) => {
+    skip: async (agentId: string, revision: string): Promise<CommandResult> => {
       const [config, agent] = await waitAll([settings(), refresh(agentId)]);
       return serialize(async () => {
         const state = await store.read();
         const job = state.jobs.find(
           (job) => job.agentId === agentId && job.revision === revision
         );
-        if (!job || terminal(job) || job.status === "running") return false;
+        // Not implemented yet: the refusal's row.
+        if (!job || terminal(job) || job.status === "running")
+          return { changed: false as const, refusal: "reservation_changed", row: null };
         job.status = "skipped";
         job.detail = "This reservation skipped; session policy unchanged";
         if (config && agent?.eligible && agent.idle &&
@@ -832,21 +835,22 @@ export function createScheduler(options: {
           job.skip = { id: randomUUID(), dueAt: due(job, config), sessionId: agent.sessionId };
         } else delete job.skip;
         await store.write(state);
-        return true;
+        return { changed: true as const, row: null };
       });
     },
-    undoSkip: async (agentId: string, revision: string, skipId: string) => {
+    undoSkip: async (agentId: string, revision: string, skipId: string): Promise<CommandResult> => {
       const [config, agent] = await waitAll([settings(), refresh(agentId)]);
       return serialize(async () => {
         const state = await store.read();
         const job = state.jobs.find(entry => entry.agentId === agentId);
         if (!agent || !job || job.revision !== revision ||
-            job.skip?.id !== skipId || !reversibleSkip(job, agent, config)) return false;
+            job.skip?.id !== skipId || !reversibleSkip(job, agent, config))
+          return { changed: false as const, refusal: "reservation_changed", row: null };
         job.status = "scheduled";
         job.detail = "Skip undone; original reservation time preserved";
         delete job.skip;
         await store.write(state);
-        return true;
+        return { changed: true as const, row: null };
       });
     },
     operation: (operationId: string) => serialize(async () => {

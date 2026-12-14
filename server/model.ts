@@ -45,6 +45,9 @@ export const JobSchema = z.object({
   attemptedAt: z.number().optional(),
   operationId: z.string().optional(),
   skip: z.object({ id: z.string().min(1), dueAt: z.number(), sessionId: z.string().min(1) }).optional(),
+  // Why a skipped reservation was skipped, one of SKIP_CAUSES read as a plain
+  // string (knownSkipCause). Absent from earlier releases' records.
+  skipCause: z.string().optional(),
   activityKey: z.string().optional(),
   sessionId: z.string().optional(),
 });

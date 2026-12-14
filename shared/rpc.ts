@@ -95,7 +95,6 @@ export const BLOCKED_REASONS = [
   "policy_changed",
   "waiting_for_turn",
 ] as const;
-export const BlockedReasonSchema = z.enum(BLOCKED_REASONS);
 export type BlockedReason = typeof BLOCKED_REASONS[number];
 export type Blocked = { reason: BlockedReason; detail: string };
 export const knownBlockedReason = knownCode(BLOCKED_REASONS);
@@ -154,8 +153,13 @@ export const RowSchema = z.object({
   undoSkip: z.object({ id: z.string(), dueAt: z.number() }).nullable().default(null),
   status: StatusSchema,
   detail: z.string(),
-  // Only for a blocked row. Absent from older servers.
-  blockedReason: BlockedReasonSchema.optional(),
+  // Only for a blocked row, one of BLOCKED_REASONS read as a plain string
+  // (knownBlockedReason). Absent from older servers. A server writes only codes
+  // an earlier client's enum also lists, so that client still parses the row.
+  blockedReason: z.string().optional(),
+  // Only for a skipped row, one of SKIP_CAUSES (knownSkipCause). Absent from
+  // older servers.
+  skipCause: z.string().optional(),
   // Present for an explicit Compact now attempt so the client can correlate
   // its eventual polled outcome without keeping the initiating RPC open.
   operationId: z.string().nullable().default(null),
@@ -182,15 +186,24 @@ export const listRpc = defineRpc({
 
   }),
 });
+// What skip, undo skip and the conversation switch return: the row the
+// command produced, or why it changed nothing (one of COMMAND_REFUSALS, read
+// through knownCommandRefusal) with the current row. The row is null when the
+// conversation cannot be read. An earlier client reads only `changed`.
+export const CommandResultSchema = z.discriminatedUnion("changed", [
+  z.object({ changed: z.literal(true), row: RowSchema.nullable() }),
+  z.object({ changed: z.literal(false), refusal: z.string(), row: RowSchema.nullable() }),
+]);
+export type CommandResult = z.infer<typeof CommandResultSchema>;
 export const toggleRpc = defineRpc({
   name: "auto-compact.toggle",
   input: z.object({ agentId: z.string().min(1), enabled: z.boolean() }),
-  output: z.object({ changed: z.boolean() }),
+  output: CommandResultSchema,
 });
 export const skipRpc = defineRpc({
   name: "auto-compact.skip",
   input: z.object({ agentId: z.string(), revision: z.string() }),
-  output: z.object({ changed: z.boolean() }),
+  output: CommandResultSchema,
 });
 export const undoSkipRpc = defineRpc({
   name: "auto-compact.undo-skip",
@@ -199,7 +212,7 @@ export const undoSkipRpc = defineRpc({
     revision: z.string().min(1),
     skipId: z.string().min(1),
   }),
-  output: z.object({ changed: z.boolean() }),
+  output: CommandResultSchema,
 });
 export const compactRpc = defineRpc({
   name: "auto-compact.now",

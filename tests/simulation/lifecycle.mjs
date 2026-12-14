@@ -127,7 +127,7 @@ await runProcess(async scope => {
  const cleanupLog = await readFile(join(reportDir, 'daemon-1.log'), 'utf8');
  assert(cleanupLog.includes('Collected idle agent runtime'));
  const closedRow = await lifecycleFixture.row(cleanupId); const closedAgent = await lifecycleFixture.refresh(cleanupId);
- assert.equal(closedRow, null); assert.equal(closedAgent.status, 'closed'); assert.equal(invalidated.revision, reservation.revision); assert.equal(invalidated.detail, 'Activity or session state changed');
+ assert.equal(closedRow, null); assert.equal(closedAgent.status, 'closed'); assert.equal(invalidated.revision, reservation.revision); assert.equal(invalidated.skipCause, 'changed');
  console.log('cleanup closed', JSON.stringify({reservation,oldCleanup,closed,invalidated,closedRow,closedAgent}));
  const requests = model.count;
  await lifecycleFixture.turn(cleanupId,'AFTER_CLEANUP: reply without tools.');

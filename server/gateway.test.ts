@@ -282,7 +282,7 @@ test("a reservation whose agent later becomes hidden background is skipped inste
   await scheduler.tick();
   assert.equal(host.sendCount(), 0);
   assert.equal(state.jobs[0].status, "skipped");
-  assert.match(state.jobs[0].detail, /no longer eligible/);
+  assert.equal(state.jobs[0].skipCause, "changed");
 });
 
 test("completed command ownership is released", async (t) => {

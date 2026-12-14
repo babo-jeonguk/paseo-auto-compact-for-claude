@@ -22,7 +22,7 @@ import { gate, held, type Gate } from "../tests/support/gate";
 import { present } from "../tests/support/present";
 import { cleanupScope, type ScopeContext } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
-import { type Blocked, type CompactTarget } from "../shared/rpc";
+import { type Blocked, type CommandResult, type CompactTarget } from "../shared/rpc";
 import { Refusal, type DispatchGuard, type ExecutionContext, type Gateway, type Observation, type State,
   type StateStore } from "./model";
 
@@ -38,6 +38,8 @@ function revisionOf(agent: { agentId: string; revision: string | null }): string
 async function sessionOf(s: ReturnType<typeof createScheduler>, agentId: string) {
   return present(await s.session(agentId), `conversation ${agentId}'s status`);
 }
+// Why a command changed nothing, or null when it changed something.
+const refusalOf = (result: CommandResult) => result.changed ? null : result.refusal;
 // The fakes of the gateway a test may replace through the fixture (`use`), so
 // the scheduler's calls to them are recorded as the fixture's own are.
 type Replaceable = "list" | "refresh" | "compact" | "automatic";
@@ -531,8 +533,13 @@ test("skip only this revision; new activity can schedule again", async (t) => {
   const s = f.make();
   await s.ready;
   await s.observedTurn(f.agents[0]);
-  assert.equal(await s.skip("a", "stale"), false);
-  assert.equal(await s.skip("a", f.agents[0].revision), true);
+  const refused = await s.skip("a", "stale");
+  assert.deepEqual([refused.changed, refused.changed ? null : refused.refusal, refused.row?.status],
+    [false, "reservation_changed", "scheduled"], "a refusal returns the current row");
+  const skipped = await s.skip("a", f.agents[0].revision);
+  assert.deepEqual([skipped.changed, skipped.row?.status, skipped.row?.skipCause, skipped.row?.dueAt],
+    [true, "skipped", "user", null], "a skip returns the row it saved");
+  assert.equal(skipped.row?.undoSkip?.dueAt, f.time + 55 * 60_000);
   await f.clock.jump(55 * 60_000);
   await s.tick();
   assert.equal(f.calls, 0);
@@ -555,7 +562,9 @@ test("undo skip preserves the original time and executes only at that time", asy
   assert.equal(skipped.dueAt, null);
   assert.equal(skipped.undoSkip?.dueAt, original);
   assert.equal(skipped.enabled, true);
-  assert.equal(await s.undoSkip("a", revisionOf(skipped), skipped.undoSkip.id), true);
+  const undone = await s.undoSkip("a", revisionOf(skipped), skipped.undoSkip.id);
+  assert.deepEqual([undone.changed, undone.row?.status, undone.row?.dueAt, undone.row?.skipCause],
+    [true, "scheduled", original, undefined], "undo returns the restored schedule it saved");
   assert.equal((await s.session("a"))?.dueAt, original);
   assert.equal((await s.session("a"))?.undoSkip, null);
   assert.equal(f.calls, 0);
@@ -574,14 +583,15 @@ test("an old undo request cannot undo a later skip of the same reservation", asy
   const revision = f.agents[0].revision;
   await s.skip("a", revision);
   const first = present((await sessionOf(s, "a")).undoSkip, "the skip's undo").id;
-  assert.equal(await s.undoSkip("a", revision, first), true);
+  assert.equal((await s.undoSkip("a", revision, first)).changed, true);
   await s.skip("a", revision);
   const second = present((await sessionOf(s, "a")).undoSkip, "the skip's undo").id;
   assert.notEqual(second, first);
-  assert.equal(await s.undoSkip("a", revision, first), false);
+  assert.deepEqual(refusalOf(await s.undoSkip("a", revision, first)), "reservation_changed");
   assert.equal((await s.session("a"))?.status, "skipped");
-  assert.equal(await s.undoSkip("a", revision, second), true);
-  assert.equal(await s.undoSkip("a", revision, second), false);
+  assert.equal((await s.undoSkip("a", revision, second)).changed, true);
+  assert.deepEqual(refusalOf(await s.undoSkip("a", revision, second)), "reservation_changed");
+  assert.deepEqual(refusalOf(await s.undoSkip("a", "another", second)), "reservation_changed");
   assert.equal(f.calls, 0);
 });
 
@@ -605,7 +615,7 @@ test("expired, changed, busy, and attempted reservations cannot be unskipped", a
     await s.skip("a", revision);
     const id = present((await sessionOf(s, "a")).undoSkip, "the skip's undo").id;
     await change(f);
-    assert.equal(await s.undoSkip("a", revision, id), false);
+    assert.equal(refusalOf(await s.undoSkip("a", revision, id)), "undo_expired");
     assert.equal((await s.session("a"))?.undoSkip ?? null, null);
     assert.equal(f.state.jobs[0].status, "skipped");
     assert.equal(f.calls, 0);
@@ -619,9 +629,10 @@ test("permission/activity invalidation permanently removes undo even without a n
   await s.skip("a", f.agents[0].revision);
   const id = present((await sessionOf(s, "a")).undoSkip, "the skip's undo").id;
   await s.invalidate("a");
-  assert.equal((await s.session("a"))?.undoSkip, null);
-  assert.equal(await s.undoSkip("a", f.agents[0].revision, id), false);
-  assert.equal(f.state.jobs[0].detail, "Activity or session state changed");
+  const row = await sessionOf(s, "a");
+  assert.deepEqual([row.status, row.skipCause, row.undoSkip], ["skipped", "changed", null]);
+  assert.equal(refusalOf(await s.undoSkip("a", f.agents[0].revision, id)), "reservation_changed");
+  assert.equal(f.state.jobs[0].skipCause, "changed");
 });
 
 test("undo persists across reload and never re-enables global, provider, or conversation policies", async (t) => {
@@ -639,7 +650,7 @@ test("undo persists across reload and never re-enables global, provider, or conv
   const settings = present(f.config, "the settings");
   settings.enabled = false;
   settings.disabledProviders = ["claude"];
-  assert.equal(await s.undoSkip("a", f.agents[0].revision, id), true);
+  assert.equal((await s.undoSkip("a", f.agents[0].revision, id)).changed, true);
   assert.deepEqual(f.state.disabled, ["a"]);
   assert.equal(settings.enabled, false);
   assert.deepEqual(settings.disabledProviders, ["claude"]);
@@ -655,10 +666,10 @@ test("automatic cancellation and old skips without undo metadata are not restora
   await s.observedTurn(f.agents[0]);
   await s.invalidate("a");
   assert.equal((await s.session("a"))?.undoSkip, null);
-  assert.equal(await s.undoSkip("a", f.agents[0].revision, "invented"), false);
+  assert.equal(refusalOf(await s.undoSkip("a", f.agents[0].revision, "invented")), "reservation_changed");
   f.state.jobs[0].detail = "This reservation skipped; session policy unchanged";
   assert.equal((await s.session("a"))?.undoSkip, null);
-  assert.equal(await s.undoSkip("a", f.agents[0].revision, "invented"), false);
+  assert.equal(refusalOf(await s.undoSkip("a", f.agents[0].revision, "invented")), "reservation_changed");
 });
 
 test("new prompt, permission/busy state, archive, missing session, and reduced context cancel dispatch", async (t) => {
@@ -688,6 +699,7 @@ test("new prompt, permission/busy state, archive, missing session, and reduced c
     await s.tick();
     assert.equal(f.calls, 0);
     assert.equal(f.state.jobs[0].status, "skipped");
+    assert.equal(f.state.jobs[0].skipCause, "changed");
   }
 });
 
@@ -1148,10 +1160,10 @@ test('a changed native generation invalidates undo and prevents dispatch despite
   await scheduler.skip('a', f.agents[0].revision);
   const skip = present(f.state.jobs[0].skip, "the job's skip");
   f.agents[0].activityKey = 'other:generation:1';
-  assert.equal(await scheduler.undoSkip('a', f.agents[0].revision, skip.id), false);
+  assert.equal(refusalOf(await scheduler.undoSkip('a', f.agents[0].revision, skip.id)), "undo_expired");
   // Check an unskipped reservation as well.
   f.agents[0].activityKey = 'launch:generation:1';
-  assert.equal(await scheduler.undoSkip('a', f.agents[0].revision, skip.id), true);
+  assert.equal((await scheduler.undoSkip('a', f.agents[0].revision, skip.id)).changed, true);
   f.agents[0].activityKey = 'other:generation:1';
   await f.clock.jump(55 * 60000);
   await scheduler.tick();
@@ -1973,7 +1985,7 @@ test("an observation older than the recorded activity cannot replace it or undo 
   await s.ready;
   // A status read records the newer reply; the user skips it.
   assert.equal((await s.session("a"))?.status, "scheduled");
-  assert.equal(await s.skip("a", newer.revision), true);
+  assert.equal((await s.skip("a", newer.revision)).changed, true);
   // A scan that read the older reply before that commits late.
   await s.observedTurns([{ agent: older, endedAt: older.observedEndedAt }]);
   assert.equal(f.state.jobs[0].activityKey, newer.activityKey);
@@ -2011,7 +2023,7 @@ test("a scan read before a session's new generation cannot replace its skipped r
   const current = { ...nativeAgent(f, "a"), activityKey: "launch:new-generation:1" };
   f.agents[0] = current;
   assert.equal((await s.session("a"))?.status, "scheduled");
-  assert.equal(await s.skip("a", current.revision), true);
+  assert.equal((await s.skip("a", current.revision)).changed, true);
   release();
   await scan;
   assert.equal(f.state.jobs[0].activityKey, "launch:new-generation:1");
@@ -2310,14 +2322,21 @@ test("a Compact now accepted during a tick's inspection wins over the automatic 
 test("a toggle during a tick's inspection prevents the automatic reservation", async (t) => {
   const f = fixture(t);
   const step = gate(f.scope);
-  f.holdRefresh("a", async () => { await step.pass(); });
+  // Only the tick's read is held; the switch's own read of the row is not.
+  let held = false;
+  f.holdRefresh("a", async () => {
+    if (held) return;
+    held = true;
+    await step.pass();
+  });
   const s = f.make();
   await s.ready;
   await s.observedTurn(f.agents[0]);
   await f.clock.jump(55 * 60_000);
   const tick = s.tick();
   await step.reached;
-  assert.equal(await s.toggle("a", false), true);
+  const toggled = await s.toggle("a", false);
+  assert.deepEqual([toggled.changed, toggled.row?.enabled], [true, false], "the switch returns the row it produced");
   step.release();
   await tick;
   assert.equal(f.calls, 0);
@@ -3045,13 +3064,13 @@ test("a host read already issued when the scheduler stops still has its failure 
   f.reporter.assertReports([{ subject: "conversation a", error: defect }], "the read's own failure is still handed on");
 });
 
-test("a status, list, skip, undo or Compact now request delivers every read that failed, not only the first", async (t) => {
+test("a status, list, undo, switch or Compact now request delivers every read that failed, not only the first", async (t) => {
   const scope = cleanupScope(t);
   const requests: [string, (s: ReturnType<ReturnType<typeof fixture>["make"]>, revision: string) => Promise<unknown>][] = [
     ["status", s => s.session("a")],
     ["list", s => s.list()],
-    ["skip", (s, revision) => s.skip("a", revision)],
     ["undo", (s, revision) => s.undoSkip("a", revision, "skip-1")],
+    ["switch's row", s => s.toggle("a", false)],
     ["compact now", (s, revision) => s.compactNow("a", revision)],
   ];
   for (const [name, request] of requests) {
@@ -3293,7 +3312,7 @@ test("launch folders are pruned at startup and then hourly, outside the state qu
   const s = f.make({ launches: true });
   await s.ready;
   await held.reached;
-  assert.equal(await s.toggle("a", false), true, "a held pruning holds no state change");
+  assert.equal((await s.toggle("a", false)).changed, true, "a held pruning holds no state change");
   held.release();
   await s.tick();
   await f.clock.tick(3_599_999);
@@ -3371,4 +3390,69 @@ test("a status read whose host read fails after the read's bound reports it unde
   held.release();
   await f.until(() => f.reporter.reports.length > 0);
   f.reporter.assertReports([{ subject: "conversation a", error: failure }], "the late failure names the conversation it concerns");
+});
+
+test("a skip is recorded whatever the conversation's or the settings' read gave, with no undo when either was not read", async (t) => {
+  const cases: [string, (f: ReturnType<typeof fixture>) => [string, unknown][], boolean][] = [
+    ["the conversation's read fails", f => { const host = new Error("EIO: host read"); f.holdRefresh("a", async () => { throw host; }); return [["conversation a", host]]; }, false],
+    ["the settings' read fails", f => { const settings = new Error("EACCES: settings"); f.holdSettings(0, async () => { throw settings; }); return [["settings", settings]]; }, true],
+    ["both reads fail", f => {
+      const host = new Error("EIO: host read"), settings = new Error("EACCES: settings");
+      f.holdRefresh("a", async () => { throw host; });
+      f.holdSettings(0, async () => { throw settings; });
+      return [["conversation a", host], ["settings", settings]];
+    }, false],
+    ["the settings are not ready", f => { f.config = null; return []; }, true],
+    ["the conversation is no longer eligible", f => { f.agents[0].eligible = false; return []; }, false],
+  ];
+  for (const [name, fail, rowRead] of cases) {
+    const f = fixture(t), s = f.make();
+    await s.ready;
+    await s.observedTurn(f.agents[0]);
+    const revision = f.agents[0].revision;
+    const reported = fail(f);
+    const result = await s.skip("a", revision);
+    assert.equal(result.changed, true, `${name}: stopping a compaction is never refused`);
+    assert.deepEqual([f.state.jobs[0].status, f.state.jobs[0].skipCause, f.state.jobs[0].skip],
+      ["skipped", "user", undefined], `${name}: skipped by the user, with no undo window`);
+    assert.equal(result.row === null, !rowRead, `${name}: the row is there exactly when the conversation was read`);
+    assert.equal(result.row?.undoSkip ?? null, null, name);
+    assertReportsOf(f, reported, `${name}: each failed read is logged under what it read`);
+  }
+});
+
+test("a skip of a reservation the conversation has moved past is refused and changes nothing", async (t) => {
+  const f = fixture(t), s = f.make();
+  await s.ready;
+  await s.observedTurn(f.agents[0]);
+  const revision = f.agents[0].revision;
+  f.agents[0].revision = new Date(f.time + 1_000).toISOString();
+  const result = await s.skip("a", revision);
+  assert.equal(refusalOf(result), "reservation_changed");
+  assert.equal(f.state.jobs[0].status, "scheduled");
+  assert.equal(result.row?.revision, f.agents[0].revision, "the refusal returns the current row");
+});
+
+test("a user's skip saved by an earlier release, with its undo and no cause, still reads and undoes as the user's", async (t) => {
+  const f = fixture(t), s = f.make();
+  await s.ready;
+  await s.observedTurn(f.agents[0]);
+  await s.skip("a", f.agents[0].revision);
+  delete f.state.jobs[0].skipCause;
+  const row = await sessionOf(s, "a");
+  assert.equal(row.skipCause, "user");
+  const undo = present(row.undoSkip, "the skip's undo");
+  assert.equal((await s.undoSkip("a", revisionOf(row), undo.id)).changed, true);
+});
+
+test("a skipped row names its cause only while it shows as skipped", async (t) => {
+  const f = fixture(t), s = f.make();
+  await s.ready;
+  await s.observedTurn(f.agents[0]);
+  await s.skip("a", f.agents[0].revision);
+  const fault = new Error("EACCES: ledger");
+  faulty(f, fault);
+  const row = await sessionOf(s, "a");
+  assert.deepEqual([row.status, row.blockedReason, row.skipCause], ["blocked", "observer_fault", undefined]);
+  assertReportsOf(f, [["conversation a", fault]]);
 });

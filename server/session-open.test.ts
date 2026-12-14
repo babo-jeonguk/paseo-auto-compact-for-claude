@@ -6,11 +6,11 @@ import { basename, delimiter, dirname, join } from "node:path";
 import type { PluginHookEvents, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import contribute, { RequestFailed } from "../index.server";
 import { cleanupScope } from "../tests/support/scope";
-import { paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
+import { hostAgent, paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
 import { present } from "../tests/support/present";
 import { gate } from "../tests/support/gate";
 import { heldFiles } from "../tests/support/files";
-import type { GatewayAgentRefetch, HookHandlers } from "./host";
+import type { HookHandlers } from "./host";
 import { testReporter } from "../tests/support/report";
 import { changes } from "../tests/support/changes";
 import { anInstanceOf, sameAs } from "../tests/support/same";
@@ -180,10 +180,6 @@ test("a release that fails while a failed start releases what it acquired is log
   logged.assertReports([{ subject: "shutdown", error: releaseFailure }]);
 });
 
-// A conversation as the host's agent refresh returns it.
-const hostAgent = (home: string): GatewayAgentRefetch => ({ agent: { id: "a", provider: "claude", cwd: home, title: null, labels: {}, status: "idle",
-  activeTurn: null, pendingPermissions: [], lastUserMessageAt: new Date(1000).toISOString(),
-  persistence: { sessionId: "native-a" }, lastUsage: { contextWindowUsedTokens: 210_000 } } });
 
 test("a request whose work fails is logged with its cause under the request, and its caller gets one fixed message", async (t) => {
   const scope = cleanupScope(t);

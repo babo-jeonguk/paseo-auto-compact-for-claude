@@ -6,7 +6,7 @@ import type { output as ZodOutput, ZodType } from "zod";
 import type { CleanupScope } from "./scope";
 import { SettingsSchema, type Settings } from "../../shared/settings";
 import { present } from "./present";
-import type { GatewayAgentHandle, GatewayPaseo, HandlerContext, HookHandlers, HookName, RpcHandler, ServerHost,
+import type { GatewayAgentHandle, GatewayAgentRefetch, GatewayPaseo, HandlerContext, HookHandlers, HookName, RpcHandler, ServerHost,
   SubscriptionHandler } from "../../server/host";
 
 // A Paseo home for the plugin under test. PASEO_HOME points at it until the
@@ -186,3 +186,10 @@ export function paseoHost(parts: PaseoParts = {}): GatewayPaseo {
     agents: { list: parts.agents?.list ?? missing("agents.list"), ref },
   };
 }
+
+// Conversation "a" as the host's agent refresh returns it: an idle Claude
+// conversation in `home` with a native session and context over the default
+// threshold.
+export const hostAgent = (home: string): GatewayAgentRefetch => ({ agent: { id: "a", provider: "claude", cwd: home, title: null,
+  labels: {}, status: "idle", activeTurn: null, pendingPermissions: [], lastUserMessageAt: new Date(1000).toISOString(),
+  persistence: { sessionId: "native-a" }, lastUsage: { contextWindowUsedTokens: 210_000 } } });
