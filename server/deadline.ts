@@ -49,7 +49,7 @@ export type Timers = {
 // long something has lasted.
 export const elapsedNow = (): number => performance.now();
 
-// The system default unrefs its timers so a pending wake-up never keeps the process alive.
+// The system default unrefs its timeouts so a pending wake-up never keeps the process alive.
 export const systemTimers: Timers = {
   setTimeout(callback, milliseconds) {
     const timer = setTimeout(callback, milliseconds);
@@ -57,8 +57,11 @@ export const systemTimers: Timers = {
     return timer;
   },
   clearTimeout(handle) { clearTimeout(handle as ReturnType<typeof setTimeout>); },
-  setInterval() { throw new TypeError("not implemented"); },
-  clearInterval() { throw new TypeError("not implemented"); },
+  // Not unref'd, unlike a timeout: the entry's ten-second pass held the plugin
+  // process's event loop before it moved onto these timers, and the plugin does
+  // not rely on Paseo's channel alone to keep the process running.
+  setInterval(callback, milliseconds) { return setInterval(callback, milliseconds); },
+  clearInterval(handle) { clearInterval(handle as ReturnType<typeof setInterval>); },
   now: elapsedNow,
 };
 

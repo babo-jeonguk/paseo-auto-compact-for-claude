@@ -495,7 +495,6 @@ export function createGateway(options: {
     ownTurn(agentId: string, turnId: string | null) {
       return turnId !== null && pending.get(agentId)?.turnId === turnId;
     },
-    started(_event: PluginHookEvents["agent.turn.before"]) {},
     ended(event: End) { return completions.get(event.agent.id)?.(event) ?? false; },
     stop() {
       stopped = true;
