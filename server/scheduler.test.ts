@@ -829,6 +829,7 @@ test("RPC acceptance or error cannot be promoted to completion by scheduler", as
     const f = fixture(t);
     f.use("automatic", async () => ({
       status,
+      reason: status === "failed" ? "compaction_failed" : "unconfirmed",
       detail: "No completed boundary",
     }));
     const s = f.make();
@@ -1198,8 +1199,10 @@ test("a refused Compact now explains why", async (t) => {
   f.config = { ...DEFAULT_SETTINGS };
   f.agents[0].observer = { kind: "torn", directory: "/unused" };
   assert.equal(await reason(revision), "observer_unreadable");
-  f.agents[0].observer = { kind: "fault", error: new Error("EACCES: ledger") };
+  const fault = new Error("EACCES: ledger");
+  f.agents[0].observer = { kind: "fault", error: fault };
   assert.equal(await reason(revision), "observer_fault");
+  f.reporter.assertReports([{ subject: "conversation a", error: fault }], "the observer's fault is logged once read");
   assert.equal(f.calls, 0);
 });
 

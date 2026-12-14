@@ -2017,7 +2017,7 @@ test("a failed history-pinned turn survives a second timeline loss", async (t) =
 test("a refetched changed session establishes failure even without a command boundary", async (t) => {
   const scope = cleanupScope(t);
   for (const status of [null, "unknown", "completed"] as const) {
-    const host = fixture(scope, [], undefined, false, [], { observer: observer(status ? { status, detail: "receipt" } : null) });
+    const host = fixture(scope, [], undefined, false, [], { observer: observer(status ? { status, reason: status === "completed" ? "completed" : "unconfirmed", detail: "receipt" } : null) });
     const send = host.ref.send;
     host.ref.send = async (text, options) => {
       await send(text, options);
@@ -2034,7 +2034,7 @@ test("a history-only cancellation is attributed even without native completion o
   const scope = cleanupScope(t);
   for (const status of [null, "unknown", "completed"] as const) {
     for (const anotherLoss of [false, true]) {
-      const host = fixture(scope, [], undefined, false, [], { observer: observer(status ? { status, detail: "receipt" } : null) });
+      const host = fixture(scope, [], undefined, false, [], { observer: observer(status ? { status, reason: status === "completed" ? "completed" : "unconfirmed", detail: "receipt" } : null) });
       const operationId = "history-only";
       const agent = { id: "a", provider: "claude", cwd: "/work", title: null,
         parentAgentId: null, workspaceId: null, background: false, metadata: {} };
@@ -2157,7 +2157,8 @@ test("restart recovery waits for host attach and distinguishes a retired boundar
     const attachesDuringReceipt = mode.startsWith("startup-attaches");
     const changed = mode.startsWith("changed-session") || mode === "startup-attaches-no-receipt";
     const receipt: Receipt | null = mode.endsWith("no-receipt") ? null : {
-      status: mode.endsWith("unknown-receipt") ? "unknown" : "completed", detail: "receipt",
+      ...mode.endsWith("unknown-receipt") ? { status: "unknown", reason: "unconfirmed" } : { status: "completed", reason: "completed" },
+      detail: "receipt",
     };
     const native = observer(receipt);
     const receiptRead = gate(scope);

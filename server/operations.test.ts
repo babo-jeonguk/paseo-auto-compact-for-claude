@@ -612,9 +612,9 @@ const NATIVE = { id: "operation-a", launchId: "launch", generation: "gen-1", ses
 async function send(f: Fixture, execution: ExecutionContext, native = false) {
   if (!execution.current(f.time)) throw new Stopped();
   await execution.dispatch(native ? { native: NATIVE } : {}, unabandoned);
-  if (!execution.current(f.time)) return { status: "unknown" as const, detail: "Worker stopped at dispatch boundary" };
+  if (!execution.current(f.time)) return { status: "unknown" as const, reason: "unconfirmed" as const, detail: "Worker stopped at dispatch boundary" };
   f.record("a:sent");
-  return { status: "completed" as const, detail: "matching evidence" };
+  return { status: "completed" as const, reason: "completed" as const, detail: "matching evidence" };
 }
 // An automatic reservation the policy allows now: its idle delay has passed
 // and the conversation is over the threshold. The gateway asks the dispatch
