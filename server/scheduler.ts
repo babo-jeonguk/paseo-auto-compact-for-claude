@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { createLifetime, DeadlineExceeded, INSPECT_TIMEOUT_MS, SEND_DEADLINE_MS, Stopped,
   type Timers } from "./deadline";
 import type { Settings } from "../shared/settings";
-import { knownBlockedReason, operationPending, operationRowStatus, SESSION_RESUME_REQUIRED, type Blocked, type BlockedReason,
-  type CommandResult, type CompactReason, type CompactResult, type CompactTarget, type Row } from "../shared/rpc";
+import { knownBlockedReason, knownSkipCause, operationPending, operationRowStatus, SESSION_RESUME_REQUIRED, type Blocked,
+  type BlockedReason, type CommandResult, type CompactReason, type CompactResult, type CompactTarget, type Row } from "../shared/rpc";
 import { OBSERVER_FAULT, observerFaulted, targetOf, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
   type StoredOperation } from "./model";
 import { createOperationWorker, leftoverRetirement, recoverOperations, inputFingerprint, mayHaveSent,
@@ -377,6 +377,7 @@ export function createScheduler(options: {
     config: Settings | null
   ) {
     return config && job?.status === "skipped" && job.skip &&
+      knownSkipCause(job.skipCause) !== "changed" &&
       job.attemptedAt === undefined && agent.eligible && agent.idle &&
       job.revision === agent.revision && job.skip.sessionId === agent.sessionId &&
       job.activityKey === agent.activityKey &&
@@ -540,6 +541,9 @@ export function createScheduler(options: {
     }
     // The row carries what the screen shows. The observer's reading stays on
     // the server: a fault in it can hold a file system error and its path.
+    const skipCause = status === "skipped"
+      ? knownSkipCause(job?.skipCause) ?? (job?.skip ? "user" : undefined)
+      : undefined;
     const shown: Observation = { ...agent };
     delete shown.observer;
     return {
@@ -560,6 +564,7 @@ export function createScheduler(options: {
       status,
       detail,
       ...(status === "blocked" && reason ? { blockedReason: reason } : {}),
+      ...(skipCause ? { skipCause } : {}),
       operationId: activeOperation?.id ?? job?.operationId ?? null,
     };
   }
@@ -686,6 +691,8 @@ export function createScheduler(options: {
           job.detail = outcome.detail;
           if (outcome.kind === "blocked") job.blockedReason = outcome.reason;
           else delete job.blockedReason;
+          if (outcome.kind === "skipped") job.skipCause = "changed";
+          else delete job.skipCause;
           changed = true;
         } else if (!pendingOf(state, job.agentId)) {
           // A toggle or a closed delivery window during inspection wins.
@@ -737,6 +744,30 @@ export function createScheduler(options: {
     status: operationRowStatus(operation), detail: operation.result?.message ?? "Compaction requested",
     operationId: operation.id, operation: publicOperation(operation), code: "existing" as const,
   });
+  // Conversation controls remain available below the automatic token threshold.
+  // Only the state read is queued: host reads and readiness checks run outside
+  // the queue so one slow conversation cannot delay another's state changes.
+  // A status read also records the reply it sees, in its own transaction.
+  async function session(agentId: string) {
+    const seq = ++reads;
+    const [state, config, agent] = await waitAll([
+      readState(),
+      settings(),
+      refresh(agentId),
+    ]);
+    if (agent) fence(agentId, seq);
+    let recorded = false;
+    if (agent?.activityKey && agent.observedEndedAt != null) {
+      await observedTurns([{ agent, endedAt: agent.observedEndedAt, seq }]);
+      recorded = true;
+    }
+    const current = recorded ? await serialize(() => store.read()) : state;
+    return rowOf(agent, current, config);
+  }
+  // The row a screen shows for a conversation: none for one that cannot be
+  // read or is not eligible.
+  const rowOf = (agent: Observation | null, state: State, config: Settings | null) =>
+    agent?.eligible ? view(agent, state, config) : null;
 
   return {
     ready,
@@ -759,30 +790,12 @@ export function createScheduler(options: {
             (!terminal(job) && job.status !== "running"))) {
           job.status = "skipped";
           job.detail = "Activity or session state changed";
+          job.skipCause = "changed";
           delete job.skip;
           await store.write(state);
         }
       }),
-    // Conversation controls remain available below the automatic token threshold.
-    // Only the state read is queued: host reads and readiness checks run outside
-    // the queue so one slow conversation cannot delay another's state changes.
-    // A status read also records the reply it sees, in its own transaction.
-    session: async (agentId: string) => {
-      const seq = ++reads;
-      const [state, config, agent] = await waitAll([
-        readState(),
-        settings(),
-        refresh(agentId),
-      ]);
-      if (agent) fence(agentId, seq);
-      let recorded = false;
-      if (agent?.activityKey && agent.observedEndedAt != null) {
-        await observedTurns([{ agent, endedAt: agent.observedEndedAt, seq }]);
-        recorded = true;
-      }
-      const current = recorded ? await serialize(() => store.read()) : state;
-      return agent?.eligible ? view(agent, current, config) : null;
-    },
+    session,
     list: async () => {
       // The listing and every observation it hands over share one deadline,
       // so a page that answers late cannot extend the list.
@@ -808,34 +821,48 @@ export function createScheduler(options: {
           .map((agent) => view(agent, state, config))
       );
     },
-    toggle: (agentId: string, enabled: boolean): Promise<CommandResult> =>
-      serialize(async () => {
+    toggle: async (agentId: string, enabled: boolean): Promise<CommandResult> => {
+      await serialize(async () => {
         const state = await store.read();
         state.disabled = state.disabled.filter((id) => id !== agentId);
         if (!enabled) state.disabled.push(agentId);
         await store.write(state);
-        // Not implemented yet: the row the switch produced.
-        return { changed: true as const, row: null };
-      }),
+      });
+      return { changed: true as const, row: await session(agentId) };
+    },
     skip: async (agentId: string, revision: string): Promise<CommandResult> => {
-      const [config, agent] = await waitAll([settings(), refresh(agentId)]);
+      const [agent, config] = await waitAll([
+        refresh(agentId).catch((error: unknown) => {
+          if (stopOnly(error)) throw error;
+          report(conversationSubject(agentId), error);
+          return null;
+        }),
+        settings().catch((error: unknown) => {
+          if (stopOnly(error)) throw error;
+          report("settings", error);
+          return null;
+        }),
+      ]);
       return serialize(async () => {
         const state = await store.read();
         const job = state.jobs.find(
           (job) => job.agentId === agentId && job.revision === revision
         );
-        // Not implemented yet: the refusal's row.
-        if (!job || terminal(job) || job.status === "running")
-          return { changed: false as const, refusal: "reservation_changed", row: null };
+        if (!job || terminal(job) || job.status === "running" ||
+            (agent !== null && agent.revision !== revision))
+          return { changed: false as const, refusal: "reservation_changed" as const,
+            row: await rowOf(agent, state, config) };
         job.status = "skipped";
         job.detail = "This reservation skipped; session policy unchanged";
+        job.skipCause = "user";
         if (config && agent?.eligible && agent.idle &&
             agent.revision === revision && agent.sessionId &&
             job.attemptedAt === undefined && due(job, config) > now()) {
           job.skip = { id: randomUUID(), dueAt: due(job, config), sessionId: agent.sessionId };
         } else delete job.skip;
         await store.write(state);
-        return { changed: true as const, row: null };
+        return { changed: true as const,
+          row: await rowOf(agent, state, config) };
       });
     },
     undoSkip: async (agentId: string, revision: string, skipId: string): Promise<CommandResult> => {
@@ -843,14 +870,19 @@ export function createScheduler(options: {
       return serialize(async () => {
         const state = await store.read();
         const job = state.jobs.find(entry => entry.agentId === agentId);
-        if (!agent || !job || job.revision !== revision ||
-            job.skip?.id !== skipId || !reversibleSkip(job, agent, config))
-          return { changed: false as const, refusal: "reservation_changed", row: null };
+        if (!job || job.revision !== revision || job.skip?.id !== skipId)
+          return { changed: false as const, refusal: "reservation_changed" as const,
+            row: await rowOf(agent, state, config) };
+        if (!agent || !reversibleSkip(job, agent, config))
+          return { changed: false as const, refusal: "undo_expired" as const,
+            row: await rowOf(agent, state, config) };
         job.status = "scheduled";
         job.detail = "Skip undone; original reservation time preserved";
         delete job.skip;
+        delete job.skipCause;
         await store.write(state);
-        return { changed: true as const, row: null };
+        return { changed: true as const,
+          row: await rowOf(agent, state, config) };
       });
     },
     operation: (operationId: string) => serialize(async () => {
