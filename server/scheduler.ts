@@ -371,6 +371,11 @@ export function createScheduler(options: {
     return entry.promise;
   };
   const due = (job: Job, config: Settings) => dueAt(job.endedAt, config);
+  // A conversation read at another revision than the one a command names no
+  // longer has that reservation: skip and undo skip both refuse it as
+  // `reservation_changed`. One that could not be read is not evidence of change.
+  const readElsewhere = (agent: Observation | null, revision: string) =>
+    agent !== null && agent.revision !== revision;
   // Only the user's own skip keeps an undo window (`skip`): a skip caused by a
   // change drops it, so the window alone says the skip can be reversed.
   function reversibleSkip(
@@ -851,8 +856,7 @@ export function createScheduler(options: {
         const job = state.jobs.find(
           (job) => job.agentId === agentId && job.revision === revision
         );
-        if (!job || terminal(job) || job.status === "running" ||
-            (agent !== null && agent.revision !== revision))
+        if (!job || terminal(job) || job.status === "running" || readElsewhere(agent, revision))
           return { changed: false as const, refusal: "reservation_changed" as const,
             row: await rowOf(agent, state, config) };
         job.status = "skipped";
@@ -873,7 +877,7 @@ export function createScheduler(options: {
       return serialize(async () => {
         const state = await store.read();
         const job = state.jobs.find(entry => entry.agentId === agentId);
-        if (!job || job.revision !== revision || job.skip?.id !== skipId)
+        if (!job || job.revision !== revision || job.skip?.id !== skipId || readElsewhere(agent, revision))
           return { changed: false as const, refusal: "reservation_changed" as const,
             row: await rowOf(agent, state, config) };
         if (!agent || !reversibleSkip(job, agent, config))
