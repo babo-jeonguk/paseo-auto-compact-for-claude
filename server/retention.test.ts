@@ -58,7 +58,8 @@ test("a failed history save still delivers the removal failures the pass already
       if (next.operations.length < state.operations.length) throw full;
       state = structuredClone(next);
     } },
-    gateway: { list: async () => {}, refresh: async () => null, compact: async () => ({ status: "completed", detail: "" }) },
+    gateway: { list: async () => {}, refresh: async () => null, compact: async () => ({ status: "completed", reason: "completed", detail: "" }),
+      automatic: async () => ({ status: "completed", reason: "completed", detail: "" }) },
     receipts: { remove: async (_agent, id) => { if (id === "blocked") throw denied; }, sweep: async () => {} },
     settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }), now: () => now, timers: fakeTimers(), reporter,
   });
@@ -94,7 +95,8 @@ async function fixture(scope: CleanupScope) {
   const agent: Observation = { agentId: "a", title: null, workspace: "/work", provider: "claude", revision: old.revision,
     tokens: 500_000, idle: true, eligible: true, sessionId: "native-a", activityKey: "generation:1" };
   const gateway: Gateway = { list: async (observe) => { observe(agent.agentId, Promise.resolve(agent)); }, refresh: async () => agent,
-    compact: async () => { sends++; return { status: "completed", detail: "completed" }; } };
+    compact: async () => { sends++; return { status: "completed", reason: "completed", detail: "completed" }; },
+    automatic: async () => { sends++; return { status: "completed", reason: "completed", detail: "completed" }; } };
   // The scheduler's clock and timers, which move only when a test moves them;
   // the wall clock starts at `now`. Background work is awaited by the state it
   // commits or the call it makes, not by elapsed time.

@@ -14,7 +14,7 @@ import { CACHE_DEADLINE_MARGIN_MS, CLOCK_STEP_TOLERANCE_MS, OBSERVER_FILE_MAX_BY
 import { createCacheReader } from './cache';
 import { Stopped } from './deadline';
 import { createDurableWrites, type DurableWrites } from './durable';
-import type { LeftoverDecision } from './model';
+import type { CompactOutcome, LeftoverDecision } from './model';
 import { createKeyedQueue } from '../shared/queue';
 import { failureOf, waitAll } from './group';
 import { conversationSubject, SubjectFailure } from './report';
@@ -86,12 +86,14 @@ type NativeRecord = {
 // explicitly refused that exact prepared request because the query restarted.
 // Completion always requires the exact prepared identity. A record of another
 // preparation settles nothing: that was a different request, however it ended.
-function matchNativeRecord(record: NativeRecord, operation: NativeOperation) {
+function matchNativeRecord(record: NativeRecord, operation: NativeOperation): CompactOutcome | null {
   if (record.id !== operation.id || record.status === 'running') return null;
   if (!samePreparation(record.preparation, operation.preparation)) return null;
   if (record.launchId === operation.launchId && record.generation === operation.generation &&
       record.sessionId === operation.sessionId && record.revision === operation.revision) {
-    return { status: record.status, detail: record.reason ??
+    const reason = record.status === 'completed' ? 'completed'
+      : record.status === 'failed' ? 'compaction_failed' : 'unconfirmed';
+    return { status: record.status, reason, detail: record.reason ??
       (record.status === 'completed' ? 'Claude observed compaction completion' : 'Compaction did not complete') };
   }
   if (record.status === 'failed' && record.refusal === QUERY_RESTARTED_REFUSAL &&
@@ -101,7 +103,7 @@ function matchNativeRecord(record: NativeRecord, operation: NativeOperation) {
       record.prepared.generation === operation.generation &&
       record.prepared.sessionId === operation.sessionId &&
       record.prepared.revision === operation.revision) {
-    return { status: 'failed' as const, detail: record.reason ?? QUERY_RESTARTED_DETAIL };
+    return { status: 'failed' as const, reason: 'query_restarted' as const, detail: record.reason ?? QUERY_RESTARTED_DETAIL };
   }
   return null;
 }
@@ -958,7 +960,7 @@ export function createObserver(options: { home?: string; now: () => number; writ
       if (current.kind !== 'ledger') return null;
       const { ledger } = current;
       if (ledger.launchId !== operation.launchId)
-        return { status: 'unknown' as const, detail: 'Claude observer changed or became unavailable' };
+        return { status: 'unknown' as const, reason: 'observer_changed' as const, detail: 'Claude observer changed or became unavailable' };
       // A new generation in the same launch may be restarting the Claude query
       // under this send. Wait for its matching restart refusal instead of
       // leaving live observation and cancelling request.json prematurely.
@@ -971,7 +973,7 @@ export function createObserver(options: { home?: string; now: () => number; writ
       // A record of another preparation is no answer yet, whatever its revision.
       if (!samePreparation(ledger.compact.preparation, operation.preparation)) return null;
       if (ledger.compact.revision !== operation.revision)
-        return { status: 'unknown' as const, detail: 'Compaction receipt belongs to another activity revision' };
+        return { status: 'unknown' as const, reason: 'unconfirmed' as const, detail: 'Compaction receipt belongs to another activity revision' };
       return matchNativeRecord({ ...ledger.compact, launchId: ledger.launchId,
         generation: ledger.generation, sessionId: ledger.sessionId }, operation);
     },

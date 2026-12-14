@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { z } from "zod";
-import { CompactOperationSchema, StatusSchema, type Blocked, type BlockedReason, type CompactTarget, type Row } from "../shared/rpc";
+import { BLOCKED_REASONS, CompactOperationSchema, StatusSchema, type Blocked, type CompactReason, type CompactTarget,
+  type Row } from "../shared/rpc";
 import type { CacheWindow } from './cache';
 import type { ObserverReading } from './observer';
 import type { ModFault } from "../shared/observer";
@@ -44,6 +45,9 @@ export const JobSchema = z.object({
   attemptedAt: z.number().optional(),
   operationId: z.string().optional(),
   skip: z.object({ id: z.string().min(1), dueAt: z.number(), sessionId: z.string().min(1) }).optional(),
+  // Why a skipped reservation was skipped, one of SKIP_CAUSES read as a plain
+  // string (knownSkipCause). Absent from earlier releases' records.
+  skipCause: z.string().optional(),
   activityKey: z.string().optional(),
   sessionId: z.string().optional(),
 });
@@ -87,7 +91,8 @@ export interface ExecutionContext {
   cleanupFault(error: unknown): void;
 }
 // "failed" never says whether anything was sent; the persisted dispatch marker does.
-export type CompactOutcome = { status: "completed" | "failed" | "unknown"; detail: string };
+// `reason` says why by code; `detail` is wording for the log only.
+export type CompactOutcome = { status: "completed" | "failed" | "unknown"; reason: CompactReason; detail: string };
 // One source of recovery evidence, read within the operation worker's shared
 // inspection window. The worker owns read faults. An unavailable source is null.
 export type InspectionRead = <T>(work: () => Promise<T>) => Promise<T | null>;
@@ -95,10 +100,50 @@ export type InspectionRead = <T>(work: () => Promise<T>) => Promise<T | null>;
 // retry. Any other error before the dispatch marker is a fault, retried until
 // the send deadline. The worker alone makes this distinction.
 // Each refusal says which condition it is by its `code`, so nothing tells
-// refusals apart by their wording; its message is the reason shown to the user.
-export type RefusalCode = BlockedReason | "compaction_running" | "session_unavailable" | "session_unidentified" | "session_busy" |
-  "session_ineligible" | "session_changed" | "resume_required" | "reservation_cancelled" | "observer_unavailable" |
-  "observer_other_session" | "observer_not_set_up" | "claude_working";
+// refusals apart by their wording; its message is for the log, and the public
+// reason is its code (refusalReason).
+export const REFUSAL_CODES = [...BLOCKED_REASONS, "compaction_running", "session_unavailable", "session_unidentified",
+  "session_busy", "session_ineligible", "session_changed", "reservation_cancelled", "observer_unavailable",
+  "observer_other_session", "observer_not_set_up"] as const;
+export type RefusalCode = typeof REFUSAL_CODES[number];
+// The public reason a refusal gives (Compact now's blocked reason, a finished
+// operation's result reason): the one translation of the refusal vocabulary.
+// Every member is named here, so a new refusal code cannot go untranslated.
+export function refusalReason(code: RefusalCode): CompactReason {
+  switch (code) {
+    case "compaction_running":
+    case "session_busy":
+    case "claude_working":
+      return "conversation_busy";
+    case "session_unavailable":
+    case "session_unidentified":
+    case "session_ineligible":
+      return "conversation_unavailable";
+    case "session_changed":
+      return "conversation_changed";
+    case "resume_required":
+      return "resume_required";
+    case "settings_unreadable":
+      return "settings_unreadable";
+    case "observer_unreadable":
+    case "observer_starting":
+      return "observer_unreadable";
+    case "observer_unavailable":
+    case "observer_other_session":
+    case "observer_not_set_up":
+    case "observer_missing":
+    case "observer_fault":
+      return "observer_fault";
+    case "reservation_cancelled":
+    case "policy_changed":
+    case "cache_window_passed":
+    case "idle_delay_exceeds_cache":
+    case "waiting_for_reply":
+    case "waiting_for_turn":
+    case "context_usage_unknown":
+      return "automation_changed";
+  }
+}
 export class Refusal extends Error {
   readonly code: RefusalCode;
   constructor(message: string, code: RefusalCode) {
@@ -275,7 +320,7 @@ export interface Gateway {
   ): Promise<CompactOutcome>;
   /** Automatic dispatch observes native activity; TTL may use the disclosed default. */
   readiness?: (expected: Observation, dueAt?: number) => Blocked | null;
-  automatic?: (
+  automatic: (
     expected: Observation,
     guard: DispatchGuard | undefined,
     execution: ExecutionContext

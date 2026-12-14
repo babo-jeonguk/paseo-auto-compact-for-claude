@@ -12,7 +12,9 @@ import { held } from "../tests/support/gate";
 import { anInstanceOf, assertSame } from "../tests/support/same";
 
 type Event = { agentId: string | null; revision: number };
-const paseo = paseoHost();
+// The switch returns its conversation's row; these conversations are not the
+// host's, so it reads none.
+const paseo = paseoHost({ agents: { ref: () => ({ refresh: async () => null }) } });
 
 // The plugin started on its own Paseo home and the real state store, with the
 // host's view of its handlers. `stop()` stops it the way the host does, once.
@@ -72,13 +74,13 @@ test("a new subscription first asks its screen to read everything, and stays ope
 test("a save that changes a conversation pushes exactly one event for it; a save that changes nothing it shows pushes none", async (t) => {
   const f = await plugin(t, "compact-subscribe-save-");
   const subscriber = f.subscribe();
-  assert.deepEqual(await f.toggle("a", false), { changed: true });
+  assert.deepEqual(await f.toggle("a", false), { changed: true, row: null });
   assert.deepEqual(subscriber.events.slice(1).map(event => event.agentId), ["a"]);
   assert(subscriber.events[1].revision > subscriber.events[0].revision, "each event moves the revision on");
   // Saved again with the same switch: nothing a screen shows changed.
-  assert.deepEqual(await f.toggle("a", false), { changed: true });
+  assert.deepEqual(await f.toggle("a", false), { changed: true, row: null });
   assert.equal(subscriber.events.length, 2);
-  assert.deepEqual(await f.toggle("a", true), { changed: true });
+  assert.deepEqual(await f.toggle("a", true), { changed: true, row: null });
   assert.deepEqual(subscriber.events.slice(2).map(event => event.agentId), ["a"]);
   assert(subscriber.events[2].revision > subscriber.events[1].revision);
 });

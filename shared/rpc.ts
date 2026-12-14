@@ -30,9 +30,11 @@ export const CompactOperationSchema = z.object({
   state: OperationStateSchema,
   createdAt: z.number(),
   updatedAt: z.number(),
-  // One of RESULT_CODES; read as a plain string so a code from a newer release
-  // still reads after a rollback.
-  result: z.object({ code: z.string(), message: z.string() }).nullable(),
+  // `code` is one of RESULT_CODES and `reason` one of COMPACT_REASONS, both read
+  // as plain strings (knownCompactReason) so a code from a newer release still
+  // reads after a rollback. `message` is wording for the log only: the controls
+  // never read or show it. `reason` is absent from results earlier releases wrote.
+  result: z.object({ code: z.string(), message: z.string(), reason: z.string().optional() }).nullable(),
 });
 export type CompactOperation = z.infer<typeof CompactOperationSchema>;
 // Every result code this release writes. The `_before_dispatch` codes prove
@@ -62,13 +64,17 @@ export const finishedState = (status: "completed" | "failed" | "unknown" | "expi
 // session, and after an observer update until Paseo has reopened it.
 export const SESSION_RESUME_REQUIRED = "Waiting for this session to pick up the plugin; send a message first";
 
+// Every code on the wire or in storage is read as a plain string through one of
+// these, so a code from a newer release, or one this release retired, reads as
+// unknown instead of failing the whole record.
+const knownCode = <T extends string>(codes: readonly T[]) => (code: string | undefined): T | undefined =>
+  codes.find(known => known === code);
+
 // Why a row is blocked. The controls choose their explanation from this code
 // alone; `detail` is the human-readable reason and may be reworded freely.
 export const BLOCKED_REASONS = [
   "settings_unreadable",
   "context_usage_unknown",
-  // This host cannot run the observer at all, so nothing is automatic.
-  "observer_not_supported",
   // The session's observer has not written yet and no turn has finished since
   // its launch was prepared: normal startup.
   "observer_starting",
@@ -87,13 +93,46 @@ export const BLOCKED_REASONS = [
   "policy_changed",
   "waiting_for_turn",
 ] as const;
-export const BlockedReasonSchema = z.enum(BLOCKED_REASONS);
 export type BlockedReason = typeof BLOCKED_REASONS[number];
 export type Blocked = { reason: BlockedReason; detail: string };
-// Stored codes are read as plain strings so a code from a newer release still
-// reads after a rollback; one this release does not know is dropped.
-export const knownBlockedReason = (code: string | undefined): BlockedReason | undefined =>
-  BLOCKED_REASONS.includes(code as BlockedReason) ? code as BlockedReason : undefined;
+export const knownBlockedReason = knownCode(BLOCKED_REASONS);
+
+// Why Compact now was blocked or a finished operation ended as it did. The
+// controls choose their text from this code (with the result code) alone.
+// Codes shared with BLOCKED_REASONS name the same condition.
+export const COMPACT_REASONS = [
+  // Before sending: the request was not sent for this reason.
+  "conversation_changed",
+  "conversation_busy",
+  "conversation_unavailable",
+  "settings_unreadable",
+  "resume_required",
+  // The observer cannot be read just now; trying again may work.
+  "observer_unreadable",
+  // The session's observer is not usable; reopening the session may fix it.
+  "observer_fault",
+  // Automatic work only: the reservation's policy no longer allows it.
+  "automation_changed",
+  "expired",
+  // After sending.
+  "query_restarted",
+  "session_changed",
+  "observer_changed",
+  "compaction_failed",
+  "unconfirmed",
+  "completed",
+] as const;
+export type CompactReason = typeof COMPACT_REASONS[number];
+// Why skip or undo skip changed nothing.
+export const COMMAND_REFUSALS = ["reservation_changed", "undo_expired"] as const;
+export type CommandRefusal = typeof COMMAND_REFUSALS[number];
+// Why a reservation was skipped: by the user (undoable while its window
+// lasts), or because the conversation changed or is no longer eligible.
+export const SKIP_CAUSES = ["user", "changed"] as const;
+export type SkipCause = typeof SKIP_CAUSES[number];
+export const knownCompactReason = knownCode(COMPACT_REASONS);
+export const knownCommandRefusal = knownCode(COMMAND_REFUSALS);
+export const knownSkipCause = knownCode(SKIP_CAUSES);
 
 export const RowSchema = z.object({
   agentId: z.string(),
@@ -112,8 +151,13 @@ export const RowSchema = z.object({
   undoSkip: z.object({ id: z.string(), dueAt: z.number() }).nullable().default(null),
   status: StatusSchema,
   detail: z.string(),
-  // Only for a blocked row. Absent from older servers.
-  blockedReason: BlockedReasonSchema.optional(),
+  // Only for a blocked row, one of BLOCKED_REASONS read as a plain string
+  // (knownBlockedReason). Absent from older servers. A server writes only codes
+  // an earlier client's enum also lists, so that client still parses the row.
+  blockedReason: z.string().optional(),
+  // Only for a skipped row, one of SKIP_CAUSES (knownSkipCause). Absent from
+  // older servers.
+  skipCause: z.string().optional(),
   // Present for an explicit Compact now attempt so the client can correlate
   // its eventual polled outcome without keeping the initiating RPC open.
   operationId: z.string().nullable().default(null),
@@ -140,15 +184,24 @@ export const listRpc = defineRpc({
 
   }),
 });
+// What skip, undo skip and the conversation switch return: the row the
+// command produced, or why it changed nothing (one of COMMAND_REFUSALS, read
+// through knownCommandRefusal) with the current row. The row is null when the
+// conversation cannot be read. An earlier client reads only `changed`.
+export const CommandResultSchema = z.discriminatedUnion("changed", [
+  z.object({ changed: z.literal(true), row: RowSchema.nullable() }),
+  z.object({ changed: z.literal(false), refusal: z.string(), row: RowSchema.nullable() }),
+]);
+export type CommandResult = z.infer<typeof CommandResultSchema>;
 export const toggleRpc = defineRpc({
   name: "auto-compact.toggle",
   input: z.object({ agentId: z.string().min(1), enabled: z.boolean() }),
-  output: z.object({ changed: z.boolean() }),
+  output: CommandResultSchema,
 });
 export const skipRpc = defineRpc({
   name: "auto-compact.skip",
   input: z.object({ agentId: z.string(), revision: z.string() }),
-  output: z.object({ changed: z.boolean() }),
+  output: CommandResultSchema,
 });
 export const undoSkipRpc = defineRpc({
   name: "auto-compact.undo-skip",
@@ -157,7 +210,7 @@ export const undoSkipRpc = defineRpc({
     revision: z.string().min(1),
     skipId: z.string().min(1),
   }),
-  output: z.object({ changed: z.boolean() }),
+  output: CommandResultSchema,
 });
 export const compactRpc = defineRpc({
   name: "auto-compact.now",
@@ -173,8 +226,12 @@ export const compactRpc = defineRpc({
     operationId: z.string().nullable().default(null),
     operation: CompactOperationSchema.nullable(),
     code: z.enum(["accepted", "existing", "blocked", "idempotency_conflict"]),
+    // Why a `blocked` request was refused, one of COMPACT_REASONS
+    // (knownCompactReason); absent for every other code and from earlier servers.
+    reason: z.string().optional(),
   }),
 });
+export type CompactResult = z.infer<typeof compactRpc.output>;
 export const operationRpc = defineRpc({
   name: "auto-compact.operation",
   input: z.object({ operationId: z.string().min(1) }),

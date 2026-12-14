@@ -15,7 +15,7 @@ import { gate, held, type Gate } from "../tests/support/gate";
 import { present } from "../tests/support/present";
 import { DEFAULT_SETTINGS, type Settings } from "../shared/settings";
 import { DeadlineExceeded, Stopped } from "./deadline";
-import { ObserverFileFault, Refusal, type CompactOutcome, type ExecutionContext, type Gateway, type Observation,
+import { ObserverFileFault, Refusal, refusalReason, REFUSAL_CODES, type CompactOutcome, type ExecutionContext, type Gateway, type Observation,
   type State, type StoredOperation } from "./model";
 
 type Evidence = CompactOutcome | null | ((operation: StoredOperation) => CompactOutcome | null);
@@ -84,13 +84,16 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
       }
       await execution.dispatch({}, unabandoned);
       sends++;
-      return { status: "completed", detail: "matching evidence" };
+      return { status: "completed", reason: "completed", detail: "matching evidence" };
   };
   const inspect: NonNullable<Gateway["inspect"]> = async operation => typeof evidence === "function" ? evidence(operation) : evidence;
   const gateway: Gateway = {
     list: async (observe) => Object.values(observations).forEach(observation => observe(observation.agentId, Promise.resolve(observation))),
     refresh: record.per("refresh", refresh),
     compact: record.per("send", compact),
+    // Automatic work is sent as a manual request is; a test that needs the
+    // dispatch guard asked replaces it (`automatic(f)`).
+    automatic: (expected, _guard, execution) => record(`automatic ${expected.agentId}`, compact)(expected.agentId, expected, execution),
     inspect: (operation, read) => record(`inspect ${operation.id}`, inspect)(operation, read),
   };
   // The scheduler's state queue, as the worker gets it.
@@ -319,7 +322,7 @@ test("a dispatch marker that reaches the worker after the send deadline is refus
       throw error;
     }
     f.record("a:sent");
-    return { status: "completed", detail: "matching evidence" };
+    return { status: "completed", reason: "completed", detail: "matching evidence" };
   });
   await f.make().reconcile();
   assertSame(refused, anInstanceOf(OwnershipExpired, { operationId: "operation-a" }));
@@ -340,7 +343,7 @@ test("the dispatch marker and its save carry the one time the worker admitted it
     await execution.dispatch({ turnId: "turn-a" }, unabandoned);
     saved = structuredClone(f.operation);
     current = [execution.current(sendBy), execution.current(cutoff - 1), execution.current(cutoff)];
-    return { status: "completed", detail: "matching evidence" };
+    return { status: "completed", reason: "completed", detail: "matching evidence" };
   });
   await f.make().reconcile();
   assert.equal(saved?.state, "observing");
@@ -382,7 +385,7 @@ test("a second dispatch marker for an attempt already marked is refused and keep
     first = f.operation.evidence?.dispatchStartedAt;
     f.clock.stepWall(1000); // the wall time this fake spends, within one moment of the timers
     refused = await execution.dispatch({ turnId: "turn-a" }, unabandoned).then(() => null, (error: unknown) => error);
-    return { status: "completed", detail: "matching evidence" };
+    return { status: "completed", reason: "completed", detail: "matching evidence" };
   });
   await f.make().reconcile();
   assertSame(refused, anInstanceOf(OwnershipExpired, { operationId: "operation-a" }));
@@ -397,7 +400,7 @@ test("the worker decides whether an attempt is current on the time its gate hand
   f.use("compact", async (_id, _expected, execution) => {
     answers = [execution.current(f.time), execution.current(execution.sendBy)];
     await execution.dispatch({}, unabandoned);
-    return { status: "completed", detail: "matching evidence" };
+    return { status: "completed", reason: "completed", detail: "matching evidence" };
   });
   await f.make().reconcile();
   assert.deepEqual(answers, [true, false], "current before the send deadline, not at it, whatever the worker's clock reads");
@@ -410,6 +413,7 @@ test("a request stored without a send deadline expires unsent", async (t) => {
   await f.make().reconcile();
   assert.equal(f.operation.state, "expired");
   assert.equal(f.operation.result?.code, "expired_before_dispatch");
+  assert.equal(f.operation.result?.reason, "expired");
   assert.equal(f.sends, 0);
 });
 
@@ -432,7 +436,7 @@ test("dispatch marker recovery observes without resending and uses matching evid
   await worker.reconcile();
   assert.equal(f.operation.state, "observing");
   assert.equal(f.sends, 0);
-  f.evidence = { status: "completed", detail: "matching persisted evidence" };
+  f.evidence = { status: "completed", reason: "completed", detail: "matching persisted evidence" };
   await worker.reconcile();
   assert.equal(f.operation.state, "succeeded");
   assert.equal(f.sends, 0);
@@ -451,7 +455,7 @@ test("an older run's inspection that fails after a newer run finished the operat
   await held.reached;
   const inspectAt = await f.started("inspect operation-a");
   await f.clock.endsAt(first, inspectAt + 5_000, "the reconcile, at the inspection window's end, with its read held");
-  f.use("inspect", async () => ({ status: "completed", detail: "matching evidence" }));
+  f.use("inspect", async () => ({ status: "completed", reason: "completed", detail: "matching evidence" }));
   await worker.reconcile();
   assert.equal(f.operation.state, "succeeded");
   held.release();
@@ -471,7 +475,7 @@ test("a recovery read started late in the shared inspection window gets only wha
     await read(() => firstRead.pass());
     return read(async () => {
       await verifyingRead.pass();
-      return { status: "completed", detail: "matching evidence" };
+      return { status: "completed", reason: "completed", detail: "matching evidence" };
     });
   });
   const worker = f.make();
@@ -493,7 +497,7 @@ test("unconfirmed send remains observable until its fixed deadline, never retrie
   const f = fixture(t);
   f.use("compact", async (_id, _expected, execution) => {
     await execution.dispatch({}, unabandoned);
-    return { status: "unknown", detail: "send timed out" };
+    return { status: "unknown", reason: "unconfirmed", detail: "send timed out" };
   });
   const worker = f.make();
   await worker.reconcile();
@@ -502,6 +506,7 @@ test("unconfirmed send remains observable until its fixed deadline, never retrie
   assert.equal(f.operation.state, "observing");
   await f.clock.jump(1); await worker.reconcile();
   assert.equal(f.operation.state, "unknown");
+  assert.equal(f.operation.result?.reason, "unconfirmed");
   assert.equal(f.operation.attempt, 1);
 });
 
@@ -525,7 +530,7 @@ test("terminal persistence is retried in process and from evidence after restart
     f.failTerminal = false;
     if (restart) {
       worker.stop(); f.recover(); worker = f.make();
-      f.evidence = { status: "completed", detail: "durable native receipt + boundary" };
+      f.evidence = { status: "completed", reason: "completed", detail: "durable native receipt + boundary" };
     }
     await worker.reconcile();
     assert.equal(f.operation.state, "succeeded");
@@ -610,9 +615,9 @@ const NATIVE = { id: "operation-a", launchId: "launch", generation: "gen-1", ses
 async function send(f: Fixture, execution: ExecutionContext, native = false) {
   if (!execution.current(f.time)) throw new Stopped();
   await execution.dispatch(native ? { native: NATIVE } : {}, unabandoned);
-  if (!execution.current(f.time)) return { status: "unknown" as const, detail: "Worker stopped at dispatch boundary" };
+  if (!execution.current(f.time)) return { status: "unknown" as const, reason: "unconfirmed" as const, detail: "Worker stopped at dispatch boundary" };
   f.record("a:sent");
-  return { status: "completed" as const, detail: "matching evidence" };
+  return { status: "completed" as const, reason: "completed" as const, detail: "matching evidence" };
 }
 // An automatic reservation the policy allows now: its idle delay has passed
 // and the conversation is over the threshold. The gateway asks the dispatch
@@ -703,7 +708,7 @@ const stopPoints: Record<string, (f: Fixture) => { worker: ReturnType<Fixture["m
     f.hook("a", async execution => {
       await execution.dispatch({}, unabandoned);
       read.arm();
-      return { status: "unknown", detail: "Compaction completion unconfirmed" };
+      return { status: "unknown", reason: "unconfirmed", detail: "Compaction completion unconfirmed" };
     });
     return { worker: f.make(), held: read.held };
   },
@@ -728,7 +733,7 @@ const stopPoints: Record<string, (f: Fixture) => { worker: ReturnType<Fixture["m
     const held = gate(f.scope);
     f.use("inspect", (_operation, read) => read(async () => {
       await held.pass();
-      return { status: "completed", detail: "matching evidence" };
+      return { status: "completed", reason: "completed", detail: "matching evidence" };
     }));
     return { worker: f.make(), held };
   },
@@ -840,13 +845,14 @@ test("a stale read cannot skip a faulted operation's retry wait", async (t) => {
 
 test("a refusal ends the attempt without retry and records that nothing was sent", async (t) => {
   for (const [reason, code] of [["Claude is still working", "claude_working"],
-    ["Compaction already running for this conversation", "compaction_running"]] as const) {
+    ["Compaction already running for this conversation", "compaction_running"],
+    ["Claude observer unavailable", "observer_other_session"]] as const) {
     const f = fixture(t), worker = f.make();
     f.use("compact", async () => { throw new Refusal(reason, code); });
     await worker.reconcile();
     assert.equal(f.operation.state, "failed", reason);
     assert.equal(f.operation.result?.code, "failed_before_dispatch", reason);
-    assert.equal(f.operation.result.message, reason, reason);
+    assert.equal(f.operation.result.reason, refusalReason(code), reason);
     assert.equal(f.operation.evidence?.dispatchStartedAt, undefined, reason);
     f.reporter.assertReports([], "a refusal is not reported as a fault");
   }
@@ -856,7 +862,7 @@ test("a failure after the dispatch marker is recorded as sent", async (t) => {
   const f = fixture(t), worker = f.make();
   f.use("compact", async (_id, _expected, execution) => {
     await execution.dispatch({}, unabandoned);
-    return { status: "failed", detail: "Compact turn failed" };
+    return { status: "failed", reason: "compaction_failed", detail: "Compact turn failed" };
   });
   await worker.reconcile();
   assert.equal(f.operation.state, "failed");
@@ -885,10 +891,10 @@ test("stopped workers cannot publish late results over recovered operations", as
   await sending.reached;
   first.stop(); f.recover();
   const second = f.make();
-  f.evidence = { status: "failed", detail: "native rejection" };
+  f.evidence = { status: "failed", reason: "compaction_failed", detail: "native rejection" };
   await second.reconcile();
   sending.release();
-  outcome.resolve({ status: "completed", detail: "stale worker" });
+  outcome.resolve({ status: "completed", reason: "completed", detail: "stale worker" });
   await running;
   assert.equal(f.operation.state, "failed");
 });
@@ -908,7 +914,7 @@ test("checkpointed evidence can finish recovery before host attachment", async (
   const f = fixture(t);
   f.operation.evidence = { dispatchStartedAt: 1000, boundary: true, turnId: "our-turn" };
   f.operation.state = "observing";
-  f.evidence = { status: "completed", detail: "durable evidence" };
+  f.evidence = { status: "completed", reason: "completed", detail: "durable evidence" };
   await f.make().reconcile(false);
   assert.equal(f.operation.state, "succeeded");
   assert.equal(f.sends, 0);
@@ -922,7 +928,7 @@ test("a send late in its window is observed until exactly 3 minutes after its di
     f.use("compact", async (_id, _expected, execution) => {
       await sending.pass();
       await execution.dispatch({}, unabandoned);
-      return { status: "unknown", detail: "send unconfirmed" };
+      return { status: "unknown", reason: "unconfirmed", detail: "send unconfirmed" };
     });
     const worker = f.make();
     const first = worker.reconcile();
@@ -938,7 +944,7 @@ test("a send late in its window is observed until exactly 3 minutes after its di
     assert.equal(f.operation.state, "observing", "past the send deadline, still within 3 minutes of the marker");
     if (evidence) {
       // Matching evidence in the last millisecond of observation, long after the send deadline.
-      f.evidence = { status: "completed", detail: "matching native receipt" };
+      f.evidence = { status: "completed", reason: "completed", detail: "matching native receipt" };
       await worker.reconcile();
       assert.equal(f.operation.state, "succeeded", "evidence after the send deadline still completes the send");
       continue;
@@ -953,7 +959,7 @@ test("observation ends unknown a fixed time after the dispatch marker", async (t
   const f = fixture(t);
   f.use("compact", async (_id, _expected, execution) => {
     await execution.dispatch({}, unabandoned);
-    return { status: "unknown", detail: "send unconfirmed" };
+    return { status: "unknown", reason: "unconfirmed", detail: "send unconfirmed" };
   });
   const worker = f.make();
   await worker.reconcile();
@@ -1028,7 +1034,7 @@ test("a fault after the dispatch marker never expires the work as unsent, even p
     await execution.dispatch({}, unabandoned);
     f.clock.stepWall(90_000); // past the send deadline (181 s), inside the observation (281 s)
     f.failReads = 1; // the worker's own read after the outcome fails
-    return { status: "unknown", detail: "send unconfirmed" };
+    return { status: "unknown", reason: "unconfirmed", detail: "send unconfirmed" };
   });
   await f.make().reconcile();
   assert.equal(f.operation.state, "observing", "marked work is observed, not expired");
@@ -1044,7 +1050,7 @@ test("conversations run independently: a held send does not delay another conver
     f.record("a:marker");
     await heldA.promise;
     f.record("a:release");
-    return { status: "completed", detail: "A completed" };
+    return { status: "completed", reason: "completed", detail: "A completed" };
   });
   const running = f.make().reconcile();
   await f.until(() => f.operationById("operation-b").state === "succeeded");
@@ -1085,7 +1091,7 @@ test("an ambiguous send stays observable without delaying another conversation",
   const f = fixture(t, { agents: ["a", "b"] });
   f.hook("a", async execution => {
     await execution.dispatch({}, unabandoned);
-    return { status: "unknown", detail: "send timed out" };
+    return { status: "unknown", reason: "unconfirmed", detail: "send timed out" };
   });
   const worker = f.make();
   await worker.reconcile();
@@ -1105,13 +1111,13 @@ test("overlapping checkpoints and completions of two conversations keep both evi
     await execution.dispatch({ turnId: "turn-a" }, unabandoned);
     f.record("a:checkpointed");
     await heldA.promise;
-    return { status: "completed", detail: "A completed" };
+    return { status: "completed", reason: "completed", detail: "A completed" };
   });
   f.hook("b", async execution => {
     await execution.dispatch({ boundary: true }, unabandoned);
     f.record("b:checkpointed");
     await heldB.promise;
-    return { status: "completed", detail: "B completed" };
+    return { status: "completed", reason: "completed", detail: "B completed" };
   });
   const running = f.make().reconcile();
   await f.until(() => f.events.includes("a:checkpointed") && f.events.includes("b:checkpointed"));
@@ -1138,7 +1144,7 @@ test("concurrent reconciles start each operation only once", async (t) => {
   f.hook("a", async execution => {
     await execution.dispatch({}, unabandoned);
     await send.promise;
-    return { status: "completed", detail: "completed" };
+    return { status: "completed", reason: "completed", detail: "completed" };
   });
   const worker = f.make();
   const first = worker.reconcile(), second = worker.reconcile();
@@ -1159,7 +1165,7 @@ test("restart recovers operations in different phases independently", async (t) 
   c.state = "observing";
   c.evidence = { dispatchStartedAt: 1000 - 180_001 };
   f.evidence = operation => operation.id === "operation-b"
-    ? { status: "completed", detail: "matching persisted evidence" } : null;
+    ? { status: "completed", reason: "completed", detail: "matching persisted evidence" } : null;
   f.recover();
   assert.equal(f.operationById("operation-b").state, "observing");
   assert.equal(f.operationById("operation-c").state, "observing");
@@ -1190,17 +1196,17 @@ test("a stopped worker cannot publish late results for any of several operations
   await f.until(() => f.events.includes("a:checkpointed") && f.events.includes("b:checkpointed"));
   first.stop();
   f.recover();
-  f.evidence = () => ({ status: "failed", detail: "native rejection" });
+  f.evidence = () => ({ status: "failed", reason: "query_restarted", detail: "native rejection" });
   await f.make().reconcile();
   assert.equal(f.operationById("operation-a").state, "failed");
   assert.equal(f.operationById("operation-b").state, "failed");
-  outcomeA.resolve({ status: "completed", detail: "stale worker" });
-  outcomeB.resolve({ status: "completed", detail: "stale worker" });
+  outcomeA.resolve({ status: "completed", reason: "completed", detail: "stale worker" });
+  outcomeB.resolve({ status: "completed", reason: "completed", detail: "stale worker" });
   await running;
   assert.equal(f.operationById("operation-a").state, "failed");
   assert.equal(f.operationById("operation-b").state, "failed");
-  assert.equal(f.operationById("operation-a").result?.message, "native rejection");
-  assert.equal(f.operationById("operation-b").result?.message, "native rejection");
+  assert.equal(f.operationById("operation-a").result?.reason, "query_restarted");
+  assert.equal(f.operationById("operation-b").result?.reason, "query_restarted");
 });
 
 test("a confirmed query-restart refusal finishes as failed_after_dispatch after restart without resending", async (t) => {
@@ -1215,11 +1221,11 @@ test("a confirmed query-restart refusal finishes as failed_after_dispatch after 
       native: { id: f.operation.id, launchId: "launch", generation: "gen-1", sessionId: "native", revision: 1 },
     };
     f.recover();
-    f.evidence = { status: "failed", detail: "Claude query restarted before compaction ran" };
+    f.evidence = { status: "failed", reason: "query_restarted", detail: "Claude query restarted before compaction ran" };
     await f.make().reconcile();
     assert.equal(f.operation.state, "failed", kind);
     assert.equal(f.operation.result?.code, "failed_after_dispatch", kind);
-    assert.equal(f.operation.result.message, "Claude query restarted before compaction ran", kind);
+    assert.equal(f.operation.result.reason, "query_restarted", kind);
     assert.equal(f.sends, 0, `${kind}: reconciliation must not send again`);
     assert.deepEqual(released, [`${f.operation.id}:failed`], kind);
   }
@@ -1368,7 +1374,7 @@ test("a fault an earlier run's work meets after that run ended is reported at on
   f.hook("a", async execution => {
     assert.notEqual(execution, earlier, "each run is its own execution");
     await held.pass();
-    return { status: "completed", detail: "matching evidence" };
+    return { status: "completed", reason: "completed", detail: "matching evidence" };
   });
   // The retry wakes itself when due.
   await f.clock.jump(2_000);
@@ -1392,7 +1398,7 @@ test("a cleanup failure is reported when it happens, and leaves the run's outcom
   f.hook("a", async execution => {
     execution.cleanupFault(cleanup);
     await execution.dispatch({}, unabandoned);
-    return { status: "completed", detail: "matching evidence" };
+    return { status: "completed", reason: "completed", detail: "matching evidence" };
   });
   await worker.reconcile();
   assert.equal(f.operation.state, "succeeded");
@@ -1424,7 +1430,7 @@ test("a cleanup failure is reported while its run is still going", async (t) => 
     execution.cleanupFault(cleanup);
     await held.pass();
     await execution.dispatch({}, unabandoned);
-    return { status: "completed", detail: "matching evidence" };
+    return { status: "completed", reason: "completed", detail: "matching evidence" };
   });
   const run = worker.reconcile();
   await held.reached;
@@ -1546,7 +1552,7 @@ test("a refusal grouped with a sibling's failure still ends the attempt at once,
     await run;
     assert.equal(f.operation.state, "failed", `${order}: a refusal is not retried`);
     assert.equal(f.operation.result?.code, "failed_before_dispatch", `${order}: nothing was sent`);
-    assert.equal(f.operation.result?.message, refusal.message, `${order}: the refusal gives the reason`);
+    assert.equal(f.operation.result?.reason, "observer_fault", `${order}: the refusal gives the reason`);
     f.reporter.assertReports([ofOperationA(failure)], `${order}: the failure beside it is reported once`);
   }
 });
@@ -1656,4 +1662,43 @@ test("a finished operation's release that fails after its run ended is still rep
   held.release();
   await f.until(() => f.reporter.reports.length > 0);
   f.reporter.assertReports([ofOperationA(denied)]);
+});
+
+test("a conversation that changed before sending fails unsent with the reason for that change", async (t) => {
+  const on = DEFAULT_SETTINGS, off = { ...DEFAULT_SETTINGS, enabled: false };
+  const cases: [string, (f: Fixture) => void, Settings, string][] = [
+    ["not eligible", f => { f.agent.eligible = false; }, on, "conversation_unavailable"],
+    ["busy", f => { f.agent.idle = false; }, on, "conversation_busy"],
+    ["another revision", f => { f.agent.revision = "another"; }, on, "conversation_changed"],
+    ["automation off for an automatic reservation", f => { automatic(f); }, off, "automation_changed"],
+  ];
+  for (const [name, change, settings, reason] of cases) {
+    const f = fixture(t);
+    change(f);
+    await f.make(async () => settings).reconcile();
+    assert.equal(f.operation.result?.code, "failed_before_dispatch", name);
+    assert.equal(f.operation.result?.reason, reason, name);
+    assert.equal(f.sends, 0, name);
+  }
+});
+
+test("every refusal code gives one public reason", () => {
+  // Keyed by text so the table can name exactly the codes this release has;
+  // the first assertion checks it names every one and nothing else.
+  const expected: Record<string, string> = {
+    compaction_running: "conversation_busy", session_busy: "conversation_busy", claude_working: "conversation_busy",
+    session_unavailable: "conversation_unavailable", session_unidentified: "conversation_unavailable",
+    session_ineligible: "conversation_unavailable", session_changed: "conversation_changed",
+    resume_required: "resume_required", settings_unreadable: "settings_unreadable",
+    observer_unreadable: "observer_unreadable", observer_starting: "observer_unreadable",
+    // No observer at all in this session: reopening it may load one.
+    observer_unavailable: "observer_fault", observer_other_session: "observer_fault", observer_not_set_up: "observer_fault", observer_missing: "observer_fault",
+    observer_fault: "observer_fault",
+    reservation_cancelled: "automation_changed", policy_changed: "automation_changed",
+    cache_window_passed: "automation_changed", idle_delay_exceeds_cache: "automation_changed",
+    waiting_for_reply: "automation_changed", waiting_for_turn: "automation_changed",
+    context_usage_unknown: "automation_changed",
+  };
+  assert.deepEqual([...new Set(REFUSAL_CODES)].sort(), Object.keys(expected).sort());
+  for (const code of REFUSAL_CODES) assert.equal(refusalReason(code), expected[code], code);
 });

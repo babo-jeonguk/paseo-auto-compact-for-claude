@@ -1,8 +1,4 @@
-import type { Row } from "../shared/rpc";
-
 export const listKey = (hostId: string) => ["auto-compact", hostId] as const;
-export const errorLabel = (error: unknown) =>
-  error instanceof Error ? error.message : String(error);
 export const tokenLabel = (tokens: number) =>
   tokens >= 1_000_000
     ? `${(tokens / 1_000_000).toFixed(1)}m`
@@ -32,11 +28,4 @@ export function parseTokenThreshold(input: string): number | null {
   if (/[1-9]/.test(fraction.slice(places))) return null;
   const tokens = Number(whole + fraction.slice(0, places).padEnd(places, "0"));
   return Number.isSafeInteger(tokens) ? tokens : null;
-}
-export function canSkip(row: Row) {
-  return (
-    !!row.revision &&
-    row.dueAt !== null &&
-    ["scheduled", "blocked", "busy"].includes(row.status)
-  );
 }

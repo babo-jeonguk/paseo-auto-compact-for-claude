@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  canSkip,
   formatTokenThreshold,
   parseTokenThreshold,
 } from "../client/format.ts";
@@ -43,12 +42,4 @@ test("editing a token threshold never rounds an existing value", () => {
   for (const tokens of [1, 999, 1000, 1001, 999999, 1000000, 1234567, 10000000])
     assert.equal(parseTokenThreshold(formatTokenThreshold(tokens)), tokens);
   assert.equal(formatTokenThreshold(245312), "245.312k");
-});
-const row = { revision: "rev", dueAt: 1000, status: "scheduled" };
-test("only a current pending reservation offers skip", () => {
-  assert.equal(canSkip(row), true);
-  for (const status of ["completed", "failed", "unknown", "expired", "skipped", "running"])
-    assert.equal(canSkip({ ...row, status }), false);
-  assert.equal(canSkip({ ...row, dueAt: null }), false);
-  assert.equal(canSkip({ ...row, revision: null }), false);
 });

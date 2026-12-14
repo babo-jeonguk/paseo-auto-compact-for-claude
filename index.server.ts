@@ -216,11 +216,11 @@ export default function contribute(server: ServerHost,
       automaticDispatch: true,
     })));
     server.handle(toggleRpc, ({ agentId, enabled }, context) => guarded(toggleRpc.name, agentId, context,
-      async () => ({ changed: await scheduler.toggle(agentId, enabled) })));
+      () => scheduler.toggle(agentId, enabled)));
     server.handle(skipRpc, ({ agentId, revision }, context) => guarded(skipRpc.name, agentId, context,
-      async () => ({ changed: await scheduler.skip(agentId, revision) })));
+      () => scheduler.skip(agentId, revision)));
     server.handle(undoSkipRpc, ({ agentId, revision, skipId }, context) => guarded(undoSkipRpc.name, agentId, context,
-      async () => ({ changed: await scheduler.undoSkip(agentId, revision, skipId) })));
+      () => scheduler.undoSkip(agentId, revision, skipId)));
     server.handle(compactRpc, ({ agentId, revision, operationId, target }, context) =>
       guarded(compactRpc.name, agentId, context, () => scheduler.compactNow(agentId, revision, operationId, target)));
     server.handle(operationRpc, ({ operationId }, context) => guarded(operationRpc.name, undefined, context,

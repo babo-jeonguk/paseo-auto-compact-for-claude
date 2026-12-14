@@ -793,7 +793,7 @@ test('a confirmed query-restart refusal is accepted by both receipt and result; 
   await writeFile(path, JSON.stringify(validRefusal));
   const fromReceipt = await f.observer.receipt('a', operation);
   assert.equal(fromReceipt?.status, 'failed');
-  assert.match(fromReceipt.detail, /query restarted/i);
+  assert.equal(fromReceipt.reason, 'query_restarted');
   assert.equal(fromReceipt?.observedAt, 1_000_050);
 
   // The same rule applies to live ledger reads when the new generation writes compact.
@@ -807,7 +807,7 @@ test('a confirmed query-restart refusal is accepted by both receipt and result; 
   await f.save();
   const fromLedger = await f.observer.result('a', operation);
   assert.equal(fromLedger?.status, 'failed');
-  assert.match(fromLedger.detail, /query restarted/i);
+  assert.equal(fromLedger.reason, 'query_restarted');
 
   // Reject ambiguous, unrelated, generic cancellation, or foreign-generation completion records.
   const rejected: Array<[string, Record<string, unknown>]> = [

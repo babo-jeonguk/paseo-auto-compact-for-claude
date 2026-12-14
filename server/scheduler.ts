@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { createLifetime, DeadlineExceeded, INSPECT_TIMEOUT_MS, SEND_DEADLINE_MS, Stopped,
   type Timers } from "./deadline";
 import type { Settings } from "../shared/settings";
-import { knownBlockedReason, operationPending, operationRowStatus, SESSION_RESUME_REQUIRED, type Blocked, type BlockedReason,
-  type CompactTarget, type Row } from "../shared/rpc";
+import { knownBlockedReason, knownSkipCause, operationPending, operationRowStatus, SESSION_RESUME_REQUIRED, type Blocked,
+  type BlockedReason, type CommandResult, type CompactReason, type CompactResult, type CompactTarget, type Row } from "../shared/rpc";
 import { OBSERVER_FAULT, observerFaulted, targetOf, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
   type StoredOperation } from "./model";
 import { createOperationWorker, leftoverRetirement, recoverOperations, inputFingerprint, mayHaveSent,
@@ -371,6 +371,13 @@ export function createScheduler(options: {
     return entry.promise;
   };
   const due = (job: Job, config: Settings) => dueAt(job.endedAt, config);
+  // A conversation read at another revision than the one a command names no
+  // longer has that reservation: skip and undo skip both refuse it as
+  // `reservation_changed`. One that could not be read is not evidence of change.
+  const readElsewhere = (agent: Observation | null, revision: string) =>
+    agent !== null && agent.revision !== revision;
+  // Only the user's own skip keeps an undo window (`skip`): a skip caused by a
+  // change drops it, so the window alone says the skip can be reversed.
   function reversibleSkip(
     job: Job | undefined,
     agent: Observation,
@@ -515,8 +522,6 @@ export function createScheduler(options: {
       } else if (!agent.idle) {
         status = "busy";
         detail = "Session running or waiting for permission";
-      } else if (!gateway.automatic) {
-        block({ reason: "observer_not_supported", detail: "A Claude observer is required for automatic compaction" });
       } else if (agent.resumeRequired) {
         block({ reason: "resume_required", detail: SESSION_RESUME_REQUIRED });
       } else if (gateway.readiness) {
@@ -540,6 +545,9 @@ export function createScheduler(options: {
     }
     // The row carries what the screen shows. The observer's reading stays on
     // the server: a fault in it can hold a file system error and its path.
+    const skipCause = status === "skipped"
+      ? knownSkipCause(job?.skipCause) ?? (job?.skip ? "user" : undefined)
+      : undefined;
     const shown: Observation = { ...agent };
     delete shown.observer;
     return {
@@ -560,6 +568,7 @@ export function createScheduler(options: {
       status,
       detail,
       ...(status === "blocked" && reason ? { blockedReason: reason } : {}),
+      ...(skipCause ? { skipCause } : {}),
       operationId: activeOperation?.id ?? job?.operationId ?? null,
     };
   }
@@ -632,18 +641,19 @@ export function createScheduler(options: {
       const agent = await refresh(candidate.agentId);
       // An unreadable observer is not a changed session: keep the reservation.
       if (unusableObserver(agent?.observer)) return null;
+      const phaseBlock = agent
+        ? policy({ agentId: candidate.agentId, endedAt: candidate.endedAt,
+          settings: phaseConfig, disabled, agent })
+        : null;
+      // A conversation switch that went off holds the reservation: no decision.
+      if (phaseBlock === "off") return null;
       if (
         !agent ||
         !unchanged({ revision: candidate.revision, target: jobTarget(candidate) }, agent) ||
-        policy({ agentId: candidate.agentId, endedAt: candidate.endedAt,
-          settings: phaseConfig, disabled, agent }) === "ineligible"
+        phaseBlock === "ineligible"
       ) {
         return { candidate, outcome: { kind: "skipped",
           detail: "Session changed or no longer eligible" } };
-      }
-      if (!gateway.automatic) {
-        return { candidate, outcome: { kind: "blocked", reason: "observer_not_supported",
-          detail: "Claude observer unavailable; nothing sent" } };
       }
       if (agent.resumeRequired) {
         return { candidate, outcome: { kind: "blocked", reason: "resume_required", detail: SESSION_RESUME_REQUIRED } };
@@ -661,6 +671,8 @@ export function createScheduler(options: {
       if (block === "late") {
         return { candidate, outcome: { kind: "expired", detail: LATE_DURING_INSPECTION } };
       }
+      // A switch turned off after inspection holds the reservation: no decision.
+      if (block === "off") return null;
       if (block) {
         return { candidate, outcome: { kind: "blocked", reason: "policy_changed", detail: POLICY_CHANGED } };
       }
@@ -686,18 +698,21 @@ export function createScheduler(options: {
           job.detail = outcome.detail;
           if (outcome.kind === "blocked") job.blockedReason = outcome.reason;
           else delete job.blockedReason;
+          if (outcome.kind === "skipped") job.skipCause = "changed";
+          else delete job.skipCause;
           changed = true;
         } else if (!pendingOf(state, job.agentId)) {
           // A toggle or a closed delivery window during inspection wins.
           const block = policy({ agentId: job.agentId, endedAt: job.endedAt,
             settings: outcome.config, disabled: state.disabled, agent: outcome.agent }, at);
-          if (block) {
+          // A switch that is off holds the reservation, so it writes nothing here.
+          if (block && block !== "off") {
             job.status = block === "late" ? "expired" : "blocked";
             job.detail = block === "late" ? LATE_DURING_INSPECTION : POLICY_CHANGED;
             if (block === "late") delete job.blockedReason;
             else job.blockedReason = "policy_changed";
             changed = true;
-          } else {
+          } else if (!block) {
             // Automatic work never repeats an activity, even one whose attempt sent nothing.
             const attempted = state.operations.find(entry => sameActivity(entry, outcome.agent));
             if (attempted) {
@@ -737,6 +752,30 @@ export function createScheduler(options: {
     status: operationRowStatus(operation), detail: operation.result?.message ?? "Compaction requested",
     operationId: operation.id, operation: publicOperation(operation), code: "existing" as const,
   });
+  // Conversation controls remain available below the automatic token threshold.
+  // Only the state read is queued: host reads and readiness checks run outside
+  // the queue so one slow conversation cannot delay another's state changes.
+  // A status read also records the reply it sees, in its own transaction.
+  async function session(agentId: string) {
+    const seq = ++reads;
+    const [state, config, agent] = await waitAll([
+      readState(),
+      settings(),
+      refresh(agentId),
+    ]);
+    if (agent) fence(agentId, seq);
+    let recorded = false;
+    if (agent?.activityKey && agent.observedEndedAt != null) {
+      await observedTurns([{ agent, endedAt: agent.observedEndedAt, seq }]);
+      recorded = true;
+    }
+    const current = recorded ? await serialize(() => store.read()) : state;
+    return rowOf(agent, current, config);
+  }
+  // The row a screen shows for a conversation: none for one that cannot be
+  // read or is not eligible.
+  const rowOf = (agent: Observation | null, state: State, config: Settings | null) =>
+    agent?.eligible ? view(agent, state, config) : null;
 
   return {
     ready,
@@ -759,30 +798,12 @@ export function createScheduler(options: {
             (!terminal(job) && job.status !== "running"))) {
           job.status = "skipped";
           job.detail = "Activity or session state changed";
+          job.skipCause = "changed";
           delete job.skip;
           await store.write(state);
         }
       }),
-    // Conversation controls remain available below the automatic token threshold.
-    // Only the state read is queued: host reads and readiness checks run outside
-    // the queue so one slow conversation cannot delay another's state changes.
-    // A status read also records the reply it sees, in its own transaction.
-    session: async (agentId: string) => {
-      const seq = ++reads;
-      const [state, config, agent] = await waitAll([
-        readState(),
-        settings(),
-        refresh(agentId),
-      ]);
-      if (agent) fence(agentId, seq);
-      let recorded = false;
-      if (agent?.activityKey && agent.observedEndedAt != null) {
-        await observedTurns([{ agent, endedAt: agent.observedEndedAt, seq }]);
-        recorded = true;
-      }
-      const current = recorded ? await serialize(() => store.read()) : state;
-      return agent?.eligible ? view(agent, current, config) : null;
-    },
+    session,
     list: async () => {
       // The listing and every observation it hands over share one deadline,
       // so a page that answers late cannot extend the list.
@@ -808,52 +829,75 @@ export function createScheduler(options: {
           .map((agent) => view(agent, state, config))
       );
     },
-    toggle: (agentId: string, enabled: boolean) =>
-      serialize(async () => {
+    toggle: async (agentId: string, enabled: boolean): Promise<CommandResult> => {
+      await serialize(async () => {
         const state = await store.read();
         state.disabled = state.disabled.filter((id) => id !== agentId);
         if (!enabled) state.disabled.push(agentId);
         await store.write(state);
-        return true;
-      }),
-    skip: async (agentId: string, revision: string) => {
-      const [config, agent] = await waitAll([settings(), refresh(agentId)]);
+      });
+      return { changed: true as const, row: await session(agentId) };
+    },
+    skip: async (agentId: string, revision: string): Promise<CommandResult> => {
+      const [agent, config] = await waitAll([
+        refresh(agentId).catch((error: unknown) => {
+          if (stopOnly(error)) throw error;
+          report(conversationSubject(agentId), error);
+          return null;
+        }),
+        settings().catch((error: unknown) => {
+          if (stopOnly(error)) throw error;
+          report("settings", error);
+          return null;
+        }),
+      ]);
       return serialize(async () => {
         const state = await store.read();
         const job = state.jobs.find(
           (job) => job.agentId === agentId && job.revision === revision
         );
-        if (!job || terminal(job) || job.status === "running") return false;
+        if (!job || terminal(job) || job.status === "running" || readElsewhere(agent, revision))
+          return { changed: false as const, refusal: "reservation_changed" as const,
+            row: await rowOf(agent, state, config) };
         job.status = "skipped";
         job.detail = "This reservation skipped; session policy unchanged";
+        job.skipCause = "user";
         if (config && agent?.eligible && agent.idle &&
             agent.revision === revision && agent.sessionId &&
             job.attemptedAt === undefined && due(job, config) > now()) {
           job.skip = { id: randomUUID(), dueAt: due(job, config), sessionId: agent.sessionId };
         } else delete job.skip;
         await store.write(state);
-        return true;
+        return { changed: true as const,
+          row: await rowOf(agent, state, config) };
       });
     },
-    undoSkip: async (agentId: string, revision: string, skipId: string) => {
+    undoSkip: async (agentId: string, revision: string, skipId: string): Promise<CommandResult> => {
       const [config, agent] = await waitAll([settings(), refresh(agentId)]);
       return serialize(async () => {
         const state = await store.read();
         const job = state.jobs.find(entry => entry.agentId === agentId);
-        if (!agent || !job || job.revision !== revision ||
-            job.skip?.id !== skipId || !reversibleSkip(job, agent, config)) return false;
+        if (!job || job.revision !== revision || job.skip?.id !== skipId || readElsewhere(agent, revision))
+          return { changed: false as const, refusal: "reservation_changed" as const,
+            row: await rowOf(agent, state, config) };
+        if (!agent || !reversibleSkip(job, agent, config))
+          return { changed: false as const, refusal: "undo_expired" as const,
+            row: await rowOf(agent, state, config) };
         job.status = "scheduled";
         job.detail = "Skip undone; original reservation time preserved";
         delete job.skip;
+        delete job.skipCause;
         await store.write(state);
-        return true;
+        return { changed: true as const,
+          row: await rowOf(agent, state, config) };
       });
     },
     operation: (operationId: string) => serialize(async () => {
       const operation = (await store.read()).operations.find(entry => entry.id === operationId);
       return operation ? publicOperation(operation) : null;
     }),
-    compactNow: async (agentId: string, revision: string, operationId: string = randomUUID(), target?: CompactTarget) => {
+    compactNow: async (agentId: string, revision: string, operationId: string = randomUUID(),
+      target?: CompactTarget): Promise<CompactResult> => {
       const fingerprint = inputFingerprint(agentId, revision, target);
       // Answers that depend only on stored state. Both phases check them: a
       // request may be saved while this one runs its external reads.
@@ -872,9 +916,13 @@ export function createScheduler(options: {
       // slow inspection must not delay another conversation's state changes.
       const [config, agent] = await waitAll([settings(), refresh(agentId)]);
       type CompactAnswer = NonNullable<ReturnType<typeof storedAnswer>> |
-        { status: "blocked"; detail: string; operationId: null; operation: null; code: "blocked" } |
+        { status: "blocked"; detail: string; reason: CompactReason; operationId: null; operation: null; code: "blocked" } |
         { status: Job["status"]; detail: string; operationId: string | null;
           operation: null; code: "existing" };
+      // A blocked answer names its reason and its detail together, one object
+      // per condition.
+      const blockedAnswer = (answer: { reason: CompactReason; detail: string }): CompactAnswer =>
+        ({ status: "blocked" as const, operationId: null, operation: null, code: "blocked" as const, ...answer });
       const prepared = await serialize(async (): Promise<
         { result: CompactAnswer } | { job: Job; agent: Observation; operation: StoredOperation }
       > => {
@@ -882,19 +930,17 @@ export function createScheduler(options: {
         const answered = storedAnswer(state);
         if (answered) return { result: answered };
         // First, which activity the request is about: without it nothing can be answered.
-        if (!agent)
-          return { result: { status: "blocked" as const, detail: UNAVAILABLE, operationId: null,
-            operation: null, code: "blocked" as const } };
-        const unidentified = agent.observer?.kind === "torn" || agent.observer?.kind === "fault"
-          ? "Claude observer status unavailable. Try again"
+        if (!agent) return { result: blockedAnswer({ reason: "conversation_unavailable", detail: UNAVAILABLE }) };
+        const unidentified = agent.observer?.kind === "torn"
+          ? { reason: "observer_unreadable" as const, detail: "Claude observer status unavailable. Try again" }
+          : agent.observer?.kind === "fault"
+          ? { reason: "observer_fault" as const, detail: "Claude observer status unavailable. Try again" }
           : agent.revision !== revision
-          ? "The conversation changed. Refresh and try again"
+          ? { reason: "conversation_changed" as const, detail: "The conversation changed. Refresh and try again" }
           : target && !unchanged({ revision, target }, agent)
-          ? "The conversation session or activity changed. Refresh and try again"
+          ? { reason: "conversation_changed" as const, detail: "The conversation session or activity changed. Refresh and try again" }
           : null;
-        if (unidentified)
-          return { result: { status: "blocked" as const, detail: unidentified, operationId: null,
-            operation: null, code: "blocked" as const } };
+        if (unidentified) return { result: blockedAnswer(unidentified) };
         // Then what already happened to that activity. History sends nothing, so
         // it is answered whatever the live state, such as a session that must
         // resume first. An explicit request repeats only work that sent nothing.
@@ -913,17 +959,15 @@ export function createScheduler(options: {
         // Last, whether sending may start now. An explicit request is independent
         // of automation switches, like the threshold.
         const refused = !config
-          ? "Compact settings could not be read"
+          ? { reason: "settings_unreadable" as const, detail: "Compact settings could not be read" }
           : !agent.eligible
-          ? UNAVAILABLE
+          ? { reason: "conversation_unavailable" as const, detail: UNAVAILABLE }
           : agent.resumeRequired
-          ? SESSION_RESUME_REQUIRED
+          ? { reason: "resume_required" as const, detail: SESSION_RESUME_REQUIRED }
           : !agent.idle
-          ? "The conversation is busy. Wait until it finishes"
+          ? { reason: "conversation_busy" as const, detail: "The conversation is busy. Wait until it finishes" }
           : null;
-        if (refused)
-          return { result: { status: "blocked" as const, detail: refused, operationId: null,
-            operation: null, code: "blocked" as const } };
+        if (refused) return { result: blockedAnswer(refused) };
         const at = now();
         job = {
           agentId,

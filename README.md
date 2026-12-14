@@ -48,7 +48,7 @@ The pill uses five states:
 
 Open the pill for the current reason and any action needed. Brief refreshes and setting changes use a loading indicator. If **Needs check** persists, open the pill for the suggested next step.
 
-- **Automation switch:** enable or disable automatic compaction for this conversation.
+- **Automation switch:** enable or disable automatic compaction for this conversation. Turning automation off here or in Settings pauses a scheduled compaction; turn it back on soon after and it still runs.
 - **Skip this time:** cancel the current reservation without changing automation settings. The button stays visible and is disabled when there is no eligible schedule.
 - **Undo skip:** restore the original scheduled time while the reservation is still valid. New activity or an expired deadline prevents undo.
 - **Compact now:** compact after confirmation, regardless of automation switches, the automatic token threshold or whether context usage is available. The control acknowledges the persisted operation immediately, shows **Compacting…**, and reports the matching final result as it arrives, even after the controls are closed or the plugin restarts. A request is never sent twice. If nothing could be sent, the result says why, and you can try again once that is resolved. Keep the conversation idle and stop background work first.

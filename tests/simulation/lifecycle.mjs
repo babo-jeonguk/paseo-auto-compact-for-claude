@@ -45,7 +45,7 @@ await runProcess(async scope => {
  const blockedRow = await lifecycleFixture.row(id);
  assert.equal(blocked.status, 'blocked'); assert.equal(blocked.code, 'blocked'); assert.equal(blocked.operation, null);
  assert.equal(blockedRow.status, 'blocked'); assert.equal(blockedRow.blockedReason, 'resume_required');
- assert.equal(blocked.detail, blockedRow.detail);
+ assert.equal(blocked.reason, 'resume_required');
  const timeline = await lifecycleFixture.timeline(id);
  // No receipt file is a valid outcome to report; any other failure of the read is not.
  let receipt = null; try { receipt = await lifecycleFixture.receipt(id, operationId); } catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -127,7 +127,7 @@ await runProcess(async scope => {
  const cleanupLog = await readFile(join(reportDir, 'daemon-1.log'), 'utf8');
  assert(cleanupLog.includes('Collected idle agent runtime'));
  const closedRow = await lifecycleFixture.row(cleanupId); const closedAgent = await lifecycleFixture.refresh(cleanupId);
- assert.equal(closedRow, null); assert.equal(closedAgent.status, 'closed'); assert.equal(invalidated.revision, reservation.revision); assert.equal(invalidated.detail, 'Activity or session state changed');
+ assert.equal(closedRow, null); assert.equal(closedAgent.status, 'closed'); assert.equal(invalidated.revision, reservation.revision); assert.equal(invalidated.skipCause, 'changed');
  console.log('cleanup closed', JSON.stringify({reservation,oldCleanup,closed,invalidated,closedRow,closedAgent}));
  const requests = model.count;
  await lifecycleFixture.turn(cleanupId,'AFTER_CLEANUP: reply without tools.');
