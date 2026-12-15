@@ -1683,9 +1683,13 @@ async function lostView(scope: CleanupScope, lost: typeof LOST_VIEW[number], { l
   const host = fixture(scope, [], undefined, false, [...before], { observer: observer(receipt), timeoutMs });
   const send = host.ref.send;
   const lose = () => host.emit(lostEvent(lost));
+  // The faults handed to the run as the first loss after the send arrived,
+  // before any history read.
+  let faultsAtLoss: unknown[] = [];
   host.ref.send = async (text, options) => {
     await send(text, options);
     lose();
+    faultsAtLoss = [...host.faults];
     for (const item of live) host.emit({ agentId: "a", event: { type: "timeline", provider: "claude", turnId: "compact-1", item } });
   };
   let reads = 0;
@@ -1697,7 +1701,7 @@ async function lostView(scope: CleanupScope, lost: typeof LOST_VIEW[number], { l
     id, sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async evidence => { saved.push(evidence); }, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
   }), timeoutMs);
   assert.equal(host.sendCount(), 1, "/compact is never sent twice");
-  return { result, evidence: saved.at(-1), reads, refetches: host.starts("refetch"), faults: host.faults };
+  return { result, evidence: saved.at(-1), reads, refetches: host.starts("refetch"), faults: host.faults, faultsAtLoss };
 }
 const command = (id: string) => ({ turnId: "compact-1", item: { type: "user_message", clientMessageId: id } });
 
@@ -1777,19 +1781,23 @@ test("a history page read across another lost live view proves nothing, not even
 
 test("a failed live view reaches the run with Paseo's message, and completion is still read from history", async (t) => {
   const scope = cleanupScope(t);
-  const { result, faults } = await lostView(scope, "error");
+  const { result, faults, faultsAtLoss } = await lostView(scope, "error");
   assert.equal(result.status, "completed");
-  assertSame(faults, [anInstanceOf(TimelineViewFailed, { agentId: "a", operationId: "lost-error", hostMessage: "transport closed" })]);
+  const viewFailed = anInstanceOf(TimelineViewFailed, { agentId: "a", operationId: "lost-error", hostMessage: "transport closed" });
+  assertSame(faultsAtLoss, [viewFailed], "handed over as the failure arrives, before history is read");
+  assertSame(faults, [viewFailed]);
 });
 
 test("a failed history read after a failed live view joins its fault and does not replace it", async (t) => {
   const scope = cleanupScope(t);
   const unread = new Error("history unavailable");
-  const { result, faults } = await lostView(scope, "error", { timeoutMs: 60, history: () => { throw unread; } });
+  const { result, faults, faultsAtLoss } = await lostView(scope, "error", { timeoutMs: 60, history: () => { throw unread; } });
   assert.equal(result.status, "unknown");
   // The view's failure is handed over as it happens, before the attempt ends
   // and hands over the last read fault it kept.
-  assertSame(faults, [anInstanceOf(TimelineViewFailed, { operationId: "lost-error", hostMessage: "transport closed" }), unread]);
+  const viewFailed = anInstanceOf(TimelineViewFailed, { operationId: "lost-error", hostMessage: "transport closed" });
+  assertSame(faultsAtLoss, [viewFailed], "handed over as the failure arrives, before history is read");
+  assertSame(faults, [viewFailed, unread]);
 });
 
 test("a reconnected, replaced or rewound live view is not a fault", async (t) => {
