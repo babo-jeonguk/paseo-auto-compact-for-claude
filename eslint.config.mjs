@@ -519,20 +519,27 @@ const parsedAssertionRules = [{
   message: parsedAssertion,
 }];
 
-// Starting the plugin's entry: its default export, by a default, `default` or
-// namespace import, a dynamic import or require, or a re-export of `default`.
-// Its named exports (RequestFailed) are read freely. A path built at run time
-// is left to review.
+// Starting the plugin's entry. Every node that names a module source is
+// checked: an import or re-export declaration, an `export *`, a dynamic import,
+// a require or process.getBuiltinModule call, and a TypeScript import-equals.
+// With the entry's relative path written as the source, only a named import or
+// re-export of its other exports (RequestFailed) passes; each rejected
+// declaration or call is one finding. The path is matched as written, not
+// resolved; a wrapped or computed source, a member loader such as
+// module.require, and type positions are left to review.
 const entryStart = 'Unit tests start the plugin\'s entry through startEntry in tests/support/plugin-host.ts, which ' +
   'passes the fake clock\'s time and timers, so the entry never falls back to the real ones (CODING_STANDARDS.md "Tests").';
-const entryModule = "/^\\.\\.?\\/(.+\\/)?index\\.server(\\.ts)?$/";
+const entryModule = "/^\\.\\.?\\/(.+\\/)?index\\.server(\\.[mc]?[jt]s)?$/";
 const defaultName = (field) => `:matches([${field}.name='default'], [${field}.value='default'])`;
+const entrySource = written("source.", entryModule);
 const entryStartRules = [{
   selector: [
-    `ImportDeclaration${written("source.", entryModule)} > :matches(ImportDefaultSpecifier, ImportNamespaceSpecifier)`,
-    `ImportDeclaration${written("source.", entryModule)} > ImportSpecifier${defaultName("imported")}`,
-    `ExportNamedDeclaration${written("source.", entryModule)} > ExportSpecifier${defaultName("local")}`,
+    `ImportDeclaration${entrySource}:matches([specifiers.length=0], ` +
+      `:has(> :matches(ImportDefaultSpecifier, ImportNamespaceSpecifier)), :has(> ImportSpecifier${defaultName("imported")}))`,
+    `ExportNamedDeclaration${entrySource}:matches([specifiers.length=0], :has(> ExportSpecifier${defaultName("local")}))`,
+    `ExportAllDeclaration${entrySource}`,
     moduleLoad(entryModule),
+    `TSImportEqualsDeclaration[moduleReference.type='TSExternalModuleReference']${written("moduleReference.expression.", entryModule)}`,
   ].join(", "),
   message: entryStart,
 }];
