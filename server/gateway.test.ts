@@ -27,7 +27,7 @@ import { testReporter } from "../tests/support/report";
 import { SubjectFailure } from "./report";
 import { gate, held } from "../tests/support/gate";
 import { paseoHome, paseoHost, pluginHost, startEntry } from "../tests/support/plugin-host";
-import { readManifest, readRequest as readStoredRequest } from "../tests/support/stored-files";
+import { readManifest, readRequest as readStoredRequest, readState } from "../tests/support/stored-files";
 import { observerFake, preparedRequest, storedOperation } from "../tests/support/builders";
 import type { GatewayAgent, GatewayAgentRefetch, GatewayTimelineEvent, TimelineItem } from "./host";
 import { waitAll } from "./group";
@@ -41,6 +41,9 @@ type HostMessage = { agentId: string; subscriptionId?: string;
 
 // The wall clock's start, which every gateway test's clock (`testClock(START)`) reads from.
 const START = 1_000_000;
+// A conversation as a turn's end names it.
+const ENDED_AGENT = { id: "a", provider: "claude", cwd: "/work", title: null, parentAgentId: null, workspaceId: null,
+  background: false, metadata: {} };
 
 // The worker's admission of the dispatch marker, for an attempt whose test does
 // not look at it: admitted at once.
@@ -288,7 +291,8 @@ test("completed command ownership is released", async (t) => {
   const scope = cleanupScope(t);
   const host = fixture(scope, []);
   await host.clock.finish(host.gateway.compact("a"), 40);
-  assert.equal(host.ownTurn("a", "compact-1"), false);
+  assert.equal(host.ended({ agent: ENDED_AGENT, turnId: "compact-1", outcome: { kind: "completed" } }), false,
+    "a later end of the command's turn is no longer the attempt's");
   host.stop();
 });
 
@@ -830,7 +834,7 @@ test("every external gateway wait is bounded, including send and release", async
       const releasedAt = await host.startOf("release");
       assert.equal((await host.clock.endsAt(attempt, releasedAt + 5, stalled)).status, "completed", stalled);
     }
-    assert.equal(host.ownTurn("a", "compact-1"), false);
+    assert.equal(host.ended({ agent: ENDED_AGENT, turnId: "compact-1", outcome: { kind: "completed" } }), false, stalled);
     assert.equal(host.clock.timers.pending, 0, `${stalled}: nothing is left armed once the attempt ended`);
     host.stop();
   }
@@ -2567,6 +2571,68 @@ for (const failureOrder of ["before", "after"] as const) {
     assert.equal(state, "failed");
   });
 }
+
+test("a turn that starts while Compact now runs leaves its reservation running, the command's own turn or another", async (t) => {
+  const scope = cleanupScope(t);
+  const home = await paseoHome(scope, "compact-hook-running-");
+  const plugin = pluginHost(DEFAULT_SETTINGS);
+  startEntry(scope, plugin.server, { clock: testClock(START), log: testReporter(scope).log });
+  const operationId = randomUUID();
+  const agent = {
+    id: "a", provider: "claude", cwd: home, title: null, parentAgentId: null, workspaceId: "w",
+    background: false, metadata: {}, labels: {}, status: "idle" as const, activeTurn: null, pendingPermissions: [],
+    lastUserMessageAt: new Date(START).toISOString(), persistence: { sessionId: "native-a" },
+  };
+  const started = plugin.hook("agent.turn.before");
+  const statePath = join(home, "plugin-data", "auto-compact-for-claude", "state.json");
+  // The reservation's status and skip cause once the hook's work has run: an
+  // operation lookup waits behind every scheduler change queued before it.
+  const reservation = async () => {
+    await plugin.handler(operationRpc)({ operationId }, context);
+    const job = (await readState(statePath)).jobs.find(entry => entry.agentId === "a");
+    return [job?.status, job?.skipCause];
+  };
+  let emit: (message: HostMessage) => void = () => assert.fail("timeline subscription is missing");
+  const seen: unknown[][] = [];
+  const checked = changes();
+  const ref = {
+    refresh: async () => ({ agent }),
+    send: async () => {
+      const parsed = await observer.readRequest();
+      assert.ok(parsed.kind === "prepared", "the request sent is prepared");
+      // The command's own message opens its turn; then a turn the plugin did not send.
+      emit({ agentId: "a", event: { type: "timeline", provider: "claude", turnId: "own-turn",
+        item: { type: "user_message", clientMessageId: operationId } } });
+      for (const turnId of ["own-turn", "someone-else"]) {
+        await started({ agent, turnId }, context);
+        seen.push(await reservation());
+      }
+      checked.changed();
+      await observer.writeReceipt(operationId, {
+        ...parsed.request, status: "completed", reason: "Native PostCompact", observedAt: parsed.request.preparedAt,
+      });
+    },
+    timeline: {
+      subscribe: (listener: typeof emit) => {
+        emit = listener;
+        return { ready: Promise.resolve(), release: async () => {} };
+      },
+      refetch: async () => ({ entries: [
+        { turnId: "own-turn", item: { type: "user_message", clientMessageId: operationId } },
+        { turnId: "own-turn", item: BOUNDARY_ITEM },
+      ], agent }),
+    },
+  };
+  const context = { paseo: paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
+    agents: { ref: () => ref } }) };
+  await plugin.hook("agent.open.before")({ request: claudeOpenRequest(home) }, context);
+  const observer = await observerFiles(home);
+  assert.equal((await plugin.handler(compactRpc)({ agentId: "a", revision: agent.lastUserMessageAt, operationId }, context)).code,
+    "accepted");
+  await checked.until(() => seen.length === 2);
+  assert.deepEqual(seen, [["running", undefined], ["running", undefined]],
+    "a reservation whose compaction runs is not cancelled by any turn");
+});
 
 // One poll of an attempt that reads a real observer's files on disk. Time
 // never moves while one of its reads is in flight: it moves to `at` at once,
