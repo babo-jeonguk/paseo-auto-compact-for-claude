@@ -2,7 +2,8 @@
 import { join } from "node:path";
 
 // `variable` is PASEO_HOME as the process has it. An empty one is unset, as
-// Paseo reads it, so the home is never a path relative to the working folder.
+// Paseo reads it, so an empty PASEO_HOME gives the user's .paseo, not a path
+// relative to the working folder; a set one is used as it is.
 export function paseoHome(variable: string | undefined, userHome: string): string {
   return variable || join(userHome, ".paseo");
 }
