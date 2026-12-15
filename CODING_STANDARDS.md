@@ -58,6 +58,10 @@ On the client, a defect in the plugin's own work has one owner too: the client r
 
 A background refresh whose failure can trigger a retry has one owner for the outcome, from its first read through its final state update. That owner records failures of the current refresh and clears retry state only after the update succeeds. Cancellation and supersession leave retry state alone. Lifetime checks gate late state changes and notifications. The owner of work already issued still classifies an independent failure and reports it when unexpected, even when its result can no longer change state. Expected cancellation stays quiet at the operation that owns it.
 
+## Client components
+
+Lint holds the client and its entry to React's rules of hooks, to effect dependencies that list every value an effect reads (`react-hooks/exhaustive-deps`) and to TanStack Query's recommended rules, each an error. Three rules it cannot see are left to review. An object or array built during render is a new value every render, so it is memoized from its inputs (`useMemo`) or built inside the effect that uses it. An effect depends on the values it reads: when it acts on one fact of a larger value, the render derives that fact (an ended operation's ID, a status) and the effect reads and lists it, never a narrower projection picked to stop reruns. An effect's work is idempotent, so a rerun with equal values changes nothing.
+
 ## Host compatibility by capability
 
 The plugin requires Paseo 0.16.2, and SDK 0.16.2 is the compile-time contract. Write a capability check only for a feature newer than 0.16.2, whether the daemon or the app supplies it, since a phone or desktop app can be older than the daemon. An app older than 0.16.2 does not load the plugin at all, so nothing in 0.16.2 needs a check. Check for the feature itself (`typeof … === "function"`), not by comparing version strings, and keep the path without it working. Beyond the manifest's minimum, never reject a Paseo or Claude Code version outright; let a real mismatch surface as a real failure.

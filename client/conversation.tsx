@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
   useRpc,
@@ -55,9 +55,9 @@ export function useConversation(hostId: string, agentId: string, subscribe: Agen
   const settings = useSettings(compactSettings);
   const queryClient = useQueryClient();
   const report = useReport();
-  const key = sessionKey(hostId, agentId);
+  const key = useMemo(() => sessionKey(hostId, agentId), [hostId, agentId]);
   const active = useSurfaceActive();
-  const failures = sessionFailures(key.join(":"));
+  const failures = useMemo(() => sessionFailures(key.join(":")), [key]);
   useStateChanges({ hostId, agentId });
   const query = useQuery({
     queryKey: key,
@@ -88,7 +88,7 @@ export function useConversation(hostId: string, agentId: string, subscribe: Agen
       sharedClock.notify();
     }
     previousActive.current = active;
-  }, [active, queryClient, key]);
+  }, [active, queryClient, key, failures, report]);
   const now = sharedClock.now();
   useEffect(
     () => bindAgentStatus(subscribe, queryClient, { hostId, agentId }, report),
@@ -147,7 +147,7 @@ export function ConversationControls({
   const toggle = useRpc(toggleRpc), skip = useRpc(skipRpc), compact = useRpc(compactRpc);
   const undoSkip = useRpc(undoSkipRpc);
   const readOperation = useRpc(operationRpc);
-  const key = sessionKey(host.id, agentId);
+  const key = useMemo(() => sessionKey(host.id, agentId), [host.id, agentId]);
   const [confirmRevision, setConfirmRevision] = useState<string | null>(null);
   const [compactOperationId, setCompactOperationId] = useState<string | null>(
     () => compactSubmissions.get(host.id, agentId)?.operationId ?? null);
@@ -167,8 +167,10 @@ export function ConversationControls({
     }),
     retry: false,
   });
-  const operation = operationQuery.data?.operation ?? row?.activeOperation ?? row?.latestOperation;
-  const lookupExpired = trackedId !== null && !operationQuery.data?.operation && !row?.activeOperation &&
+  const tracked = operationQuery.data?.operation;
+  const operation = tracked ?? row?.activeOperation ?? row?.latestOperation;
+  const endedOperationId = tracked && !operationPending(tracked) ? tracked.id : null;
+  const lookupExpired = trackedId !== null && !tracked && !row?.activeOperation &&
     state.now - trackedSince.current.at >= OPERATION_LOOKUP_MS;
   useClockRender(at => {
     const deadline = trackedSince.current.at + OPERATION_LOOKUP_MS;
@@ -179,12 +181,11 @@ export function ConversationControls({
   }, [host.id, agentId]);
   useEffect(() => setConfirmRevision(null), [row?.revision]);
   useEffect(() => {
-    const tracked = operationQuery.data?.operation;
-    if (!tracked || operationPending(tracked)) return;
+    if (endedOperationId === null) return;
     queryClient.invalidateQueries({ queryKey: key }).catch((error: unknown) => {
       report("conversation controls", error);
     });
-  }, [operationQuery.data?.operation?.id, operationQuery.data?.operation?.state]);
+  }, [endedOperationId, key, queryClient, report]);
 
   const controls = controlsModel({
     row, presentation, ready, mutating: state.mutations > 0, now: state.now, operation: operation ?? null,
@@ -255,23 +256,30 @@ export function ConversationControls({
       });
     },
   });
+  const operationId = operation?.id ?? null;
+  const operationStatus = operation ? operationRowStatus(operation) : null;
+  const resultCode = operation?.result?.code;
+  const resultReason = operation?.result?.reason;
+  const { reset: resetAction, isPending: actionPending, isError: actionFailed } = action;
+  const actionKind = action.variables?.kind;
   useEffect(() => {
-    if (operation && operation.id === compactOperationId) {
-      compactSubmissions.acknowledge(host.id, agentId, operation.id);
-      if (action.isError && action.variables?.kind === "compact") action.reset();
+    if (operationId !== null && operationId === compactOperationId) {
+      compactSubmissions.acknowledge(host.id, agentId, operationId);
+      if (actionFailed && actionKind === "compact") resetAction();
     }
-    if (action.isPending) return;
-    const notice = compactCompletionNotice(operation ? {
-      operationId: operation.id,
-      status: operationRowStatus(operation),
-      code: operation.result?.code,
-      reason: operation.result?.reason,
-    } : null, compactOperationId);
+    if (actionPending) return;
+    const notice = compactCompletionNotice(operationId === null || operationStatus === null ? null : {
+      operationId,
+      status: operationStatus,
+      code: resultCode,
+      reason: resultReason,
+    }, compactOperationId);
     if (!notice) return;
     setCompactOperationId(null);
     if (notice.variant === "success") toast.show(notice.message, { variant: "success" });
     else toast.error(notice.message);
-  }, [compactOperationId, operation?.id, operation?.state, toast, host.id, agentId, action.isPending, action.isError]);
+  }, [compactOperationId, operationId, operationStatus, resultCode, resultReason, toast, host.id, agentId, resetAction,
+    actionPending, actionFailed, actionKind]);
   const { colors } = theme;
   const textStyle = { color: colors.foreground, fontSize: 14 };
   const mutedStyle = { color: colors.foregroundMuted, fontSize: 13, lineHeight: 19 };

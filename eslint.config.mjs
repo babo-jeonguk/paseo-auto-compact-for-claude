@@ -1,5 +1,7 @@
 import js from "@eslint/js";
+import pluginQuery from "@tanstack/eslint-plugin-query";
 import { defineConfig, globalIgnores } from "eslint/config";
+import reactHooks from "eslint-plugin-react-hooks";
 import globals from "globals";
 import tseslint from "typescript-eslint";
 import { PROCESS_SUITES as processSuites, TEST_SUPPORT as testSupport, UNIT_TEST_FILES as unitTestFiles }
@@ -543,6 +545,11 @@ const scriptSyntax = [...namedTimingRules, ...unitLiteralRules, ...plainErrorRul
 const clientSyntax = [...namedTimingRules, ...unitLiteralRules, ...droppedErrorRules, ...plainErrorRules,
   ...definiteRules, ...clientClockRules, ...clientRandomRules, ...combinatorRules, ...voidRules, ...doubleAssertionRules];
 const without = (rules, boundary) => rules.filter(rule => rule !== boundary);
+// TanStack Query's recommended rules, each taken from its own config as an
+// error (the config lists one as a warning).
+const queryRules = Object.fromEntries(
+  pluginQuery.configs["flat/recommended"].flatMap(entry => Object.keys(entry.rules ?? {})).map(name => [name, "error"]),
+);
 
 // A later entry's no-restricted-syntax replaces an earlier one's for the same
 // file, so each entry lists every selector that applies to its files, and a
@@ -755,5 +762,17 @@ export default defineConfig([
     languageOptions: { globals: { window: "readonly" } },
   },
   ...projectRules,
+  {
+    // React's rules of hooks and exhaustive effect dependencies are what lint
+    // can check of the client's components; the React Compiler's rules are not
+    // taken. Its queries follow TanStack Query's recommended rules.
+    files: ["client/**", "index.client.tsx"],
+    plugins: { "react-hooks": reactHooks, "@tanstack/query": pluginQuery },
+    rules: {
+      "react-hooks/rules-of-hooks": "error",
+      "react-hooks/exhaustive-deps": "error",
+      ...queryRules,
+    },
+  },
   ...typedRules,
 ]);
