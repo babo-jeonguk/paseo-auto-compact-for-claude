@@ -538,30 +538,52 @@ test('product code and every test reject a cast of a parsed JSON value', () => {
 
 // A unit test starts the plugin's entry only through startEntry, which passes
 // the fake clock's time and timers, so the entry never falls back to real ones.
+// Every node that names a module source is checked; with the entry's written
+// relative path, only a named import or re-export of its other exports passes,
+// and each rejected declaration or call is one finding.
 test('unit tests and their support start the plugin entry only through startEntry', () => {
   const entry = /startEntry in tests\/support\/plugin-host\.ts[^]*CODING_STANDARDS\.md "Tests"/;
-  for (const file of ['server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts']) {
+  const files = ['server/a.test.ts', 'client/nested/a.test.tsx', 'tests/a.test.mjs', 'tests/fixtures/x.generate.mts',
+    'tests/support/a.ts'];
+  for (const file of files) {
     for (const code of [
       'import contribute from "../index.server";',
       'import contribute from "../../index.server.ts";',
+      'import contribute from "../index.server.js";',
+      'import contribute from "./nested/../index.server.mts";',
       'import start, { RequestFailed } from "./index.server";',
+      'import start, * as entry from "../index.server";',
       'import * as entry from "../index.server";',
       'import { default as start } from "../index.server";',
+      'import { "default" as start } from "../index.server";',
+      'import { default as a, default as b } from "../index.server";',
+      'import "../index.server";',
       'const entry = await import("../index.server");',
       'const entry = await import(`../index.server.ts`);',
       'const entry = require("../index.server");',
+      'const entry = process.getBuiltinModule("../index.server");',
       'export { default } from "../index.server";',
-      'export { default as start } from "../index.server";',
+      'export { default as a, default as b } from "../index.server";',
+      'export {} from "../index.server";',
+      'export * from "../index.server";',
+      'export * as entry from "../index.server";',
     ]) flags(file, code, entry);
     for (const code of [
       'import { RequestFailed } from "../index.server";',
       'export { RequestFailed } from "../index.server";',
+      'export { RequestFailed as default } from "../index.server";',
       'import { startEntry } from "../tests/support/plugin-host";',
       'import contribute from "../index.client";',
       'import helper from "../server/index-server-helpers";',
+      'export * from "../server/other";',
+      'const other = await import("../server/other");',
     ]) passes(file, code);
   }
-  passes('tests/support/plugin-host.ts', 'import contribute from "../../index.server";');
+  // Only TypeScript parses an import-equals.
+  flags('server/a.test.ts', 'import entry = require("../index.server");', entry);
+  passes('server/a.test.ts', 'import other = require("../server/other");');
+  for (const code of ['import contribute from "../../index.server";', 'export * as entry from "../../index.server";'])
+    passes('tests/support/plugin-host.ts', code);
 });
 
 // A double type assertion tells the type checker a value is any type at all,
