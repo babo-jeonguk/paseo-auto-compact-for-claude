@@ -2,9 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { access } from "node:fs/promises";
 import { delimiter, isAbsolute, join, relative } from "node:path";
-import contribute from "../index.server";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
-import { hostAgent, paseoHome, paseoHost, pluginHost, userHome } from "../tests/support/plugin-host";
+import { hostAgent, paseoHome, paseoHost, pluginHost, startEntry, userHome } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
 import { claudeOpenRequest } from "../tests/support/open-request";
 import { present } from "../tests/support/present";
@@ -16,7 +15,7 @@ import { toggleRpc } from "../shared/rpc";
 // the observer folder the open added to the session.
 async function stateAndObserver(scope: CleanupScope, cwd: string) {
   const host = pluginHost(DEFAULT_SETTINGS);
-  scope.defer(contribute(host.server, { log: testReporter(scope).log }));
+  startEntry(scope, host.server, { log: testReporter(scope).log });
   const paseo = paseoHost({
     config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => hostAgent(cwd) }) },

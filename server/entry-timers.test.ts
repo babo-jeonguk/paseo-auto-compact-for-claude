@@ -3,9 +3,8 @@ import { test } from "node:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
-import contribute from "../index.server";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
-import { hostAgent, paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
+import { hostAgent, paseoHome, paseoHost, pluginHost, startEntry } from "../tests/support/plugin-host";
 import { testClock } from "../tests/support/test-clock";
 import { testReporter } from "../tests/support/report";
 import { changes } from "../tests/support/changes";
@@ -36,18 +35,19 @@ async function entryFixture(scope: CleanupScope, prefix: string) {
   const signal = changes();
   const intervals: { ms: number; handle: unknown }[] = [];
   const cleared: unknown[] = [];
-  const timers: Timers = {
-    ...clock.timers,
+  // The clock's own fake timers, with each interval call recorded.
+  const observed = (fake: Timers): Timers => ({
+    ...fake,
     setInterval(callback, ms) {
-      const handle = clock.timers.setInterval(callback, ms);
+      const handle = fake.setInterval(callback, ms);
       intervals.push({ ms, handle });
       return handle;
     },
     clearInterval(handle) {
       cleared.push(handle);
-      clock.timers.clearInterval(handle);
+      fake.clearInterval(handle);
     },
-  };
+  });
   const host = pluginHost(DEFAULT_SETTINGS, { changed: signal.changed });
   let listings = 0;
   const reads: string[] = [];
@@ -60,10 +60,7 @@ async function entryFixture(scope: CleanupScope, prefix: string) {
   });
   // The test stops the plugin itself; the scope stops it only if the test
   // ended before that.
-  let stopped = false;
-  const plugin = contribute(host.server, { now: clock.now, timers, log: testReporter(scope).log });
-  const stop = async () => { stopped = true; await plugin(); };
-  scope.defer(async () => { if (!stopped) await plugin(); });
+  const stop = startEntry(scope, host.server, { clock, timers: observed, log: testReporter(scope).log });
   // A subscription that fails is a failure of the test.
   const subscriptionFailed = (error: unknown) => { throw error; };
   return { home, clock, signal, intervals, cleared, host, paseo, stop, subscriptionFailed,

@@ -3,7 +3,6 @@ import { test } from "node:test";
 import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import contribute from "../index.server";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "./deadline";
 import { ObserverFileFault, Refusal, targetOf, type AttemptEvidence, type CompactOutcome, type ExecutionContext, type Observation, type OperationEvidence, type State,
   type StoredOperation } from "./model";
@@ -27,7 +26,7 @@ import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
 import { SubjectFailure } from "./report";
 import { gate, held } from "../tests/support/gate";
-import { paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
+import { paseoHome, paseoHost, pluginHost, startEntry } from "../tests/support/plugin-host";
 import { readManifest, readRequest as readStoredRequest } from "../tests/support/stored-files";
 import { observerFake, preparedRequest, storedOperation } from "../tests/support/builders";
 import type { GatewayAgent, GatewayAgentRefetch, GatewayTimelineEvent, TimelineItem } from "./host";
@@ -2496,7 +2495,7 @@ for (const failureOrder of ["before", "after"] as const) {
     const scope = cleanupScope(t);
     const home = await paseoHome(scope, "compact-hook-rewind-");
     const plugin = pluginHost(DEFAULT_SETTINGS);
-    scope.defer(contribute(plugin.server, { log: testReporter(scope).log }));
+    startEntry(scope, plugin.server, { log: testReporter(scope).log });
     const operationId = randomUUID();
     const agent = {
       id: "a", provider: "claude", cwd: home, title: null, parentAgentId: null, workspaceId: "w",

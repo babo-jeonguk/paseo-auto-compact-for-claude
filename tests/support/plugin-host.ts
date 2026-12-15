@@ -6,6 +6,10 @@ import type { output as ZodOutput, ZodType } from "zod";
 import type { CleanupScope } from "./scope";
 import { SettingsSchema, type Settings } from "../../shared/settings";
 import { present } from "./present";
+import contribute from "../../index.server";
+import type { Timers } from "../../server/deadline";
+import type { DurableFiles } from "../../server/durable";
+import { testClock, type TestClock } from "./test-clock";
 import type { GatewayAgentHandle, GatewayAgentRefetch, GatewayPaseo, HandlerContext, HookHandlers, HookName, RpcHandler, ServerHost,
   SubscriptionHandler } from "../../server/host";
 
@@ -224,3 +228,21 @@ export function paseoHost(parts: PaseoParts = {}): GatewayPaseo {
 export const hostAgent = (home: string): GatewayAgentRefetch => ({ agent: { id: "a", provider: "claude", cwd: home, title: null,
   labels: {}, status: "idle", activeTurn: null, pendingPermissions: [], lastUserMessageAt: new Date(1000).toISOString(),
   persistence: { sessionId: "native-a" }, lastUsage: { contextWindowUsedTokens: 210_000 } } });
+
+// The plugin's entry started on `server` as Paseo starts it, on fake time: its
+// wall clock and its timers are `clock`'s (a fresh test clock unless given), so
+// the entry never falls back to the real ones, and `timers` may only wrap the
+// clock's own fake timers, to observe them. A start the host refuses throws
+// here, as it does for Paseo. The release is registered with `scope` and is
+// the returned stop: one release per start, however often it is called, so a
+// test may stop the plugin itself and await it.
+export function startEntry(scope: CleanupScope, server: ServerHost, { clock = testClock(), timers = fake => fake, files, log }: {
+  clock?: TestClock; timers?: (fake: Timers) => Timers; files?: DurableFiles;
+  log: (subject: string, error: unknown) => void;
+}): () => Promise<void> {
+  const release = contribute(server, { now: clock.now, timers: timers(clock.timers), files, log });
+  let stopping: Promise<void> | undefined;
+  const stop = () => stopping ??= release();
+  scope.defer(stop);
+  return stop;
+}

@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { z } from "zod";
-import contribute from "../index.server";
 import { ClientDefect, clientDefect, logLine } from "./report";
 import { cleanupScope } from "../tests/support/scope";
-import { paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
+import { paseoHome, paseoHost, pluginHost, startEntry } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
 import { anInstanceOf, sameAs } from "../tests/support/same";
 import { DEFAULT_SETTINGS } from "../shared/settings";
@@ -26,7 +25,7 @@ async function started(t: Parameters<typeof cleanupScope>[0], prefix: string) {
   await paseoHome(scope, prefix);
   const logged = testReporter(scope);
   const { server, handler } = pluginHost(DEFAULT_SETTINGS);
-  scope.defer(contribute(server, { log: logged.log }));
+  startEntry(scope, server, { log: logged.log });
   return { logged, report: (input: unknown) => handler(clientDefectRpc)(input, { paseo: paseoHost() }) };
 }
 

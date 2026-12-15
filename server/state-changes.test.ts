@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import contribute, { RequestFailed } from "../index.server";
+import { RequestFailed } from "../index.server";
 import { stateChangedSubscription, toggleRpc } from "../shared/rpc";
 import type { Job, State, StoredOperation } from "./model";
 import { changedConversations } from "./state-changes";
 import { cleanupScope } from "../tests/support/scope";
 import { drainer } from "../tests/support/drained";
-import { paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
+import { paseoHome, paseoHost, pluginHost, startEntry } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
 import { held } from "../tests/support/gate";
 import { anInstanceOf, assertSame } from "../tests/support/same";
@@ -25,10 +25,7 @@ async function plugin(t: TestContext, prefix: string) {
   const host = pluginHost();
   // What the plugin logs; a test fails on an entry it did not expect.
   const logged = testReporter(scope);
-  const stopPlugin = contribute(host.server, { log: logged.log });
-  let stopped = false;
-  const stop = async () => { if (!stopped) { stopped = true; await stopPlugin(); } };
-  scope.defer(stop);
+  const stop = startEntry(scope, host.server, { log: logged.log });
   const toggle = (agentId: string, enabled: boolean) =>
     host.handler(toggleRpc)({ agentId, enabled }, { paseo });
   // A subscriber as the host connects one: the events it pushed, in order,

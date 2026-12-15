@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import contribute from "../index.server";
 import { cleanupScope } from "../tests/support/scope";
 import { EARLIER_BLOCKED_REASONS, EarlierCommandResultSchema, EarlierCompactResultSchema,
   EarlierSessionResultSchema } from "../tests/support/earlier-rpc";
-import { hostAgent, paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
+import { hostAgent, paseoHome, paseoHost, pluginHost, startEntry } from "../tests/support/plugin-host";
+import { testClock } from "../tests/support/test-clock";
 import { testReporter } from "../tests/support/report";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { BLOCKED_REASONS, compactRpc, skipRpc, toggleRpc, undoSkipRpc, type CompactTarget } from "../shared/rpc";
@@ -35,7 +35,7 @@ async function plugin(t: TestContext, prefix: string,
   await writeFile(join(data, "state.json"), JSON.stringify({ version: 1, disabled: [], jobs, operations }));
   const logged = testReporter(scope);
   const host = pluginHost(DEFAULT_SETTINGS);
-  scope.defer(contribute(host.server, { log: logged.log, now: () => NOW }));
+  startEntry(scope, host.server, { clock: testClock(NOW), log: logged.log });
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => hostAgent(home) }) } });
   const command = <T extends { changed: boolean; row: unknown }>(result: T) => {

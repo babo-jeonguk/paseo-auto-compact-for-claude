@@ -502,10 +502,46 @@ const doubleAssertionRules = [{
   message: doubleAssertion,
 }];
 
+// A type assertion on a parsed JSON value: JSON.parse answers any, and an
+// assertion from any passes the no-unsafe rules. The parse is reached directly,
+// through the global object or with a written key, and through up to two
+// wrappers that change nothing at run time (a non-null assertion, satisfies, an
+// optional chain); parentheses make no node. Deeper nesting is left to review.
+const parsedAssertion = 'A parsed value is unknown: narrow it with isRecord in shared/records.ts or a schema, never ' +
+  'cast it (CODING_STANDARDS.md "Durable state stays compatible").';
+const jsonParse = `CallExpression.expression[callee.type='MemberExpression']${writtenKey("parse", "callee.")}` +
+  `:matches([callee.object.name='JSON'], [callee.object.object.name=/^global(This)?$/]${writtenKey("JSON", "callee.object.")})`;
+const assertion = ":matches(TSAsExpression, TSTypeAssertion)";
+const transparent = ":matches(TSNonNullExpression, TSSatisfiesExpression, ChainExpression).expression";
+const parsedAssertionRules = [{
+  selector: [`${assertion} > ${jsonParse}`, `${assertion} > ${transparent} > ${jsonParse}`,
+    `${assertion} > ${transparent} > ${transparent} > ${jsonParse}`].join(", "),
+  message: parsedAssertion,
+}];
+
+// Starting the plugin's entry: its default export, by a default, `default` or
+// namespace import, a dynamic import or require, or a re-export of `default`.
+// Its named exports (RequestFailed) are read freely. A path built at run time
+// is left to review.
+const entryStart = 'Unit tests start the plugin\'s entry through startEntry in tests/support/plugin-host.ts, which ' +
+  'passes the fake clock\'s time and timers, so the entry never falls back to the real ones (CODING_STANDARDS.md "Tests").';
+const entryModule = "/^\\.\\.?\\/(.+\\/)?index\\.server(\\.ts)?$/";
+const defaultName = (field) => `:matches([${field}.name='default'], [${field}.value='default'])`;
+const entryStartRules = [{
+  selector: [
+    `ImportDeclaration${written("source.", entryModule)} > :matches(ImportDefaultSpecifier, ImportNamespaceSpecifier)`,
+    `ImportDeclaration${written("source.", entryModule)} > ImportSpecifier${defaultName("imported")}`,
+    `ExportNamedDeclaration${written("source.", entryModule)} > ExportSpecifier${defaultName("local")}`,
+    moduleLoad(entryModule),
+  ].join(", "),
+  message: entryStart,
+}];
+
 // The selectors of each group of files, listed once so a boundary below takes
 // the same list less the one rule it is the boundary for.
 const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules, ...droppedErrorRules, ...combinatorRules,
-  ...definiteRules, ...capturedResolverRules, ...voidRules, ...doubleAssertionRules];
+  ...definiteRules, ...capturedResolverRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules,
+  ...entryStartRules];
 // Claude's Mod loader reads the environment variables a Mod uses and the hooks
 // it registers from the calls themselves, and refuses to load a Mod that names
 // one any other way (measured on Claude Code 2.1.337): `$.env.get` and
@@ -536,14 +572,14 @@ const modLoaderRules = [
 ];
 
 const serverSyntax = [...namedTimingRules, ...unitLiteralRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
-  ...definiteRules, ...realClockRules, ...randomRules, ...voidRules, ...doubleAssertionRules];
+  ...definiteRules, ...realClockRules, ...randomRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules];
 const scriptSyntax = [...namedTimingRules, ...unitLiteralRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
-  ...voidRules, ...combinatorRules, ...doubleAssertionRules];
+  ...voidRules, ...combinatorRules, ...doubleAssertionRules, ...parsedAssertionRules];
 // What the client ends with; the client's one real clock takes this list less
 // its clock rule, and its operation-ID module takes this list less its random
 // rule.
 const clientSyntax = [...namedTimingRules, ...unitLiteralRules, ...droppedErrorRules, ...plainErrorRules,
-  ...definiteRules, ...clientClockRules, ...clientRandomRules, ...combinatorRules, ...voidRules, ...doubleAssertionRules];
+  ...definiteRules, ...clientClockRules, ...clientRandomRules, ...combinatorRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules];
 const without = (rules, boundary) => rules.filter(rule => rule !== boundary);
 // TanStack Query's recommended rules, each taken from its own config as an
 // error (the config lists one as a warning).
@@ -575,7 +611,7 @@ export const projectRules = [
     ignores: [...testSupport, ...processSuites],
     rules: { "no-restricted-syntax": ["error", ...unitTestRules, ...mockTimersRules, ...ownTimerFakeRules, ...turnWaitRules,
       ...scopeRules, ...droppedErrorRules, ...combinatorRules, ...definiteRules, ...capturedResolverRules, ...voidRules,
-      ...doubleAssertionRules] },
+      ...doubleAssertionRules, ...parsedAssertionRules, ...entryStartRules] },
   },
   {
     files: testSupport,
@@ -592,6 +628,12 @@ export const projectRules = [
     // held step has one implementation (CODING_STANDARDS.md "Tests").
     files: ["tests/support/gate.ts"],
     rules: { "no-restricted-syntax": ["error", ...without(testSupportSyntax, capturedResolver)] },
+  },
+  {
+    // startEntry, the one start of the plugin's entry in unit tests, on fake
+    // time (CODING_STANDARDS.md "Tests").
+    files: ["tests/support/plugin-host.ts"],
+    rules: { "no-restricted-syntax": ["error", ...without(testSupportSyntax, entryStartRules[0])] },
   },
   {
     // A value a test asserts present fails, when it is not, far from the cause.
@@ -638,7 +680,7 @@ export const projectRules = [
     files: ["index.server.ts"],
     rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...unitLiteralRules, ...serverRealTimeRules,
       ...combinatorRules,
-      ...plainErrorRules, ...definiteRules, ...droppedErrorRules, ...voidRules, ...doubleAssertionRules] },
+      ...plainErrorRules, ...definiteRules, ...droppedErrorRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules] },
   },
   {
     files: server,
@@ -674,7 +716,7 @@ export const projectRules = [
     // The simulation and E2E suites drive real processes; a fake built with a
     // double assertion there still drifts from what it stands in for.
     files: processSuites,
-    rules: { "no-restricted-syntax": ["error", ...doubleAssertionRules, ...droppedErrorRules, ...discardedOutcomeRules] },
+    rules: { "no-restricted-syntax": ["error", ...doubleAssertionRules, ...parsedAssertionRules, ...droppedErrorRules, ...discardedOutcomeRules] },
   },
 ];
 
@@ -683,7 +725,8 @@ export const projectRules = [
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
   sharedMockTimersRules, namedTimingRules, unitLiteralRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
   realClockRules, randomRules, clientClockRules, clientRandomRules, globalTimer, delayedTimeout, droppedErrorRules,
-  discardedOutcomeRules, capturedResolverRules, capturedResolver, voidRules, doubleAssertionRules, modGlobalRules, modLoaderRules };
+  discardedOutcomeRules, capturedResolverRules, capturedResolver, voidRules, doubleAssertionRules, parsedAssertionRules,
+  entryStartRules, modGlobalRules, modLoaderRules };
 
 // Rules that read types, so they apply where type information is: every
 // TypeScript file.

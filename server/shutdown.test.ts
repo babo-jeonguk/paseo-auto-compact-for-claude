@@ -18,8 +18,7 @@ import { heldFiles } from "../tests/support/files";
 import { gate } from "../tests/support/gate";
 import { present } from "../tests/support/present";
 import { claudeOpenRequest } from "../tests/support/open-request";
-import { paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
-import contribute from "../index.server";
+import { paseoHome, paseoHost, pluginHost, startEntry } from "../tests/support/plugin-host";
 import { createHash } from "node:crypto";
 import { readManifest, readState } from "../tests/support/stored-files";
 
@@ -217,17 +216,14 @@ test("a startup recovery held at the file system holds no state change, and its 
   reporter.assertReports([{ subject: "recovery", error: failure }]);
 });
 
-// The plugin itself, as Paseo runs it: the cleanup contribute() returns is the
+// The plugin itself, as Paseo runs it: the cleanup its entry returns is the
 // stop the host awaits before it starts the next instance.
 async function plugin(scope: CleanupScope, files: DurableFiles) {
   const home = await paseoHome(scope, "compact-cleanup-");
   const { server, hook } = pluginHost();
   // What the plugin logs; a test fails on an entry it did not expect.
   const reporter = testReporter(scope);
-  const cleanup = contribute(server, { files, log: reporter.log });
-  let stopping: Promise<void> | undefined;
-  const stop = () => stopping ??= cleanup();
-  scope.defer(stop);
+  const stop = startEntry(scope, server, { files, log: reporter.log });
   const request = claudeOpenRequest(home);
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
   const manifest = join(home, "plugin-data", "auto-compact-for-claude", "observers",
