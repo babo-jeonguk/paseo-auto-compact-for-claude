@@ -80,21 +80,28 @@ test("the entry runs its pass every ten seconds on the timers it is given, and i
   await f.signal.until(() => f.host.settingsReads === 1);
   // A request hands the entry its host, so the pass observes conversations too.
   assert.deepEqual(await f.host.handler(operationRpc)({ operationId: "none" }, { paseo: f.paseo }), { operation: null });
+  // A settings change runs one tick of its own at once; it arms no timer and
+  // does not move the pass.
+  f.host.settingsChanged();
+  await f.signal.until(() => f.host.settingsReads === 2);
+  await f.clock.to(f.clock.timers.now());
+  assert.equal(f.listings, 0, "a settings change observes no conversation");
+  assert.deepEqual(f.intervals.map(interval => interval.ms), [TICK_INTERVAL_MS], "and arms no interval");
   await f.clock.to(TICK_INTERVAL_MS - 1);
-  assert.equal(f.host.settingsReads, 1, "no tick before ten seconds");
+  assert.equal(f.host.settingsReads, 2, "no tick before ten seconds");
   assert.equal(f.listings, 0, "no observation before ten seconds");
   // At ten seconds one tick reads the settings for the reservations it may
   // send, and one observation, the first a full scan, lists the conversations.
   await f.clock.to(TICK_INTERVAL_MS);
-  await f.signal.until(() => f.host.settingsReads === 2 && f.listings === 1);
+  await f.signal.until(() => f.host.settingsReads === 3 && f.listings === 1);
   assert.deepEqual(f.reads, [], "a full scan reads no held conversation on its own");
   await f.clock.to(2 * TICK_INTERVAL_MS - 1);
-  assert.equal(f.host.settingsReads, 2, "no second tick before twenty seconds");
+  assert.equal(f.host.settingsReads, 3, "no second tick before twenty seconds");
   assert.deepEqual(f.reads, [], "no second observation before twenty seconds");
   // At twenty seconds the next tick, and an observation that reads the
   // conversation holding a reservation, since the full scan is a minute apart.
   await f.clock.to(2 * TICK_INTERVAL_MS);
-  await f.signal.until(() => f.host.settingsReads === 3 && f.reads.length === 1);
+  await f.signal.until(() => f.host.settingsReads === 4 && f.reads.length === 1);
   assert.deepEqual(f.reads, ["a"]);
   assert.equal(f.listings, 1);
   // Stopping clears the very interval that ran both passes.

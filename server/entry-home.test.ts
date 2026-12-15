@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { access } from "node:fs/promises";
-import { delimiter, join } from "node:path";
+import { delimiter, isAbsolute, join, relative } from "node:path";
 import contribute from "../index.server";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { hostAgent, paseoHome, paseoHost, pluginHost, userHome } from "../tests/support/plugin-host";
@@ -38,5 +38,7 @@ for (const [setting, homeOf] of [
     const data = join(home, "plugin-data", "auto-compact-for-claude");
     const { observer } = await stateAndObserver(scope, await scope.folder("compact-entry-cwd-"));
     await access(join(data, "state.json"));
-    assert.ok(observer.startsWith(join(data, "observers")), `${observer} is under ${data}`);
+    await access(observer);
+    const within = relative(join(data, "observers"), observer);
+    assert.ok(within !== "" && !within.startsWith("..") && !isAbsolute(within), `${observer} is inside ${data}/observers`);
   });
