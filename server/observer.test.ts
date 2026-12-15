@@ -33,7 +33,7 @@ import { anInstanceOf, assertSame, sameAs } from '../tests/support/same';
 import type { GatewayAgent } from './host';
 import { paseoHost } from '../tests/support/plugin-host';
 import { storedOperation } from '../tests/support/builders';
-import { parseLedger, readManifest, readRequest } from '../tests/support/stored-files';
+import { manifestFile, parseLedger, parseRequest, readManifest, readRequest, requestFile } from '../tests/support/stored-files';
 
 // Orders delivered failures by the file each concerns, for checks whose folders
 // the file system lists in no fixed order. Where a file system error and the
@@ -856,8 +856,8 @@ test('each preparation of a request has its own identity, and retiring one never
   assert.equal((await readRequest(f.directory)).kind, 'prepared');
   assert.equal((await readRequest(f.directory, 'prepared')).request.preparation, second.preparation);
   await f.observer.cancel(second, false);
-  assert.deepEqual(await readRequest(f.directory),
-    { kind: 'settled', id: 'same-operation', preparation: second.preparation },
+  assert.deepEqual((await requestFile(f.directory)).written,
+    { id: 'same-operation', preparation: second.preparation, status: 'settled' },
     'the retired request still names the preparation it retired');
 });
 
@@ -996,7 +996,7 @@ test('requests an earlier instance left prepared are retired as decided, once, a
   const offered: unknown[] = [];
   await next.recoverPrepared(request => { offered.push(request); return { sent: false }; });
   assert.deepEqual(offered, [{ id: 'left', preparation: left.preparation }]);
-  assert.deepEqual(await readRequest(f.directory), { kind: 'settled', id: 'left', preparation: left.preparation });
+  assert.deepEqual((await requestFile(f.directory)).written, { id: 'left', preparation: left.preparation, status: 'settled' });
   await next.recoverPrepared(() => assert.fail('a retired request is not offered again'));
   // A preparation this instance made is its own attempt's to retire.
   const own = await next.prepare(f.agent, false, 1_030_000, 'own').ready;
@@ -1009,7 +1009,7 @@ test('requests an earlier instance left prepared are retired as decided, once, a
   await later.recoverPrepared(() => null);
   assert.equal((await readRequest(f.directory)).kind, 'prepared');
   await later.recoverPrepared(() => ({ sent: true }));
-  assert.deepEqual(await readRequest(f.directory), { kind: 'cancelled', id: 'observed', preparation: kept.preparation });
+  assert.deepEqual((await requestFile(f.directory)).written, { id: 'observed', preparation: kept.preparation, status: 'cancelled' });
 });
 
 test('a native record from another preparation of the same operation settles nothing; one naming none still does', async (t) => {
@@ -1046,12 +1046,12 @@ test('a retirement counts only a record of its own preparation as Claude having 
   // A retry, sent and never observed: its late /compact must stay refused.
   const second = await f.observer.prepare(f.agent, true, 1_030_000, 'operation').ready;
   await f.observer.cancel(second, true);
-  assert.deepEqual(await readRequest(f.directory), { kind: 'cancelled', id: 'operation', preparation: second.preparation });
+  assert.deepEqual((await requestFile(f.directory)).written, { id: 'operation', preparation: second.preparation, status: 'cancelled' });
   // Startup recovery retires a leftover by the same rule.
   const third = await f.observer.prepare(f.agent, true, 1_030_000, 'operation').ready;
   const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
   await next.recoverPrepared(() => ({ sent: true }));
-  assert.deepEqual(await readRequest(f.directory), { kind: 'cancelled', id: 'operation', preparation: third.preparation });
+  assert.deepEqual((await requestFile(f.directory)).written, { id: 'operation', preparation: third.preparation, status: 'cancelled' });
 });
 
 test('a live record of another preparation is no answer yet, whatever its revision', async (t) => {
@@ -1254,8 +1254,8 @@ test('a retirement asked for before its preparation lands runs once it has, and 
   held.release();
   const prepared = await preparation.ready;
   await retiring;
-  assert.deepEqual(await readRequest(f.directory),
-    { kind: 'settled', id: 'operation', preparation: prepared.preparation });
+  assert.deepEqual((await requestFile(f.directory)).written,
+    { id: 'operation', preparation: prepared.preparation, status: 'settled' });
 });
 
 test('retiring a preparation that never reached the request file changes nothing', async (t) => {
@@ -1366,13 +1366,13 @@ test('a preparation that published before its temporary file failed to go is sti
     // Asked for after the failed one, so it lands before that one's retirement.
     const next = newer ? f.observer.prepare(f.agent, false, 1_030_000, 'newer') : null;
     await published.retire(false);
-    const request = await readRequest(f.directory);
+    const request = await requestFile(f.directory);
     if (next) {
       const prepared = await next.ready;
-      assert.ok(request.kind === 'prepared', 'the newer preparation is not retired');
-      assert.equal(request.request.preparation, prepared.preparation);
+      assert.ok(request.parsed.kind === 'prepared', 'the newer preparation is not retired');
+      assert.equal(request.parsed.request.preparation, prepared.preparation);
     } else {
-      assert.deepEqual(request, { kind: 'settled', id: 'published', preparation: landed.request.preparation });
+      assert.deepEqual(request.written, { id: 'published', preparation: landed.request.preparation, status: 'settled' });
     }
   }
 });
@@ -1408,10 +1408,10 @@ test('a session still running any released observer is read while its newer laun
 test('a newer launch Paseo has not started yet reads the live launch it was opened over', async (t) => {
   const f = await fixture(cleanupScope(t));
   const newer = await openAfterUpdate(f);
-  const manifest = await readManifest(f.parent);
-  assert.equal(manifest.launchId, basename(newer));
-  assert.deepEqual(manifest.previous, { launchId: f.manifest.launchId, build: OLDER_BUILD });
-  assert.equal(manifest.preparedOver, null, 'a new launch is published over no generation');
+  const manifest = await manifestFile(f.parent);
+  assert.equal(manifest.parsed.launchId, basename(newer));
+  assert.deepEqual(manifest.written.previous, { launchId: f.manifest.launchId, build: OLDER_BUILD });
+  assert.equal(manifest.parsed.preparedOver, null, 'a new launch is published over no generation');
   const current = await f.observer.read('a');
   assert.ok(current.kind === 'ledger', `the running launch is read, not ${current.kind}`);
   assert.equal(current.directory, f.directory);
@@ -1473,20 +1473,20 @@ test('a new launch remembers the last launch that ran before it, until it has ru
   const f = await fixture(cleanupScope(t));
   const ran = { launchId: f.manifest.launchId, build: OLDER_BUILD };
   await openAfterUpdate(f);
-  assert.deepEqual((await readManifest(f.parent)).previous, ran);
+  assert.deepEqual((await manifestFile(f.parent)).written.previous, ran);
   // The second launch never ran, so the third is opened over the first.
   await openAfterUpdate(f);
-  assert.deepEqual((await readManifest(f.parent)).previous, ran, 'carried over a launch that never ran');
+  assert.deepEqual((await manifestFile(f.parent)).written.previous, ran, 'carried over a launch that never ran');
   assert.equal((await f.observer.read('a')).kind, 'ledger', 'and the first launch is still read');
   const third = present((await readManifest(f.parent)).launchId, 'the third launch');
   await writeFile(join(f.parent, third, 'ledger.json'), JSON.stringify({ ...f.ledger, launchId: third }));
   await openAfterUpdate(f);
-  assert.deepEqual((await readManifest(f.parent)).previous, { launchId: third, build: OLDER_BUILD },
+  assert.deepEqual((await manifestFile(f.parent)).written.previous, { launchId: third, build: OLDER_BUILD },
     'a launch that has written replaces it');
   // A newest launch whose ledger is gone never ran either.
   await rm(join(f.parent, (await readManifest(f.parent)).launchId, 'ledger.json'));
   await openAfterUpdate(f);
-  assert.deepEqual((await readManifest(f.parent)).previous, { launchId: third, build: OLDER_BUILD });
+  assert.deepEqual((await manifestFile(f.parent)).written.previous, { launchId: third, build: OLDER_BUILD });
   // A conversation's first launch is opened over nothing.
   const { request: opened } = await setUp(f.observer, { ...f.request, agentId: 'b' });
   const first = await readManifest(dirname(dirname(pluginDirectory(opened.env))));
@@ -1640,12 +1640,13 @@ test('an open of a conversation whose newest launch has this build reuses it and
   // follows, whose admission refuses it as a restarted query.
   const prepared = await f.observer.prepare(f.agent, false, 1_030_000).ready;
   const before = await contents();
-  assert.equal((await readRequest(f.directory, 'prepared')).request.preparation, prepared.preparation);
+  assert.equal(parseRequest(present(before[4], 'the request read before'), 'the request read before', 'prepared').request.preparation,
+    prepared.preparation);
   f.advance(5_000);
   assert.deepEqual(await openSession(f.observer, f.request), { kind: 'opened', request: f.prepared, reuseFaults: [] },
     'the same request, so Paseo sees an unchanged launch');
   assert.deepEqual((await readdir(f.parent)).sort(), ['current.json', f.manifest.launchId, 'receipts'].sort());
-  assert.deepEqual(await readManifest(f.parent), { launchId: f.manifest.launchId, build: observerAsset.version,
+  assert.deepEqual((await manifestFile(f.parent)).written, { launchId: f.manifest.launchId, build: observerAsset.version,
     preparedAt: 1_005_000, preparedOver: 'generation-1' });
   assert.deepEqual(await contents(), before, 'nothing but the manifest is written');
   assert.equal((await ledgerOf(f.observer)).generation, 'generation-1', 'the running process is still read');
@@ -1675,14 +1676,14 @@ test('a newest launch that ended or never ran is reused too, and remembers the e
   const reopened = await setUp(f.observer, f.request);
   assert.equal(launchOf(reopened.request.env), basename(newer));
   assert.deepEqual(reopened.reuseFaults, []);
-  assert.deepEqual(await readManifest(f.parent), { launchId: basename(newer), build: observerAsset.version,
+  assert.deepEqual((await manifestFile(f.parent)).written, { launchId: basename(newer), build: observerAsset.version,
     preparedAt: 1_002_000, previous: ran, preparedOver: null });
   assert.equal((await ledgerOf(f.observer)).launchId, f.manifest.launchId, 'the earlier launch is still the running one');
   // Once it has written, reusing it forgets the earlier launch.
   const ledger = { ...f.ledger, launchId: basename(newer), generation: 'newer-generation', updatedAt: f.now() };
   await writeFile(join(newer, 'ledger.json'), JSON.stringify(ledger));
   await setUp(f.observer, f.request);
-  assert.deepEqual(await readManifest(f.parent), { launchId: basename(newer), build: observerAsset.version,
+  assert.deepEqual((await manifestFile(f.parent)).written, { launchId: basename(newer), build: observerAsset.version,
     preparedAt: 1_002_000, preparedOver: 'newer-generation' });
 });
 
@@ -1699,7 +1700,7 @@ test('a newest launch with a missing part is not reused, and nothing is reported
     assert.deepEqual(opened.reuseFaults, [], part || 'the launch folder');
     // A launch whose ledger is gone never ran, so nothing is remembered.
     const ranBefore = part !== '' && part !== 'ledger.json';
-    assert.deepEqual((await readManifest(f.parent)).previous,
+    assert.deepEqual((await manifestFile(f.parent)).written.previous,
       ranBefore ? { launchId: f.manifest.launchId, build: observerAsset.version } : undefined, part || 'the launch folder');
   }
 });
@@ -1716,7 +1717,7 @@ test('a newest launch with a linked part is not reused, and the link is reported
     assert.notEqual(launchOf(opened.request.env), f.manifest.launchId, name);
     assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path })], name);
     // The linked launch may have run, so the new one is opened over it.
-    assert.deepEqual((await readManifest(f.parent)).previous,
+    assert.deepEqual((await manifestFile(f.parent)).written.previous,
       { launchId: f.manifest.launchId, build: observerAsset.version }, name);
   }
 });
@@ -1734,7 +1735,7 @@ test('a newest launch with a part of the wrong kind is not reused, and only that
     assert.notEqual(launchOf(opened.request.env), f.manifest.launchId, name);
     assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path })], name);
     // The broken launch may have run, so the new one is opened over it.
-    assert.deepEqual((await readManifest(f.parent)).previous,
+    assert.deepEqual((await manifestFile(f.parent)).written.previous,
       { launchId: f.manifest.launchId, build: observerAsset.version }, name);
   }
 });
@@ -1750,7 +1751,7 @@ test('a never-run newest launch with a broken part keeps remembering the launch 
     const opened = await setUp(f.observer, f.request);
     assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path })], part);
     // Its ledger still says it never ran, so the launch it was opened over is carried.
-    assert.deepEqual((await readManifest(f.parent)).previous, { launchId: f.manifest.launchId, build: OLDER_BUILD }, part);
+    assert.deepEqual((await manifestFile(f.parent)).written.previous, { launchId: f.manifest.launchId, build: OLDER_BUILD }, part);
     assert.equal((await ledgerOf(f.observer)).launchId, f.manifest.launchId, `${part}: the running launch is still read`);
   }
 });
@@ -1763,7 +1764,7 @@ test('a newest launch whose folder cannot be searched is one fault, the same one
   const ledger = join(f.directory, 'ledger.json');
   const opened = await setUp(f.observer, f.request);
   assertSame(opened.reuseFaults, [anInstanceOf(ObserverFileFault, { path: ledger })]);
-  assert.deepEqual((await readManifest(f.parent)).previous, { launchId: f.manifest.launchId, build: observerAsset.version });
+  assert.deepEqual((await manifestFile(f.parent)).written.previous, { launchId: f.manifest.launchId, build: observerAsset.version });
   assertSame(await f.observer.read('a').then(() => null, (error: unknown) => error),
     anInstanceOf(ObserverFileFault, { path: ledger }));
 });
@@ -1850,7 +1851,7 @@ test('a newest ledger that cannot say what its observer checked, that this build
     const opened = await setUp(f.observer, f.request);
     assert.notEqual(launchOf(opened.request.env), f.manifest.launchId, name);
     assert.deepEqual(opened.reuseFaults, [], `${name}: nothing is reported`);
-    assert.deepEqual((await readManifest(f.parent)).previous,
+    assert.deepEqual((await manifestFile(f.parent)).written.previous,
       { launchId: f.manifest.launchId, build: observerAsset.version }, `${name}: the launch may have run`);
   }
   // A ledger this build's reader refuses is a fault, reported once, though its
