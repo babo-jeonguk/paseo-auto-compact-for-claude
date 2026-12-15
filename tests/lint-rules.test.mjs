@@ -6,6 +6,7 @@ import tseslint from 'typescript-eslint';
 import ts from 'typescript';
 import { ESLint, Linter } from 'eslint';
 import { projectRules, ruleGroups, typedRules } from '../eslint.config.mjs';
+import pluginQuery from '@tanstack/eslint-plugin-query';
 
 // The project rules are syntax selectors, so they are checked without type
 // information against the files they are scoped to, each parsed with the
@@ -1109,4 +1110,25 @@ test('the observer and the shared modules it embeds use only the globals Claude\
       passes(file, code);
   }
   passes('server/a.ts', 'process.env.HOME;');
+});
+
+// The client's components follow React's rules of hooks and list every value
+// an effect reads; its queries follow TanStack Query's recommended rules, each
+// as an error. The React Compiler's rules are not taken, and code that is not
+// the client takes none of these.
+test("the client is held to the rules of hooks and TanStack Query's recommended rules", async () => {
+  const eslint = new ESLint({ cwd: root });
+  const queryRules = pluginQuery.configs['flat/recommended'].flatMap(entry => Object.keys(entry.rules ?? {}));
+  assert.ok(queryRules.length > 0, "TanStack Query's recommended rules");
+  for (const file of ['client/a.tsx', 'client/nested/a.ts', 'index.client.tsx', 'client/nested/a.test.tsx']) {
+    const { rules } = await eslint.calculateConfigForFile(join(root, file));
+    assert.deepEqual(Object.keys(rules).filter(name => name.startsWith('react-hooks/')).sort(),
+      ['react-hooks/exhaustive-deps', 'react-hooks/rules-of-hooks'], file);
+    for (const rule of ['react-hooks/exhaustive-deps', 'react-hooks/rules-of-hooks', ...queryRules])
+      assert.equal(rules[rule]?.[0], 2, `${file}: ${rule}`);
+  }
+  for (const file of ['server/a.ts', 'shared/a.ts', 'index.server.ts', 'scripts/a.ts', 'tests/a.test.mjs']) {
+    const { rules } = await eslint.calculateConfigForFile(join(root, file));
+    assert.deepEqual(Object.keys(rules).filter(name => /^(react-hooks|@tanstack)\//.test(name)), [], file);
+  }
 });
