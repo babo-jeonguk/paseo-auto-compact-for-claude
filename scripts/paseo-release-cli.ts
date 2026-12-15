@@ -23,6 +23,7 @@ import {
   type DistTags,
   type WatchIssue,
 } from "./paseo-release";
+import { waitAll } from "../shared/wait-all";
 
 const TAGS_URL = "https://registry.npmjs.org/-/package/@getpaseo%2Fcli/dist-tags";
 const LABEL = "paseo-release";
@@ -45,7 +46,7 @@ async function readIssues(): Promise<WatchIssue[]> {
 export async function main(argv: string[]): Promise<void> {
   const dryRun = argv.includes("--dry-run");
   const owner = process.env.GITHUB_REPOSITORY_OWNER || undefined;
-  const [tags, tested, issues] = await Promise.all([fetchTags(), readTested(), readIssues()]);
+  const [tags, tested, issues] = await waitAll([fetchTags(), readTested(), readIssues()]);
   const actions = planActions(tags, tested, issues);
   console.log(JSON.stringify({ tags, tested, issues, actions }));
   if (dryRun) return;

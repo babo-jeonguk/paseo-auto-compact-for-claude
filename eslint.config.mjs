@@ -87,7 +87,7 @@ const heldStep = 'A test holds a step the code under test waits on through held(
   'runner\'s bound. A resolver captured out of a promise executor or taken from Promise.withResolvers is held by ' +
   'nothing (CODING_STANDARDS.md "Tests").';
 const discardedPromise = 'void discards a value, and a promise it discards has no owner: its failure goes nowhere. ' +
-  'Await the promise where its outcome is observed, or hand it to its owner (CODING_STANDARDS.md "Tests").';
+  'Await the promise where its outcome is observed, or hand it to its owner (CODING_STANDARDS.md "Errors are classified").';
 const definiteAssignment = 'A definite assignment asserts a value present instead of letting the type checker see ' +
   'it set: initialize it, narrow it or handle the case where it is not (CODING_STANDARDS.md "General path first").';
 const looseMatcher = 'A test names an error by its type, its code or fields, or, when the test made it, by ' +
@@ -359,8 +359,9 @@ const realClockRules = [{
   selector: `MemberExpression${globalObject("Date")}${writtenKey("now")}`,
   message: ambient,
 }];
+const randomSelector = `MemberExpression${globalObject("Math")}${writtenKey("random")}`;
 const randomRules = [{
-  selector: `MemberExpression${globalObject("Math")}${writtenKey("random")}`,
+  selector: randomSelector,
   message: ambient,
 }];
 // The client reads time only through its shared clock, so one clock decides
@@ -372,16 +373,25 @@ const clientClockRules = [{
   selector: `MemberExpression${globalObject("Date")}${writtenKey("now")}`,
   message: clientClock,
 }];
+// The client's operation IDs are its one source of randomness, owned by
+// client/operation-id.ts, so every other client module takes its IDs as given.
+const clientRandom = 'The client takes a random number only in client/operation-id.ts, the one module where ' +
+  'operation IDs get their randomness, so every other client module takes the ID source it is given ' +
+  '(CODING_STANDARDS.md "Decisions apart from effects").';
+const clientRandomRules = [{
+  selector: randomSelector,
+  message: clientRandom,
+}];
 
-// A built-in promise combinator, by name or with a written key, called or
-// taken as a value, or destructured from Promise (also through the global
-// object with a written key). One reached through another name is left to
+// A built-in promise combinator on Promise (also through the global object
+// with a written key), by name or with a written key, called or taken as a
+// value, or destructured from it. One reached through another name is left to
 // review.
 const combinators = "/^(all|allSettled|race|any)$/";
 const promiseAt = (path) => `:matches([${path}name='Promise'], ` +
   `[${path}object.name=/^global(This)?$/]${writtenKey("Promise", path)})`;
 const combinatorRules = [{
-  selector: `MemberExpression[object.name='Promise']${writtenKeyMatching(combinators)}, ` +
+  selector: `MemberExpression${promiseAt("object.")}${writtenKeyMatching(combinators)}, ` +
     `:matches(VariableDeclarator${promiseAt("init.")} > ObjectPattern.id, ` +
     `AssignmentExpression${promiseAt("right.")} > ObjectPattern.left) > Property${writtenAt("key", combinators)}`,
   message: combinedWait,
@@ -524,13 +534,14 @@ const modLoaderRules = [
 ];
 
 const serverSyntax = [...namedTimingRules, ...unitLiteralRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
-  ...definiteRules, ...realClockRules, ...randomRules, ...doubleAssertionRules];
+  ...definiteRules, ...realClockRules, ...randomRules, ...voidRules, ...doubleAssertionRules];
 const scriptSyntax = [...namedTimingRules, ...unitLiteralRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
-  ...discardedOutcomeRules, ...doubleAssertionRules];
+  ...voidRules, ...combinatorRules, ...doubleAssertionRules];
 // What the client ends with; the client's one real clock takes this list less
-// its clock rule.
-const clientSyntax = [...namedTimingRules, ...unitLiteralRules, ...droppedErrorRules, ...discardedOutcomeRules, ...plainErrorRules,
-  ...definiteRules, ...clientClockRules, ...doubleAssertionRules];
+// its clock rule, and its operation-ID module takes this list less its random
+// rule.
+const clientSyntax = [...namedTimingRules, ...unitLiteralRules, ...droppedErrorRules, ...plainErrorRules,
+  ...definiteRules, ...clientClockRules, ...clientRandomRules, ...combinatorRules, ...voidRules, ...doubleAssertionRules];
 const without = (rules, boundary) => rules.filter(rule => rule !== boundary);
 
 // A later entry's no-restricted-syntax replaces an earlier one's for the same
@@ -597,6 +608,12 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...without(clientSyntax, clientClockRules[0])] },
   },
   {
+    // client/operation-id.ts, the client's one module that takes a random
+    // number (CODING_STANDARDS.md "Decisions apart from effects").
+    files: ["client/operation-id.ts"],
+    rules: { "no-restricted-syntax": ["error", ...without(clientSyntax, clientRandomRules[0])] },
+  },
+  {
     files: ["scripts/**"],
     ignores: tests,
     rules: { "no-restricted-syntax": ["error", ...scriptSyntax] },
@@ -614,7 +631,7 @@ export const projectRules = [
     files: ["index.server.ts"],
     rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...unitLiteralRules, ...serverRealTimeRules,
       ...combinatorRules,
-      ...plainErrorRules, ...definiteRules, ...droppedErrorRules, ...doubleAssertionRules] },
+      ...plainErrorRules, ...definiteRules, ...droppedErrorRules, ...voidRules, ...doubleAssertionRules] },
   },
   {
     files: server,
@@ -658,8 +675,8 @@ export const projectRules = [
 // ends with.
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
   sharedMockTimersRules, namedTimingRules, unitLiteralRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
-  realClockRules, randomRules, clientClockRules, globalTimer, delayedTimeout, droppedErrorRules, discardedOutcomeRules,
-  capturedResolverRules, capturedResolver, voidRules, doubleAssertionRules, modGlobalRules, modLoaderRules };
+  realClockRules, randomRules, clientClockRules, clientRandomRules, globalTimer, delayedTimeout, droppedErrorRules,
+  discardedOutcomeRules, capturedResolverRules, capturedResolver, voidRules, doubleAssertionRules, modGlobalRules, modLoaderRules };
 
 // Rules that read types, so they apply where type information is: every
 // TypeScript file.
@@ -703,6 +720,7 @@ export default defineConfig([
     rules: {
       // node:test runs and awaits the promise `test` and `describe` return.
       "@typescript-eslint/no-floating-promises": ["error", {
+        ignoreVoid: false,
         allowForKnownSafeCalls: [
           { from: "package", package: "node:test", name: ["test", "describe", "it", "suite"] },
         ],
