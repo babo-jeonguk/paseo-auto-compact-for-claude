@@ -89,7 +89,6 @@ export function createGateway(options: {
 }) {
   const { observer, timers } = options;
   const now = options.now;
-  const pending = new Map<string, { turnId: string | null }>();
   const busy = new Set<string>();
   // One writer of a conversation's native request at a time: a turn ends with
   // its last write, not with the wait on it. The observer's own file work runs
@@ -282,6 +281,13 @@ export function createGateway(options: {
     // timeline loss revokes its boundary. The two events can arrive in either order.
     const commandTurns = new Set<string>();
     const failedTurns = new Set<string>();
+    // This attempt's answer to a turn's end, registered while it runs: whether
+    // the turn is the command's, and a failed one is remembered.
+    const completion = (event: End) => {
+      if (!armed || !event.turnId) return false;
+      if (event.outcome.kind !== "completed") failedTurns.add(event.turnId);
+      return commandTurns.has(event.turnId);
+    };
     const turnFailure = (): CompactOutcome | undefined => {
       if (Array.from(commandTurns).some(turnId => failedTurns.has(turnId)))
         return { status: "failed", reason: "compaction_failed", detail: "Compact turn failed or was cancelled; no automatic retry" };
@@ -334,12 +340,7 @@ export function createGateway(options: {
         ...(operation.preparation ? { preparation: operation.preparation } : {}) };
       evidence.native = nativeEvidence;
       await checkpoint(true);
-      pending.set(agentId, entry);
-      completions.set(agentId, event => {
-        if (!armed || !event.turnId) return false;
-        if (event.outcome.kind !== "completed") failedTurns.add(event.turnId);
-        return commandTurns.has(event.turnId);
-      });
+      completions.set(agentId, completion);
       subscription = ref.timeline.subscribe(({ event }) => {
         if (!armed) return;
         if (LOST_VIEW.has(event.type)) { losses++; pinned = null; }
@@ -470,10 +471,7 @@ export function createGateway(options: {
       armed = false;
       // Faults the attempt heard but did not act on are its owner's, once.
       if (lastFault) execution.fault(lastFault.error);
-      if (pending.get(agentId) === entry) {
-        completions.delete(agentId);
-        pending.delete(agentId);
-      }
+      if (completions.get(agentId) === completion) completions.delete(agentId);
       const cleanupMs = options.cleanupTimeoutMs ?? CLEANUP_TIMEOUT_MS;
       // A preparation that outlives the wait on it is still retired once it
       // lands while the plugin runs; the cleanup wait bounds waiting, it does
@@ -507,9 +505,6 @@ export function createGateway(options: {
     gateway,
     attach(value: Api) { api = value; },
     connected: () => api !== null,
-    ownTurn(agentId: string, turnId: string | null) {
-      return turnId !== null && pending.get(agentId)?.turnId === turnId;
-    },
     ended(event: End) { return completions.get(event.agent.id)?.(event) ?? false; },
     stop() {
       stopped = true;

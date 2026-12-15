@@ -119,12 +119,12 @@ export default function contribute(server: ServerHost,
     // reports a premature turn end during overlapping compaction/input. Turn ends
     // observe one agent, the tick watches reservations and pending operations,
     // and a full safety scan catches anything a missed event left unnoticed.
+    // A turn that starts cancels the conversation's reservation; one whose
+    // compaction runs, its own turn included, is left alone by the scheduler.
     releases.push(server.addHook("agent.turn.before", async (event, { paseo }) => {
       host.attach(paseo);
-      if (!host.ownTurn(event.agent.id, event.turnId)) {
-        const subject = conversationSubject(event.agent.id);
-        scheduler.invalidate(event.agent.id).catch(reportAs(subject));
-      }
+      const subject = conversationSubject(event.agent.id);
+      scheduler.invalidate(event.agent.id).catch(reportAs(subject));
     }));
     releases.push(server.addHook("agent.turn.after", async (event, { paseo }) => {
       host.attach(paseo);

@@ -124,8 +124,6 @@ function fixture(
       sends++;
       liveListener?.({ agentId: "a", event: { type: "timeline", turnId: "compact-1",
         item: { type: "user_message", clientMessageId: options.messageId } } });
-      assert.equal(host.ownTurn("a", "compact-1"), true);
-      assert.equal(host.ownTurn("a", "normal-2"), false);
       if (changeSession) native = "native-b";
       for (const item of liveItems)
         liveListener?.({
@@ -440,7 +438,8 @@ async function overlap(scope: CleanupScope, { receipt = { status: 'completed', r
     let ending: Parameters<typeof end>[0] | undefined;
     host.ended = event => {
       ending = event;
-      return host.ownTurn(event.agent.id, event.turnId);
+      // Held until the steered input is seen; the gateway answers it then.
+      return false;
     };
     await send(text, options);
     host.ended = end;
