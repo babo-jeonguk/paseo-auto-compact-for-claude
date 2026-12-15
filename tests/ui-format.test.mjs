@@ -29,6 +29,8 @@ test("token shorthand rejects partial tokens and malformed or unsafe values", ()
     "2e5",
     "Infinity",
     "200kb",
+    "200g",
+    "1.5b",
     "200k extra",
     "1,5m",
     "9007199254740992",

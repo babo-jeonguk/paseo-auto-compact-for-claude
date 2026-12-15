@@ -120,16 +120,18 @@ test("a change reads each of a conversation's queries again when its own read en
   assert.deepEqual(order, ["status 1", "operation 1", "status 2", "operation 2", "status 3"]);
 });
 
-// A query client that finds the conversation's status and fails to read it
-// again: the failure a state change's own reading again can meet.
+// A query client that finds the conversation's status and whose reading again
+// rejects: the rejection the handler's own refetch work can meet. (A query's
+// own failed read does not reject here; the query shows it.) `lookups` counts
+// the queries the handler looked up, which it does at once, in the call.
 const failingClient = failure => {
-  const calls = { invalidations: 0 };
-  const cache = { findAll: () => [{ queryKey: sessionKey("h", "a") }], subscribe: () => () => {} };
+  const calls = { invalidations: 0, lookups: 0 };
+  const cache = { findAll: () => { calls.lookups++; return [{ queryKey: sessionKey("h", "a") }]; }, subscribe: () => () => {} };
   return { calls, client: { getQueryCache: () => cache, isFetching: () => 0,
     invalidateQueries: async () => { calls.invalidations++; throw failure; } } };
 };
 
-test("a change whose reading again fails reaches the client's reporter as a state-changes failure", async () => {
+test("a change whose reading again rejects reaches the client's reporter as a state-changes failure", async () => {
   const failure = new Error("read again failed");
   const { client } = failingClient(failure);
   const reported = changes(), reports = [];
@@ -146,5 +148,7 @@ test("a change to another conversation reads nothing again and reports nothing",
   const { client, calls } = failingClient(new Error("not read"));
   const reports = [];
   stateChangeHandler(client, { hostId: "h", agentId: "a" }, (subject, error) => reports.push([subject, error]))(event("b"));
-  assert.deepEqual([calls.invalidations, reports], [0, []]);
+  // A change it took for this conversation would have looked its queries up
+  // already, within the call.
+  assert.deepEqual([calls.lookups, calls.invalidations, reports], [0, 0, []]);
 });

@@ -222,6 +222,30 @@ test('fake timers: a timeout and an interval due together run in the order they 
   assert.deepEqual(ran, ['interval', 'timeout', 'interval', 'second timeout']);
 });
 
+test('fake timers: a due timer that another due timer clears does not run, whichever kind clears which', async () => {
+  for (const move of ['tick', 'jump']) {
+    // A timeout due first clears an interval due at the same time.
+    const first = fakeTimers();
+    const ranFirst = [];
+    let interval;
+    first.setTimeout(() => { ranFirst.push('timeout'); first.clearInterval(interval); }, 10);
+    interval = first.setInterval(() => ranFirst.push('interval'), 10);
+    await first[move](10);
+    await first[move](10);
+    assert.deepEqual(ranFirst, ['timeout'], `${move}: the cleared interval never runs`);
+    assert.equal(first.pending, 0, move);
+    // An interval due first clears a timeout due at the same time.
+    const second = fakeTimers();
+    const ranSecond = [];
+    let timeout;
+    const kept = second.setInterval(() => { ranSecond.push('interval'); second.clearTimeout(timeout); }, 10);
+    timeout = second.setTimeout(() => ranSecond.push('timeout'), 10);
+    await second[move](10);
+    assert.deepEqual(ranSecond, ['interval'], `${move}: the cleared timeout never runs`);
+    second.clearInterval(kept);
+  }
+});
+
 // The Mod clock adapter, on the shared test clock, as observer tests drive it.
 // Its methods are taken off the adapter, as the observer calls them on `$.clock`.
 const modFixture = () => {

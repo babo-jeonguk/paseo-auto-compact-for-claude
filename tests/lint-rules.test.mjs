@@ -660,9 +660,12 @@ test('server code reads neither the real clock nor a random number', () => {
 // owns where its randomness comes from and every other client module takes the
 // ID source it is given.
 test('the client takes a random number only in its operation-ID module', () => {
-  for (const file of ['client/a.tsx', 'client/nested/a.ts', 'index.client.tsx'])
+  for (const file of ['client/a.tsx', 'client/nested/a.ts', 'index.client.tsx']) {
     for (const code of ['const id = Math.random();', "const random = Math['random'];", 'const r = globalThis.Math.random();'])
       flags(file, code, /client\/operation-id\.ts/);
+    // Another Math member, or a random method of an ID source it was given.
+    for (const code of ['const bound = Math.min(a, b);', 'const id = source.random();']) passes(file, code);
+  }
   passes('client/operation-id.ts', 'const byte = Math.floor(Math.random() * 256);');
 });
 
