@@ -364,8 +364,9 @@ test('server code waits on time only through injected timers', () => {
 // fails after it already failed, and a race leaves the rest running unowned,
 // so server code, the server entry point and the unit tests wait on several
 // works only through waitAll in shared/wait-all.ts.
-test('server code and unit tests combine waits only through waitAll', () => {
+test('product code, scripts and unit tests combine waits only through waitAll', () => {
   for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'index.server.ts', 'server/deadline.ts',
+    'client/a.tsx', 'client/nested/a.ts', 'index.client.tsx', 'scripts/a.ts', 'scripts/a.mjs', 'tests/unit.mjs',
     'server/a.test.ts', 'tests/a.test.mjs', 'client/nested/a.test.tsx', 'tests/support/a.ts', 'tests/support/scope.ts',
     'tests/fixtures/a.generate.mts']) {
     for (const code of [
@@ -380,6 +381,9 @@ test('server code and unit tests combine waits only through waitAll', () => {
       'const { race: first } = globalThis.Promise;',
       "const { any } = global['Promise'];",
       '({ allSettled } = Promise);',
+      'await globalThis.Promise.all(works);',
+      "await globalThis['Promise']['race'](works);",
+      'await global.Promise.any(sources);',
     ]) flags(file, code, /waitAll in shared\/wait-all\.ts/);
     for (const code of [
       'await waitAll([read(), write()]);',
@@ -388,9 +392,10 @@ test('server code and unit tests combine waits only through waitAll', () => {
       'group.all(works);',
       'const { resolve } = Promise;',
       'const { all } = group;',
+      'await helpers.Promise.all(works);',
     ]) passes(file, code);
   }
-  for (const file of ['client/a.tsx', 'scripts/a.ts', 'tests/unit.mjs', 'tests/simulation/a.mjs'])
+  for (const file of ['tests/simulation/a.mjs', 'tests/e2e/a.mjs'])
     passes(file, 'const values = await Promise.all([read(), write()]);');
 });
 
@@ -431,8 +436,9 @@ test('product code, unit tests and the process suites drop no error', () => {
     ]) passes(file, code);
   }
   // Where the combinators are allowed, a discarded allSettled is its own
-  // finding: it keeps every outcome and then drops them all.
-  for (const file of ['client/a.ts', 'index.client.tsx', 'scripts/a.mjs', 'tests/unit.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs']) {
+  // finding: it keeps every outcome and then drops them all. Everywhere else
+  // the combinator rule rejects it.
+  for (const file of ['tests/simulation/a.mjs', 'tests/e2e/a.mjs']) {
     for (const code of ['await Promise.allSettled(works);', 'Promise.allSettled(works);', 'void Promise.allSettled(works);'])
       flags(file, code, dropped);
     passes(file, 'const outcomes = await Promise.allSettled(works);');
@@ -599,9 +605,11 @@ test('unit tests hold a step only through the shared helpers, never with a resol
 });
 
 // A promise discarded with void has no owner: its failure goes nowhere.
-test('unit tests, their support and the fixture generator discard no value with void', () => {
-  const discarded = /void[^]*owner[^]*CODING_STANDARDS\.md "Tests"/;
-  for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'client/nested/a.test.tsx',
+test('no code but the process suites discards a value with void', () => {
+  const discarded = /void[^]*owner/;
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'server/deadline.ts', 'index.server.ts',
+    'client/a.tsx', 'client/nested/a.ts', 'index.client.tsx', 'scripts/a.ts', 'scripts/a.mjs', 'tests/unit.mjs',
+    'server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'client/nested/a.test.tsx',
     'tests/support/a.ts', 'tests/support/scope.ts', 'tests/support/gate.ts', 'tests/fixtures/a.generate.mts']) {
     for (const code of [
       'void run();',
@@ -611,9 +619,10 @@ test('unit tests, their support and the fixture generator discard no value with 
     ]) flags(file, code, discarded);
     for (const code of ['await run();', 'scope.defer(() => stop());']) passes(file, code);
   }
-  for (const file of ['server/a.test.ts', 'client/nested/a.test.tsx', 'tests/support/a.ts', 'tests/fixtures/a.generate.mts'])
+  for (const file of ['server/a.ts', 'client/a.tsx', 'server/a.test.ts', 'client/nested/a.test.tsx', 'tests/support/a.ts',
+    'tests/fixtures/a.generate.mts'])
     for (const code of ['type Done = () => void;', 'function stop(): void {}', 'let done: Promise<void>;']) passes(file, code);
-  for (const file of ['tests/simulation/a.mjs', 'tests/e2e/a.mjs', 'server/a.ts', 'client/a.tsx'])
+  for (const file of ['tests/simulation/a.mjs', 'tests/e2e/a.mjs'])
     passes(file, 'void run();');
 });
 
@@ -646,6 +655,26 @@ test('server code reads neither the real clock nor a random number', () => {
     for (const code of ['const now = Date.now;', 'const id = Math.random();']) passes(file, code);
 });
 
+// An operation ID is the one random value the client makes, so one module
+// owns where its randomness comes from and every other client module takes the
+// ID source it is given.
+test('the client takes a random number only in its operation-ID module', () => {
+  for (const file of ['client/a.tsx', 'client/nested/a.ts', 'index.client.tsx'])
+    for (const code of ['const id = Math.random();', "const random = Math['random'];", 'const r = globalThis.Math.random();'])
+      flags(file, code, /client\/operation-id\.ts/);
+  passes('client/operation-id.ts', 'const byte = Math.floor(Math.random() * 256);');
+});
+
+// Every typed file, product and tests alike, awaits or hands on every promise
+// it makes: void is no way out.
+test('typed code takes no void as handling a promise', async () => {
+  const eslint = new ESLint({ cwd: root });
+  for (const file of ['server/a.ts', 'client/a.tsx', 'index.server.ts', 'index.client.tsx', 'scripts/a.ts', 'server/a.test.ts']) {
+    const config = await eslint.calculateConfigForFile(join(root, file));
+    assert.equal(config.rules['@typescript-eslint/no-floating-promises']?.[1]?.ignoreVoid, false, file);
+  }
+});
+
 // One clock decides every time-based display: the client reads time only
 // through its shared clock, whose one real clock is systemClockTimers in
 // client/clock.ts.
@@ -661,8 +690,6 @@ test('the client reads time only through its shared clock', () => {
     for (const code of [
       'const at = sharedClock.now();',
       'const parsed = Date.parse(row.updatedAt);',
-      // The client's random fallback goes with a later change.
-      'const byte = Math.floor(Math.random() * 256);',
     ]) passes(file, code);
   }
   passes('client/clock.ts', 'export const systemClockTimers = { now: () => Date.now() };');
@@ -994,9 +1021,9 @@ test('each group of files ends with every selector it is meant to have', async (
   const testSupport = [...g.unitTestRules, ...g.sharedMockTimersRules, ...g.droppedErrorRules, ...g.combinatorRules,
     ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules];
   const server = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules,
-    ...g.definiteRules, ...g.realClockRules, ...g.randomRules];
-  const client = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.droppedErrorRules, ...g.discardedOutcomeRules, ...g.plainErrorRules,
-    ...g.definiteRules, ...g.clientClockRules];
+    ...g.definiteRules, ...g.realClockRules, ...g.randomRules, ...g.voidRules];
+  const client = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.droppedErrorRules, ...g.plainErrorRules,
+    ...g.definiteRules, ...g.clientClockRules, ...g.clientRandomRules, ...g.combinatorRules, ...g.voidRules];
   const expected = {
     'server/a.ts': [...server, ...g.droppedErrorRules],
     'shared/a.ts': [...server, ...g.droppedErrorRules],
@@ -1006,15 +1033,16 @@ test('each group of files ends with every selector it is meant to have', async (
     'shared/observer.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
     'shared/queue.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
     'index.server.ts': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
-      ...g.droppedErrorRules],
+      ...g.droppedErrorRules, ...g.voidRules],
     'client/a.tsx': client,
     'client/nested/a.ts': client,
     'index.client.tsx': client,
     'client/clock.ts': client.filter(rule => !g.clientClockRules.includes(rule)),
+    'client/operation-id.ts': client.filter(rule => !g.clientRandomRules.includes(rule)),
     'scripts/a.mjs': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
-      ...g.discardedOutcomeRules],
+      ...g.voidRules, ...g.combinatorRules],
     'tests/unit.mjs': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
-      ...g.discardedOutcomeRules],
+      ...g.voidRules, ...g.combinatorRules],
     'server/a.test.ts': unitTest,
     'server/nested/a.test.ts': unitTest,
     'scripts/a.test.ts': unitTest,

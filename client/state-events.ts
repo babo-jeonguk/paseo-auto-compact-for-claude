@@ -4,6 +4,7 @@ import { stateChangedSubscription } from "../shared/rpc";
 import { waitAll } from "../shared/wait-all";
 import { listKey } from "./format";
 import { sessionKey } from "./session-state";
+import type { ClientReport } from "./report";
 
 export interface StateChangeEvent {
   agentId: string | null;
@@ -62,6 +63,12 @@ export async function refetchChanged(
     await waiting;
     if (!stopped()) await queryClient.invalidateQueries(own, { cancelRefetch: false });
   }));
+}
+
+// The subscription's handler for `view`: each change reads again what it
+// touches, and a failure of that reading again goes to `report`.
+export function stateChangeHandler(queryClient: QueryClient, view: StateChangeView, report: ClientReport) {
+  throw new TypeError(`stateChangeHandler is not written yet (${typeof queryClient}, ${view.hostId}, ${typeof report})`);
 }
 
 export function useStateChanges(view: StateChangeView): boolean {
