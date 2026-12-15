@@ -842,7 +842,8 @@ test('product timer and deadline arguments are named constants', () => {
 // spelling. The module itself names them; tests keep their own values.
 test('product code writes durations and token counts through the units module', () => {
   for (const file of ['server/a.ts', 'shared/a.ts', 'server/deadline.ts', 'server/observer-source.mjs',
-    'shared/observer.ts', 'shared/queue.ts', 'index.server.ts', 'scripts/a.ts', 'scripts/a.mjs', 'tests/unit.mjs']) {
+    'shared/observer.ts', 'shared/queue.ts', 'index.server.ts', 'scripts/a.ts', 'scripts/a.mjs', 'tests/unit.mjs',
+    'client/a.ts', 'client/a.tsx', 'index.client.tsx']) {
     for (const code of [
       'const TICK_MS = 10_000 / 10 * 1000;',
       'const LOOKBACK_MS = 3_600_000;',
@@ -994,7 +995,7 @@ test('each group of files ends with every selector it is meant to have', async (
     ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules];
   const server = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules,
     ...g.definiteRules, ...g.realClockRules, ...g.randomRules];
-  const client = [...g.namedTimingRules, ...g.droppedErrorRules, ...g.discardedOutcomeRules, ...g.plainErrorRules,
+  const client = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.droppedErrorRules, ...g.discardedOutcomeRules, ...g.plainErrorRules,
     ...g.definiteRules, ...g.clientClockRules];
   const expected = {
     'server/a.ts': [...server, ...g.droppedErrorRules],

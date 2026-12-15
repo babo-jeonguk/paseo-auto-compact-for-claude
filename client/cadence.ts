@@ -142,6 +142,12 @@ export function operationPollDelay(input: {
   return sessionPollDelay({ active: input.active, failures: input.failures });
 }
 
+// The unit a countdown of `remaining` milliseconds counts in: its label's unit
+// and the step of its ticks.
+export function countdownUnitMs(remaining: number): number {
+  throw new TypeError(`countdownUnitMs is not written yet (${remaining})`);
+}
+
 export function countdownTickDelay(remaining: number | null): number | null {
   if (remaining === null || remaining <= 0) return null;
   return remaining > 60_000
