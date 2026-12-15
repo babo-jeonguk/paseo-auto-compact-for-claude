@@ -1,5 +1,5 @@
-// The unit-test scripts load TypeScript through this module rather than
-// through tsx directly. tsx keeps a cache of what it compiles in the temp
+// The unit-test scripts, and the simulation and E2E entry points, load
+// TypeScript through this module rather than through tsx directly. tsx keeps a cache of what it compiles in the temp
 // directory and writes each entry asynchronously, inside the test process,
 // after compiling a file it has not cached: on the first run after a file
 // changes, and on every run in CI. drained() rightly reports those writes as
