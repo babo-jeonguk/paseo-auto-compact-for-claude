@@ -48,6 +48,16 @@ test('missing TTL uses a disclosed one-hour default; settings and actual transcr
   assert.equal((await read({ ...request, policy: { ttl: '5m', source: 'settings' } }, null, 'session', now, now))?.source, 'settings');
 });
 
+test('a transcript whose newest write is mixed gives the cache window its five-minute TTL from the transcript', async (t) => {
+  const dir = await cleanupScope(t).folder('compact-ttl-mixed-');
+  const path = join(dir, 'session.jsonl');
+  await writeFile(path, row(1, 10));
+  for (const policy of [{ ttl: null, source: 'default' }, { ttl: '1h', source: 'settings' }] as const)
+    assert.deepEqual(await createCacheReader()({ ...request, policy }, path, 'session', now, now),
+      { ttlMinutes: 5, observedAt: now, mixed: true, source: 'transcript', deadline: request.startedAt + 5 * 60_000 },
+      `stated policy ${policy.ttl}`);
+});
+
 test('read-only replies refresh a recent same-model observation; explicit changed policy overrides an old write', async (t) => {
   const dir = await cleanupScope(t).folder('compact-ttl-read-');
   const path = join(dir, 'session.jsonl'), read = createCacheReader();
@@ -64,7 +74,7 @@ test('read-only replies refresh a recent same-model observation; explicit change
 // one-hour write. A row the scan skips leaves that write (60); a row it took
 // would give its own five-minute write (5); a scan that stopped gives null.
 const older = row(0, 10, { timestamp: new Date(now - 1_000).toISOString() });
-const newest = (change: Record<string, unknown>) => JSON.stringify({ ...JSON.parse(row(10, 0)) as object, ...change }) + '\n';
+const newest = (change: Record<string, unknown>) => row(10, 0, change);
 const usage = (cacheCreation: unknown) => ({ message: { model: 'claude-sonnet-4-6', usage: { cache_creation: cacheCreation } } });
 
 test('a transcript line with a malformed field is skipped, and the scan goes on to older lines', () => {
@@ -80,6 +90,7 @@ test('a transcript line with a malformed field is skipped, and the scan goes on 
     ['a timestamp past the clock tolerance', newest({ timestamp: new Date(now + 1_001).toISOString() })],
     ['a message that is not a record', newest({ message: 'claude-sonnet-4-6' })],
     ['a negative token count', newest(usage({ ephemeral_5m_input_tokens: -1 }))],
+    ['a negative token count beside a positive one', newest(usage({ ephemeral_5m_input_tokens: 10, ephemeral_1h_input_tokens: -1 }))],
     ['a fraction of a token', newest(usage({ ephemeral_5m_input_tokens: 1.5 }))],
     ['a token count written as text', newest(usage({ ephemeral_5m_input_tokens: '10' }))],
     ['an unsafe token count', newest(usage({ ephemeral_5m_input_tokens: 10, ephemeral_1h_input_tokens: 2 ** 53 }))],
