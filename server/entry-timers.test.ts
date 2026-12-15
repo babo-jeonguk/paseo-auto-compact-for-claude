@@ -77,8 +77,9 @@ test("the entry runs its pass every ten seconds on the timers it is given, and i
   await f.signal.until(() => f.host.settingsReads === 1);
   // A request hands the entry its host, so the pass observes conversations too.
   assert.deepEqual(await f.host.handler(operationRpc)({ operationId: "none" }, { paseo: f.paseo }), { operation: null });
-  // A settings change runs one tick of its own at once; it arms no timer and
-  // does not move the pass.
+  // A settings change partway through the period runs one tick of its own at
+  // once; it arms no timer and does not move the pass.
+  await f.clock.to(TICK_INTERVAL_MS / 2);
   f.host.settingsChanged();
   await f.signal.until(() => f.host.settingsReads === 2);
   await f.clock.to(f.clock.timers.now());

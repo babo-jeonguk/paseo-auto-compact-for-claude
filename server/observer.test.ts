@@ -853,7 +853,7 @@ test('each preparation of a request has its own identity, and retiring one never
   // A late retirement of the earlier preparation, by the attempt or by release.
   await f.observer.cancel(first, false);
   await f.observer.release('a', { id: 'same-operation', launchId: first.launchId, preparation: first.preparation }, true);
-  assert.equal((await readRequest(f.directory)).kind, 'prepared');
+  // Still the later preparation's prepared request.
   assert.equal((await readRequest(f.directory, 'prepared')).request.preparation, second.preparation);
   await f.observer.cancel(second, false);
   assert.deepEqual((await requestFile(f.directory)).written,
@@ -1476,15 +1476,16 @@ test('a new launch remembers the last launch that ran before it, until it has ru
   assert.deepEqual((await manifestFile(f.parent)).written.previous, ran);
   // The second launch never ran, so the third is opened over the first.
   await openAfterUpdate(f);
-  assert.deepEqual((await manifestFile(f.parent)).written.previous, ran, 'carried over a launch that never ran');
+  const carried = await manifestFile(f.parent);
+  assert.deepEqual(carried.written.previous, ran, 'carried over a launch that never ran');
   assert.equal((await f.observer.read('a')).kind, 'ledger', 'and the first launch is still read');
-  const third = present((await readManifest(f.parent)).launchId, 'the third launch');
+  const third = carried.parsed.launchId;
   await writeFile(join(f.parent, third, 'ledger.json'), JSON.stringify({ ...f.ledger, launchId: third }));
   await openAfterUpdate(f);
-  assert.deepEqual((await manifestFile(f.parent)).written.previous, { launchId: third, build: OLDER_BUILD },
-    'a launch that has written replaces it');
+  const replaced = await manifestFile(f.parent);
+  assert.deepEqual(replaced.written.previous, { launchId: third, build: OLDER_BUILD }, 'a launch that has written replaces it');
   // A newest launch whose ledger is gone never ran either.
-  await rm(join(f.parent, (await readManifest(f.parent)).launchId, 'ledger.json'));
+  await rm(join(f.parent, replaced.parsed.launchId, 'ledger.json'));
   await openAfterUpdate(f);
   assert.deepEqual((await manifestFile(f.parent)).written.previous, { launchId: third, build: OLDER_BUILD });
   // A conversation's first launch is opened over nothing.

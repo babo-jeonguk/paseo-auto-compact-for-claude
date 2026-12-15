@@ -2606,10 +2606,10 @@ test("a turn that starts while Compact now runs leaves its reservation running, 
         await started({ agent, turnId }, context);
         seen.push(await reservation());
       }
-      checked.changed();
       await observer.writeReceipt(operationId, {
         ...parsed.request, status: "completed", reason: "Native PostCompact", observedAt: parsed.request.preparedAt,
       });
+      checked.changed();
     },
     timeline: {
       subscribe: (listener: typeof emit) => {
