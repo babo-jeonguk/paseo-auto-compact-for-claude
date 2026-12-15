@@ -28,11 +28,13 @@ export function formatTokenThreshold(tokens: number): string {
 export function parseTokenThreshold(input: string): number | null {
   const text = input.trim();
   if (text.length > 64) return null;
-  const match = /^(\d+)(?:\.(\d+))?([km]?)$/i.exec(text);
+  // Any one letter is read as a suffix, and only the table's suffixes are accepted.
+  const match = /^(\d+)(?:\.(\d+))?([a-z]?)$/i.exec(text);
   if (!match) return null;
   const [, whole, fraction = "", suffix] = match;
   if (!suffix && fraction) return null;
   const entry = suffix ? TOKEN_UNITS.find(({ suffix: name }) => name === suffix.toLowerCase()) : undefined;
+  if (suffix && entry === undefined) return null;
   const places = entry ? placesOf(entry.unit) : 0;
   // Shift decimal digits instead of multiplying floats (e.g. 1.001k).
   if (/[1-9]/.test(fraction.slice(places))) return null;

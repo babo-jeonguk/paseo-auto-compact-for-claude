@@ -66,7 +66,9 @@ export async function refetchChanged(
 }
 
 // The subscription's handler for `view`: each change reads again what it
-// touches, and a failure of that reading again goes to `report`.
+// touches, and a rejection of that work goes to `report`. A query whose own
+// read fails does not reject it: the query holds that failure and its screen
+// shows it.
 export function stateChangeHandler(queryClient: QueryClient, view: StateChangeView, report: ClientReport) {
   return (event: StateChangeEvent) => {
     const queries = changedQueries(event, view);
