@@ -1,7 +1,8 @@
 import { knownBlockedReason, knownCommandRefusal, knownCompactReason, knownSkipCause, operationPending, operationRowStatus,
   sentNothing, type CommandResult, type CompactOperation, type CompactReason, type CompactResult, type Row } from "../shared/rpc";
 import type { Settings } from "../shared/settings";
-import { STATUS_FRESH_MS } from "./cadence";
+import { HOUR_MS, MINUTE_MS, SECOND_MS } from "../shared/units";
+import { countdownUnitMs, STATUS_FRESH_MS } from "./cadence";
 import { formatTokenThreshold } from "./format";
 
 export const sessionKey = (hostId: string, agentId: string) =>
@@ -47,7 +48,9 @@ export function compactCompletionNotice(
   return compactOutcomeNotice({ status: tracked.status, code: tracked.code, reason: tracked.reason });
 }
 
-export const INPUT_IDLE_GRACE_MS = 60_000;
+// Pending input normally clears within seconds of a reply ending, so a minute
+// of it with no reply running is stuck, not slow, and the control asks for a check.
+export const INPUT_IDLE_GRACE_MS = MINUTE_MS;
 
 export function canUndoSkip(row: Row, now: number): boolean {
   return row.status === "skipped" && !!row.revision && !!row.undoSkip && row.undoSkip.dueAt > now;
@@ -68,13 +71,16 @@ const compacting = (description: string): Presentation => ({
 // The countdown amount and unit are computed here once; the pill shortens a
 // countdown longer than an hour to whole hours.
 const countdown = (remaining: number, description: string): Presentation => {
-  const seconds = remaining <= 60_000;
-  const amount = seconds ? Math.ceil(remaining / 1000) : Math.ceil(remaining / 60_000);
-  const unit = seconds ? "s" : "m";
+  const unit = countdownUnitMs(remaining);
+  const seconds = unit === SECOND_MS;
+  const amount = Math.ceil(remaining / unit);
+  const labelUnit = seconds ? "s" : "m";
   return {
     kind: "countdown",
-    label: `Compact in ${amount}${unit}`,
-    pill: seconds || amount <= 60 ? `Compact ${amount}${unit}` : `Compact ${Math.floor(amount / 60)}h`,
+    label: `Compact in ${amount}${labelUnit}`,
+    pill: seconds || amount * MINUTE_MS <= HOUR_MS
+      ? `Compact ${amount}${labelUnit}`
+      : `Compact ${Math.floor(amount * MINUTE_MS / HOUR_MS)}h`,
     description,
   };
 };

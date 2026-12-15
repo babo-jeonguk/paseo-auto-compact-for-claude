@@ -529,7 +529,7 @@ const scriptSyntax = [...namedTimingRules, ...unitLiteralRules, ...plainErrorRul
   ...discardedOutcomeRules, ...doubleAssertionRules];
 // What the client ends with; the client's one real clock takes this list less
 // its clock rule.
-const clientSyntax = [...namedTimingRules, ...droppedErrorRules, ...discardedOutcomeRules, ...plainErrorRules,
+const clientSyntax = [...namedTimingRules, ...unitLiteralRules, ...droppedErrorRules, ...discardedOutcomeRules, ...plainErrorRules,
   ...definiteRules, ...clientClockRules, ...doubleAssertionRules];
 const without = (rules, boundary) => rules.filter(rule => rule !== boundary);
 
