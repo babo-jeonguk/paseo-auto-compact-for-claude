@@ -505,6 +505,65 @@ test('product code asserts no value present', () => {
   }
 });
 
+// JSON.parse answers any, and an assertion from any passes the no-unsafe rules,
+// so a cast of a parsed value is rejected by its shape: the parse reached
+// through up to two wrappers that change nothing at run time.
+test('product code and every test reject a cast of a parsed JSON value', () => {
+  const cast = /parsed value is unknown[^]*CODING_STANDARDS\.md "Durable state stays compatible"/;
+  for (const file of ['server/a.ts', 'client/a.tsx', 'scripts/a.ts', 'server/a.test.ts', 'tests/support/a.ts', 'tests/simulation/a.ts']) {
+    for (const code of [
+      'const value = JSON.parse(text) as Foo;',
+      'const value = (JSON.parse(text)) as Foo;',
+      'const value = globalThis.JSON.parse(text) as Foo;',
+      'const value = JSON["parse"](text) as Foo;',
+      'const value = globalThis["JSON"][`parse`](text) as Foo;',
+      'const value = (JSON.parse(text) satisfies unknown) as Foo;',
+      'const value = JSON.parse?.(text) as Foo;',
+      'const value = (JSON?.parse(text) satisfies unknown) as Foo;',
+    ]) flags(file, code, cast);
+    for (const code of [
+      'const value: unknown = JSON.parse(text);',
+      'const value = Schema.parse(JSON.parse(text));',
+      'const value = JSON.parse(text) satisfies unknown;',
+      'const value = parse(text) as Foo;',
+      'const value = Number(JSON.parse(text)) as number;',
+      'const value = JSON.stringify(input) as Text;',
+    ]) passes(file, code);
+  }
+  flags('server/a.ts', 'const value = <Foo>JSON.parse(text);', cast);
+  // A non-null assertion is its own finding outside the process suites.
+  for (const code of ['const value = JSON.parse(text)! as Foo;', 'const value = (JSON.parse(text) satisfies unknown)! as Foo;'])
+    flags('tests/simulation/a.ts', code, cast);
+});
+
+// A unit test starts the plugin's entry only through startEntry, which passes
+// the fake clock's time and timers, so the entry never falls back to real ones.
+test('unit tests and their support start the plugin entry only through startEntry', () => {
+  const entry = /startEntry in tests\/support\/plugin-host\.ts[^]*CODING_STANDARDS\.md "Tests"/;
+  for (const file of ['server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts']) {
+    for (const code of [
+      'import contribute from "../index.server";',
+      'import contribute from "../../index.server.ts";',
+      'import start, { RequestFailed } from "./index.server";',
+      'import * as entry from "../index.server";',
+      'import { default as start } from "../index.server";',
+      'const entry = await import("../index.server");',
+      'const entry = await import(`../index.server.ts`);',
+      'const entry = require("../index.server");',
+      'export { default } from "../index.server";',
+      'export { default as start } from "../index.server";',
+    ]) flags(file, code, entry);
+    for (const code of [
+      'import { RequestFailed } from "../index.server";',
+      'export { RequestFailed } from "../index.server";',
+      'import { startEntry } from "../tests/support/plugin-host";',
+      'import contribute from "../index.client";',
+      'import helper from "../server/index-server-helpers";',
+    ]) passes(file, code);
+  }
+  passes('tests/support/plugin-host.ts', 'import contribute from "../../index.server";');
+});
+
 // A double type assertion tells the type checker a value is any type at all,
 // so a fake or a fixture built that way can drift from what it stands in for
 // without a type error. Product code and every test build a real value of the
@@ -1021,9 +1080,10 @@ test('ordinary comments are not directives', () => {
 test('each group of files ends with every selector it is meant to have', async () => {
   const g = ruleGroups;
   const unitTest = [...g.unitTestRules, ...g.mockTimersRules, ...g.ownTimerFakeRules, ...g.turnWaitRules, ...g.scopeRules,
-    ...g.droppedErrorRules, ...g.combinatorRules, ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules];
+    ...g.droppedErrorRules, ...g.combinatorRules, ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules,
+    ...g.entryStartRules];
   const testSupport = [...g.unitTestRules, ...g.sharedMockTimersRules, ...g.droppedErrorRules, ...g.combinatorRules,
-    ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules];
+    ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules, ...g.entryStartRules];
   const server = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules,
     ...g.definiteRules, ...g.realClockRules, ...g.randomRules, ...g.voidRules];
   const client = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.droppedErrorRules, ...g.plainErrorRules,
@@ -1057,6 +1117,7 @@ test('each group of files ends with every selector it is meant to have', async (
     'tests/support/a.ts': testSupport,
     'tests/support/scope.ts': testSupport.filter(rule => rule !== g.delayedTimeout),
     'tests/support/gate.ts': testSupport.filter(rule => rule !== g.capturedResolver),
+    'tests/support/plugin-host.ts': testSupport.filter(rule => !g.entryStartRules.includes(rule)),
     'tests/simulation/a.mjs': [...g.droppedErrorRules, ...g.discardedOutcomeRules],
     'tests/e2e/a.mjs': [...g.droppedErrorRules, ...g.discardedOutcomeRules],
   };
@@ -1065,9 +1126,9 @@ test('each group of files ends with every selector it is meant to have', async (
     const config = await eslint.calculateConfigForFile(join(root, file));
     const [, ...entries] = config.rules['no-restricted-syntax'] ?? [0];
     // Every group, the process suites included, also rejects a double type
-    // assertion.
+    // assertion and a cast of a parsed JSON value.
     assert.deepEqual(entries.map(entry => entry.selector).sort(),
-      [...rules, ...g.doubleAssertionRules].map(rule => rule.selector).sort(), file);
+      [...rules, ...g.doubleAssertionRules, ...g.parsedAssertionRules].map(rule => rule.selector).sort(), file);
     // Every unit test, support module and the generator, and the product
     // reject a non-null assertion.
     const nonNull = !['tests/unit.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'].includes(file);
