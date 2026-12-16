@@ -3,10 +3,11 @@ import { test } from "node:test";
 import { join } from "node:path";
 import { readFile, writeFile } from "node:fs/promises";
 import { systemFiles, type Files } from "../server/files";
-import { recordedFiles } from "./support/recorded-files";
+import { recordedFiles, type RecordedFiles } from "./support/recorded-files";
 import { cleanupScope, type CleanupScope } from "./support/scope";
 import { held } from "./support/gate";
 import { testClock } from "./support/test-clock";
+import { fakeTimers } from "./support/timers";
 import { heldFiles } from "./support/files";
 import { waitAll } from "../shared/wait-all";
 
@@ -119,20 +120,31 @@ test("settling waits for a call in flight, and for the call the code continuing 
   await writing.outcome;
 });
 
-test("a settle with nothing recorded since the last one ended starts no wait", async (t) => {
+// The order in which a settle and a fake timer callback due at once end, the
+// tick started first: its callback runs on the next event-loop turn, so a
+// settle that resolves at once ends first, and one that waits a turn ends
+// after it.
+async function settleOrder(disk: RecordedFiles) {
+  const order: string[] = [];
+  const fake = fakeTimers();
+  fake.setTimeout(() => order.push("turn"), 0);
+  const ticking = fake.tick(0);
+  const settling = disk.settled().then(() => { order.push("settled"); });
+  await waitAll([ticking, settling]);
+  return order;
+}
+
+test("a settle resolves at once when nothing was recorded since the last one, and on a later event-loop turn once a call ended", async (t) => {
   const scope = cleanupScope(t);
   const path = await file(scope);
   const disk = recordedFiles();
-  const fresh = disk.settled();
   assert.equal(disk.busy(), false, "nothing was recorded yet");
-  await fresh;
+  assert.deepEqual(await settleOrder(disk), ["settled", "turn"]);
   assert.equal(await disk.files.readFile(path, "utf8"), "a");
-  const settling = disk.settled();
   assert.equal(disk.busy(), true, "the read ended, and the code after it has not had its turn yet");
-  await settling;
-  const again = disk.settled();
+  assert.deepEqual(await settleOrder(disk), ["turn", "settled"]);
   assert.equal(disk.busy(), false, "nothing was recorded since the last settle");
-  await again;
+  assert.deepEqual(await settleOrder(disk), ["settled", "turn"]);
 });
 
 test("callers that settle at the same time share one wait, busy until it ends", async (t) => {
