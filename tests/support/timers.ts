@@ -85,11 +85,14 @@ export function fakeTimers(start = 0) {
     },
     // Moves the time on by `ms` as an idle event loop would: to each timer's
     // due time in turn, running it there on a later turn, including timers
-    // the callbacks arm that come due before the jump ends.
-    async jump(ms: number) {
+    // the callbacks arm that come due before the jump ends. After each turn,
+    // before it picks the next timer or ends, it waits on `settle` (nothing
+    // by default): the test clock waits there for the disk work in flight.
+    async jump(ms: number, settle: () => Promise<void> = () => Promise.resolve()) {
       const until = time + ms;
       while (true) {
         await turn();
+        await settle();
         const next = earliest(until);
         if (!next) break;
         time = Math.max(time, next[1].at);

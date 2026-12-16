@@ -1,7 +1,67 @@
-import { systemFiles, type Files } from "../../server/files";
+import { createGroup } from "../../server/group";
+import { systemFiles, type FileReader, type Files } from "../../server/files";
 
+// The files a test gives the code under test: `base` (the real file system
+// unless a test wraps it), with every call recorded by name in `calls` and
+// counted as in flight from the call until it settles, a call on a file it
+// opened included. The caller gets the call's own value or rejection, and a
+// call that throws at once still throws.
+//
+// `settled()` resolves at a point where no recorded call is in flight and the
+// code continuing after each call that ended has had an event-loop turn, which
+// may start another call, waited on in turn; when nothing was recorded since it
+// last resolved, it resolves at once. `busy()` says whether it would wait. The
+// test clock waits on it before it moves time, so the disk work the code under
+// test started has ended by the time a timer runs. A hold the test controls
+// belongs outside these files (a wrapper that holds, then calls them), so a
+// move never waits on a step only the test can release.
 export type RecordedFiles = { files: Files; calls: readonly string[]; busy(): boolean; settled(): Promise<void> };
 
 export function recordedFiles(base: Files = systemFiles): RecordedFiles {
-  return { files: base, calls: [], busy: () => { throw new Error("not implemented"); }, settled: () => { throw new Error("not implemented"); } };
+  const group = createGroup();
+  const calls: string[] = [];
+  // Advances as a recorded call starts and as one settles; `seen` is its value
+  // when `settled()` last looked, so a call that started and ended within the
+  // turn it waited is still seen.
+  let activity = 0;
+  let seen = 0;
+  const turn = () => new Promise<void>(resolve => setImmediate(resolve));
+  function record<T>(name: string, call: () => Promise<T>): Promise<T> {
+    calls.push(name);
+    activity++;
+    const work = call();
+    return group.track((async () => {
+      try { return await work; } finally { activity++; }
+    })());
+  }
+  const reader = (file: FileReader): FileReader => ({
+    stat: () => record("stat", () => file.stat()),
+    read: (buffer, offset, length, position) => record("read", () => file.read(buffer, offset, length, position)),
+    close: () => record("close", () => file.close()),
+  });
+  const files: Files = new Proxy(base, {
+    get(target, key) {
+      const value: unknown = Reflect.get(target, key);
+      if (typeof value !== "function") return value;
+      if (key === "open")
+        return (path: string, flags: "r") => record("open", () => target.open(path, flags)).then(reader);
+      return (...args: unknown[]) => record(String(key), (): Promise<unknown> => {
+        const result: unknown = Reflect.apply(value, target, args);
+        return Promise.resolve(result);
+      });
+    },
+  });
+  const busy = () => group.busy() || activity !== seen;
+  return {
+    files,
+    calls,
+    busy,
+    async settled() {
+      while (busy()) {
+        await group.idle();
+        seen = activity;
+        await turn();
+      }
+    },
+  };
 }

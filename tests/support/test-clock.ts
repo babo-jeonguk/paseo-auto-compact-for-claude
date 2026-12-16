@@ -15,6 +15,15 @@ import { recordedFiles, type RecordedFiles } from "./recorded-files";
 // (`stepWall`); `fakeTimers().stepClock` would move the elapsed time the code
 // under test reads from `timers.now()` with it.
 //
+// The clock's `files` record the disk work of the code under test that is
+// given them (tests/support/recorded-files.ts), and every move of the clock
+// waits for that work to end: a tick before it moves, when some is pending,
+// and a jump (so `to`, `endsAt` and `finish` too) before each due timer runs
+// and before it ends, so what a read's continuation does happens before the
+// next timer. A test that moves the clock gives every component it builds
+// these files; disk work they do not record is caught by `drained()` only if
+// it is in flight there.
+//
 // No helper decides when to move time from which fake timers are pending: a
 // test waits on what the code under test did to the fixture's fakes (the
 // change signal `until`, woken by a `recorder` call) and on works it `watch`es,
@@ -34,13 +43,16 @@ export function testClock(start = 1_000_000, disk: RecordedFiles = recordedFiles
   let stepped = 0;
   // Nothing is left to run but what the test holds; see tests/support/drained.ts.
   const drained = drainer();
+  // Moves the time on by `ms` at once, as `timers.tick` does, within the call
+  // when no recorded disk work is pending, and otherwise once it has ended.
+  const tick = (ms: number): Promise<void> => disk.busy() ? disk.settled().then(() => timers.tick(ms)) : timers.tick(ms);
   // Moves the time to `at` on the timers' own clock, running each timer due by
   // then at its due time, as `jump` does, and then everything that work started
   // (`drained()`), so what the test reads next is the state at `at`. A test
   // names the time it moves to.
   async function to(at: number) {
     assert.ok(at >= timers.now(), `the clock moves on, not back from ${timers.now()} to ${at}`);
-    await timers.jump(at - timers.now());
+    await timers.jump(at - timers.now(), disk.settled);
     await drained();
   }
   // Keeps when `work` settles, on the timers' own clock, and wakes the change
@@ -72,13 +84,13 @@ export function testClock(start = 1_000_000, disk: RecordedFiles = recordedFiles
   // way, and the work must have settled by then.
   async function finish<T>(work: Promise<T>, ms: number): Promise<T> {
     const watched = watch(work);
-    await timers.jump(ms);
+    await timers.jump(ms, disk.settled);
     await drained();
     assert.equal(watched.settled, true, `settled within ${ms} ms`);
     return work;
   }
-  return { now: () => start + timers.now() + stepped, timers: scheduled, files: disk.files, disk, tick: (ms: number) => timers.tick(ms),
-    jump: (ms: number) => timers.jump(ms), to, watch, drained, endsAt, finish,
+  return { now: () => start + timers.now() + stepped, timers: scheduled, files: disk.files, disk, tick,
+    jump: (ms: number) => timers.jump(ms, disk.settled), to, watch, drained, endsAt, finish,
     // Moves the wall clock `now()` alone by `ms` (back when negative), as a
     // clock correction or a sleep does: the elapsed time the timers run on, and
     // every bound and interval measured on it, stays where it is.
