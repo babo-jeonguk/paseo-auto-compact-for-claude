@@ -16,6 +16,10 @@ for (const script of scripts) {
   const at = words.findIndex(word => /^tests\/(simulation|e2e)\/[^/]+\.mjs$/.test(word));
   if (at > 0) entries.set(words[at], words.slice(1, at));
 }
+// The focused tools no package script starts, with the flags docs/testing.md
+// starts them with.
+const focused = new Map(['tests/simulation/restart-reconnect.mjs', 'tests/simulation/lifecycle.mjs',
+  'tests/simulation/browser.mjs'].map(entry => [entry, ['--no-maglev']]));
 
 test('the package scripts start the simulation and E2E entry points this test knows', () => {
   assert.deepEqual([...entries.keys()].sort(), ['tests/e2e/android.mjs', 'tests/e2e/desktop.mjs', 'tests/e2e/run.mjs',
@@ -24,7 +28,7 @@ test('the package scripts start the simulation and E2E entry points this test kn
 
 // --help answers only once every module the entry imports has loaded, so a
 // product module its graph cannot load fails here, as it would in CI.
-for (const [entry, flags] of entries)
+for (const [entry, flags] of [...entries, ...focused])
   test(`${entry} loads every module it imports when started as its callers start it`, async (t) => {
     const scope = cleanupScope(t);
     const { stdout } = await scope.run(process.execPath, [...flags, join(plugin, entry), '--help'], { timeout: 30_000 });
