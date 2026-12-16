@@ -98,9 +98,14 @@ test("the entry runs its pass every ten seconds on the timers it is given, and i
   assert.deepEqual(f.reads, [], "no second observation before twenty seconds");
   // At twenty seconds the next tick, and an observation that reads the
   // conversation holding a reservation, since the full scan is a minute apart.
+  // That observation reads the conversation's observer files on disk, through
+  // the clock's files, so the move ends only once that read has.
+  const diskCalls = f.clock.disk.calls.length;
   await f.clock.to(2 * TICK_INTERVAL_MS);
   await f.signal.until(() => f.host.settingsReads === 4 && f.reads.length === 1);
   assert.deepEqual(f.reads, ["a"]);
+  assert.ok(f.clock.disk.calls.slice(diskCalls).some(name => name === "lstat" || name === "readFile"),
+    "the observation's disk reads went through the clock's files");
   assert.equal(f.listings, 1);
   // Stopping clears the very interval that ran both passes.
   await f.stop();

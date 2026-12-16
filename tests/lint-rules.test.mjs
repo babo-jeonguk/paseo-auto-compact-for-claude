@@ -355,10 +355,47 @@ test('server code waits on time only through injected timers', () => {
       'clearTimeout(handle);',
       'bounded(work, INSPECT_TIMEOUT_MS, timers);',
       'signal.timeout(REGISTRY_TIMEOUT_MS);',
-      "process.getBuiltinModule('node:fs');",
+      "process.getBuiltinModule('node:path');",
       "export { systemTimers } from './deadline';",
     ]) passes(file, code);
   }
+});
+
+// Server code reaches the disk only through the Files it is given, so a test
+// records every disk call the code under test makes and moves fake time only
+// once that work has ended.
+test('server code reaches the disk only through the files it is given', () => {
+  const disk = /systemFiles in server\/files\.ts[^]*CODING_STANDARDS\.md "Decisions apart from effects"/;
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'index.server.ts', 'server/deadline.ts', 'shared/units.ts']) {
+    for (const code of [
+      "import { readFile } from 'node:fs/promises';",
+      "import * as fs from 'node:fs';",
+      "import fs from 'fs';",
+      "import { readFileSync } from 'fs';",
+      "import 'node:fs';",
+      "import type { FileHandle } from 'node:fs/promises';",
+      "export { readFile } from 'fs/promises';",
+      "export * from 'node:fs';",
+      "await import('node:fs/promises');",
+      'await import(`fs`);',
+      "require('fs');",
+      "process.getBuiltinModule('node:fs');",
+      "globalThis.process['getBuiltinModule']('fs/promises');",
+    ]) flags(file, code, disk);
+    for (const code of [
+      "import { join } from 'node:path';",
+      "import { systemFiles, type Files } from './files';",
+      'await files.readFile(path, "utf8");',
+      "import { readFile } from './fs-helpers';",
+    ]) passes(file, code);
+  }
+  flags('server/a.ts', "import fs = require('node:fs');", disk);
+  for (const code of ["import * as fs from 'node:fs/promises';", "import type { FileHandle } from 'node:fs/promises';"])
+    passes('server/files.ts', code);
+  // The boundary keeps every other server rule.
+  flags('server/files.ts', 'setTimeout(fire, POLL_MS);', /CODING_STANDARDS\.md "Decisions apart from effects"/);
+  for (const file of ['scripts/a.ts', 'scripts/a.mjs', 'server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts', 'client/a.ts'])
+    passes(file, "import { readFile } from 'node:fs/promises';");
 });
 
 // A fail-fast built-in combinator consumes the rejection of a sibling that
@@ -1107,19 +1144,20 @@ test('each group of files ends with every selector it is meant to have', async (
   const testSupport = [...g.unitTestRules, ...g.sharedMockTimersRules, ...g.droppedErrorRules, ...g.combinatorRules,
     ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules, ...g.entryStartRules];
   const server = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules,
-    ...g.definiteRules, ...g.realClockRules, ...g.randomRules, ...g.voidRules];
+    ...g.definiteRules, ...g.realClockRules, ...g.randomRules, ...g.voidRules, ...g.fileSystemRules];
   const client = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.droppedErrorRules, ...g.plainErrorRules,
     ...g.definiteRules, ...g.clientClockRules, ...g.clientRandomRules, ...g.combinatorRules, ...g.voidRules];
   const expected = {
     'server/a.ts': [...server, ...g.droppedErrorRules],
     'shared/a.ts': [...server, ...g.droppedErrorRules],
     'server/deadline.ts': [...server, ...g.droppedErrorRules].filter(rule => rule !== g.globalTimer),
+    'server/files.ts': [...server, ...g.droppedErrorRules].filter(rule => !g.fileSystemRules.includes(rule)),
     'shared/units.ts': [...server, ...g.droppedErrorRules].filter(rule => !g.unitLiteralRules.includes(rule)),
     'server/observer-source.mjs': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
     'shared/observer.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
     'shared/queue.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
     'index.server.ts': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
-      ...g.droppedErrorRules, ...g.voidRules],
+      ...g.droppedErrorRules, ...g.voidRules, ...g.fileSystemRules],
     'client/a.tsx': client,
     'client/nested/a.ts': client,
     'index.client.tsx': client,
