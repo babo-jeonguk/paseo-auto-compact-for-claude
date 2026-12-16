@@ -2593,6 +2593,7 @@ test("a turn that starts while Compact now runs leaves its reservation running, 
   };
   let emit: (message: HostMessage) => void = () => assert.fail("timeline subscription is missing");
   const seen: unknown[][] = [];
+  let receiptWritten = false;
   const checked = changes();
   const ref = {
     refresh: async () => ({ agent }),
@@ -2609,6 +2610,7 @@ test("a turn that starts while Compact now runs leaves its reservation running, 
       await observer.writeReceipt(operationId, {
         ...parsed.request, status: "completed", reason: "Native PostCompact", observedAt: parsed.request.preparedAt,
       });
+      receiptWritten = true;
       checked.changed();
     },
     timeline: {
@@ -2628,7 +2630,7 @@ test("a turn that starts while Compact now runs leaves its reservation running, 
   const observer = await observerFiles(home);
   assert.equal((await plugin.handler(compactRpc)({ agentId: "a", revision: agent.lastUserMessageAt, operationId }, context)).code,
     "accepted");
-  await checked.until(() => seen.length === 2);
+  await checked.until(() => receiptWritten);
   assert.deepEqual(seen, [["running", undefined], ["running", undefined]],
     "a reservation whose compaction runs is not cancelled by any turn");
 });
