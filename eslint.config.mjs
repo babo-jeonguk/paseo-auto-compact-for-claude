@@ -547,8 +547,11 @@ const entryStartRules = [{
 // Server code reaches the disk only through the Files it is given, whose one
 // real implementation is systemFiles in server/files.ts, so a test records
 // every disk call the code under test makes and moves fake time only once that
-// work has ended. Every node that names a module source is covered, type-only
-// imports included; the source is matched as written.
+// work has ended. Every declaration and call that loads a module is covered:
+// imports (type-only ones included), re-exports, import(), require,
+// process.getBuiltinModule and import-equals. A type position such as
+// `typeof import("fs")` loads nothing and is outside the rule. The source is
+// matched as written.
 const fileSystem = 'Server code reaches the disk only through the Files it is given, whose one real implementation ' +
   'is systemFiles in server/files.ts, so a test records every disk call and moves fake time only once that work has ' +
   'ended (CODING_STANDARDS.md "Decisions apart from effects").';

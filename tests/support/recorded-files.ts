@@ -11,9 +11,10 @@ import { systemFiles, type FileReader, type Files } from "../../server/files";
 // `settled()` resolves at a point where no recorded call is in flight and the
 // code continuing after each call that ended has had an event-loop turn, which
 // may start another call, waited on in turn; when nothing was recorded since it
-// last resolved, it resolves at once. `busy()` says whether it would wait. The
-// test clock waits on it before it moves time, so the disk work the code under
-// test started has ended by the time a timer runs. A hold the test controls
+// last resolved, it resolves at once. `busy()` says whether it would wait.
+// Callers that settle at the same time share one wait. The test clock waits on
+// it before it moves time, so the disk work the code under test started has
+// ended by the time a timer runs. A hold the test controls
 // belongs outside these files (a wrapper that holds, then calls them), so a
 // move never waits on a step only the test can release.
 export type RecordedFiles = { files: Files; calls: readonly string[]; busy(): boolean; settled(): Promise<void> };
@@ -52,17 +53,31 @@ export function recordedFiles(base: Files = systemFiles): RecordedFiles {
       });
     },
   });
-  const busy = () => group.busy() || activity !== seen;
-  return {
-    files,
-    calls,
-    busy,
-    async settled() {
-      while (busy()) {
+  // One settle at a time, shared by every caller, and busy while it runs: a
+  // caller that came in during its turn would otherwise read `seen` as clean
+  // before the code after a call that ended had its turn.
+  let settling: Promise<void> | null = null;
+  const busy = () => settling !== null || group.busy() || activity !== seen;
+  async function settle() {
+    try {
+      while (group.busy() || activity !== seen) {
         await group.idle();
         seen = activity;
         await turn();
       }
+    } finally {
+      settling = null;
+    }
+  }
+  return {
+    files,
+    calls,
+    busy,
+    settled() {
+      if (settling) return settling;
+      if (!busy()) return Promise.resolve();
+      settling = settle();
+      return settling;
     },
   };
 }
