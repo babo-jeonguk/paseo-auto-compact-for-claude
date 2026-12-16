@@ -11,6 +11,10 @@ import { reported, runProcess, writeReport } from './scope.mjs';
 import { withUiSession } from './ui.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
 const here=dirname(fileURLToPath(import.meta.url)), plugin=resolve(here,'../..');
+if (process.argv.includes('--help')) {
+  console.log('node --no-maglev tests/simulation/browser.mjs --playwright /path/to/playwright-core/index.mjs --browser /path/to/chromium [--paseo <version>] [--report-dir /results]');
+  process.exit(0);
+}
 const value=(name, fallback)=>{const at=process.argv.indexOf(name); return at<0 ? fallback : process.argv[at+1];};
 const playwright=value('--playwright'), executablePath=value('--browser');
 assert(playwright && executablePath, 'Specify --playwright /path/to/playwright-core/index.mjs and --browser /path/to/chromium');
@@ -29,7 +33,7 @@ await runProcess(async scope => {
    'server/cache.ts','server/observer.ts','server/observer-source.mjs','server/observer-assets.generated.ts',
    'server/gateway.ts','server/scheduler.ts','server/model.ts','server/store.ts','server/state-changes.ts','server/operations.ts',
    'server/retention.ts','server/deadline.ts','shared/rpc.ts','shared/providers.ts','shared/settings.ts',
-   'paseo-plugin.json','package.json','tests/simulation/fixture.mjs','tests/simulation/model.mjs','tests/simulation/paseo-versions.mjs','tests/simulation/ui.mjs','tests/simulation/browser.mjs']) {
+   'paseo-plugin.json','package.json','tests/simulation/fixture.mjs','tests/simulation/model.mjs','tests/simulation/paseo-versions.mjs','tests/simulation/ui.mjs','tests/simulation/browser.main.mjs']) {
    report.sources[path]=createHash('sha256').update(await readFile(join(plugin,path))).digest('hex');
  }
  const model=await scope.use('model',()=>startModel(),started=>started.close());

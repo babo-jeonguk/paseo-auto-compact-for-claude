@@ -11,6 +11,10 @@ import { runProcess } from './scope.mjs';
 import { startModel } from './model.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
 const here = dirname(fileURLToPath(import.meta.url)), plugin = resolve(here, '../..');
+if (process.argv.includes('--help')) {
+  console.log('node --no-maglev tests/simulation/lifecycle.mjs <reload|automatic|cleanup> [--paseo <version>]');
+  process.exit(0);
+}
 const require = createRequire(join(here, 'package.json'));
 const option = (name, fallback) => {
   const at = process.argv.indexOf(name);

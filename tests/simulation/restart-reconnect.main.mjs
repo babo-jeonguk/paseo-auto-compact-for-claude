@@ -16,6 +16,10 @@ import { runCommand } from './process-tree.mjs';
 import { reported, runProcess, writeReport } from './scope.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url)), plugin = resolve(here, '../..');
+if (process.argv.includes('--help')) {
+  console.log('node --no-maglev tests/simulation/restart-reconnect.mjs [--paseo <version>] [--suite all|restart|browser|recovery|graceful-recovery|completed|interrupted|forced-interrupted|hooks] [--tools /npm/prefix] [--browser /path/to/chromium] [--report-dir /results] [--minimal-builtins]');
+  process.exit(0);
+}
 const option = (name, fallback) => {
   const at = process.argv.indexOf(name);
   return at < 0 ? fallback : process.argv[at + 1];
@@ -83,7 +87,7 @@ await runProcess(async scope => {
   report.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: 30_000, signal: scope.signal })).stdout.trim();
   for (const path of ['index.server.ts', 'server/gateway.ts', 'server/operations.ts', 'server/observer.ts',
     'server/scheduler.ts', 'client/conversation.tsx', 'client/conversations.tsx', 'client/cadence.ts', 'client/clock.ts', 'client/surface.ts', 'client/session-state.ts',
-    'tests/simulation/restart-reconnect.mjs', 'tests/simulation/fixture.mjs', 'tests/simulation/model.mjs', 'tests/simulation/ui.mjs'])
+    'tests/simulation/restart-reconnect.main.mjs', 'tests/simulation/fixture.mjs', 'tests/simulation/model.mjs', 'tests/simulation/ui.mjs'])
     report.sources[path] = createHash('sha256').update(await readFile(join(plugin, path))).digest('hex');
   model = await scope.use('model', () => startModel(), started => started.close());
   if (minimalBuiltins) report.sources['tests/simulation/minimal-builtins-loader.mjs'] = createHash('sha256')
@@ -178,8 +182,10 @@ await runProcess(async scope => {
         const rows = await fixture.timeline(id), ledger = await fixture.ledger(id);
         const prompt = rows.findLast(e => e.item.type === 'user_message' && e.item.text === recoveryText);
         const answer = prompt && rows.find(e => e.item.type === 'assistant_message' && e.turnId === prompt.turnId);
-        return answer && ledger.launchId !== oldLedger.launchId && ledger.ordinaryEndedAt &&
-          !ledger.activeTurns.length ? { prompt, answer, ledger } : null;
+        // The restarted Claude process writes a new generation into the
+        // conversation's one observer folder (docs/runtime.md, Session setup).
+        return answer && ledger.launchId === oldLedger.launchId && ledger.generation !== oldLedger.generation &&
+          ledger.ordinaryEndedAt && !ledger.activeTurns.length ? { prompt, answer, ledger } : null;
       }, 'new launch completes the new ordinary reply', 90_000, { retry: notYetWritten });
       assert.equal(resumed.ledger.sessionId, oldLedger.sessionId);
       assert.notEqual((await operation(operationId)).state, 'succeeded', 'ordinary recovery reply must not prove compact success');
@@ -209,7 +215,7 @@ await runProcess(async scope => {
       assert.equal((await deliveredRequests(id)).length, deliveredAfter.length);
       assert.equal(model.count - beforeRestartRequests, 1);
       await fixture.rpc('toggle', { agentId: id, enabled: false });
-      return { ...diagnostics, settled, deliveredAfter, recoveryExpected, recoveryText, originalLaunch: oldLedger.launchId, resumed, commands,
+      return { ...diagnostics, settled, deliveredAfter, recoveryExpected, recoveryText, originalLaunch: oldLedger.launchId, generations: { before: oldLedger.generation, after: resumed.ledger.generation }, resumed, commands,
         recoveryModelRequests: model.count - beforeRestartRequests };
     });
 
@@ -224,10 +230,12 @@ await runProcess(async scope => {
       onStopped: async () => { diagnostics.storedAfterStop = await storedAgent(id); } }); gate.release();
     const row = await scheduled(id), rows = await fixture.timeline(id), ledger = await fixture.ledger(id);
     assert(rows.some(e => e.item.type === 'user_message' && e.item.text === 'RESTART_RECOVERY: reply without tools.'));
-    assert.notEqual(ledger.launchId, old.launchId); assert.equal(ledger.sessionId, old.sessionId);
+    // The same observer folder, written by the restarted Claude process.
+    assert.equal(ledger.launchId, old.launchId); assert.notEqual(ledger.generation, old.generation);
+    assert.equal(ledger.sessionId, old.sessionId);
     assert.equal(model.count, requests + 1); assert.equal(compactCommands(rows).length, 0);
     await fixture.rpc('toggle', { agentId: id, enabled: false });
-    return { row, oldLaunch: old.launchId, newLaunch: ledger.launchId, automaticRecoveryRequests: model.count - requests };
+    return { row, launch: ledger.launchId, generations: { before: old.generation, after: ledger.generation }, automaticRecoveryRequests: model.count - requests };
   });
 
   if (run('browser')) {
