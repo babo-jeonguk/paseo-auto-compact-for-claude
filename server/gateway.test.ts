@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readFile, readdir, writeFile } from "node:fs/promises";
+import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import contribute from "../index.server";
 import { DeadlineExceeded, INSPECT_TIMEOUT_MS, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "./deadline";
 import { ObserverFileFault, Refusal, targetOf, type AttemptEvidence, type CompactOutcome, type ExecutionContext, type Observation, type OperationEvidence, type State,
   type StoredOperation } from "./model";
-import { createGateway, HostNotAttached, SendWindowPassed } from "./gateway";
+import { createGateway, HostNotAttached, SendWindowPassed, TimelineViewFailed } from "./gateway";
 import { createObserver } from "./observer";
 import { createModFaultIntake } from "./mod-faults";
 import { QUERY_RESTARTED_REFUSAL } from "../shared/observer";
@@ -22,12 +21,14 @@ import { present } from "../tests/support/present";
 import { claudeOpenRequest } from "../tests/support/open-request";
 import { fakeTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
-import { recorder, testClock, type Call, type Watched } from "../tests/support/test-clock";
+import { recorder, testClock, type Call, type TestClock, type Watched } from "../tests/support/test-clock";
+import { diskOf } from "../tests/support/recorded-files";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
 import { SubjectFailure } from "./report";
 import { gate, held } from "../tests/support/gate";
-import { paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
+import { paseoHome, paseoHost, pluginHost, startEntry } from "../tests/support/plugin-host";
+import { readManifest, readRequest as readStoredRequest, readState } from "../tests/support/stored-files";
 import { observerFake, preparedRequest, storedOperation } from "../tests/support/builders";
 import type { GatewayAgent, GatewayAgentRefetch, GatewayTimelineEvent, TimelineItem } from "./host";
 import { waitAll } from "./group";
@@ -41,6 +42,9 @@ type HostMessage = { agentId: string; subscriptionId?: string;
 
 // The wall clock's start, which every gateway test's clock (`testClock(START)`) reads from.
 const START = 1_000_000;
+// A conversation as a turn's end names it.
+const ENDED_AGENT = { id: "a", provider: "claude", cwd: "/work", title: null, parentAgentId: null, workspaceId: null,
+  background: false, metadata: {} };
 
 // The worker's admission of the dispatch marker, for an attempt whose test does
 // not look at it: admitted at once.
@@ -58,11 +62,11 @@ function fixture(
   changeSession = false,
   liveItems = items,
   // The fixture supplies its clock, its timers and an observer whose receipt
-  // says Claude completed the compaction; a test may give its own.
-  options: Omit<Parameters<typeof createGateway>[0], "answered" | "now" | "timers" | "observer"> &
-    { now?: () => number; timers?: Timers; observer?: Observer } = {}
+  // says Claude completed the compaction; a test may give its own, and gives
+  // its clock when it builds a real observer on that clock's files first.
+  { clock = testClock(START), ...options }: Omit<Parameters<typeof createGateway>[0], "answered" | "now" | "timers" | "observer"> &
+    { clock?: TestClock; now?: () => number; timers?: Timers; observer?: Observer } = {}
 ) {
-  const clock = testClock(START);
   // Every call the gateway makes to the fixture's host, observer and worker
   // fakes, whichever fake a test put in place, as `recorder` keeps them.
   const calls: Call[] = [];
@@ -119,11 +123,8 @@ function fixture(
     }),
     send: async (_text: string, options: { messageId: string }) => {
       sends++;
-      host.started({ agent: hookAgent, turnId: "compact-1" });
       liveListener?.({ agentId: "a", event: { type: "timeline", turnId: "compact-1",
         item: { type: "user_message", clientMessageId: options.messageId } } });
-      assert.equal(host.ownTurn("a", "compact-1"), true);
-      assert.equal(host.ownTurn("a", "normal-2"), false);
       if (changeSession) native = "native-b";
       for (const item of liveItems)
         liveListener?.({
@@ -289,7 +290,8 @@ test("completed command ownership is released", async (t) => {
   const scope = cleanupScope(t);
   const host = fixture(scope, []);
   await host.clock.finish(host.gateway.compact("a"), 40);
-  assert.equal(host.ownTurn("a", "compact-1"), false);
+  assert.equal(host.ended({ agent: ENDED_AGENT, turnId: "compact-1", outcome: { kind: "completed" } }), false,
+    "a later end of the command's turn is no longer the attempt's");
   host.stop();
 });
 
@@ -437,7 +439,8 @@ async function overlap(scope: CleanupScope, { receipt = { status: 'completed', r
     let ending: Parameters<typeof end>[0] | undefined;
     host.ended = event => {
       ending = event;
-      return host.ownTurn(event.agent.id, event.turnId);
+      // Held until the steered input is seen; the gateway answers it then.
+      return false;
     };
     await send(text, options);
     host.ended = end;
@@ -831,7 +834,7 @@ test("every external gateway wait is bounded, including send and release", async
       const releasedAt = await host.startOf("release");
       assert.equal((await host.clock.endsAt(attempt, releasedAt + 5, stalled)).status, "completed", stalled);
     }
-    assert.equal(host.ownTurn("a", "compact-1"), false);
+    assert.equal(host.ended({ agent: ENDED_AGENT, turnId: "compact-1", outcome: { kind: "completed" } }), false, stalled);
     assert.equal(host.clock.timers.pending, 0, `${stalled}: nothing is left armed once the attempt ended`);
     host.stop();
   }
@@ -1683,9 +1686,13 @@ async function lostView(scope: CleanupScope, lost: typeof LOST_VIEW[number], { l
   const host = fixture(scope, [], undefined, false, [...before], { observer: observer(receipt), timeoutMs });
   const send = host.ref.send;
   const lose = () => host.emit(lostEvent(lost));
+  // The faults handed to the run as the first loss after the send arrived,
+  // before any history read.
+  let faultsAtLoss: unknown[] = [];
   host.ref.send = async (text, options) => {
     await send(text, options);
     lose();
+    faultsAtLoss = [...host.faults];
     for (const item of live) host.emit({ agentId: "a", event: { type: "timeline", provider: "claude", turnId: "compact-1", item } });
   };
   let reads = 0;
@@ -1697,7 +1704,7 @@ async function lostView(scope: CleanupScope, lost: typeof LOST_VIEW[number], { l
     id, sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async evidence => { saved.push(evidence); }, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
   }), timeoutMs);
   assert.equal(host.sendCount(), 1, "/compact is never sent twice");
-  return { result, evidence: saved.at(-1), reads, refetches: host.starts("refetch") };
+  return { result, evidence: saved.at(-1), reads, refetches: host.starts("refetch"), faults: host.faults, faultsAtLoss };
 }
 const command = (id: string) => ({ turnId: "compact-1", item: { type: "user_message", clientMessageId: id } });
 
@@ -1772,6 +1779,36 @@ test("a history page read across another lost live view proves nothing, not even
     assert.equal(refetches[1] - refetches[0], 1_000, `${lost}: the next page is read once a second has passed`);
     assert.equal(result.status, "completed", lost);
     assert.equal(evidence?.invalidated, false, lost);
+  }
+});
+
+test("a failed live view reaches the run with Paseo's message, and completion is still read from history", async (t) => {
+  const scope = cleanupScope(t);
+  const { result, faults, faultsAtLoss } = await lostView(scope, "error");
+  assert.equal(result.status, "completed");
+  const viewFailed = anInstanceOf(TimelineViewFailed, { agentId: "a", operationId: "lost-error", hostMessage: "transport closed" });
+  assertSame(faultsAtLoss, [viewFailed], "handed over as the failure arrives, before history is read");
+  assertSame(faults, [viewFailed]);
+});
+
+test("a failed history read after a failed live view joins its fault and does not replace it", async (t) => {
+  const scope = cleanupScope(t);
+  const unread = new Error("history unavailable");
+  const { result, faults, faultsAtLoss } = await lostView(scope, "error", { timeoutMs: 60, history: () => { throw unread; } });
+  assert.equal(result.status, "unknown");
+  // The view's failure is handed over as it happens, before the attempt ends
+  // and hands over the last read fault it kept.
+  const viewFailed = anInstanceOf(TimelineViewFailed, { operationId: "lost-error", hostMessage: "transport closed" });
+  assertSame(faultsAtLoss, [viewFailed], "handed over as the failure arrives, before history is read");
+  assertSame(faults, [viewFailed, unread]);
+});
+
+test("a reconnected, replaced or rewound live view is not a fault", async (t) => {
+  const scope = cleanupScope(t);
+  for (const lost of LOST_VIEW.filter(kind => kind !== "error")) {
+    const { result, faults } = await lostView(scope, lost);
+    assert.equal(result.status, "completed", lost);
+    assertSame(faults, [], lost);
   }
 });
 
@@ -2425,9 +2462,11 @@ test("recovery verifies a completed receipt against history fetched after readin
   assert.equal(host.sendCount(), 0);
 });
 
-async function realObserverFixture(scope: CleanupScope, now: () => number) {
+// A real observer over files in a test folder, reading and writing through the
+// clock's recorded files, so each move of that clock waits for its disk work.
+async function realObserverFixture(scope: CleanupScope, now: () => number, clock: TestClock) {
   const home = await scope.folder("compact-gateway-restart-");
-  const native = createObserver({ home, now, intake: createModFaultIntake({ reporter: testReporter(scope) }) });
+  const native = createObserver({ home, now, ...diskOf(clock.files), intake: createModFaultIntake({ reporter: testReporter(scope) }) });
   const opened = await native.prepareSession(claudeOpenRequest(home), true, native.beginOpen("a"));
   assert.equal(opened.kind, "opened");
   return { native, ...await observerFiles(home, now) };
@@ -2436,8 +2475,8 @@ async function realObserverFixture(scope: CleanupScope, now: () => number) {
 async function observerFiles(home: string, now?: () => number) {
   const parent = join(home, "plugin-data/auto-compact-for-claude/observers",
     (await readdir(join(home, "plugin-data/auto-compact-for-claude/observers")))[0]);
-  const manifest = JSON.parse(await readFile(join(parent, "current.json"), "utf8"));
-  const recordedAt = now ?? (() => manifest.preparedAt);
+  const manifest = await readManifest(parent);
+  const recordedAt = now ?? (() => present(manifest.preparedAt, "the manifest's preparedAt"));
   const directory = join(parent, manifest.launchId);
   const ledger = {
     version: 1, launchId: manifest.launchId, generation: "gen-1", sessionId: "native-a",
@@ -2448,11 +2487,11 @@ async function observerFiles(home: string, now?: () => number) {
   };
   const saveLedger = () => writeFile(join(directory, "ledger.json"), JSON.stringify({ ...ledger, updatedAt: recordedAt() }));
   await saveLedger();
-  const readRequest = () => readFile(join(directory, "request.json"), "utf8").then(text => JSON.parse(text));
+  const readRequest = () => readStoredRequest(directory);
   const writeReceipt = (id: string, value: Record<string, unknown>) =>
     writeFile(join(parent, "receipts", `${encodeURIComponent(id)}.json`), JSON.stringify(value));
   return {
-    home, parent, directory, launchId: manifest.launchId as string, ledger,
+    home, parent, directory, launchId: manifest.launchId, ledger,
     saveLedger, readRequest, writeReceipt,
   };
 }
@@ -2462,7 +2501,7 @@ for (const failureOrder of ["before", "after"] as const) {
     const scope = cleanupScope(t);
     const home = await paseoHome(scope, "compact-hook-rewind-");
     const plugin = pluginHost(DEFAULT_SETTINGS);
-    scope.defer(contribute(plugin.server, { log: testReporter(scope).log }));
+    startEntry(scope, plugin.server, { log: testReporter(scope).log });
     const operationId = randomUUID();
     const agent = {
       id: "a", provider: "claude", cwd: home, title: null, parentAgentId: null, workspaceId: "w",
@@ -2486,7 +2525,9 @@ for (const failureOrder of ["before", "after"] as const) {
         return { agent };
       },
       send: async () => {
-        const request = await observer.readRequest();
+        const parsed = await observer.readRequest();
+        assert.ok(parsed.kind === "prepared", "the request sent is prepared");
+        const request = parsed.request;
         await observer.writeReceipt(operationId, {
           ...request, status: "completed", reason: "Native PostCompact", observedAt: request.preparedAt,
         });
@@ -2533,11 +2574,75 @@ for (const failureOrder of ["before", "after"] as const) {
   });
 }
 
-// One poll of an attempt that reads a real observer's files on disk. Time
-// never moves while one of its reads is in flight: it moves to `at` at once,
-// as a busy event loop finds it, only after the previous poll's last read (its
-// result) has ended; the step ends once the poll that runs then has read its
-// result too, or the attempt has ended, and nothing else is left to run.
+test("a turn that starts while Compact now runs leaves its reservation running, the command's own turn or another", async (t) => {
+  const scope = cleanupScope(t);
+  const home = await paseoHome(scope, "compact-hook-running-");
+  const plugin = pluginHost(DEFAULT_SETTINGS);
+  startEntry(scope, plugin.server, { clock: testClock(START), log: testReporter(scope).log });
+  const operationId = randomUUID();
+  const agent = {
+    id: "a", provider: "claude", cwd: home, title: null, parentAgentId: null, workspaceId: "w",
+    background: false, metadata: {}, labels: {}, status: "idle" as const, activeTurn: null, pendingPermissions: [],
+    lastUserMessageAt: new Date(START).toISOString(), persistence: { sessionId: "native-a" },
+  };
+  const started = plugin.hook("agent.turn.before");
+  const statePath = join(home, "plugin-data", "auto-compact-for-claude", "state.json");
+  // The reservation's status and skip cause once the hook's work has run: an
+  // operation lookup waits behind every scheduler change queued before it.
+  const reservation = async () => {
+    await plugin.handler(operationRpc)({ operationId }, context);
+    const job = (await readState(statePath)).jobs.find(entry => entry.agentId === "a");
+    return [job?.status, job?.skipCause];
+  };
+  let emit: (message: HostMessage) => void = () => assert.fail("timeline subscription is missing");
+  const seen: unknown[][] = [];
+  let receiptWritten = false;
+  const checked = changes();
+  const ref = {
+    refresh: async () => ({ agent }),
+    send: async () => {
+      const parsed = await observer.readRequest();
+      assert.ok(parsed.kind === "prepared", "the request sent is prepared");
+      // The command's own message opens its turn; then a turn the plugin did not send.
+      emit({ agentId: "a", event: { type: "timeline", provider: "claude", turnId: "own-turn",
+        item: { type: "user_message", clientMessageId: operationId } } });
+      for (const turnId of ["own-turn", "someone-else"]) {
+        await started({ agent, turnId }, context);
+        seen.push(await reservation());
+      }
+      await observer.writeReceipt(operationId, {
+        ...parsed.request, status: "completed", reason: "Native PostCompact", observedAt: parsed.request.preparedAt,
+      });
+      receiptWritten = true;
+      checked.changed();
+    },
+    timeline: {
+      subscribe: (listener: typeof emit) => {
+        emit = listener;
+        return { ready: Promise.resolve(), release: async () => {} };
+      },
+      refetch: async () => ({ entries: [
+        { turnId: "own-turn", item: { type: "user_message", clientMessageId: operationId } },
+        { turnId: "own-turn", item: BOUNDARY_ITEM },
+      ], agent }),
+    },
+  };
+  const context = { paseo: paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
+    agents: { ref: () => ref } }) };
+  await plugin.hook("agent.open.before")({ request: claudeOpenRequest(home) }, context);
+  const observer = await observerFiles(home);
+  assert.equal((await plugin.handler(compactRpc)({ agentId: "a", revision: agent.lastUserMessageAt, operationId }, context)).code,
+    "accepted");
+  await checked.until(() => receiptWritten);
+  assert.deepEqual(seen, [["running", undefined], ["running", undefined]],
+    "a reservation whose compaction runs is not cancelled by any turn");
+});
+
+// One poll of an attempt that reads a real observer's files on disk, through
+// the clock's recorded files. Time moves to `at` at once, as a busy event loop
+// finds it, once the disk work in flight has ended (the clock's tick waits for
+// it); the step ends once the poll that runs then has read its result, or the
+// attempt has ended, and nothing else is left to run.
 async function pollAt(host: ReturnType<typeof fixture>, attempt: Watched<unknown>, at: number) {
   const polls = host.ends("result").length;
   if (at > host.clock.timers.now()) await host.clock.tick(at - host.clock.timers.now());
@@ -2549,9 +2654,10 @@ test("live observation reports a confirmed query-restart refusal for both Compac
   const scope = cleanupScope(t);
   for (const kind of ["manual", "automatic"] as const) {
     const time = 1_000_000;
-    const obs = await realObserverFixture(scope, () => time);
+    const clock = testClock(START);
+    const obs = await realObserverFixture(scope, () => time, clock);
     const host = fixture(scope, [], undefined, false, [], {
-      observer: obs.native, now: () => time, timeoutMs: 120_000, pollMs: 1,
+      clock, observer: obs.native, now: () => time, timeoutMs: 120_000, pollMs: 1,
     });
     const send = host.ref.send;
     host.ref.send = async (text, options) => {
@@ -2572,8 +2678,9 @@ test("live observation reports a confirmed query-restart refusal for both Compac
     await pollAt(host, attempt, sentAt);
     await pollAt(host, attempt, sentAt + 1);
     assert.equal(attempt.settled, false, `${kind}: a generation change alone does not end the attempt`);
-    const req = await obs.readRequest();
-    assert.equal(req.status, "prepared", `${kind}: live observation must not cancel request.json on generation change alone`);
+    const parsed = await obs.readRequest();
+    assert.ok(parsed.kind === "prepared", `${kind}: live observation must not cancel request.json on generation change alone`);
+    const req = parsed.request;
     // Then the restarted query refuses the request, while the attempt waits for its next poll.
     const prepared = { launchId: req.launchId, generation: req.generation, sessionId: req.sessionId, revision: req.revision };
     const record = {
@@ -2592,7 +2699,7 @@ test("live observation reports a confirmed query-restart refusal for both Compac
     assert.equal(outcome.status, "failed", kind);
     assert.equal(outcome.reason, "query_restarted", kind);
     assert.equal(host.sendCount(), 1, kind);
-    assert.equal((await obs.readRequest()).status, "settled", `${kind}: consumed refusal is settled on cleanup`);
+    assert.equal((await obs.readRequest()).kind, "settled", `${kind}: consumed refusal is settled on cleanup`);
     host.stop();
   }
 });
@@ -2601,8 +2708,9 @@ test("a generation change without a matching refusal leaves the request prepared
   const scope = cleanupScope(t);
   // The observer reads the test clock's time, as the gateway does.
   let wall = () => START;
-  const obs = await realObserverFixture(scope, () => wall());
-  const host = fixture(scope, [], undefined, false, [], { observer: obs.native, timeoutMs: 120_000, pollMs: 1 });
+  const clock = testClock(START);
+  const obs = await realObserverFixture(scope, () => wall(), clock);
+  const host = fixture(scope, [], undefined, false, [], { clock, observer: obs.native, timeoutMs: 120_000, pollMs: 1 });
   wall = host.clock.now;
   const send = host.ref.send;
   host.ref.send = async (text, options) => {
@@ -2623,27 +2731,28 @@ test("a generation change without a matching refusal leaves the request prepared
   await pollAt(host, attempt, sentAt);
   await pollAt(host, attempt, sentAt + 1);
   assert.equal(attempt.settled, false, "a bare generation change must not exit live observation early");
-  assert.equal((await obs.readRequest()).status, "prepared");
+  assert.equal((await obs.readRequest()).kind, "prepared");
   // Claude keeps the ledger fresh; the observer reads one older than a minute as stale.
   await pollAt(host, attempt, sentAt + 60_000);
   await obs.saveLedger();
   await pollAt(host, attempt, sentAt + 119_999);
   assert.equal(attempt.settled, false, "still observed a millisecond before the live budget ends");
-  assert.equal((await obs.readRequest()).status, "prepared");
+  assert.equal((await obs.readRequest()).kind, "prepared");
   // The budget's last millisecond is its own step; the request is cancelled as the attempt ends.
   await pollAt(host, attempt, sentAt + 120_000);
   assert.equal(attempt.settled, true, "ended by the live budget");
   assert.equal(attempt.at, sentAt + 120_000, "ended at the live budget");
   assert.equal((await attempt.outcome).status, "unknown");
   assert.equal(host.sendCount(), 1);
-  assert.equal((await obs.readRequest()).status, "cancelled");
+  assert.equal((await obs.readRequest()).kind, "cancelled");
 });
 
 test("stopping the plugin after dispatch preserves request.json so a query-restart refusal remains recoverable", async (t) => {
   const scope = cleanupScope(t);
   const time = 1_000_000;
-  const obs = await realObserverFixture(scope, () => time);
-  const host = fixture(scope, [], undefined, false, [], { observer: obs.native, now: () => time, timeoutMs: 120_000, pollMs: 1 });
+  const clock = testClock(START);
+  const obs = await realObserverFixture(scope, () => time, clock);
+  const host = fixture(scope, [], undefined, false, [], { clock, observer: obs.native, now: () => time, timeoutMs: 120_000, pollMs: 1 });
   // The clock stands still; stopping ends the attempt even if the send is never reached.
   const send = host.ref.send;
   let saved: OperationEvidence | undefined;
@@ -2661,8 +2770,9 @@ test("stopping the plugin after dispatch preserves request.json so a query-resta
   });
   assert.equal(outcome.status, "unknown");
   assert.equal(host.sendCount(), 1);
-  const req = await obs.readRequest();
-  assert.equal(req.status, "prepared", "plugin stop after dispatch must not overwrite prepared request with cancelled");
+  const parsed = await obs.readRequest();
+  assert.ok(parsed.kind === "prepared", "plugin stop after dispatch must not overwrite prepared request with cancelled");
+  const req = parsed.request;
 
   // Restarted query now admits and refuses the prepared request.
   const prepared = { launchId: req.launchId, generation: req.generation, sessionId: req.sessionId, revision: req.revision };
@@ -2686,8 +2796,9 @@ test("stopping the plugin after dispatch preserves request.json so a query-resta
 
 test("recovery accepts a confirmed query-restart refusal within the deadline and ignores late or ambiguous receipts", async (t) => {
   const scope = cleanupScope(t);
-  const obs = await realObserverFixture(scope, () => 1_000_000);
-  const host = fixture(scope, [], undefined, false, [], { observer: obs.native, now: () => 1_000_000 });
+  const clock = testClock(START);
+  const obs = await realObserverFixture(scope, () => 1_000_000, clock);
+  const host = fixture(scope, [], undefined, false, [], { clock, observer: obs.native, now: () => 1_000_000 });
   const native = { id: "recover-restart", launchId: obs.launchId, generation: "gen-1", sessionId: "native-a", revision: 2 };
   const operation: StoredOperation = {
     id: native.id, agentId: "a", revision: "rev", target: { sessionId: "native-a", activityKey: null },

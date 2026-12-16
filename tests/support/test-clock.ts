@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { changes } from "./changes";
 import { drainer } from "./drained";
 import { fakeTimers } from "./timers";
+import { recordedFiles, type RecordedFiles } from "./recorded-files";
 
 // A server test's clock and timers: how the scheduler, the operation worker and
 // the gateway tests drive time. Time moves only when the test moves it, by an
@@ -14,13 +15,22 @@ import { fakeTimers } from "./timers";
 // (`stepWall`); `fakeTimers().stepClock` would move the elapsed time the code
 // under test reads from `timers.now()` with it.
 //
+// The clock's `files` record the disk work of the code under test that is
+// given them (tests/support/recorded-files.ts), and every move of the clock
+// waits for that work to end: a tick before it moves, when some is pending,
+// and a jump (so `to`, `endsAt` and `finish` too) before each due timer runs
+// and before it ends, so what a read's continuation does happens before the
+// next timer. A test that moves the clock gives every component it builds
+// these files; disk work they do not record is caught by `drained()` only if
+// it is in flight there.
+//
 // No helper decides when to move time from which fake timers are pending: a
 // test waits on what the code under test did to the fixture's fakes (the
 // change signal `until`, woken by a `recorder` call) and on works it `watch`es,
 // and checks a time limit with `endsAt`. Arming a timer wakes no wait, so a
 // wait the work under test never signals fails at the runner's bound instead
 // of passing on a timer.
-export function testClock(start = 1_000_000) {
+export function testClock(start = 1_000_000, disk: RecordedFiles = recordedFiles()) {
   const signal = changes();
   const timers = fakeTimers();
   // What the code under test schedules on and a test reads (`now`, `pending`,
@@ -33,13 +43,20 @@ export function testClock(start = 1_000_000) {
   let stepped = 0;
   // Nothing is left to run but what the test holds; see tests/support/drained.ts.
   const drained = drainer();
+  // Moves the time on by `ms` at once, as `timers.tick` does, within the call
+  // when no recorded disk work is pending, and otherwise once it has ended.
+  const tick = (ms: number): Promise<void> => disk.busy() ? disk.settled().then(() => timers.tick(ms)) : timers.tick(ms);
+  // Moves the time on by `ms` as the fake timers' `jump` does, waiting for the
+  // recorded disk work before each due timer and before it ends: the one move
+  // `to`, `finish` and a test's own `jump` all make.
+  const jump = (ms: number) => timers.jump(ms, disk.settled);
   // Moves the time to `at` on the timers' own clock, running each timer due by
   // then at its due time, as `jump` does, and then everything that work started
   // (`drained()`), so what the test reads next is the state at `at`. A test
   // names the time it moves to.
   async function to(at: number) {
     assert.ok(at >= timers.now(), `the clock moves on, not back from ${timers.now()} to ${at}`);
-    await timers.jump(at - timers.now());
+    await jump(at - timers.now());
     await drained();
   }
   // Keeps when `work` settles, on the timers' own clock, and wakes the change
@@ -71,13 +88,13 @@ export function testClock(start = 1_000_000) {
   // way, and the work must have settled by then.
   async function finish<T>(work: Promise<T>, ms: number): Promise<T> {
     const watched = watch(work);
-    await timers.jump(ms);
+    await jump(ms);
     await drained();
     assert.equal(watched.settled, true, `settled within ${ms} ms`);
     return work;
   }
-  return { now: () => start + timers.now() + stepped, timers: scheduled, tick: (ms: number) => timers.tick(ms),
-    jump: (ms: number) => timers.jump(ms), to, watch, drained, endsAt, finish,
+  return { now: () => start + timers.now() + stepped, timers: scheduled, files: disk.files, disk, tick,
+    jump, to, watch, drained, endsAt, finish,
     // Moves the wall clock `now()` alone by `ms` (back when negative), as a
     // clock correction or a sleep does: the elapsed time the timers run on, and
     // every bound and interval measured on it, stays where it is.

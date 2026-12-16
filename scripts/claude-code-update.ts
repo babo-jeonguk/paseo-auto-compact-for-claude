@@ -5,6 +5,7 @@
  */
 
 import { z } from "zod";
+import { DAY_MS } from "../shared/units";
 import type { BotRecord } from "./github-records";
 import { assertVersion, compareVersions, distTagsSchema, InvalidVersion, isPrerelease } from "./paseo-release";
 
@@ -12,8 +13,6 @@ export const CLAUDE_CODE_PACKAGE = "@anthropic-ai/claude-code";
 export const UPDATE_BRANCH = "chore/claude-code-update";
 export const BASE_BRANCH = "main";
 export const UPDATE_LABEL = "claude-code-update";
-// One calendar day in milliseconds, used to express the release maturity window.
-export const DAY_MS = 24 * 60 * 60_000;
 export const DEFAULT_MIN_RELEASE_AGE_DAYS = 3;
 // Wait three days after npm publication so retracted or broken releases settle
 // before the weekly job tests and proposes a pin bump.

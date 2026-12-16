@@ -1,11 +1,12 @@
-import * as fs from "node:fs/promises";
 import { changes } from "./changes";
 import { gate, type Gate } from "./gate";
 import type { CleanupScope } from "./scope";
-import type { DurableFiles } from "../../server/durable";
+import { systemFiles, type Files } from "../../server/files";
 
-// The file operations durable writes use, on the real file system, with steps
-// a test can hold. `holdWrite(target)` holds the next write of a temporary
+// The files the code under test is given, `base` (the real file system unless
+// a test passes the test clock's recorded files), with steps a test can hold.
+// A hold comes before the call reaches `base`, so recorded files never count a
+// held step as disk work in flight. `holdWrite(target)` holds the next write of a temporary
 // file for `target` before it starts, so its publication has not been issued
 // yet; `holdRename(target)` holds the next rename onto `target` once it has
 // been called, as a rename the OS has not finished, and `landed()` says whether
@@ -14,30 +15,31 @@ import type { DurableFiles } from "../../server/durable";
 // Each hold is used once and is held through the test's cleanup scope, which
 // settles it if the test ends first; holds on different targets are
 // independent, so a test can hold several files at the same time.
-export function heldFiles(scope: CleanupScope) {
+export function heldFiles(scope: CleanupScope, base: Files = systemFiles) {
   const writes = new Map<string, Gate>();
   const renames = new Map<string, { held: Gate; landed: boolean }>();
   const signal = changes();
-  const files: DurableFiles = {
-    writeFile: (async (path: string, ...rest: unknown[]) => {
-      const write = [...writes].find(([target]) => path.startsWith(target + "."));
+  const files: Files = {
+    ...base,
+    writeFile: async (path, data, options) => {
+      // A hold names a path; a write to anything else is never held.
+      const write = typeof path === "string" ? [...writes].find(([target]) => path.startsWith(target + ".")) : undefined;
       if (write !== undefined) {
         const [target, held] = write;
         writes.delete(target);
         await held.pass();
       }
-      return (fs.writeFile as (...args: unknown[]) => Promise<void>)(path, ...rest);
-    }) as DurableFiles["writeFile"],
+      return base.writeFile(path, data, options);
+    },
     rename: async (from, to) => {
       const hold = renames.get(String(to));
       if (hold) {
         renames.delete(String(to));
         await hold.held.pass();
-        try { return await fs.rename(from, to); } finally { hold.landed = true; signal.changed(); }
+        try { return await base.rename(from, to); } finally { hold.landed = true; signal.changed(); }
       }
-      return fs.rename(from, to);
+      return base.rename(from, to);
     },
-    rm: fs.rm,
   };
   return {
     files,

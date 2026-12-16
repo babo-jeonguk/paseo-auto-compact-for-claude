@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { countdownTickDelay, directoryRefreshDelay, listPollDelay, nextRenderAt, operationPollDelay, pollFailures,
+import { countdownTickDelay, countdownUnitMs, directoryRefreshDelay, listPollDelay, nextRenderAt, operationPollDelay, pollFailures,
   sessionPollDelay, surfaceActive, DIRECTORY_REFRESH_MS, OPERATION_LOOKUP_MS,
   SESSION_BACKOFF_MS, SESSION_POLL_MS, STATUS_FRESH_MS, createSessionSignals } from "../client/cadence.ts";
 import { fakeTimers } from "./support/timers.ts";
@@ -340,4 +340,9 @@ test("a detected reconnect resets every conversation's backoff before it tells e
   hostFailed();
   hostReconnected();
   assert.deepEqual(refreshed.map(([name]) => name), ["first", "second", "second"], "an unsubscribed listener is not called");
+});
+
+test('a countdown counts in seconds up to and including one minute, and in minutes beyond it', () => {
+  for (const remaining of [1, 20_000, 60_000]) assert.equal(countdownUnitMs(remaining), 1_000, `${remaining} ms`);
+  for (const remaining of [60_001, 61_000, 4 * 60_000, 3 * 60 * 60_000]) assert.equal(countdownUnitMs(remaining), 60_000, `${remaining} ms`);
 });

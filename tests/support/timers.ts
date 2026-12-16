@@ -6,8 +6,15 @@
 // being reached, never on a timer being armed: a timer does not say which
 // work armed it. Server tests drive these through the shared test clock
 // (tests/support/test-clock.ts).
+//
+// An interval (`setInterval`) runs each time it comes due and is armed again,
+// before its callback runs, a whole interval after the time it ran, as Node's
+// does: a `tick` that finds it late runs it once, and a `jump` runs it at each
+// time it comes due on the way. Re-arming counts as arming, so among timers due
+// at the same time it runs after those armed before it was re-armed.
 export function fakeTimers(start = 0) {
-  type Timer = { at: number; callback: () => void };
+  // `every` is an interval's period; a timeout has none.
+  type Timer = { at: number; callback: () => void; every?: number };
   const pending = new Map<object, Timer>();
   let time = start;
   // How far `stepClock` has moved the wall clock `now()` reads from the time
@@ -19,6 +26,13 @@ export function fakeTimers(start = 0) {
   // still clear a later timer.
   const turn = () => new Promise<void>(resolve => setImmediate(resolve));
   // The pending timer due first by `until`; ties run in the order they were armed.
+  // Runs a due timer at the current time: a timeout leaves the pending set, an
+  // interval is armed again first.
+  const fire = (handle: object, timer: Timer) => {
+    pending.delete(handle);
+    if (timer.every !== undefined) pending.set(handle, { ...timer, at: time + timer.every });
+    timer.callback();
+  };
   const earliest = (until: number) => {
     let first: [object, Timer] | undefined;
     for (const entry of pending) if (entry[1].at <= until && (!first || entry[1].at < first[1].at)) first = entry;
@@ -38,6 +52,16 @@ export function fakeTimers(start = 0) {
     clearTimeout(handle: unknown) {
       if (typeof handle === "object" && handle) pending.delete(handle);
     },
+    // Node runs an interval of less than a millisecond every millisecond.
+    setInterval(callback: () => void, ms: number): unknown {
+      const handle = {};
+      const every = Math.max(1, ms);
+      pending.set(handle, { at: time + every, callback, every });
+      return handle;
+    },
+    clearInterval(handle: unknown) {
+      if (typeof handle === "object" && handle) pending.delete(handle);
+    },
     get pending() { return pending.size; },
     // When each pending timer comes due on the timers' own time, earliest first.
     get dueTimes() { return [...pending.values()].map(timer => timer.at).sort((a, b) => a - b); },
@@ -51,8 +75,9 @@ export function fakeTimers(start = 0) {
       const due = [...pending].filter(([, timer]) => timer.at <= time).sort((a, b) => a[1].at - b[1].at);
       for (const [handle, timer] of due) {
         await turn();
-        if (!pending.delete(handle)) continue;
-        timer.callback();
+        // Cleared since the tick began, or (an interval) already run and armed again.
+        if (pending.get(handle) !== timer) continue;
+        fire(handle, timer);
       }
       // Without a due timer the tick still ends on a later turn, so a caller
       // never sees it finish within its own turn.
@@ -60,16 +85,18 @@ export function fakeTimers(start = 0) {
     },
     // Moves the time on by `ms` as an idle event loop would: to each timer's
     // due time in turn, running it there on a later turn, including timers
-    // the callbacks arm that come due before the jump ends.
-    async jump(ms: number) {
+    // the callbacks arm that come due before the jump ends. After each turn,
+    // before it picks the next timer or ends, it waits on `settle` (nothing
+    // by default): the test clock waits there for the disk work in flight.
+    async jump(ms: number, settle: () => Promise<void> = () => Promise.resolve()) {
       const until = time + ms;
       while (true) {
         await turn();
+        await settle();
         const next = earliest(until);
         if (!next) break;
-        pending.delete(next[0]);
         time = Math.max(time, next[1].at);
-        next[1].callback();
+        fire(next[0], next[1]);
       }
       time = until;
     },
@@ -87,6 +114,8 @@ export function undefinedHandleTimers() {
     cleared,
     setTimeout(_callback: () => void, _ms: number): unknown { return undefined; },
     clearTimeout(handle: unknown) { cleared.push(handle); },
+    setInterval(_callback: () => void, _ms: number): unknown { return undefined; },
+    clearInterval(handle: unknown) { cleared.push(handle); },
     now: () => 0,
   };
 }
@@ -94,14 +123,19 @@ export function undefinedHandleTimers() {
 // Numbered handles, the lowest free one reused, as some timer implementations do.
 export function reusedHandleTimers() {
   const due = new Map<number, () => void>();
+  const arm = (callback: () => void) => {
+    let id = 1;
+    while (due.has(id)) id++;
+    due.set(id, callback);
+    return id;
+  };
   return {
-    setTimeout(callback: () => void, _ms: number): unknown {
-      let id = 1;
-      while (due.has(id)) id++;
-      due.set(id, callback);
-      return id;
-    },
+    setTimeout(callback: () => void, _ms: number): unknown { return arm(callback); },
     clearTimeout(handle: unknown) { due.delete(handle as number); },
+    // An interval takes a number from the same pool; `fire` runs it once and
+    // retires it, as these handles are only cleared, never moved on.
+    setInterval(callback: () => void, _ms: number): unknown { return arm(callback); },
+    clearInterval(handle: unknown) { due.delete(handle as number); },
     now: () => 0,
     get pending() { return due.size; },
     fire(id: number) {

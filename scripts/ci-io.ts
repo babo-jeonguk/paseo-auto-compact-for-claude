@@ -8,6 +8,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { finished } from "node:stream";
 import { z } from "zod";
+import { SECOND_MS } from "../shared/units";
 import {
   parseCommentPages,
   parseGhJson,
@@ -18,12 +19,12 @@ import {
 // The npm registry answers a small `dist-tags` document in well under a second;
 // a stalled request should fail the run, which the next day's run repeats,
 // rather than hold the job until its own timeout.
-export const REGISTRY_TIMEOUT_MS = 15_000;
+export const REGISTRY_TIMEOUT_MS = 15 * SECOND_MS;
 
 // The full `@anthropic-ai/claude-code` packument (needed for per-version `time`
 // stamps) is ~1.6 MB; allow double the dist-tags bound while still failing
 // promptly on a stalled registry connection.
-export const PACKUMENT_TIMEOUT_MS = 30_000;
+export const PACKUMENT_TIMEOUT_MS = 30 * SECOND_MS;
 
 // A gh CLI call that failed: it could not be started, exited with an error, or
 // its input could not be written even if it then exited 0. `args` is what was

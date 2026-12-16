@@ -2,12 +2,15 @@ import type { PluginServerContribution } from "@getpaseo/plugin/server";
 import type { HandlerContext, HookContext, ServerHost } from "./server/host";
 import { createGateway } from "./server/gateway";
 import { createScheduler, TICK_INTERVAL_MS } from "./server/scheduler";
+import { homedir } from "node:os";
 import { createCachedStore, createStore } from "./server/store";
+import { dataLayout, paseoHome } from "./server/data-layout";
 import { createStateChanges } from "./server/state-changes";
 import { createObserver } from "./server/observer";
-import { createDurableWrites, type DurableFiles } from "./server/durable";
+import { createDurableWrites } from "./server/durable";
 import { createReporter, clientDefect, clientSubject, conversationSubject, logLine } from "./server/report";
-import { elapsedNow, systemTimers } from "./server/deadline";
+import { systemTimers, type Timers } from "./server/deadline";
+import { systemFiles, type Files } from "./server/files";
 import { failureOf } from "./server/group";
 import { claudeProvider } from "./shared/providers";
 import {
@@ -45,20 +48,29 @@ export class RequestFailed extends Error {
 }
 
 // Paseo passes only the server; tests hold file steps through `files`, read
-// the wall clock from `now`, and record what is logged through `log`. The
+// the wall clock from `now`, drive the timers through `timers`, and record what
+// is logged through `log`. The
 // default export is this declaration itself: Paseo 0.16.2 bundles the entry
 // with an esbuild that copies a CommonJS default export before the module's
 // later statements run, so only a hoisted function is there to copy.
 export default function contribute(server: ServerHost,
-  options: { files?: DurableFiles; now?: () => number; log?: (subject: string, error: unknown) => void } = {}) {
+  options: { files?: Files; now?: () => number; timers?: Timers;
+    log?: (subject: string, error: unknown) => void } = {}) {
   const now = options.now ?? Date.now;
+  const timers = options.timers ?? systemTimers;
+  // The entry point wires in the file system it was given: the one real
+  // implementation unless a test passes its own.
+  const files = options.files ?? systemFiles;
+  // Paseo's home is resolved once, here; the state store and the observer take
+  // it, so their files cannot end up under two different homes.
+  const home = paseoHome(process.env.PASEO_HOME, homedir());
   // Work cut off by shutdown recovers from durable state on next start; see
   // server/report.ts for how its errors are told apart from real ones. The
   // reporter is created first because it owns every release failure.
-  const reporter = createReporter(options.log ?? consoleLog, { now: elapsedNow });
+  const reporter = createReporter(options.log ?? consoleLog, { now: timers.now });
   const reportAs = (subject: string) => (error: unknown) => reporter.report(subject, error);
   // One lifetime for every durable write: the state store and the observer.
-  const writes = createDurableWrites(options.files);
+  const writes = createDurableWrites(files);
   // Everything acquired that has to be released, in the order it is released.
   // An entry joins the list the moment its acquisition succeeds, so a later
   // registration the host refuses still releases everything accepted before it.
@@ -83,19 +95,19 @@ export default function contribute(server: ServerHost,
     // components compare them with the wall clock; how long something lasted is
     // measured on the elapsed clock.
     // One intake for the process, so each Mod fault is logged once per launch.
-    const observer = createObserver({ writes, now, intake: createModFaultIntake({ reporter }) });
-    // The entry point wires in the one real implementation of the injected
-    // timers; every unit test passes its own.
-    const host = createGateway({ observer, now, timers: systemTimers, answered: () => reporter.hostAnswered() });
+    const observer = createObserver({ home, writes, files, now, intake: createModFaultIntake({ reporter }) });
+    // The entry point wires in the timers it was given: the one real
+    // implementation unless a test passes its own.
+    const host = createGateway({ observer, now, timers, answered: () => reporter.hostAnswered() });
     releases.push(() => host.stop());
     // The one path every state save takes also feeds this, so screens hear about
     // changes no matter which part of the plugin saved them.
     const changes = createStateChanges();
     releases.push(() => changes.stop());
     const scheduler = createScheduler({
-      store: createCachedStore(createStore(undefined, writes), changes.saved),
+      store: createCachedStore(createStore(dataLayout(home).state, { files, writes }), changes.saved),
       now,
-      timers: systemTimers,
+      timers,
       gateway: host.gateway,
       receipts: { remove: observer.removeReceipt, sweep: observer.sweepReceipts },
       pruneLaunches: observer.pruneLaunches,
@@ -111,13 +123,12 @@ export default function contribute(server: ServerHost,
     // reports a premature turn end during overlapping compaction/input. Turn ends
     // observe one agent, the tick watches reservations and pending operations,
     // and a full safety scan catches anything a missed event left unnoticed.
+    // A turn that starts cancels the conversation's reservation; one whose
+    // compaction runs, its own turn included, is left alone by the scheduler.
     releases.push(server.addHook("agent.turn.before", async (event, { paseo }) => {
       host.attach(paseo);
-      host.started(event);
-      if (!host.ownTurn(event.agent.id, event.turnId)) {
-        const subject = conversationSubject(event.agent.id);
-        scheduler.invalidate(event.agent.id).catch(reportAs(subject));
-      }
+      const subject = conversationSubject(event.agent.id);
+      scheduler.invalidate(event.agent.id).catch(reportAs(subject));
     }));
     releases.push(server.addHook("agent.turn.after", async (event, { paseo }) => {
       host.attach(paseo);
@@ -234,14 +245,14 @@ export default function contribute(server: ServerHost,
     server.handle(stateChangedSubscription, (input, context) =>
       guarded(stateChangedSubscription.name, input.agentId, context,
         () => changes.subscribe(input, { push: context.push, signal: context.signal })));
-    const timer = setInterval(() => {
+    const timer = timers.setInterval(() => {
       // Overlapping ticks are safe: state changes are serialized, the worker never
       // runs one operation twice, and a reservation phase re-checks fresh state.
       // Operation recovery must progress even when native discovery fails/hangs.
       scheduler.tick(host.connected()).catch(reportAs("tick"));
       if (host.connected()) scheduler.observe({ kind: "periodic" }).catch(reportAs("observation"));
     }, TICK_INTERVAL_MS);
-    releases.push(() => clearInterval(timer));
+    releases.push(() => timers.clearInterval(timer));
     return async () => {
       // Paseo asks the plugin to stop, then awaits this cleanup before it closes
       // the process and starts the replacement (SIGTERM 2 s after, SIGKILL 2 s

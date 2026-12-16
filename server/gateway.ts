@@ -5,9 +5,11 @@ import { Refusal, readable, targetOf, unchanged, type AttemptEvidence, type Comp
 import { claudeWorking, type createObserver, type ObserverReading } from "./observer";
 import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVATION_MS, MARKER_SAVE_TIMEOUT_MS, observationEndBy,
   pause, readWithin, SEND_TIMEOUT_MS, Stopped, type Timers } from "./deadline";
+import { compactionEligible } from "../shared/eligibility";
 import { claudeProvider } from "../shared/providers";
 import { SESSION_RESUME_REQUIRED } from "../shared/rpc";
 import { createKeyedQueue } from "../shared/queue";
+import { SECOND_MS } from "../shared/units";
 import { waitAll } from "./group";
 export { claudeProvider } from "../shared/providers";
 
@@ -32,7 +34,8 @@ function pinnedCommand(entries: ReadonlyArray<{ turnId?: string | null; item: Ti
 }
 // A reconnect (`subscription_restored`) may miss history, a `replacement`
 // invalidates the previous epoch, a `rewind` retires entries, and an `error`
-// releases the subscription. Refetch history to establish fresh proof.
+// releases the subscription and is also handed to the run. Refetch history to
+// establish fresh proof.
 const LOST_VIEW = new Set(["subscription_restored", "replacement", "rewind", "error"]);
 const RECOVERED = "Recovered matching native completion and command boundary";
 const SESSION_CHANGED: CompactOutcome = { status: "failed", reason: "session_changed", detail: "Claude session changed during compaction" };
@@ -40,10 +43,10 @@ const UNCONFIRMED: CompactOutcome = { status: "unknown", reason: "unconfirmed", 
 const sessionChanged = (current: string | null | undefined, prepared: string | null) =>
   !!current && !!prepared && current !== prepared;
 // Unchanged evidence is still checkpointed this often, as a sign of progress.
-export const CHECKPOINT_INTERVAL_MS = 5_000;
+export const CHECKPOINT_INTERVAL_MS = 5 * SECOND_MS;
 // After a lost live view, one history page per second is enough to check for
 // failure or completion without loading the host on every observer poll.
-const HISTORY_REFETCH_INTERVAL_MS = 1_000;
+const HISTORY_REFETCH_INTERVAL_MS = SECOND_MS;
 // Between checks for completion evidence after sending. A check reads the
 // observer's local files and remembered live events, so polling often costs
 // little and notices completion soon after Claude reports it.
@@ -63,6 +66,20 @@ export class SendWindowPassed extends Error {
     this.operationId = operationId;
   }
 }
+// Paseo reported that the live timeline subscription of `agentId` failed
+// while `operationId` was being observed; `hostMessage` is Paseo's own text.
+export class TimelineViewFailed extends Error {
+  override readonly name = "TimelineViewFailed";
+  readonly agentId: string;
+  readonly operationId: string;
+  readonly hostMessage: string;
+  constructor(agentId: string, operationId: string, hostMessage: string) {
+    super(`Paseo's live timeline failed during compaction: ${hostMessage}`);
+    this.agentId = agentId;
+    this.operationId = operationId;
+    this.hostMessage = hostMessage;
+  }
+}
 export function createGateway(options: {
   observer: Observer; now: () => number; timers: Timers; timeoutMs?: number; pollMs?: number; dispatchTimeoutMs?: number;
   cleanupTimeoutMs?: number;
@@ -72,7 +89,6 @@ export function createGateway(options: {
 }) {
   const { observer, timers } = options;
   const now = options.now;
-  const pending = new Map<string, { turnId: string | null }>();
   const busy = new Set<string>();
   // One writer of a conversation's native request at a time: a turn ends with
   // its last write, not with the wait on it. The observer's own file work runs
@@ -100,9 +116,7 @@ export function createGateway(options: {
   async function observation(agent: Agent, providers?: Record<string, unknown>): Promise<Observation> {
     providers ??= (await answered(requireApi().config.get())).config.providers;
     const tokens = agent.lastUsage?.contextWindowUsedTokens;
-    const eligible = claudeProvider(providers, agent.provider) && !agent.archivedAt && !agent.internal &&
-      agent.background !== true &&
-      !agent.providerUnavailable && !agent.labels["paseo.parent-agent-id"] && agent.status !== "closed";
+    const eligible = compactionEligible(agent, providers);
     // What reading the observer found; a read that fails travels on the
     // observation as that fault, with its error, for its consumer to own.
     let reading: ObserverReading | undefined;
@@ -267,6 +281,13 @@ export function createGateway(options: {
     // timeline loss revokes its boundary. The two events can arrive in either order.
     const commandTurns = new Set<string>();
     const failedTurns = new Set<string>();
+    // This attempt's answer to a turn's end, registered while it runs: whether
+    // the turn is the command's, and a failed one is remembered.
+    const completion = (event: End) => {
+      if (!armed || !event.turnId) return false;
+      if (event.outcome.kind !== "completed") failedTurns.add(event.turnId);
+      return commandTurns.has(event.turnId);
+    };
     const turnFailure = (): CompactOutcome | undefined => {
       if (Array.from(commandTurns).some(turnId => failedTurns.has(turnId)))
         return { status: "failed", reason: "compaction_failed", detail: "Compact turn failed or was cancelled; no automatic retry" };
@@ -319,15 +340,11 @@ export function createGateway(options: {
         ...(operation.preparation ? { preparation: operation.preparation } : {}) };
       evidence.native = nativeEvidence;
       await checkpoint(true);
-      pending.set(agentId, entry);
-      completions.set(agentId, event => {
-        if (!armed || !event.turnId) return false;
-        if (event.outcome.kind !== "completed") failedTurns.add(event.turnId);
-        return commandTurns.has(event.turnId);
-      });
+      completions.set(agentId, completion);
       subscription = ref.timeline.subscribe(({ event }) => {
         if (!armed) return;
         if (LOST_VIEW.has(event.type)) { losses++; pinned = null; }
+        if (event.type === "error") execution.fault(new TimelineViewFailed(agentId, id, event.error ?? ""));
         if (event.type !== "timeline" || !event.item) return;
         // Only the command's own message pins its turn; other input is not evidence.
         if (event.item.type === "user_message" && event.item.clientMessageId === id) {
@@ -454,10 +471,7 @@ export function createGateway(options: {
       armed = false;
       // Faults the attempt heard but did not act on are its owner's, once.
       if (lastFault) execution.fault(lastFault.error);
-      if (pending.get(agentId) === entry) {
-        completions.delete(agentId);
-        pending.delete(agentId);
-      }
+      if (completions.get(agentId) === completion) completions.delete(agentId);
       const cleanupMs = options.cleanupTimeoutMs ?? CLEANUP_TIMEOUT_MS;
       // A preparation that outlives the wait on it is still retired once it
       // lands while the plugin runs; the cleanup wait bounds waiting, it does
@@ -491,10 +505,6 @@ export function createGateway(options: {
     gateway,
     attach(value: Api) { api = value; },
     connected: () => api !== null,
-    ownTurn(agentId: string, turnId: string | null) {
-      return turnId !== null && pending.get(agentId)?.turnId === turnId;
-    },
-    started(_event: PluginHookEvents["agent.turn.before"]) {},
     ended(event: End) { return completions.get(event.agent.id)?.(event) ?? false; },
     stop() {
       stopped = true;

@@ -1,3 +1,4 @@
+import { MINUTE_MS, SECOND_MS } from "../shared/units";
 import type { StoredOperation } from "./model";
 
 export class DeadlineExceeded extends Error {
@@ -9,26 +10,26 @@ export class Stopped extends Error {
 }
 
 // One read of the host, settings, state or observer before anything is sent.
-export const INSPECT_TIMEOUT_MS = 5_000;
+export const INSPECT_TIMEOUT_MS = 5 * SECOND_MS;
 // From acceptance to the dispatch marker (`sendBy`). Faults before the marker
 // are retried until then; after it nothing is sent and the request expires.
 // Someone is waiting on Compact now, so it allows a few quick retries of a
 // passing fault and no more. An automatic reservation has time to wait out a
 // longer one; its delivery window can shorten that.
-export const SEND_DEADLINE_MS = { manual: 10_000, automatic: 180_000 } as const;
+export const SEND_DEADLINE_MS = { manual: 10 * SECOND_MS, automatic: 3 * MINUTE_MS } as const;
 // From the dispatch marker: how long matching evidence is awaited before the
 // outcome becomes unknown. It never depends on when sending started.
-export const OBSERVATION_MS = 180_000;
+export const OBSERVATION_MS = 3 * MINUTE_MS;
 // Within an observation: the send call, then the live subscription, which a
 // gateway call watches itself. Evidence checks continue to OBSERVATION_MS.
-export const SEND_TIMEOUT_MS = 30_000;
-export const LIVE_OBSERVATION_MS = 120_000;
+export const SEND_TIMEOUT_MS = 30 * SECOND_MS;
+export const LIVE_OBSERVATION_MS = 2 * MINUTE_MS;
 // The dispatch marker's save, waited on by the gateway in elapsed time. A
 // state save takes milliseconds, so this bounds only a stuck disk; a save that
 // outlasts it is abandoned and nothing is sent.
-export const MARKER_SAVE_TIMEOUT_MS = 30_000;
+export const MARKER_SAVE_TIMEOUT_MS = 30 * SECOND_MS;
 // Releasing the native request and the subscription after a call.
-export const CLEANUP_TIMEOUT_MS = 1_000;
+export const CLEANUP_TIMEOUT_MS = SECOND_MS;
 
 // Timers the scheduler, the operation worker and the gateway schedule through,
 // and every bounded wait runs on. Handles stay opaque so a caller can supply a
@@ -36,6 +37,9 @@ export const CLEANUP_TIMEOUT_MS = 1_000;
 export type Timers = {
   setTimeout(callback: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
+  // A callback run every `ms` until cleared, such as the server entry's pass.
+  setInterval(callback: () => void, ms: number): unknown;
+  clearInterval(handle: unknown): void;
   // Elapsed time on the clock these timers run by, for a bound or an interval
   // computed ahead: a wall-clock step moves neither.
   now(): number;
@@ -45,7 +49,7 @@ export type Timers = {
 // long something has lasted.
 export const elapsedNow = (): number => performance.now();
 
-// The system default unrefs its timers so a pending wake-up never keeps the process alive.
+// The system default unrefs its timeouts so a pending wake-up never keeps the process alive.
 export const systemTimers: Timers = {
   setTimeout(callback, milliseconds) {
     const timer = setTimeout(callback, milliseconds);
@@ -53,6 +57,11 @@ export const systemTimers: Timers = {
     return timer;
   },
   clearTimeout(handle) { clearTimeout(handle as ReturnType<typeof setTimeout>); },
+  // Not unref'd, unlike a timeout: the entry's ten-second pass held the plugin
+  // process's event loop before it moved onto these timers, and the plugin does
+  // not rely on Paseo's channel alone to keep the process running.
+  setInterval(callback, milliseconds) { return setInterval(callback, milliseconds); },
+  clearInterval(handle) { clearInterval(handle as ReturnType<typeof setInterval>); },
   now: elapsedNow,
 };
 

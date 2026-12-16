@@ -1,5 +1,7 @@
 import js from "@eslint/js";
+import pluginQuery from "@tanstack/eslint-plugin-query";
 import { defineConfig, globalIgnores } from "eslint/config";
+import reactHooks from "eslint-plugin-react-hooks";
 import globals from "globals";
 import tseslint from "typescript-eslint";
 import { PROCESS_SUITES as processSuites, TEST_SUPPORT as testSupport, UNIT_TEST_FILES as unitTestFiles }
@@ -87,7 +89,7 @@ const heldStep = 'A test holds a step the code under test waits on through held(
   'runner\'s bound. A resolver captured out of a promise executor or taken from Promise.withResolvers is held by ' +
   'nothing (CODING_STANDARDS.md "Tests").';
 const discardedPromise = 'void discards a value, and a promise it discards has no owner: its failure goes nowhere. ' +
-  'Await the promise where its outcome is observed, or hand it to its owner (CODING_STANDARDS.md "Tests").';
+  'Await the promise where its outcome is observed, or hand it to its owner (CODING_STANDARDS.md "Errors are classified").';
 const definiteAssignment = 'A definite assignment asserts a value present instead of letting the type checker see ' +
   'it set: initialize it, narrow it or handle the case where it is not (CODING_STANDARDS.md "General path first").';
 const looseMatcher = 'A test names an error by its type, its code or fields, or, when the test made it, by ' +
@@ -102,6 +104,9 @@ const ambient = 'Server code takes its clock as a required option and reads it o
   'and no random number (CODING_STANDARDS.md "Decisions apart from effects").';
 const namedTiming = 'A timer or deadline argument is a named constant with an _MS suffix and a comment ' +
   'that says why it has that value (CODING_STANDARDS.md "Named timings").';
+const unitLiteral = 'A duration or token count is written through the units in shared/units.ts (10 * SECOND_MS, ' +
+  'not 10_000; TOKENS_PER_K, not 1000), the one module where these numbers appear, so no value\'s unit is guessed ' +
+  '(CODING_STANDARDS.md "Named timings").';
 const timer = "/^(setTimeout|setInterval)$/";
 // A call of one of `names` (with or without `new`) by name or through the
 // global object with a written key. One reached through another name or a key
@@ -315,13 +320,22 @@ const namedTimingRules = [{
   ].join(", "),
   message: namedTiming,
 }];
+// The numbers of a second, a minute and an hour in milliseconds, and of the
+// token unit "k", by value, so every spelling (1_000, 1e3, 1000.0) matches and
+// a string does not. shared/units.ts names them once and is the boundary.
+const unitLiteralRules = [{
+  selector: "Literal[value=type(number)]:matches([value=1000], [value=60000], [value=3600000])",
+  message: unitLiteral,
+}];
+
 // Real time reached in server code: a global timer, a timeout signal (also
 // through the global object), or the timer modules imported, re-exported,
-// required or loaded as a built-in by a written name. The global setTimeout is
-// its own rule: the one real implementation of Timers is the boundary for it.
-const globalTimeout = { selector: globalCall("/^setTimeout$/"), message: serverRealTime };
-const serverRealTimeRules = [globalTimeout, {
-  selector: `${globalCall("/^(setInterval|setImmediate)$/")}, ` +
+// required or loaded as a built-in by a written name. The global setTimeout and
+// setInterval are their own rule: the one real implementation of Timers is the
+// boundary for them.
+const globalTimer = { selector: globalCall("/^(setTimeout|setInterval)$/"), message: serverRealTime };
+const serverRealTimeRules = [globalTimer, {
+  selector: `${globalCall("/^setImmediate$/")}, ` +
     `${abortTimeout}, ` +
     `:matches(ImportDeclaration, ExportNamedDeclaration, ExportAllDeclaration)[source.value=${timersModule}], ` +
     timersLoad,
@@ -347,8 +361,9 @@ const realClockRules = [{
   selector: `MemberExpression${globalObject("Date")}${writtenKey("now")}`,
   message: ambient,
 }];
+const randomSelector = `MemberExpression${globalObject("Math")}${writtenKey("random")}`;
 const randomRules = [{
-  selector: `MemberExpression${globalObject("Math")}${writtenKey("random")}`,
+  selector: randomSelector,
   message: ambient,
 }];
 // The client reads time only through its shared clock, so one clock decides
@@ -360,16 +375,25 @@ const clientClockRules = [{
   selector: `MemberExpression${globalObject("Date")}${writtenKey("now")}`,
   message: clientClock,
 }];
+// The client's operation IDs are its one source of randomness, owned by
+// client/operation-id.ts, so every other client module takes its IDs as given.
+const clientRandom = 'The client takes a random number only in client/operation-id.ts, the one module where ' +
+  'operation IDs get their randomness, so every other client module takes the ID source it is given ' +
+  '(CODING_STANDARDS.md "Decisions apart from effects").';
+const clientRandomRules = [{
+  selector: randomSelector,
+  message: clientRandom,
+}];
 
-// A built-in promise combinator, by name or with a written key, called or
-// taken as a value, or destructured from Promise (also through the global
-// object with a written key). One reached through another name is left to
+// A built-in promise combinator on Promise (also through the global object
+// with a written key), by name or with a written key, called or taken as a
+// value, or destructured from it. One reached through another name is left to
 // review.
 const combinators = "/^(all|allSettled|race|any)$/";
 const promiseAt = (path) => `:matches([${path}name='Promise'], ` +
   `[${path}object.name=/^global(This)?$/]${writtenKey("Promise", path)})`;
 const combinatorRules = [{
-  selector: `MemberExpression[object.name='Promise']${writtenKeyMatching(combinators)}, ` +
+  selector: `MemberExpression${promiseAt("object.")}${writtenKeyMatching(combinators)}, ` +
     `:matches(VariableDeclarator${promiseAt("init.")} > ObjectPattern.id, ` +
     `AssignmentExpression${promiseAt("right.")} > ObjectPattern.left) > Property${writtenAt("key", combinators)}`,
   message: combinedWait,
@@ -478,10 +502,75 @@ const doubleAssertionRules = [{
   message: doubleAssertion,
 }];
 
+// A type assertion on a parsed JSON value: JSON.parse answers any, and an
+// assertion from any passes the no-unsafe rules. The parse is reached directly,
+// through the global object or with a written key, and through up to two
+// wrappers that change nothing at run time (a non-null assertion, satisfies, an
+// optional chain); parentheses make no node. Deeper nesting is left to review.
+const parsedAssertion = 'A parsed value is unknown: narrow it with isRecord in shared/records.ts or a schema, never ' +
+  'cast it (CODING_STANDARDS.md "Durable state stays compatible").';
+const jsonParse = `CallExpression.expression[callee.type='MemberExpression']${writtenKey("parse", "callee.")}` +
+  `:matches([callee.object.name='JSON'], [callee.object.object.name=/^global(This)?$/]${writtenKey("JSON", "callee.object.")})`;
+const assertion = ":matches(TSAsExpression, TSTypeAssertion)";
+const transparent = ":matches(TSNonNullExpression, TSSatisfiesExpression, ChainExpression).expression";
+const parsedAssertionRules = [{
+  selector: [`${assertion} > ${jsonParse}`, `${assertion} > ${transparent} > ${jsonParse}`,
+    `${assertion} > ${transparent} > ${transparent} > ${jsonParse}`].join(", "),
+  message: parsedAssertion,
+}];
+
+// Starting the plugin's entry. Every node that names a module source is
+// checked: an import or re-export declaration, an `export *`, a dynamic import,
+// a require or process.getBuiltinModule call, and a TypeScript import-equals.
+// With the entry's relative path written as the source, only a named import or
+// re-export of its other exports (RequestFailed) passes; each rejected
+// declaration or call is one finding. The path is matched as written, not
+// resolved; a wrapped or computed source, a member loader such as
+// module.require, and type positions are left to review.
+const entryStart = 'Unit tests start the plugin\'s entry through startEntry in tests/support/plugin-host.ts, which ' +
+  'passes the fake clock\'s time and timers, so the entry never falls back to the real ones (CODING_STANDARDS.md "Tests").';
+const entryModule = "/^\\.\\.?\\/(.+\\/)?index\\.server(\\.[mc]?[jt]s)?$/";
+const defaultName = (field) => `:matches([${field}.name='default'], [${field}.value='default'])`;
+const entrySource = written("source.", entryModule);
+const entryStartRules = [{
+  selector: [
+    `ImportDeclaration${entrySource}:matches([specifiers.length=0], ` +
+      `:has(> :matches(ImportDefaultSpecifier, ImportNamespaceSpecifier)), :has(> ImportSpecifier${defaultName("imported")}))`,
+    `ExportNamedDeclaration${entrySource}:matches([specifiers.length=0], :has(> ExportSpecifier${defaultName("local")}))`,
+    `ExportAllDeclaration${entrySource}`,
+    moduleLoad(entryModule),
+    `TSImportEqualsDeclaration[moduleReference.type='TSExternalModuleReference']${written("moduleReference.expression.", entryModule)}`,
+  ].join(", "),
+  message: entryStart,
+}];
+
+// Server code reaches the disk only through the Files it is given, whose one
+// real implementation is systemFiles in server/files.ts, so a test records
+// every disk call the code under test makes and moves fake time only once that
+// work has ended. The rule rejects these forms naming the file system module,
+// its source matched as written: imports (type-only ones included),
+// re-exports, import(), require, process.getBuiltinModule and import-equals.
+const fileSystem = 'Server code reaches the disk only through the Files it is given, whose one real implementation ' +
+  'is systemFiles in server/files.ts, so a test records every disk call and moves fake time only once that work has ' +
+  'ended (CODING_STANDARDS.md "Decisions apart from effects").';
+const fileSystemModule = "/^(node:)?fs(\\/promises)?$/";
+const fileSystemSource = written("source.", fileSystemModule);
+const fileSystemRules = [{
+  selector: [
+    `ImportDeclaration${fileSystemSource}`,
+    `ExportNamedDeclaration${fileSystemSource}`,
+    `ExportAllDeclaration${fileSystemSource}`,
+    moduleLoad(fileSystemModule),
+    `TSImportEqualsDeclaration[moduleReference.type='TSExternalModuleReference']${written("moduleReference.expression.", fileSystemModule)}`,
+  ].join(", "),
+  message: fileSystem,
+}];
+
 // The selectors of each group of files, listed once so a boundary below takes
 // the same list less the one rule it is the boundary for.
 const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules, ...droppedErrorRules, ...combinatorRules,
-  ...definiteRules, ...capturedResolverRules, ...voidRules, ...doubleAssertionRules];
+  ...definiteRules, ...capturedResolverRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules,
+  ...entryStartRules];
 // Claude's Mod loader reads the environment variables a Mod uses and the hooks
 // it registers from the calls themselves, and refuses to load a Mod that names
 // one any other way (measured on Claude Code 2.1.337): `$.env.get` and
@@ -511,15 +600,22 @@ const modLoaderRules = [
     `[object.callee.object.callee.type='Identifier'][object.callee.object.callee.name='on']`, message: modLoader },
 ];
 
-const serverSyntax = [...namedTimingRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
-  ...definiteRules, ...realClockRules, ...randomRules, ...doubleAssertionRules];
-const scriptSyntax = [...namedTimingRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
-  ...discardedOutcomeRules, ...doubleAssertionRules];
+const serverSyntax = [...namedTimingRules, ...unitLiteralRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
+  ...definiteRules, ...realClockRules, ...randomRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules,
+  ...fileSystemRules];
+const scriptSyntax = [...namedTimingRules, ...unitLiteralRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
+  ...voidRules, ...combinatorRules, ...doubleAssertionRules, ...parsedAssertionRules];
 // What the client ends with; the client's one real clock takes this list less
-// its clock rule.
-const clientSyntax = [...namedTimingRules, ...droppedErrorRules, ...discardedOutcomeRules, ...plainErrorRules,
-  ...definiteRules, ...clientClockRules, ...doubleAssertionRules];
+// its clock rule, and its operation-ID module takes this list less its random
+// rule.
+const clientSyntax = [...namedTimingRules, ...unitLiteralRules, ...droppedErrorRules, ...plainErrorRules,
+  ...definiteRules, ...clientClockRules, ...clientRandomRules, ...combinatorRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules];
 const without = (rules, boundary) => rules.filter(rule => rule !== boundary);
+// TanStack Query's recommended rules, each taken from its own config as an
+// error (the config lists one as a warning).
+const queryRules = Object.fromEntries(
+  pluginQuery.configs["flat/recommended"].flatMap(entry => Object.keys(entry.rules ?? {})).map(name => [name, "error"]),
+);
 
 // A later entry's no-restricted-syntax replaces an earlier one's for the same
 // file, so each entry lists every selector that applies to its files, and a
@@ -545,7 +641,7 @@ export const projectRules = [
     ignores: [...testSupport, ...processSuites],
     rules: { "no-restricted-syntax": ["error", ...unitTestRules, ...mockTimersRules, ...ownTimerFakeRules, ...turnWaitRules,
       ...scopeRules, ...droppedErrorRules, ...combinatorRules, ...definiteRules, ...capturedResolverRules, ...voidRules,
-      ...doubleAssertionRules] },
+      ...doubleAssertionRules, ...parsedAssertionRules, ...entryStartRules] },
   },
   {
     files: testSupport,
@@ -562,6 +658,12 @@ export const projectRules = [
     // held step has one implementation (CODING_STANDARDS.md "Tests").
     files: ["tests/support/gate.ts"],
     rules: { "no-restricted-syntax": ["error", ...without(testSupportSyntax, capturedResolver)] },
+  },
+  {
+    // startEntry, the one start of the plugin's entry in unit tests, on fake
+    // time (CODING_STANDARDS.md "Tests").
+    files: ["tests/support/plugin-host.ts"],
+    rules: { "no-restricted-syntax": ["error", ...without(testSupportSyntax, entryStartRules[0])] },
   },
   {
     // A value a test asserts present fails, when it is not, far from the cause.
@@ -585,6 +687,12 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...without(clientSyntax, clientClockRules[0])] },
   },
   {
+    // client/operation-id.ts, the client's one module that takes a random
+    // number (CODING_STANDARDS.md "Decisions apart from effects").
+    files: ["client/operation-id.ts"],
+    rules: { "no-restricted-syntax": ["error", ...without(clientSyntax, clientRandomRules[0])] },
+  },
+  {
     files: ["scripts/**"],
     ignores: tests,
     rules: { "no-restricted-syntax": ["error", ...scriptSyntax] },
@@ -595,11 +703,15 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...scriptSyntax] },
   },
   {
-    // The plugin's server entry point runs on real time, but it combines
-    // server work and throws as server code does.
+    // The plugin's server entry point wires real time in: its timers and its
+    // wall clock are options it defaults to the one real implementation, so it
+    // waits on time only through them, and it combines server work and throws
+    // as server code does.
     files: ["index.server.ts"],
-    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...combinatorRules, ...plainErrorRules,
-      ...definiteRules, ...droppedErrorRules, ...doubleAssertionRules] },
+    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...unitLiteralRules, ...serverRealTimeRules,
+      ...combinatorRules,
+      ...plainErrorRules, ...definiteRules, ...droppedErrorRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules,
+      ...fileSystemRules] },
   },
   {
     files: server,
@@ -620,25 +732,38 @@ export const projectRules = [
     rules: { "@typescript-eslint/no-non-null-assertion": "error" },
   },
   {
+    // The units module names the numbers every duration and token count is
+    // written through (CODING_STANDARDS.md "Named timings").
+    files: ["shared/units.ts"],
+    rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], unitLiteralRules[0])] },
+  },
+  {
     // systemTimers, the one real implementation of the injected Timers
     // (CODING_STANDARDS.md "Decisions apart from effects").
     files: ["server/deadline.ts"],
-    rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], globalTimeout)] },
+    rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], globalTimer)] },
+  },
+  {
+    // systemFiles, the one real implementation of the injected Files
+    // (CODING_STANDARDS.md "Decisions apart from effects").
+    files: ["server/files.ts"],
+    rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], fileSystemRules[0])] },
   },
   {
     // The simulation and E2E suites drive real processes; a fake built with a
     // double assertion there still drifts from what it stands in for.
     files: processSuites,
-    rules: { "no-restricted-syntax": ["error", ...doubleAssertionRules, ...droppedErrorRules, ...discardedOutcomeRules] },
+    rules: { "no-restricted-syntax": ["error", ...doubleAssertionRules, ...parsedAssertionRules, ...droppedErrorRules, ...discardedOutcomeRules] },
   },
 ];
 
 // Each group's selectors, for the test that pins what every group of files
 // ends with.
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
-  sharedMockTimersRules, namedTimingRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
-  realClockRules, randomRules, clientClockRules, globalTimeout, delayedTimeout, droppedErrorRules, discardedOutcomeRules,
-  capturedResolverRules, capturedResolver, voidRules, doubleAssertionRules, modGlobalRules, modLoaderRules };
+  sharedMockTimersRules, namedTimingRules, unitLiteralRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
+  realClockRules, randomRules, clientClockRules, clientRandomRules, globalTimer, delayedTimeout, droppedErrorRules,
+  discardedOutcomeRules, capturedResolverRules, capturedResolver, voidRules, doubleAssertionRules, parsedAssertionRules,
+  entryStartRules, fileSystemRules, modGlobalRules, modLoaderRules };
 
 // Rules that read types, so they apply where type information is: every
 // TypeScript file.
@@ -682,6 +807,7 @@ export default defineConfig([
     rules: {
       // node:test runs and awaits the promise `test` and `describe` return.
       "@typescript-eslint/no-floating-promises": ["error", {
+        ignoreVoid: false,
         allowForKnownSafeCalls: [
           { from: "package", package: "node:test", name: ["test", "describe", "it", "suite"] },
         ],
@@ -694,15 +820,6 @@ export default defineConfig([
       // `async` on a fake or a wrapper turns a synchronous throw into a
       // rejection, which is the contract the caller handles.
       "@typescript-eslint/require-await": "off",
-      // Stored and remote data is validated with zod schemas at the boundary
-      // (CODING_STANDARDS.md "Durable state stays compatible"); the transcript
-      // scan checks each field it reads. Flagging every `any` from JSON.parse
-      // adds casts, not checks.
-      "@typescript-eslint/no-unsafe-argument": "off",
-      "@typescript-eslint/no-unsafe-assignment": "off",
-      "@typescript-eslint/no-unsafe-call": "off",
-      "@typescript-eslint/no-unsafe-member-access": "off",
-      "@typescript-eslint/no-unsafe-return": "off",
     },
   },
   {
@@ -725,5 +842,17 @@ export default defineConfig([
     languageOptions: { globals: { window: "readonly" } },
   },
   ...projectRules,
+  {
+    // React's rules of hooks and exhaustive effect dependencies are what lint
+    // can check of the client's components; the React Compiler's rules are not
+    // taken. Its queries follow TanStack Query's recommended rules.
+    files: ["client/**", "index.client.tsx"],
+    plugins: { "react-hooks": reactHooks, "@tanstack/query": pluginQuery },
+    rules: {
+      "react-hooks/rules-of-hooks": "error",
+      "react-hooks/exhaustive-deps": "error",
+      ...queryRules,
+    },
+  },
   ...typedRules,
 ]);

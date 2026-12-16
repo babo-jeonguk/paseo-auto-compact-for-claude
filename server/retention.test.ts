@@ -4,11 +4,11 @@ import { join } from "node:path";
 import { HISTORY_RETENTION_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
 import { createScheduler } from "./scheduler";
 import { createStore } from "./store";
-import { createDurableWrites } from "./durable";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import type { Gateway, Observation, State, StoredOperation } from "./model";
 import { fakeTimers } from "../tests/support/timers";
 import { recorder, testClock, type Call } from "../tests/support/test-clock";
+import { diskOf } from "../tests/support/recorded-files";
 import { assertSame } from "../tests/support/same";
 import { testReporter } from "../tests/support/report";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
@@ -73,17 +73,22 @@ async function fixture(scope: CleanupScope) {
   const home = await scope.folder("compact-retention-");
   // What the scheduler reports; a test fails on a report it never read.
   const reporter = testReporter(scope);
+  // The scheduler's clock and timers, which move only when a test moves them;
+  // the wall clock starts at `now`. Background work is awaited by the state it
+  // commits or the call it makes, not by elapsed time, and the state file is
+  // read and written through the clock's files.
+  const clock = testClock(now);
   // The state file's writes, closed and drained as the plugin's stop does: a
   // write already started when the test ends (this setup's, or one a
   // scheduler started before it stopped) still lands before the folder goes,
   // so it cannot recreate it, and a failure it meets once closed is reported.
   // Registered before any scheduler, so it runs after each has stopped.
-  const writes = createDurableWrites();
+  const { files, writes } = diskOf(clock.files);
   scope.defer(() => {
     writes.close(error => reporter.report("shutdown", error));
     return writes.drain();
   });
-  const disk = createStore(join(home, "state.json"), writes);
+  const disk = createStore(join(home, "state.json"), { files, writes });
   const old = operation("old");
   const state = stateWith(old);
   state.jobs.push({ agentId: "a", revision: old.revision, endedAt: 500, status: "completed", detail: "old outcome",
@@ -97,10 +102,6 @@ async function fixture(scope: CleanupScope) {
   const gateway: Gateway = { list: async (observe) => { observe(agent.agentId, Promise.resolve(agent)); }, refresh: async () => agent,
     compact: async () => { sends++; return { status: "completed", reason: "completed", detail: "completed" }; },
     automatic: async () => { sends++; return { status: "completed", reason: "completed", detail: "completed" }; } };
-  // The scheduler's clock and timers, which move only when a test moves them;
-  // the wall clock starts at `now`. Background work is awaited by the state it
-  // commits or the call it makes, not by elapsed time.
-  const clock = testClock(now);
   // Receipt sweeps as the scheduler makes them, with when each started.
   const calls: Call[] = [];
   const record = recorder(clock, calls);

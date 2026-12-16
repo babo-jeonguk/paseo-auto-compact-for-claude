@@ -12,6 +12,10 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { paseoPackages } from './paseo-versions.mjs';
 
+if (process.argv.includes('--help')) {
+  console.log('npm run test:bundle');
+  process.exit(0);
+}
 const plugin = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const require = createRequire(import.meta.url);
 const SERVER = `${sep}@getpaseo${sep}server${sep}`;

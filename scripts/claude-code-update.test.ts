@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { anInstanceOf, sameAs } from "../tests/support/same";
 import { InvalidVersion, isPrerelease } from "./paseo-release";
+import { DAY_MS } from "../shared/units";
 import {
   BASE_BRANCH,
   CLAUDE_CODE_PACKAGE,
-  DAY_MS,
   DEFAULT_MIN_RELEASE_AGE_DAYS,
   DEFAULT_MIN_RELEASE_AGE_MS,
   InvalidPackument,

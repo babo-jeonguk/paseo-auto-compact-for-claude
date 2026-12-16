@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { homedir } from "node:os";
+import { dirname } from "node:path";
 import { z } from "zod";
 import { JobSchema, missing, StoredOperationSchema, type State, type StateStore } from "./model";
 import { finishedState } from "../shared/rpc";
-import { createDurableWrites, type DurableWrites } from "./durable";
+import type { DurableWrites } from "./durable";
+import type { Files } from "./files";
 
 // Jobs as v1.0.2 wrote them, plus their operation link. Unknown keys are dropped,
 // just as v1.0.2 drops ours.
@@ -20,13 +19,13 @@ export class StateUnreadable extends Error {
   }
 }
 
-const LegacyStateSchema = z.object({
+export const LegacyStateSchema = z.object({
   version: z.literal(1),
   disabled: z.array(z.string()),
   jobs: z.array(JobSchema),
 });
 // Additive: a file without `operations` is v1.0.2's, or rolled back through it.
-const StateSchema = LegacyStateSchema.extend({
+export const StateSchema = LegacyStateSchema.extend({
   operations: z.array(StoredOperationSchema),
 }).superRefine((state, context) => {
   const ids = state.operations.map(operation => operation.id);
@@ -101,18 +100,13 @@ export function createCachedStore(
 }
 
 export function createStore(
-  path = join(
-    process.env.PASEO_HOME || join(homedir(), ".paseo"),
-    "plugin-data",
-    "auto-compact-for-claude",
-    "state.json"
-  ),
-  writes: DurableWrites = createDurableWrites()
+  path: string,
+  { files, writes }: { files: Files; writes: DurableWrites }
 ): StateStore {
   return {
     async read() {
       try {
-        const state = decode(JSON.parse(await readFile(path, "utf8")));
+        const state = decode(JSON.parse(await files.readFile(path, "utf8")));
         for (const job of state.jobs) {
           if (!job.activityKey && ["scheduled", "blocked", "busy", "disabled"].includes(job.status)) {
             job.status = "expired";
@@ -130,7 +124,7 @@ export function createStore(
     async write(state: State) {
       StateSchema.parse(state);
       await writes.run(async () => {
-        await mkdir(dirname(path), { recursive: true });
+        await files.mkdir(dirname(path), { recursive: true });
         await writes.replace(path, JSON.stringify(state, null, 2) + "\n");
       });
     },

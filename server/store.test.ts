@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { createCachedStore, createStore, StateUnreadable } from "./store";
 import type { State, StateStore } from "./model";
@@ -12,6 +13,9 @@ import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { held } from "../tests/support/gate";
 import { present } from "../tests/support/present";
 import { anInstanceOf, sameAs } from "../tests/support/same";
+import { readLegacyState, readState } from "../tests/support/stored-files";
+import { diskOf } from "../tests/support/recorded-files";
+import { systemFiles } from "./files";
 
 const released = new URL("../tests/fixtures/state-v1.0.2.json", import.meta.url);
 // v1.0.2's own state schema, verbatim: what a rollback reads.
@@ -40,7 +44,7 @@ const V102StateSchema = z.object({
 test("file store retains off policies and processed revisions across instances", async (t) => {
   const root = await cleanupScope(t).folder("compact-store-");
   const path = join(root, "state.json");
-  const first = createStore(path);
+  const first = createStore(path, diskOf(systemFiles));
   assert.equal((await first.read()).jobs.length, 0);
   await writeFile(path, JSON.stringify({
     version: 1,
@@ -64,9 +68,9 @@ test("file store retains off policies and processed revisions across instances",
       },
     ],
   }));
-  assert.deepEqual(await createStore(path).read(), await first.read());
-  assert.match(present((await createStore(path).read()).jobs[0].operationId, "the job's operation"), /^legacy-[0-9a-f]{64}$/);
-  assert.deepEqual((await createStore(path).read()).jobs[1].skip,
+  assert.deepEqual(await createStore(path, diskOf(systemFiles)).read(), await first.read());
+  assert.match(present((await createStore(path, diskOf(systemFiles)).read()).jobs[0].operationId, "the job's operation"), /^legacy-[0-9a-f]{64}$/);
+  assert.deepEqual((await createStore(path, diskOf(systemFiles)).read()).jobs[1].skip,
     { id: "skip-id", dueAt: 1000, sessionId: "native-b" });
   await writeFile(path, "{broken");
   await assert.rejects(first.read(), sameAs(anInstanceOf(StateUnreadable,
@@ -90,7 +94,7 @@ test("provider inheritance follows exact Claude root, rejects substring names an
 test("migration expires old pending work while preserving settings-independent off choices and history", async (t) => {
   const root = await cleanupScope(t).folder("compact-store-migrate-");
   const path = join(root, "state.json");
-  const store = createStore(path);
+  const store = createStore(path, diskOf(systemFiles));
   await writeFile(path, JSON.stringify({ version: 1, disabled: ["a"], jobs: [
     { agentId: "a", revision: "old", endedAt: 1_000_000, status: "scheduled", detail: "Old reservation" },
     { agentId: "b", revision: "done", endedAt: 100, status: "completed", detail: "Completed" },
@@ -107,9 +111,9 @@ test("migration expires old pending work while preserving settings-independent o
 test("the state v1.0.2 really wrote migrates to legacy history and keeps every guard", async (t) => {
   const root = await cleanupScope(t).folder("compact-v1.0.2-");
   const path = join(root, "state.json");
-  const legacy = JSON.parse(await readFile(released, "utf8"));
+  const legacy = await readLegacyState(fileURLToPath(released));
   await writeFile(path, JSON.stringify(legacy));
-  const store = createStore(path), migrated = await store.read();
+  const store = createStore(path, diskOf(systemFiles)), migrated = await store.read();
   assert.deepEqual(await store.read(), migrated, "migration IDs must be deterministic");
   const byAgent = (id: string) => migrated.operations.find(op => op.agentId === id);
   assert.deepEqual(migrated.operations.map(op => op.agentId).sort(), ["automatic", "failed", "interrupted", "manual"]);
@@ -121,14 +125,15 @@ test("the state v1.0.2 really wrote migrates to legacy history and keeps every g
   assert.deepEqual(migrated.disabled, ["off"]);
   const job = (id: string) => present(migrated.jobs.find(entry => entry.agentId === id), `${id}'s job`);
   assert.equal(job("reserved").status, "scheduled");
-  assert.deepEqual(job("skipped").skip, legacy.jobs.find((entry: { agentId: string }) => entry.agentId === "skipped").skip);
+  assert.deepEqual(job("skipped").skip,
+    present(legacy.jobs.find(entry => entry.agentId === "skipped"), "the skipped legacy job").skip);
   await store.write(syncJobs(migrated));
-  const written = JSON.parse(await readFile(path, "utf8"));
+  const written = await readState(path);
   assert.equal(written.version, 1, "additive fields keep the version v1.0.2 reads");
-  assert.deepEqual(await createStore(path).read(), migrated);
+  assert.deepEqual(await createStore(path, diskOf(systemFiles)).read(), migrated);
   await assert.rejects(store.write({ ...migrated, operations: [migrated.operations[0], migrated.operations[0]] }),
     sameAs(anInstanceOf(z.ZodError)));
-  assert.deepEqual(await createStore(path).read(), migrated, "invalid write must not replace saved state");
+  assert.deepEqual(await createStore(path, diskOf(systemFiles)).read(), migrated, "invalid write must not replace saved state");
   await writeFile(path, JSON.stringify({ ...written, version: 2 }));
   await assert.rejects(store.read(), sameAs(anInstanceOf(StateUnreadable, { path })));
 });
@@ -144,7 +149,7 @@ test("a rollback to v1.0.2 reads our state, keeps attempted activities guarded a
     .map(entry => operation(entry, entry as "succeeded")), jobs: ["succeeded", "expired", "requested"].map(id => ({
     agentId: id, revision: "rev", endedAt: 10, status: "scheduled" as const, detail: "", operationId: id,
     sessionId: "native-a", activityKey: "launch:generation:1" })) });
-  await createStore(path).write(state);
+  await createStore(path, diskOf(systemFiles)).write(state);
   // What v1.0.2 sees: its schema accepts the file and drops what it does not know.
   const seen = V102StateSchema.parse(JSON.parse(await readFile(path, "utf8")));
   const job = (id: string) => present(seen.jobs.find(entry => entry.agentId === id), `${id}'s job`);
@@ -154,7 +159,7 @@ test("a rollback to v1.0.2 reads our state, keeps attempted activities guarded a
   assert.equal("operations" in seen, false);
   // v1.0.2 writes the file back without operations; this release migrates it again.
   await writeFile(path, JSON.stringify(seen));
-  const forward = await createStore(path).read();
+  const forward = await createStore(path, diskOf(systemFiles)).read();
   assert.deepEqual(forward.disabled, ["off"]);
   assert.deepEqual(forward.operations.map(op => [op.agentId, op.kind, op.state]),
     [["succeeded", "legacy", "succeeded"], ["requested", "legacy", "unknown"]]);
@@ -270,10 +275,10 @@ test("a write that lands while the first read is in flight is not replaced by th
 test("the cached file store keeps today's unreadable-state failure and missing-file default", async (t) => {
   const root = await cleanupScope(t).folder("compact-cached-store-");
   const path = join(root, "state.json");
-  const missing = createCachedStore(createStore(path));
+  const missing = createCachedStore(createStore(path, diskOf(systemFiles)));
   assert.deepEqual(await missing.read(), { version: 1, disabled: [], jobs: [], operations: [] });
   await writeFile(join(root, "corrupt.json"), "{not json");
-  const corrupt = createCachedStore(createStore(join(root, "corrupt.json")));
+  const corrupt = createCachedStore(createStore(join(root, "corrupt.json"), diskOf(systemFiles)));
   const unreadable = anInstanceOf(StateUnreadable, { path: join(root, "corrupt.json"), cause: anInstanceOf(SyntaxError) });
   await assert.rejects(corrupt.read(), sameAs(unreadable));
   await assert.rejects(corrupt.read(), sameAs(unreadable));
@@ -315,11 +320,11 @@ test("a blocked reservation reads back with its reason code; records without one
   // Written before codes existed, and by a later release that added a code.
   await writeFile(path, JSON.stringify({ version: 1, disabled: [], operations: [],
     jobs: [job("old"), job("newer", "added_later")] }));
-  const loaded = await createStore(path).read();
+  const loaded = await createStore(path, diskOf(systemFiles)).read();
   assert.deepEqual(loaded.jobs.map(entry => entry.blockedReason), [undefined, "added_later"]);
   loaded.jobs.push(job("current", "observer_missing"));
-  await createStore(path).write(loaded);
-  assert.equal((await createStore(path).read()).jobs[2].blockedReason, "observer_missing");
+  await createStore(path, diskOf(systemFiles)).write(loaded);
+  assert.equal((await createStore(path, diskOf(systemFiles)).read()).jobs[2].blockedReason, "observer_missing");
   // A rollback drops the code and keeps the reservation.
   assert.equal(V102StateSchema.parse(JSON.parse(await readFile(path, "utf8"))).jobs.length, 3);
 });

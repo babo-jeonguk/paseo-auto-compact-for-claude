@@ -1,13 +1,15 @@
+import { MINUTE_MS, SECOND_MS } from "../shared/units";
 import { systemClockTimers, type ClockTimers } from "./clock";
 
-export const SESSION_POLL_MS = 10_000; // safety poll while the surface is active
-export const SESSION_BACKOFF_MS = 30_000; // after SESSION_BACKOFF_FAILURES consecutive failures
+export const SESSION_POLL_MS = 10 * SECOND_MS; // safety poll while the surface is active
+export const SESSION_BACKOFF_MS = 30 * SECOND_MS; // after SESSION_BACKOFF_FAILURES consecutive failures
 export const SESSION_BACKOFF_FAILURES = 3;
 // Bound for an operation that is never found. Changes arrive through the
 // subscription; a surface without one reads at the status safety cadence.
-export const OPERATION_LOOKUP_MS = 30_000;
-export const DIRECTORY_REFRESH_MS = 5 * 60_000; // directory safety refresh
-export const POLL_JITTER_MS = 5_000;
+export const OPERATION_LOOKUP_MS = 30 * SECOND_MS;
+export const DIRECTORY_REFRESH_MS = 5 * MINUTE_MS; // directory safety refresh
+// The network delay a status read may add on top of its poll and still count as on time.
+export const POLL_JITTER_MS = 5 * SECOND_MS;
 // Status tolerates one missed poll plus network jitter: a read stays fresh this long,
 // and a refresh still pending this long is reported as not refreshed.
 export const STATUS_FRESH_MS = 2 * SESSION_POLL_MS + POLL_JITTER_MS;
@@ -142,11 +144,16 @@ export function operationPollDelay(input: {
   return sessionPollDelay({ active: input.active, failures: input.failures });
 }
 
+// The unit a countdown of `remaining` milliseconds counts in: its label's unit
+// and the step of its ticks.
+export function countdownUnitMs(remaining: number): number {
+  return remaining <= MINUTE_MS ? SECOND_MS : MINUTE_MS;
+}
+
 export function countdownTickDelay(remaining: number | null): number | null {
   if (remaining === null || remaining <= 0) return null;
-  return remaining > 60_000
-    ? ((remaining - 1) % 60_000) + 1
-    : ((remaining - 1) % 1_000) + 1;
+  const unit = countdownUnitMs(remaining);
+  return ((remaining - 1) % unit) + 1;
 }
 
 export function nextRenderAt(input: {

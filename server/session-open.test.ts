@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as fs from "node:fs/promises";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { basename, delimiter, dirname, join } from "node:path";
 import type { PluginHookEvents, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
-import contribute, { RequestFailed } from "../index.server";
+import { RequestFailed } from "../index.server";
 import { cleanupScope } from "../tests/support/scope";
-import { hostAgent, paseoHome, paseoHost, pluginHost } from "../tests/support/plugin-host";
+import { hostAgent, paseoHome, paseoHost, pluginHost, startEntry } from "../tests/support/plugin-host";
+import { testClock } from "../tests/support/test-clock";
 import { present } from "../tests/support/present";
 import { gate } from "../tests/support/gate";
 import { heldFiles } from "../tests/support/files";
@@ -17,7 +17,7 @@ import { anInstanceOf, sameAs } from "../tests/support/same";
 import { claudeOpenRequest } from "../tests/support/open-request";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { operationRpc, sessionRpc, toggleRpc } from "../shared/rpc";
-import type { DurableFiles } from "./durable";
+import type { Files } from "./files";
 import { ObserverFileFault } from "./model";
 
 
@@ -40,7 +40,7 @@ test("plugin state or observer failures cannot prevent a Claude session from ope
   const data = join(home, "plugin-data", "auto-compact-for-claude");
   await mkdir(data, { recursive: true });
   await writeFile(join(data, "state.json"), "{ corrupt");
-  scope.defer(contribute(server, { log: logged.log }));
+  startEntry(scope, server, { log: logged.log });
   const open = hook("agent.open.before");
   const request = claudeOpenRequest(home, { labels: { retained: "yes" }, env: { CLAUDE_CODE_PLUGIN_DIRS: "/existing" } });
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
@@ -67,7 +67,7 @@ test("turn-ended hooks use native activity without reading the deprecated timeli
   const scope = cleanupScope(t);
   const home = await paseoHome(scope, "compact-empty-timeline-");
   const { server, hook } = pluginHost();
-  scope.defer(contribute(server, { log: testReporter(scope).log }));
+  startEntry(scope, server, { log: testReporter(scope).log });
   type Ended = PluginHookEvents["agent.turn.after"];
   const ended = hook("agent.turn.after");
   // The payload the host sends, including the fields the SDK requires.
@@ -101,28 +101,24 @@ test("the plugin registers every hook through addHook under its current name and
   const scope = cleanupScope(t);
   await paseoHome(scope, "compact-hooks-");
   const { server, hooks } = pluginHost();
-  // Stop is deferred first, so a failed check below still stops the plugin.
-  let stopped = false;
-  const stop = contribute(server, { log: testReporter(scope).log });
-  scope.defer(() => stopped ? undefined : stop());
+  // The stop is registered with the scope as the plugin starts, so a failed
+  // check below still stops it, once.
+  const stop = startEntry(scope, server, { log: testReporter(scope).log });
   assert.deepEqual([...hooks.keys()].sort(), [...HOOKS].sort());
-  stopped = true;
   await stop();
   assert.deepEqual([...hooks.values()].map(hook => hook.stops), HOOKS.map(() => 1));
 });
 
-// A file seam for the plugin's durable writes that records every file a write
-// starts, on the real file system.
+// The entry's files with every file a write starts recorded by path, as a
+// wrapper over the files the test clock records.
 function recordingFiles() {
   const written: string[] = [];
-  const files: DurableFiles = {
-    writeFile: (async (path: string, ...rest: unknown[]) => {
-      written.push(path);
-      return (fs.writeFile as (...args: unknown[]) => Promise<void>)(path, ...rest);
-    }) as DurableFiles["writeFile"],
-    rename: fs.rename,
-    rm: fs.rm,
-  };
+  const files = (base: Files): Files => ({ ...base, writeFile: async (path, data, options) => {
+    // The plugin writes by path; anything else is a shape this fake cannot record.
+    if (typeof path !== "string") throw new TypeError("a durable write by something other than a path");
+    written.push(path);
+    return base.writeFile(path, data, options);
+  } });
   return { files, written };
 }
 
@@ -134,7 +130,7 @@ test("a hook the host refuses after accepting others fails the start with the re
   const refused = new Error("host rejected registration");
   const refusedAt = HOOKS.indexOf("agent.create.after");
   const host = pluginHost(undefined, { refuse: { name: HOOKS[refusedAt], error: refused } });
-  assert.throws(() => contribute(host.server, { log: logged.log }), error => error === refused);
+  assert.throws(() => startEntry(scope, host.server, { log: logged.log }), error => error === refused);
   // Every release is called before the failure leaves the start.
   assert.deepEqual([...host.hooks].map(([name, hook]) => [name, hook.stops]),
     HOOKS.slice(0, refusedAt).map(name => [name, 1]), "each accepted hook is released once, and none after the refused one was added");
@@ -151,7 +147,7 @@ test("a handler the host refuses fails the start, releases every hook and the se
   // Refused after the toggle handler was accepted, so the test can call it.
   const host = pluginHost(DEFAULT_SETTINGS, { refuse: { name: operationRpc.name, error: refused } });
   const { files, written } = recordingFiles();
-  assert.throws(() => contribute(host.server, { files, log: logged.log }), error => error === refused);
+  assert.throws(() => startEntry(scope, host.server, { files, log: logged.log }), error => error === refused);
   assert.deepEqual([...host.hooks.values()].map(hook => hook.stops), HOOKS.map(() => 1), "every hook is released once");
   assert.equal(host.listenerReleases, 1, "the settings listener is released");
   // A change the plugin was asked for after its start failed saves nothing:
@@ -172,7 +168,7 @@ test("a release that fails while a failed start releases what it acquired is log
   const releaseFailure = new Error("hook cleanup failed");
   const host = pluginHost(undefined, { refuse: { name: sessionRpc.name, error: refused },
     failRelease: { name: "agent.turn.before", error: releaseFailure } });
-  assert.throws(() => contribute(host.server, { log: logged.log }), error => error === refused);
+  assert.throws(() => startEntry(scope, host.server, { log: logged.log }), error => error === refused);
   assert.deepEqual([...host.hooks.values()].map(hook => hook.stops), HOOKS.map(() => 1),
     "the hooks after the failed release are released too");
   assert.equal(host.listenerReleases, 1);
@@ -186,7 +182,7 @@ test("a request whose work fails is logged with its cause under the request, and
   await paseoHome(scope, "compact-rpc-failure-");
   const logged = testReporter(scope);
   const { server, handler } = pluginHost(DEFAULT_SETTINGS);
-  scope.defer(contribute(server, { log: logged.log }));
+  startEntry(scope, server, { log: logged.log });
   const failure = new Error("EIO: host refresh");
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => { throw failure; } }) } });
@@ -206,7 +202,7 @@ test("a session whose observer could not be set up when it opened shows Check co
   const data = join(home, "plugin-data", "auto-compact-for-claude");
   await mkdir(data, { recursive: true });
   await writeFile(join(data, "observers"), "not a directory");
-  scope.defer(contribute(server, { log: logged.log }));
+  startEntry(scope, server, { log: logged.log });
   const request = claudeOpenRequest(home);
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => hostAgent(home) }) } });
@@ -228,7 +224,7 @@ test("a fault met while opening a session that still got its observer is reporte
   const signal = changes();
   const logged = testReporter(scope, signal.changed);
   const { server, hook } = pluginHost();
-  scope.defer(contribute(server, { log: logged.log }));
+  startEntry(scope, server, { log: logged.log });
   const open = hook("agent.open.before");
   const request = claudeOpenRequest(home);
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
@@ -262,7 +258,7 @@ test("an interactive open revokes the session's authorization before it reads th
   const scope = cleanupScope(t);
   const home = await paseoHome(scope, "compact-open-revokes-");
   const { server, hook, handler } = pluginHost(DEFAULT_SETTINGS);
-  scope.defer(contribute(server, { now: () => NOW, log: testReporter(scope).log }));
+  startEntry(scope, server, { clock: testClock(NOW), log: testReporter(scope).log });
   const agents = { ref: () => ({ refresh: async () => hostAgent(home) }) };
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) }, agents });
   const open = hook("agent.open.before");
@@ -286,7 +282,7 @@ test("an open whose host config cannot be read leaves the session unauthorized a
   const home = await paseoHome(scope, "compact-open-config-");
   const logged = testReporter(scope);
   const { server, hook, handler } = pluginHost(DEFAULT_SETTINGS);
-  scope.defer(contribute(server, { now: () => NOW, log: logged.log }));
+  startEntry(scope, server, { clock: testClock(NOW), log: logged.log });
   const agents = { ref: () => ({ refresh: async () => hostAgent(home) }) };
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) }, agents });
   const open = hook("agent.open.before");
@@ -303,7 +299,7 @@ test("a history-only open leaves the session's authorization and its request as 
   const scope = cleanupScope(t);
   const home = await paseoHome(scope, "compact-open-history-");
   const { server, hook, handler } = pluginHost(DEFAULT_SETTINGS);
-  scope.defer(contribute(server, { now: () => NOW, log: testReporter(scope).log }));
+  startEntry(scope, server, { clock: testClock(NOW), log: testReporter(scope).log });
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => hostAgent(home) }) } });
   const open = hook("agent.open.before");
@@ -324,9 +320,10 @@ test("an open a newer one followed returns the request as it was and still repor
   const home = await paseoHome(scope, "compact-open-superseded-");
   const signal = changes();
   const logged = testReporter(scope, signal.changed);
-  const { files, holdWrite } = heldFiles(scope);
+  const clock = testClock();
+  const { files, holdWrite } = heldFiles(scope, clock.files);
   const { server, hook } = pluginHost();
-  scope.defer(contribute(server, { files, log: logged.log }));
+  startEntry(scope, server, { clock, files: () => files, log: logged.log });
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
   const open = hook("agent.open.before");
   const first = answered(await open({ request: claudeOpenRequest(home) }, { paseo }));
@@ -351,9 +348,10 @@ test("an open a newer one followed still reports its own setup failure, whatever
       const home = await paseoHome(scope, "compact-open-superseded-failure-");
       const signal = changes();
       const logged = testReporter(scope, signal.changed);
-      const { files, holdWrite } = heldFiles(scope);
+      const clock = testClock();
+      const { files, holdWrite } = heldFiles(scope, clock.files);
       const { server, hook } = pluginHost();
-      scope.defer(contribute(server, { files, log: logged.log }));
+      startEntry(scope, server, { clock, files: () => files, log: logged.log });
       const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
       const open = hook("agent.open.before");
       const first = answered(await open({ request: claudeOpenRequest(home) }, { paseo }));

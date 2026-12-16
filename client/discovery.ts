@@ -1,6 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { hostDisconnected } from "../shared/host";
-import { claudeProvider } from "../shared/providers";
+import { compactionEligible } from "../shared/eligibility";
 import { createQueue } from "../shared/queue";
 import { directoryRefreshDelay, type DirectoryTrigger, type SessionSignals } from "./cadence";
 import type { ClockTimers } from "./clock";
@@ -144,15 +144,8 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
   function reconcile(agent: DiscoveredAgent) {
     if (!providers) return;
     const workspaceId = agent.workspaceId ?? "";
-    const eligible =
-      claudeProvider(providers, agent.provider) &&
-      workspaceId !== "" &&
-      !agent.archivedAt &&
-      !agent.internal &&
-      agent.background !== true &&
-      !agent.providerUnavailable &&
-      !agent.labels["paseo.parent-agent-id"] &&
-      agent.status !== "closed";
+    // The shared rule, and a workspace for the controls to register under.
+    const eligible = compactionEligible(agent, providers) && workspaceId !== "";
     const old = registrations.get(agent.id);
     if (!eligible || (old && old.workspaceId !== workspaceId)) remove(agent.id);
     if (!eligible || registrations.has(agent.id)) return;

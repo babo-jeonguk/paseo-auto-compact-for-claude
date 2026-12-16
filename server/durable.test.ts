@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as fs from "node:fs/promises";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createDurableWrites, type DurableFiles } from "./durable";
+import { createDurableWrites } from "./durable";
+import { systemFiles, type Files } from "./files";
 import { createReporter } from "./report";
 import { Stopped } from "./deadline";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
@@ -25,7 +25,7 @@ async function folder(t: Parameters<typeof cleanupScope>[0]) {
 
 test("a replacement publishes the whole file and leaves no temporary file behind", async (t) => {
   const { root, path } = await folder(t);
-  const writes = createDurableWrites();
+  const writes = createDurableWrites(systemFiles);
   await writeFile(path, "before");
   await writes.replace(path, "after");
   assert.equal(await readFile(path, "utf8"), "after");
@@ -34,7 +34,7 @@ test("a replacement publishes the whole file and leaves no temporary file behind
 
 test("once closed, durable writes start nothing and touch no file", async (t) => {
   const { root, path } = await folder(t);
-  const writes = createDurableWrites();
+  const writes = createDurableWrites(systemFiles);
   await writeFile(path, "before");
   const shutdown = teardown();
   writes.close(shutdown.owner);
@@ -127,8 +127,7 @@ test("a drain covers every write in flight, and work run through the writes is d
 // `failure` when released, as a disk that fails a rename the OS had issued.
 function failingRename(scope: CleanupScope, failure: Error) {
   const held = gate(scope);
-  const files: DurableFiles = { writeFile: fs.writeFile, rm: fs.rm,
-    rename: async () => { await held.pass(); throw failure; } };
+  const files: Files = { ...systemFiles, rename: async () => { await held.pass(); throw failure; } };
   return { files, held };
 }
 
@@ -169,8 +168,7 @@ test("a write that fails before writes close is its caller's alone", async (t) =
 test("a replacement whose publication and temporary-file removal both fail keeps both failures", async (t) => {
   const { path } = await folder(t);
   const publication = new Error("EIO: rename"), cleanup = new Error("EACCES: rm");
-  const files: DurableFiles = { writeFile: fs.writeFile,
-    rename: async () => { throw publication; }, rm: async () => { throw cleanup; } };
+  const files: Files = { ...systemFiles, rename: async () => { throw publication; }, rm: async () => { throw cleanup; } };
   const outcome = await createDurableWrites(files).replace(path, "after").then(() => null, (error: unknown) => error);
   assert.ok(outcome instanceof AggregateError, "one rejection carries both");
   assert.deepEqual(outcome.errors, [publication, cleanup]);
@@ -179,7 +177,7 @@ test("a replacement whose publication and temporary-file removal both fail keeps
 test("a replacement that published but could not remove its temporary file rejects with that failure, and the file is published", async (t) => {
   const { path } = await folder(t);
   const cleanup = new Error("EACCES: rm");
-  const files: DurableFiles = { writeFile: fs.writeFile, rename: fs.rename, rm: async () => { throw cleanup; } };
+  const files: Files = { ...systemFiles, rm: async () => { throw cleanup; } };
   await writeFile(path, "before");
   const outcome = await createDurableWrites(files).replace(path, "after").then(() => null, (error: unknown) => error);
   assert.equal(outcome, cleanup);

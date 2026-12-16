@@ -6,6 +6,10 @@ import type { output as ZodOutput, ZodType } from "zod";
 import type { CleanupScope } from "./scope";
 import { SettingsSchema, type Settings } from "../../shared/settings";
 import { present } from "./present";
+import contribute from "../../index.server";
+import type { Timers } from "../../server/deadline";
+import type { Files } from "../../server/files";
+import { testClock, type TestClock } from "./test-clock";
 import type { GatewayAgentHandle, GatewayAgentRefetch, GatewayPaseo, HandlerContext, HookHandlers, HookName, RpcHandler, ServerHost,
   SubscriptionHandler } from "../../server/host";
 
@@ -20,6 +24,28 @@ export async function paseoHome(scope: CleanupScope, prefix: string) {
     if (previous === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = previous;
   });
+  return home;
+}
+
+// A user home for the plugin under test, with PASEO_HOME set but empty, which
+// Paseo reads as unset. HOME and USERPROFILE (what `os.homedir()` reads on
+// POSIX and on Windows) point at the returned folder, and the working
+// directory moves into another scope folder, so a path wrongly resolved
+// against it stays out of the checkout. Each goes back when the test ends.
+export async function userHome(scope: CleanupScope, prefix: string) {
+  const home = await scope.folder(prefix);
+  const cwd = await scope.folder(`${prefix}cwd-`);
+  for (const name of ["PASEO_HOME", "HOME", "USERPROFILE"] as const) {
+    const previous = process.env[name];
+    process.env[name] = name === "PASEO_HOME" ? "" : home;
+    scope.defer(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+  }
+  const previousCwd = process.cwd();
+  process.chdir(cwd);
+  scope.defer(() => process.chdir(previousCwd));
   return home;
 }
 
@@ -50,12 +76,15 @@ type Call = (input: unknown, context: HandlerContext,
 // plugin's settings listeners, which `settingsChanged()` calls as the host does
 // when the settings change, and how often a listener's cleanup ran. With
 // `settings`, the plugin's settings read as ready with those values; without,
-// they are invalid, the SDK's other non-ready state. `refuse` makes the
+// they are invalid, the SDK's other non-ready state. It counts the plugin's
+// settings reads (`settingsReads`) and calls `changed` at each, so a test can
+// wait for one. `refuse` makes the
 // registration of one hook or handler throw, as a host that refuses it does;
 // `failRelease` makes one hook's cleanup throw once it has counted the call. As
 // in Paseo, a handler and the settings registration give the plugin no cleanup:
 // the host owns them.
-export function pluginHost(settings?: Settings, { refuse, failRelease }: { refuse?: HostFault; failRelease?: HostFault } = {}) {
+export function pluginHost(settings?: Settings, { refuse, failRelease, changed = () => {} }:
+  { refuse?: HostFault; failRelease?: HostFault; changed?: () => void } = {}) {
   // Each hook's cleanup count, in registration order, and its handler, keyed
   // by the hook so `hook(name)` gives back that hook's own type.
   const hooks = new Map<HookName, { stops: number }>();
@@ -63,6 +92,7 @@ export function pluginHost(settings?: Settings, { refuse, failRelease }: { refus
   const calls = new Map<string, Call>();
   const settingsListeners = new Set<(state: PluginSettingsState<typeof SettingsSchema>) => unknown>();
   let listenerReleases = 0;
+  let settingsReads = 0;
 
   function refused(name: string) {
     if (refuse?.name === name) throw refuse.error;
@@ -91,9 +121,13 @@ export function pluginHost(settings?: Settings, { refuse, failRelease }: { refus
   const server: ServerHost = {
     registerSettings(definition: SettingsDefinition<typeof SettingsSchema>) {
       return {
-        read: async () => settings
-          ? { status: "ready", revision: "1", values: definition.schema.parse(settings) }
-          : { status: "invalid", revision: "1", error: "settings not set" },
+        read: async () => {
+          settingsReads++;
+          changed();
+          return settings
+            ? { status: "ready", revision: "1", values: definition.schema.parse(settings) }
+            : { status: "invalid", revision: "1", error: "settings not set" };
+        },
         subscribe: (listener) => {
           settingsListeners.add(listener);
           return () => { settingsListeners.delete(listener); listenerReleases++; };
@@ -152,6 +186,7 @@ export function pluginHost(settings?: Settings, { refuse, failRelease }: { refus
     // Settings listeners still registered, and cleanups of one that ran.
     get settingsListeners() { return settingsListeners.size; },
     get listenerReleases() { return listenerReleases; },
+    get settingsReads() { return settingsReads; },
   };
 }
 
@@ -193,3 +228,24 @@ export function paseoHost(parts: PaseoParts = {}): GatewayPaseo {
 export const hostAgent = (home: string): GatewayAgentRefetch => ({ agent: { id: "a", provider: "claude", cwd: home, title: null,
   labels: {}, status: "idle", activeTurn: null, pendingPermissions: [], lastUserMessageAt: new Date(1000).toISOString(),
   persistence: { sessionId: "native-a" }, lastUsage: { contextWindowUsedTokens: 210_000 } } });
+
+// The plugin's entry started on `server` as Paseo starts it, on fake time: its
+// wall clock, its timers and its files are `clock`'s (a fresh test clock unless
+// given), so the entry never falls back to the real ones and the clock records
+// its disk work; `timers` may only wrap the clock's own fake timers, to observe
+// them, and `files` the clock's recorded files, to hold a step before a call
+// reaches them. A start the host refuses throws
+// here, as it does for Paseo. The release is registered with `scope` and is
+// the returned stop: one release per start, however often it is called, so a
+// test may stop the plugin itself and await it.
+export function startEntry(scope: CleanupScope, server: ServerHost,
+  { clock = testClock(), timers = fake => fake, files = recorded => recorded, log }: {
+    clock?: TestClock; timers?: (fake: Timers) => Timers; files?: (recorded: Files) => Files;
+    log: (subject: string, error: unknown) => void;
+  }): () => Promise<void> {
+  const release = contribute(server, { now: clock.now, timers: timers(clock.timers), files: files(clock.files), log });
+  let stopping: Promise<void> | undefined;
+  const stop = () => stopping ??= release();
+  scope.defer(stop);
+  return stop;
+}

@@ -4,6 +4,7 @@ import { stateChangedSubscription } from "../shared/rpc";
 import { waitAll } from "../shared/wait-all";
 import { listKey } from "./format";
 import { sessionKey } from "./session-state";
+import { useReport, type ClientReport } from "./report";
 
 export interface StateChangeEvent {
   agentId: string | null;
@@ -64,8 +65,20 @@ export async function refetchChanged(
   }));
 }
 
+// The subscription's handler for `view`: each change reads again what it
+// touches, and a rejection of that work goes to `report`. A query whose own
+// read fails does not reject it: the query holds that failure and its screen
+// shows it.
+export function stateChangeHandler(queryClient: QueryClient, view: StateChangeView, report: ClientReport) {
+  return (event: StateChangeEvent) => {
+    const queries = changedQueries(event, view);
+    if (queries) refetchChanged(queryClient, queries).catch(error => report("state changes", error));
+  };
+}
+
 export function useStateChanges(view: StateChangeView): boolean {
   const queryClient = useQueryClient();
+  const report = useReport();
   // Every subscription starts with a null event, including one the app makes
   // again after a reconnect without replaying what was missed, so the first
   // event covers becoming live. While it is not live, the surface's safety
@@ -73,10 +86,7 @@ export function useStateChanges(view: StateChangeView): boolean {
   const { status } = useSubscription(
     stateChangedSubscription,
     view.agentId ? { agentId: view.agentId } : {},
-    event => {
-      const queries = changedQueries(event, view);
-      if (queries) void refetchChanged(queryClient, queries);
-    },
+    stateChangeHandler(queryClient, view, report),
   );
   return status === "live";
 }

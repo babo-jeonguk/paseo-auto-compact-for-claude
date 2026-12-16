@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
-import { changedQueries, refetchChanged } from "../client/state-events.ts";
+import { changedQueries, refetchChanged, stateChangeHandler } from "../client/state-events.ts";
+import { changes } from "./support/changes.ts";
+import { assertSame } from "./support/same.ts";
 import { waitAll } from '../server/group.ts';
 import { cleanupScope } from "./support/scope.ts";
 import { gate, held } from "./support/gate.ts";
@@ -116,4 +118,37 @@ test("a change reads each of a conversation's queries again when its own read en
   await refetchChanged(client, changedQueries(event("a"), { hostId: "h", agentId: "a" }));
   await slow;
   assert.deepEqual(order, ["status 1", "operation 1", "status 2", "operation 2", "status 3"]);
+});
+
+// A query client that finds the conversation's status and whose reading again
+// rejects: the rejection the handler's own refetch work can meet. (A query's
+// own failed read does not reject here; the query shows it.) `lookups` counts
+// the queries the handler looked up, which it does at once, in the call.
+const failingClient = failure => {
+  const calls = { invalidations: 0, lookups: 0 };
+  const cache = { findAll: () => { calls.lookups++; return [{ queryKey: sessionKey("h", "a") }]; }, subscribe: () => () => {} };
+  return { calls, client: { getQueryCache: () => cache, isFetching: () => 0,
+    invalidateQueries: async () => { calls.invalidations++; throw failure; } } };
+};
+
+test("a change whose reading again rejects reaches the client's reporter as a state-changes failure", async () => {
+  const failure = new Error("read again failed");
+  const { client } = failingClient(failure);
+  const reported = changes(), reports = [];
+  const handle = stateChangeHandler(client, { hostId: "h", agentId: "a" }, (subject, error) => {
+    reports.push([subject, error]);
+    reported.changed();
+  });
+  handle(event("a"));
+  await reported.until(() => reports.length > 0);
+  assertSame(reports, [["state changes", failure]]);
+});
+
+test("a change to another conversation reads nothing again and reports nothing", () => {
+  const { client, calls } = failingClient(new Error("not read"));
+  const reports = [];
+  stateChangeHandler(client, { hostId: "h", agentId: "a" }, (subject, error) => reports.push([subject, error]))(event("b"));
+  // A change it took for this conversation would have looked its queries up
+  // already, within the call.
+  assert.deepEqual([calls.lookups, calls.invalidations, reports], [0, 0, []]);
 });
