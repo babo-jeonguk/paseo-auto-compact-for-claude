@@ -1,6 +1,6 @@
-import { open } from 'node:fs/promises';
 import { MINUTE_MS, SECOND_MS } from '../shared/units';
 import { isRecord } from '../shared/records';
+import type { Files } from './files';
 
 // Claude's two cache-write lifetimes.
 const SHORT_TTL_MINUTES = 5;
@@ -70,15 +70,15 @@ export function transcriptTtl(text: string, sessionId: string, model: string | n
   return null;
 }
 
-export function createCacheReader() {
-  const files = new Map<string, { size: number; mtime: number; text: string }>();
+export function createCacheReader(files: Files) {
+  const entries = new Map<string, { size: number; mtime: number; text: string }>();
   // The transcript's bounded tail, or null when Claude's transcript cannot be
   // read as a file: a missing or unsupported transcript keeps the default
   // assumption and normal scheduling. Only a file system error means that; any
   // other failure, and a failure to close the file, is the caller's fault.
   async function tail(path: string): Promise<string | null> {
     let file;
-    try { file = await open(path, 'r'); } catch (error) {
+    try { file = await files.open(path, 'r'); } catch (error) {
       if (fileSystemError(error)) return null;
       throw error;
     }
@@ -89,7 +89,7 @@ export function createCacheReader() {
         throw error;
       }
       if (!stat.isFile()) return null;
-      let cached = files.get(path);
+      let cached = entries.get(path);
       if (!cached || cached.size !== stat.size || cached.mtime !== stat.mtimeMs) {
         const buffer = Buffer.alloc(Math.min(stat.size, 512 * 1024));
         let bytesRead;
@@ -100,11 +100,11 @@ export function createCacheReader() {
         }
         cached = { size: stat.size, mtime: stat.mtimeMs, text: buffer.subarray(0, bytesRead).toString('utf8') };
         // Bound memory even when many old sessions have been opened.
-        if (files.size >= 64) {
-          const oldest = files.keys().next();
-          if (!oldest.done) files.delete(oldest.value);
+        if (entries.size >= 64) {
+          const oldest = entries.keys().next();
+          if (!oldest.done) entries.delete(oldest.value);
         }
-        files.set(path, cached);
+        entries.set(path, cached);
       }
       return cached.text;
     } finally {

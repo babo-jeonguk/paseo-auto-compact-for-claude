@@ -1,10 +1,8 @@
-import * as fs from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { Stopped } from "./deadline";
 import { createGroup } from "./group";
+import type { Files } from "./files";
 
-// The file operations durable writes use; tests pass ones they can hold.
-export type DurableFiles = Pick<typeof fs, "writeFile" | "rename" | "rm">;
 export type DurableWrites = {
   run<T>(work: () => Promise<T>): Promise<T>;
   // `published` runs as soon as the new contents are in place, before the
@@ -16,7 +14,7 @@ export type DurableWrites = {
   drain(): Promise<void>;
 };
 
-export function createDurableWrites(files: DurableFiles = fs): DurableWrites {
+export function createDurableWrites(files: Files): DurableWrites {
   // The plugin's cleanup closes then drains, and Paseo awaits that cleanup
   // before it closes the plugin process and starts the replacement (it sends
   // SIGTERM 2 s after asking to stop, SIGKILL 2 s later). Draining the writes

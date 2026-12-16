@@ -12,7 +12,9 @@ import { observerAsset } from './observer-assets.generated';
 import type { PluginSessionOpenRequest } from '@getpaseo/plugin/server';
 import type { ExecutionContext, Observation } from './model';
 import { cleanupScope, type CleanupScope } from '../tests/support/scope';
-import { createDurableWrites, type DurableFiles } from './durable';
+import { createDurableWrites } from './durable';
+import { systemFiles, type Files } from './files';
+import { diskOf } from '../tests/support/recorded-files';
 import { createGateway } from './gateway';
 import { waitAll } from './group';
 import { ObserverFaultRecordInvalid, ObserverFileFault, ObserverModFault, ObserverModFaultsDropped, Refusal } from './model';
@@ -65,7 +67,7 @@ async function ledgerOf(observer: ReturnType<typeof createObserver>, agentId = '
 const unreadable = process.platform === 'win32' || process.getuid?.() === 0
   ? 'no permission bit chmod can clear here' : false;
 
-async function fixture(scope: CleanupScope, files?: DurableFiles) {
+async function fixture(scope: CleanupScope, files: Files = systemFiles) {
   const home = await scope.folder('compact-observer-');
   let time = 1_000_000;
   const writes = createDurableWrites(files);
@@ -73,7 +75,7 @@ async function fixture(scope: CleanupScope, files?: DurableFiles) {
   // each reports to this test's reporter.
   const reporter = testReporter(scope);
   const intake = createModFaultIntake({ reporter });
-  const observer = createObserver({ home, now: () => time, writes, intake });
+  const observer = createObserver({ home, now: () => time, files, writes, intake });
   // A complete session-open request, which the observer must preserve.
   const request = claudeOpenRequest(home, { labels: { retained: 'yes' },
     env: { CLAUDE_CODE_PLUGIN_DIRS: '/existing', OTHER: 'preserved' } });
@@ -127,7 +129,7 @@ test('observer session preparation preserves provider environment and ignores hi
   assert.deepEqual(f.prepared.labels, { retained: 'yes' });
   const launch = (await ledgerOf(f.observer)).launchId;
   assert.equal(f.observer.startedHere('a', launch), true);
-  assert.equal(createObserver({ intake: f.intake, home: f.home, now: () => 1_000_000 }).startedHere('a', launch), false,
+  assert.equal(createObserver({ intake: f.intake, home: f.home, now: () => 1_000_000, ...diskOf(systemFiles) }).startedHere('a', launch), false,
     'a later plugin instance did not start this launch');
   assert.equal(f.observer.startedHere('missing', launch), false);
   assert(f.prepared.env.CLAUDE_CODE_PLUGIN_DIRS.startsWith('/existing' + delimiter));
@@ -705,7 +707,7 @@ test('a session whose observer could not be set up reads so until it opens again
   await assert.rejects(f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready,
     (error: unknown) => error instanceof Refusal && error.code === 'observer_not_set_up',
     'a request there is refused at once: a running Claude cannot load the observer afterwards');
-  assert.equal(await kindOf(createObserver({ intake: f.intake, home: f.home, now: f.now })), 'ledger', 'another instance did not see it fail');
+  assert.equal(await kindOf(createObserver({ intake: f.intake, home: f.home, now: f.now, ...diskOf(systemFiles) })), 'ledger', 'another instance did not see it fail');
   await rm(receipts);
   await setUp(f.observer, f.request);
   assert.equal(await kindOf(f.observer), 'ledger', 'a successful open forgets the failure, and the running observer is read');
@@ -757,7 +759,7 @@ test('a placeholder ledger is a starting observer until a turn completes after t
   await assert.rejects(f.observer.prepare(finished, false, 1_100_000).ready,
     sameAs(anInstanceOf(Refusal, { code: 'observer_missing' })));
   // The decision is read from disk, so a restarted plugin gives the same answers.
-  const restarted = createObserver({ intake: f.intake, home: f.home, now: () => 1_035_000 });
+  const restarted = createObserver({ intake: f.intake, home: f.home, now: () => 1_035_000, ...diskOf(systemFiles) });
   assert.equal((await ready(restarted, before))?.reason, 'observer_starting');
   assert.equal((await ready(restarted, finished))?.reason, 'observer_missing');
 });
@@ -770,7 +772,7 @@ test('a placeholder from a launch prepared before preparation times were recorde
   // A present-day time, as file times before 1970 are not applied on Windows.
   const present = Date.UTC(2026, 0, 1);
   await utimes(join(f.directory, 'ledger.json'), new Date(present), new Date(present));
-  const reader = createObserver({ intake: f.intake, home: f.home, now: () => present + 1_000 });
+  const reader = createObserver({ intake: f.intake, home: f.home, now: () => present + 1_000, ...diskOf(systemFiles) });
   assert.equal((await ready(reader, { ...f.agent, revision: new Date(present - 1_000).toISOString() }))?.reason,
     'observer_starting');
   assert.equal((await ready(reader, { ...f.agent, revision: new Date(present + 500).toISOString() }))?.reason,
@@ -950,7 +952,7 @@ test('after a reload the gateway sends nothing to the running launch until this 
   const scope = cleanupScope(t);
   const f = await fixture(scope);
   // The next plugin instance, on the same data directory.
-  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, ...diskOf(systemFiles) });
   const host = createGateway({ observer: next, now: f.now, timers: fakeTimers(), answered: () => {} });
   scope.defer(() => host.stop());
   let sends = 0;
@@ -992,7 +994,7 @@ test('requests an earlier instance left prepared are retired as decided, once, a
   const f = await fixture(cleanupScope(t));
   // Left prepared by the instance before a reload.
   const left = await f.observer.prepare(f.agent, false, 1_030_000, 'left').ready;
-  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, ...diskOf(systemFiles) });
   const offered: unknown[] = [];
   await next.recoverPrepared(request => { offered.push(request); return { sent: false }; });
   assert.deepEqual(offered, [{ id: 'left', preparation: left.preparation }]);
@@ -1005,7 +1007,7 @@ test('requests an earlier instance left prepared are retired as decided, once, a
   // A leftover still needed for observation stays prepared; one that may have
   // been sent is retired as sent, here without any record that Claude consumed it.
   const kept = await f.observer.prepare(f.agent, false, 1_030_000, 'observed').ready;
-  const later = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
+  const later = createObserver({ intake: f.intake, home: f.home, now: f.now, ...diskOf(systemFiles) });
   await later.recoverPrepared(() => null);
   assert.equal((await readRequest(f.directory)).kind, 'prepared');
   await later.recoverPrepared(() => ({ sent: true }));
@@ -1049,7 +1051,7 @@ test('a retirement counts only a record of its own preparation as Claude having 
   assert.deepEqual((await requestFile(f.directory)).written, { id: 'operation', preparation: second.preparation, status: 'cancelled' });
   // Startup recovery retires a leftover by the same rule.
   const third = await f.observer.prepare(f.agent, true, 1_030_000, 'operation').ready;
-  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, ...diskOf(systemFiles) });
   await next.recoverPrepared(() => ({ sent: true }));
   assert.deepEqual((await requestFile(f.directory)).written, { id: 'operation', preparation: third.preparation, status: 'cancelled' });
 });
@@ -1087,7 +1089,7 @@ test('a request that does not validate is never rewritten by a retirement or rec
   await assert.rejects(f.observer.cancel(operation, false), sameAs(anInstanceOf(ObserverFileFault,
     { path: join(f.directory, 'request.json'), cause: invalid })));
   assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), malformed);
-  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, ...diskOf(systemFiles) });
   const failure = await next.recoverPrepared(() => ({ sent: false })).then(() => null, (error: unknown) => error);
   assertSame(failuresOf(failure), [[`observer folder ${basename(dirname(f.directory))}`,
     anInstanceOf(ObserverFileFault, { path: join(f.directory, 'request.json'), cause: invalid })]],
@@ -1117,7 +1119,7 @@ test('recovery tries every conversation, then delivers each one it could not rea
     folders.push(directory);
     await writeFile(join(directory, '..', 'current.json'), '{ unreadable');
   }
-  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, ...diskOf(systemFiles) });
   const failure = await next.recoverPrepared(() => ({ sent: false })).then(() => null, (error: unknown) => error);
   // Each conversation's own unreadable manifest, under its own folder.
   const unreadable = (directory: string): [string, unknown[]] => {
@@ -1136,7 +1138,7 @@ test('a conversation whose retirement is held does not hold another conversation
   const f = await fixture(cleanupScope(t));
   const first = await leftover(f, 'b');
   const second = await leftover(f, 'c');
-  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites(files) });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, ...diskOf(files) });
   const heldFirst = holdRename(join(first, 'request.json'));
   const heldSecond = holdRename(join(second, 'request.json'));
   const recovering = next.recoverPrepared(() => ({ sent: false }));
@@ -1172,7 +1174,7 @@ test('across a reload, a retirement the stopped instance had issued lands before
   await stopping;
   assert.equal(await cancelling, undefined, 'the issued retirement landed');
   assertSame(f.torndown, [], 'and handed its owner nothing');
-  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, ...diskOf(systemFiles) });
   await next.recoverPrepared(() => assert.fail('the stopped instance already retired its request'));
   const second = await next.prepare(f.agent, false, 1_030_000, 'operation').ready;
   const parsed = await readRequest(f.directory);
@@ -1204,7 +1206,7 @@ test('across a reload, a launch publication the stopped instance had issued land
   assertSame(f.torndown, [], 'and handed its owner nothing');
   // Another update before the next instance opens the session.
   await writeFile(manifestPath, JSON.stringify({ ...await readManifest(f.parent), build: OLDER_BUILD }));
-  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, ...diskOf(systemFiles) });
   const { request: reopened } = await setUp(next, f.request);
   const launchId = launchOf(reopened.env);
   assert.notEqual(launchId, basename(dirname(opened[opened.length - 1])));
@@ -1290,7 +1292,7 @@ test('a preparation that fails before it issues its request leaves even an unrea
 test('a preparation whose rename failed leaves the earlier request, which its retirement does not touch', async (t) => {
   const failure = new Error('EIO: rename');
   let failNext = false;
-  const files: DurableFiles = { writeFile, rm,
+  const files: Files = { ...systemFiles,
     rename: async (from, to) => {
       if (failNext) { failNext = false; throw failure; }
       return rename(from, to);
@@ -1309,7 +1311,7 @@ test('a preparation whose rename failed leaves the earlier request, which its re
 test('a request this instance issued stays its own after its retirement and a newer preparation both failed', async (t) => {
   const failure = new Error('EIO: rename');
   let failing = 0;
-  const files: DurableFiles = { writeFile, rm,
+  const files: Files = { ...systemFiles,
     rename: async (from, to) => {
       if (failing > 0) { failing--; throw failure; }
       return rename(from, to);
@@ -1332,7 +1334,7 @@ test('a request this instance issued stays its own after its retirement and a ne
 test('a preparation whose rename failed has nothing to retire, so its retirement reads nothing', async (t) => {
   const failure = new Error('EIO: rename');
   let failNext = false;
-  const files: DurableFiles = { writeFile, rm,
+  const files: Files = { ...systemFiles,
     rename: async (from, to) => {
       if (failNext) { failNext = false; throw failure; }
       return rename(from, to);
@@ -1350,7 +1352,7 @@ test('a preparation whose rename failed has nothing to retire, so its retirement
 test('a preparation that published before its temporary file failed to go is still retired, and a newer one is left alone', async (t) => {
   const cleanup = new Error('EACCES: rm');
   let failNext = false;
-  const files: DurableFiles = { writeFile, rename,
+  const files: Files = { ...systemFiles,
     rm: async (path, options) => {
       if (failNext) { failNext = false; throw cleanup; }
       return rm(path, options);
@@ -1419,7 +1421,7 @@ test('a newer launch Paseo has not started yet reads the live launch it was open
   assert.equal(await ready(f.observer, f.agent, 1_060_000), null, 'its state is the conversation\'s');
   // One clock reading decides each read.
   let clockReads = 0;
-  await createObserver({ intake: f.intake, home: f.home, now: () => { clockReads++; return f.now(); } }).read('a');
+  await createObserver({ intake: f.intake, home: f.home, now: () => { clockReads++; return f.now(); }, ...diskOf(systemFiles) }).read('a');
   assert.equal(clockReads, 1);
   // A request goes to the launch that is running.
   const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'running-op').ready;
@@ -1428,7 +1430,7 @@ test('a newer launch Paseo has not started yet reads the live launch it was open
   // Startup recovery retires leftovers in both launches.
   await writeFile(join(newer, 'request.json'), leftoverRequest('newer-op', 'newer-preparation'));
   const offered: { id: string }[] = [];
-  await createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() })
+  await createObserver({ intake: f.intake, home: f.home, now: f.now, ...diskOf(systemFiles) })
     .recoverPrepared(request => { offered.push(request); return { sent: false }; });
   assert.deepEqual(offered.sort((left, right) => left.id.localeCompare(right.id)),
     [{ id: 'newer-op', preparation: 'newer-preparation' }, { id: 'running-op', preparation: operation.preparation }]);
@@ -1541,7 +1543,7 @@ test('a launch prepared again after its process ended reads as starting until a 
   await assert.rejects(f.observer.prepare(before, false, 1_100_000).ready,
     sameAs(anInstanceOf(ObserverStarting, { path: f.directory })));
   assert.equal((await ready(f.observer, after))?.reason, 'observer_missing', 'no process wrote through a completed turn');
-  assert.equal((await ready(createObserver({ intake: f.intake, home: f.home, now: f.now }), before))?.reason, 'observer_starting',
+  assert.equal((await ready(createObserver({ intake: f.intake, home: f.home, now: f.now, ...diskOf(systemFiles) }), before))?.reason, 'observer_starting',
     'a restarted plugin reads the same');
   // A generation the preparation was not published over, or no recorded
   // generation, is an observer that ended: absence, as before.
@@ -1652,7 +1654,7 @@ test('an open of a conversation whose newest launch has this build reuses it and
   assert.deepEqual(await contents(), before, 'nothing but the manifest is written');
   assert.equal((await ledgerOf(f.observer)).generation, 'generation-1', 'the running process is still read');
   // A restarted plugin owns the launch once it has opened the session.
-  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, writes: createDurableWrites() });
+  const next = createObserver({ intake: f.intake, home: f.home, now: f.now, ...diskOf(systemFiles) });
   assert.equal(next.startedHere('a', f.manifest.launchId), false);
   assert.deepEqual(await openSession(next, f.request), { kind: 'opened', request: f.prepared, reuseFaults: [] });
   assert.equal(next.startedHere('a', f.manifest.launchId), true);
@@ -1950,7 +1952,7 @@ test('pruning reads a launch under its observer folder, and the intake forgets a
   // Another instance, which never opened this conversation, prunes.
   const forgotten: string[] = [];
   const intake = createModFaultIntake({ reporter: f.reporter });
-  const next = createObserver({ home: f.home, now: f.now, writes: createDurableWrites(),
+  const next = createObserver({ home: f.home, now: f.now, ...diskOf(systemFiles),
     intake: { take: intake.take, forget(launchId) { forgotten.push(launchId); intake.forget(launchId); } } });
   await next.pruneLaunches();
   assert.deepEqual((await readdir(f.parent)).sort(), ['current.json', basename(newer), 'receipts'].sort());
@@ -2039,7 +2041,7 @@ test('S7: an open a newer one followed while it published leaves the authorizati
 test('S8: a manifest that lands but whose temporary file cannot be removed fails the open, which stays unauthorized', async (t) => {
   const cleanup = new Error('EACCES: rm');
   let failNext = false;
-  const files: DurableFiles = { writeFile, rename,
+  const files: Files = { ...systemFiles,
     rm: async (path, options) => {
       if (failNext) { failNext = false; throw cleanup; }
       return rm(path, options);

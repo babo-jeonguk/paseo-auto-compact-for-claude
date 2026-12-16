@@ -544,6 +544,27 @@ const entryStartRules = [{
   message: entryStart,
 }];
 
+// Server code reaches the disk only through the Files it is given, whose one
+// real implementation is systemFiles in server/files.ts, so a test records
+// every disk call the code under test makes and moves fake time only once that
+// work has ended. Every node that names a module source is covered, type-only
+// imports included; the source is matched as written.
+const fileSystem = 'Server code reaches the disk only through the Files it is given, whose one real implementation ' +
+  'is systemFiles in server/files.ts, so a test records every disk call and moves fake time only once that work has ' +
+  'ended (CODING_STANDARDS.md "Decisions apart from effects").';
+const fileSystemModule = "/^(node:)?fs(\\/promises)?$/";
+const fileSystemSource = written("source.", fileSystemModule);
+const fileSystemRules = [{
+  selector: [
+    `ImportDeclaration${fileSystemSource}`,
+    `ExportNamedDeclaration${fileSystemSource}`,
+    `ExportAllDeclaration${fileSystemSource}`,
+    moduleLoad(fileSystemModule),
+    `TSImportEqualsDeclaration[moduleReference.type='TSExternalModuleReference']${written("moduleReference.expression.", fileSystemModule)}`,
+  ].join(", "),
+  message: fileSystem,
+}];
+
 // The selectors of each group of files, listed once so a boundary below takes
 // the same list less the one rule it is the boundary for.
 const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules, ...droppedErrorRules, ...combinatorRules,
@@ -579,7 +600,8 @@ const modLoaderRules = [
 ];
 
 const serverSyntax = [...namedTimingRules, ...unitLiteralRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
-  ...definiteRules, ...realClockRules, ...randomRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules];
+  ...definiteRules, ...realClockRules, ...randomRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules,
+  ...fileSystemRules];
 const scriptSyntax = [...namedTimingRules, ...unitLiteralRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
   ...voidRules, ...combinatorRules, ...doubleAssertionRules, ...parsedAssertionRules];
 // What the client ends with; the client's one real clock takes this list less
@@ -687,7 +709,8 @@ export const projectRules = [
     files: ["index.server.ts"],
     rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...unitLiteralRules, ...serverRealTimeRules,
       ...combinatorRules,
-      ...plainErrorRules, ...definiteRules, ...droppedErrorRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules] },
+      ...plainErrorRules, ...definiteRules, ...droppedErrorRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules,
+      ...fileSystemRules] },
   },
   {
     files: server,
@@ -720,6 +743,12 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], globalTimer)] },
   },
   {
+    // systemFiles, the one real implementation of the injected Files
+    // (CODING_STANDARDS.md "Decisions apart from effects").
+    files: ["server/files.ts"],
+    rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], fileSystemRules[0])] },
+  },
+  {
     // The simulation and E2E suites drive real processes; a fake built with a
     // double assertion there still drifts from what it stands in for.
     files: processSuites,
@@ -733,7 +762,7 @@ export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, t
   sharedMockTimersRules, namedTimingRules, unitLiteralRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
   realClockRules, randomRules, clientClockRules, clientRandomRules, globalTimer, delayedTimeout, droppedErrorRules,
   discardedOutcomeRules, capturedResolverRules, capturedResolver, voidRules, doubleAssertionRules, parsedAssertionRules,
-  entryStartRules, modGlobalRules, modLoaderRules };
+  entryStartRules, fileSystemRules, modGlobalRules, modLoaderRules };
 
 // Rules that read types, so they apply where type information is: every
 // TypeScript file.

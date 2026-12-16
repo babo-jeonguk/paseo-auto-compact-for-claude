@@ -1,4 +1,5 @@
 import { createGroup } from "../../server/group";
+import { createDurableWrites, type DurableWrites } from "../../server/durable";
 import { systemFiles, type FileReader, type Files } from "../../server/files";
 
 // The files a test gives the code under test: `base` (the real file system
@@ -65,3 +66,9 @@ export function recordedFiles(base: Files = systemFiles): RecordedFiles {
     },
   };
 }
+
+// The files a component reads through and the durable writes built on the same
+// files, as the plugin's entry pairs them: a test that moves a test clock gives
+// `diskOf(clock.files)`, one that never moves fake time may give
+// `diskOf(systemFiles)`.
+export const diskOf = (files: Files): { files: Files; writes: DurableWrites } => ({ files, writes: createDurableWrites(files) });

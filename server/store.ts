@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { JobSchema, missing, StoredOperationSchema, type State, type StateStore } from "./model";
 import { finishedState } from "../shared/rpc";
-import { createDurableWrites, type DurableWrites } from "./durable";
+import type { DurableWrites } from "./durable";
+import type { Files } from "./files";
 
 // Jobs as v1.0.2 wrote them, plus their operation link. Unknown keys are dropped,
 // just as v1.0.2 drops ours.
@@ -101,12 +101,12 @@ export function createCachedStore(
 
 export function createStore(
   path: string,
-  writes: DurableWrites = createDurableWrites()
+  { files, writes }: { files: Files; writes: DurableWrites }
 ): StateStore {
   return {
     async read() {
       try {
-        const state = decode(JSON.parse(await readFile(path, "utf8")));
+        const state = decode(JSON.parse(await files.readFile(path, "utf8")));
         for (const job of state.jobs) {
           if (!job.activityKey && ["scheduled", "blocked", "busy", "disabled"].includes(job.status)) {
             job.status = "expired";
@@ -124,7 +124,7 @@ export function createStore(
     async write(state: State) {
       StateSchema.parse(state);
       await writes.run(async () => {
-        await mkdir(dirname(path), { recursive: true });
+        await files.mkdir(dirname(path), { recursive: true });
         await writes.replace(path, JSON.stringify(state, null, 2) + "\n");
       });
     },

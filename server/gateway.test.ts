@@ -21,7 +21,8 @@ import { present } from "../tests/support/present";
 import { claudeOpenRequest } from "../tests/support/open-request";
 import { fakeTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
-import { recorder, testClock, type Call, type Watched } from "../tests/support/test-clock";
+import { recorder, testClock, type Call, type TestClock, type Watched } from "../tests/support/test-clock";
+import { diskOf } from "../tests/support/recorded-files";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
 import { SubjectFailure } from "./report";
@@ -61,11 +62,11 @@ function fixture(
   changeSession = false,
   liveItems = items,
   // The fixture supplies its clock, its timers and an observer whose receipt
-  // says Claude completed the compaction; a test may give its own.
-  options: Omit<Parameters<typeof createGateway>[0], "answered" | "now" | "timers" | "observer"> &
-    { now?: () => number; timers?: Timers; observer?: Observer } = {}
+  // says Claude completed the compaction; a test may give its own, and gives
+  // its clock when it builds a real observer on that clock's files first.
+  { clock = testClock(START), ...options }: Omit<Parameters<typeof createGateway>[0], "answered" | "now" | "timers" | "observer"> &
+    { clock?: TestClock; now?: () => number; timers?: Timers; observer?: Observer } = {}
 ) {
-  const clock = testClock(START);
   // Every call the gateway makes to the fixture's host, observer and worker
   // fakes, whichever fake a test put in place, as `recorder` keeps them.
   const calls: Call[] = [];
@@ -2461,9 +2462,11 @@ test("recovery verifies a completed receipt against history fetched after readin
   assert.equal(host.sendCount(), 0);
 });
 
-async function realObserverFixture(scope: CleanupScope, now: () => number) {
+// A real observer over files in a test folder, reading and writing through the
+// clock's recorded files, so each move of that clock waits for its disk work.
+async function realObserverFixture(scope: CleanupScope, now: () => number, clock: TestClock) {
   const home = await scope.folder("compact-gateway-restart-");
-  const native = createObserver({ home, now, intake: createModFaultIntake({ reporter: testReporter(scope) }) });
+  const native = createObserver({ home, now, ...diskOf(clock.files), intake: createModFaultIntake({ reporter: testReporter(scope) }) });
   const opened = await native.prepareSession(claudeOpenRequest(home), true, native.beginOpen("a"));
   assert.equal(opened.kind, "opened");
   return { native, ...await observerFiles(home, now) };
@@ -2635,11 +2638,11 @@ test("a turn that starts while Compact now runs leaves its reservation running, 
     "a reservation whose compaction runs is not cancelled by any turn");
 });
 
-// One poll of an attempt that reads a real observer's files on disk. Time
-// never moves while one of its reads is in flight: it moves to `at` at once,
-// as a busy event loop finds it, only after the previous poll's last read (its
-// result) has ended; the step ends once the poll that runs then has read its
-// result too, or the attempt has ended, and nothing else is left to run.
+// One poll of an attempt that reads a real observer's files on disk, through
+// the clock's recorded files. Time moves to `at` at once, as a busy event loop
+// finds it, once the disk work in flight has ended (the clock's tick waits for
+// it); the step ends once the poll that runs then has read its result, or the
+// attempt has ended, and nothing else is left to run.
 async function pollAt(host: ReturnType<typeof fixture>, attempt: Watched<unknown>, at: number) {
   const polls = host.ends("result").length;
   if (at > host.clock.timers.now()) await host.clock.tick(at - host.clock.timers.now());
@@ -2651,9 +2654,10 @@ test("live observation reports a confirmed query-restart refusal for both Compac
   const scope = cleanupScope(t);
   for (const kind of ["manual", "automatic"] as const) {
     const time = 1_000_000;
-    const obs = await realObserverFixture(scope, () => time);
+    const clock = testClock(START);
+    const obs = await realObserverFixture(scope, () => time, clock);
     const host = fixture(scope, [], undefined, false, [], {
-      observer: obs.native, now: () => time, timeoutMs: 120_000, pollMs: 1,
+      clock, observer: obs.native, now: () => time, timeoutMs: 120_000, pollMs: 1,
     });
     const send = host.ref.send;
     host.ref.send = async (text, options) => {
@@ -2704,8 +2708,9 @@ test("a generation change without a matching refusal leaves the request prepared
   const scope = cleanupScope(t);
   // The observer reads the test clock's time, as the gateway does.
   let wall = () => START;
-  const obs = await realObserverFixture(scope, () => wall());
-  const host = fixture(scope, [], undefined, false, [], { observer: obs.native, timeoutMs: 120_000, pollMs: 1 });
+  const clock = testClock(START);
+  const obs = await realObserverFixture(scope, () => wall(), clock);
+  const host = fixture(scope, [], undefined, false, [], { clock, observer: obs.native, timeoutMs: 120_000, pollMs: 1 });
   wall = host.clock.now;
   const send = host.ref.send;
   host.ref.send = async (text, options) => {
@@ -2745,8 +2750,9 @@ test("a generation change without a matching refusal leaves the request prepared
 test("stopping the plugin after dispatch preserves request.json so a query-restart refusal remains recoverable", async (t) => {
   const scope = cleanupScope(t);
   const time = 1_000_000;
-  const obs = await realObserverFixture(scope, () => time);
-  const host = fixture(scope, [], undefined, false, [], { observer: obs.native, now: () => time, timeoutMs: 120_000, pollMs: 1 });
+  const clock = testClock(START);
+  const obs = await realObserverFixture(scope, () => time, clock);
+  const host = fixture(scope, [], undefined, false, [], { clock, observer: obs.native, now: () => time, timeoutMs: 120_000, pollMs: 1 });
   // The clock stands still; stopping ends the attempt even if the send is never reached.
   const send = host.ref.send;
   let saved: OperationEvidence | undefined;
@@ -2790,8 +2796,9 @@ test("stopping the plugin after dispatch preserves request.json so a query-resta
 
 test("recovery accepts a confirmed query-restart refusal within the deadline and ignores late or ambiguous receipts", async (t) => {
   const scope = cleanupScope(t);
-  const obs = await realObserverFixture(scope, () => 1_000_000);
-  const host = fixture(scope, [], undefined, false, [], { observer: obs.native, now: () => 1_000_000 });
+  const clock = testClock(START);
+  const obs = await realObserverFixture(scope, () => 1_000_000, clock);
+  const host = fixture(scope, [], undefined, false, [], { clock, observer: obs.native, now: () => 1_000_000 });
   const native = { id: "recover-restart", launchId: obs.launchId, generation: "gen-1", sessionId: "native-a", revision: 2 };
   const operation: StoredOperation = {
     id: native.id, agentId: "a", revision: "rev", target: { sessionId: "native-a", activityKey: null },

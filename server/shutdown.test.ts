@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { createDurableWrites, type DurableFiles } from "./durable";
+import { createDurableWrites } from "./durable";
+import { systemFiles, type Files } from "./files";
 import { createScheduler } from "./scheduler";
 import { Stopped } from "./deadline";
 import { createCachedStore, createStore } from "./store";
@@ -19,6 +20,7 @@ import { gate } from "../tests/support/gate";
 import { present } from "../tests/support/present";
 import { claudeOpenRequest } from "../tests/support/open-request";
 import { paseoHome, paseoHost, pluginHost, startEntry } from "../tests/support/plugin-host";
+import { testClock } from "../tests/support/test-clock";
 import { createHash } from "node:crypto";
 import { readManifest, readState } from "../tests/support/stored-files";
 
@@ -30,11 +32,11 @@ const agent = { agentId: "a", title: null, workspace: "/work", provider: "claude
   revision: new Date(1_000_000).toISOString(), tokens: 210_000, eligible: true, idle: true, sessionId: "native-a" } satisfies Observation;
 const native = { id: "op", launchId: "launch", generation: "generation", sessionId: "native-a", revision: 1 };
 
-function instance(scope: CleanupScope, path: string, files?: DurableFiles, gateway: Partial<Gateway> = {},
+function instance(scope: CleanupScope, path: string, files: Files = systemFiles, gateway: Partial<Gateway> = {},
   reporter: TestReporter = testReporter(scope), options: Partial<Parameters<typeof createScheduler>[0]> = {}) {
   const writes = createDurableWrites(files);
   const scheduler = createScheduler({
-    store: createCachedStore(createStore(path, writes)),
+    store: createCachedStore(createStore(path, { files, writes })),
     gateway: { list: async () => {}, refresh: async () => structuredClone(agent),
       compact: async () => ({ status: "completed", reason: "completed", detail: "done" }),
       automatic: async () => ({ status: "completed", reason: "completed", detail: "done" }), ...gateway },
@@ -218,24 +220,28 @@ test("a startup recovery held at the file system holds no state change, and its 
 
 // The plugin itself, as Paseo runs it: the cleanup its entry returns is the
 // stop the host awaits before it starts the next instance.
-async function plugin(scope: CleanupScope, files: DurableFiles) {
+async function plugin(scope: CleanupScope) {
   const home = await paseoHome(scope, "compact-cleanup-");
   const { server, hook } = pluginHost();
   // What the plugin logs; a test fails on an entry it did not expect.
   const reporter = testReporter(scope);
-  const stop = startEntry(scope, server, { files, log: reporter.log });
+  // The entry's files are the clock's recorded files, with writes and renames
+  // the test can hold before they reach them.
+  const clock = testClock();
+  const held = heldFiles(scope, clock.files);
+  const stop = startEntry(scope, server, { clock, files: () => held.files, log: reporter.log });
   const request = claudeOpenRequest(home);
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
   const manifest = join(home, "plugin-data", "auto-compact-for-claude", "observers",
     createHash("sha256").update("a").digest("hex"), "current.json");
-  return { open: () => hook("agent.open.before")({ request }, { paseo }), request, manifest, stop, reporter };
+  return { open: () => hook("agent.open.before")({ request }, { paseo }), request, manifest, stop, reporter,
+    holdRename: held.holdRename, holdWrite: held.holdWrite };
 }
 
 test("the plugin's stop resolves only once a write it had already issued has landed", async (t) => {
   const scope = cleanupScope(t);
-  const { files, holdRename } = heldFiles(scope);
-  const f = await plugin(scope, files);
-  const held = holdRename(f.manifest);
+  const f = await plugin(scope);
+  const held = f.holdRename(f.manifest);
   const opening = f.open();
   await held.reached;
   // Whether the rename had landed at the moment the stop resolved.
@@ -248,9 +254,8 @@ test("the plugin's stop resolves only once a write it had already issued has lan
 
 test("the plugin's stop closes its writes first, so a publication not yet issued never lands", async (t) => {
   const scope = cleanupScope(t);
-  const { files, holdWrite } = heldFiles(scope);
-  const f = await plugin(scope, files);
-  const held = holdWrite(f.manifest);
+  const f = await plugin(scope);
+  const held = f.holdWrite(f.manifest);
   const opening = f.open();
   await held.reached;
   const stopping = f.stop();

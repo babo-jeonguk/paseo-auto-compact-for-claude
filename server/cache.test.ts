@@ -4,6 +4,7 @@ import { writeFile, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { cleanupScope } from '../tests/support/scope';
 import { createCacheReader, transcriptTtl, type CacheRequest } from './cache';
+import { systemFiles } from './files';
 
 const now = Date.parse('2026-10-22T00:00:00Z');
 const row = (five: number, hour: number, extra = {}) => JSON.stringify({
@@ -33,7 +34,7 @@ test('transcript parsing excludes other sessions, sidechains, old context and ma
 
 test('missing TTL uses a disclosed one-hour default; settings and actual transcript override it without blocking 50/55m', async (t) => {
   const dir = await cleanupScope(t).folder('compact-ttl-');
-  const path = join(dir, 'session.jsonl'), read = createCacheReader();
+  const path = join(dir, 'session.jsonl'), read = createCacheReader(systemFiles);
   const fallback = await read(request, path, 'session', now, now);
   assert.equal(fallback?.source, 'default'); assert.equal(fallback?.ttlMinutes, 60);
   for (const delay of [50, 55]) assert(fallback.deadline > now + delay * 60_000 + 30_000);
@@ -53,14 +54,14 @@ test('a transcript whose newest write is mixed gives the cache window its five-m
   const path = join(dir, 'session.jsonl');
   await writeFile(path, row(1, 10));
   for (const policy of [{ ttl: null, source: 'default' }, { ttl: '1h', source: 'settings' }] as const)
-    assert.deepEqual(await createCacheReader()({ ...request, policy }, path, 'session', now, now),
+    assert.deepEqual(await createCacheReader(systemFiles)({ ...request, policy }, path, 'session', now, now),
       { ttlMinutes: 5, observedAt: now, mixed: true, source: 'transcript', deadline: request.startedAt + 5 * 60_000 },
       `stated policy ${policy.ttl}`);
 });
 
 test('read-only replies refresh a recent same-model observation; explicit changed policy overrides an old write', async (t) => {
   const dir = await cleanupScope(t).folder('compact-ttl-read-');
-  const path = join(dir, 'session.jsonl'), read = createCacheReader();
+  const path = join(dir, 'session.jsonl'), read = createCacheReader(systemFiles);
   await writeFile(path, row(0, 10) + row(0, 0, { timestamp: new Date(now + 60_000).toISOString() }));
   const later = { ...request, startedAt: now + 59_000 };
   const inherited = await read(later, path, 'session', now + 60_000, now + 60_000);

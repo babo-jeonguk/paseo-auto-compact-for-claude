@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as fs from "node:fs/promises";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { basename, delimiter, dirname, join } from "node:path";
 import type { PluginHookEvents, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
@@ -18,7 +17,7 @@ import { anInstanceOf, sameAs } from "../tests/support/same";
 import { claudeOpenRequest } from "../tests/support/open-request";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { operationRpc, sessionRpc, toggleRpc } from "../shared/rpc";
-import type { DurableFiles } from "./durable";
+import type { Files } from "./files";
 import { ObserverFileFault } from "./model";
 
 
@@ -110,18 +109,16 @@ test("the plugin registers every hook through addHook under its current name and
   assert.deepEqual([...hooks.values()].map(hook => hook.stops), HOOKS.map(() => 1));
 });
 
-// A file seam for the plugin's durable writes that records every file a write
-// starts, on the real file system.
+// The entry's files with every file a write starts recorded by path, as a
+// wrapper over the files the test clock records.
 function recordingFiles() {
   const written: string[] = [];
-  const files: DurableFiles = {
-    writeFile: (async (path: string, ...rest: unknown[]) => {
-      written.push(path);
-      return (fs.writeFile as (...args: unknown[]) => Promise<void>)(path, ...rest);
-    }) as DurableFiles["writeFile"],
-    rename: fs.rename,
-    rm: fs.rm,
-  };
+  const files = (base: Files): Files => ({ ...base, writeFile: async (path, data, options) => {
+    // The plugin writes by path; anything else is a shape this fake cannot record.
+    if (typeof path !== "string") throw new TypeError("a durable write by something other than a path");
+    written.push(path);
+    return base.writeFile(path, data, options);
+  } });
   return { files, written };
 }
 
@@ -323,9 +320,10 @@ test("an open a newer one followed returns the request as it was and still repor
   const home = await paseoHome(scope, "compact-open-superseded-");
   const signal = changes();
   const logged = testReporter(scope, signal.changed);
-  const { files, holdWrite } = heldFiles(scope);
+  const clock = testClock();
+  const { files, holdWrite } = heldFiles(scope, clock.files);
   const { server, hook } = pluginHost();
-  startEntry(scope, server, { files, log: logged.log });
+  startEntry(scope, server, { clock, files: () => files, log: logged.log });
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
   const open = hook("agent.open.before");
   const first = answered(await open({ request: claudeOpenRequest(home) }, { paseo }));
@@ -350,9 +348,10 @@ test("an open a newer one followed still reports its own setup failure, whatever
       const home = await paseoHome(scope, "compact-open-superseded-failure-");
       const signal = changes();
       const logged = testReporter(scope, signal.changed);
-      const { files, holdWrite } = heldFiles(scope);
+      const clock = testClock();
+      const { files, holdWrite } = heldFiles(scope, clock.files);
       const { server, hook } = pluginHost();
-      startEntry(scope, server, { files, log: logged.log });
+      startEntry(scope, server, { clock, files: () => files, log: logged.log });
       const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) } });
       const open = hook("agent.open.before");
       const first = answered(await open({ request: claudeOpenRequest(home) }, { paseo }));

@@ -13,6 +13,8 @@ import { createObserver } from "../../server/observer";
 import { createModFaultIntake } from "../../server/mod-faults";
 import { createScheduler } from "../../server/scheduler";
 import { createStore } from "../../server/store";
+import { systemFiles } from "../../server/files";
+import { diskOf } from "./recorded-files";
 import { DEFAULT_SETTINGS } from "../../shared/settings";
 import { cleanupScope } from "./scope";
 import { testReporter } from "./report";
@@ -31,11 +33,12 @@ test("holds what a unit test acquires until the runner's bound stops it", async 
   // Nothing here compares times, so the clocks never move.
   const now = () => 1_000_000;
   const reporter = testReporter(scope);
-  const observer = createObserver({ home, now, intake: createModFaultIntake({ reporter }) });
+  // Nor does any move of time wait on disk work, so the real files serve.
+  const observer = createObserver({ home, now, ...diskOf(systemFiles), intake: createModFaultIntake({ reporter }) });
   const opened = await observer.prepareSession(claudeOpenRequest(home), true, observer.beginOpen("a"));
   // The launch was set up before anything is cleaned up.
   assert.equal(opened.kind, "opened");
-  const store = createStore(join(await scope.folder("compact-bound-store-"), "state.json"));
+  const store = createStore(join(await scope.folder("compact-bound-store-"), "state.json"), diskOf(systemFiles));
   const scheduler = createScheduler({
     store, now, timers: fakeTimers(), settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }),
     gateway: { list: async () => {}, refresh: async () => null, compact: async () => ({ status: "completed", reason: "completed", detail: "" }),

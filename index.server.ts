@@ -7,9 +7,10 @@ import { createCachedStore, createStore } from "./server/store";
 import { dataLayout, paseoHome } from "./server/data-layout";
 import { createStateChanges } from "./server/state-changes";
 import { createObserver } from "./server/observer";
-import { createDurableWrites, type DurableFiles } from "./server/durable";
+import { createDurableWrites } from "./server/durable";
 import { createReporter, clientDefect, clientSubject, conversationSubject, logLine } from "./server/report";
 import { systemTimers, type Timers } from "./server/deadline";
+import { systemFiles, type Files } from "./server/files";
 import { failureOf } from "./server/group";
 import { claudeProvider } from "./shared/providers";
 import {
@@ -53,10 +54,13 @@ export class RequestFailed extends Error {
 // with an esbuild that copies a CommonJS default export before the module's
 // later statements run, so only a hoisted function is there to copy.
 export default function contribute(server: ServerHost,
-  options: { files?: DurableFiles; now?: () => number; timers?: Timers;
+  options: { files?: Files; now?: () => number; timers?: Timers;
     log?: (subject: string, error: unknown) => void } = {}) {
   const now = options.now ?? Date.now;
   const timers = options.timers ?? systemTimers;
+  // The entry point wires in the file system it was given: the one real
+  // implementation unless a test passes its own.
+  const files = options.files ?? systemFiles;
   // Paseo's home is resolved once, here; the state store and the observer take
   // it, so their files cannot end up under two different homes.
   const home = paseoHome(process.env.PASEO_HOME, homedir());
@@ -66,7 +70,7 @@ export default function contribute(server: ServerHost,
   const reporter = createReporter(options.log ?? consoleLog, { now: timers.now });
   const reportAs = (subject: string) => (error: unknown) => reporter.report(subject, error);
   // One lifetime for every durable write: the state store and the observer.
-  const writes = createDurableWrites(options.files);
+  const writes = createDurableWrites(files);
   // Everything acquired that has to be released, in the order it is released.
   // An entry joins the list the moment its acquisition succeeds, so a later
   // registration the host refuses still releases everything accepted before it.
@@ -91,7 +95,7 @@ export default function contribute(server: ServerHost,
     // components compare them with the wall clock; how long something lasted is
     // measured on the elapsed clock.
     // One intake for the process, so each Mod fault is logged once per launch.
-    const observer = createObserver({ home, writes, now, intake: createModFaultIntake({ reporter }) });
+    const observer = createObserver({ home, writes, files, now, intake: createModFaultIntake({ reporter }) });
     // The entry point wires in the timers it was given: the one real
     // implementation unless a test passes its own.
     const host = createGateway({ observer, now, timers, answered: () => reporter.hostAnswered() });
@@ -101,7 +105,7 @@ export default function contribute(server: ServerHost,
     const changes = createStateChanges();
     releases.push(() => changes.stop());
     const scheduler = createScheduler({
-      store: createCachedStore(createStore(dataLayout(home).state, writes), changes.saved),
+      store: createCachedStore(createStore(dataLayout(home).state, { files, writes }), changes.saved),
       now,
       timers,
       gateway: host.gateway,
