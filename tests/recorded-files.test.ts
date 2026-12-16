@@ -7,6 +7,7 @@ import { recordedFiles } from "./support/recorded-files";
 import { cleanupScope, type CleanupScope } from "./support/scope";
 import { held } from "./support/gate";
 import { testClock } from "./support/test-clock";
+import { heldFiles } from "./support/files";
 import { waitAll } from "../shared/wait-all";
 
 type Step = ReturnType<typeof held<void>>;
@@ -85,7 +86,7 @@ test("a call on an opened file is in flight until it settles", async (t) => {
   assert.equal((await reading.outcome).bytesRead, 1);
 });
 
-test("settling waits for a call in flight, and for the call the code continuing after it starts", async (t) => {
+test("settling waits for a call in flight, and for the call the code continuing after it starts on that code's event-loop turn", async (t) => {
   const scope = cleanupScope(t);
   const first = held<void>(scope), second = held<void>(scope);
   // Both calls are held, and neither reaches the disk, so nothing but the holds
@@ -94,7 +95,13 @@ test("settling waits for a call in flight, and for the call the code continuing 
   const base: Files = { ...systemFiles, writeFile: async () => { await first.promise; },
     rename: async () => { clock.changed(); await second.promise; } };
   const disk = recordedFiles(base);
-  const writing = clock.watch(disk.files.writeFile("a.txt", "a").then(() => disk.files.rename("a.txt", "b.txt")));
+  // The code after the write runs a chain of microtasks before its next call,
+  // as code awaiting work of its own does; every one of them runs within the
+  // event-loop turn the settle gives it, however long the chain.
+  const writing = clock.watch(disk.files.writeFile("a.txt", "a").then(async () => {
+    for (let step = 0; step < 100; step++) await Promise.resolve();
+    return disk.files.rename("a.txt", "b.txt");
+  }));
   const settling = clock.watch(disk.settled());
   await clock.drained();
   assert.equal(settling.settled, false, "the write is still in flight");
@@ -112,27 +119,20 @@ test("settling waits for a call in flight, and for the call the code continuing 
   await writing.outcome;
 });
 
-test("settling takes no turn when nothing was recorded since it last resolved, and one turn after a call ended", async (t) => {
+test("a settle with nothing recorded since the last one ended starts no wait", async (t) => {
   const scope = cleanupScope(t);
   const path = await file(scope);
   const disk = recordedFiles();
-  let clean = false;
-  const first = disk.settled().then(() => { clean = true; });
-  await Promise.resolve();
-  assert.equal(clean, true, "resolved within the microtasks queued with it");
-  await first;
+  const fresh = disk.settled();
+  assert.equal(disk.busy(), false, "nothing was recorded yet");
+  await fresh;
   assert.equal(await disk.files.readFile(path, "utf8"), "a");
-  let after = false;
-  const settling = disk.settled().then(() => { after = true; });
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.equal(after, false, "the code after the read has its turn first");
+  const settling = disk.settled();
+  assert.equal(disk.busy(), true, "the read ended, and the code after it has not had its turn yet");
   await settling;
-  let again = false;
-  const last = disk.settled().then(() => { again = true; });
-  await Promise.resolve();
-  assert.equal(again, true);
-  await last;
+  const again = disk.settled();
+  assert.equal(disk.busy(), false, "nothing was recorded since the last settle");
+  await again;
 });
 
 test("callers that settle at the same time share one wait, busy until it ends", async (t) => {
@@ -147,6 +147,30 @@ test("callers that settle at the same time share one wait, busy until it ends", 
   assert.equal(disk.busy(), true, "still settling after the call ended");
   await one;
   assert.equal(disk.busy(), false);
+});
+
+test("a write or rename a test holds on the clock's files reaches them only once released, so a settle does not wait on the hold", async (t) => {
+  const scope = cleanupScope(t);
+  const path = await file(scope);
+  const clock = testClock();
+  const held = heldFiles(scope, clock.files);
+  const write = held.holdWrite(path);
+  const writing = clock.watch(held.files.writeFile(`${path}.tmp`, "b"));
+  await write.reached;
+  // A wait that includes the held step would end only at the runner's bound.
+  await clock.disk.settled();
+  assert.deepEqual(clock.disk.calls, [], "the held write has not reached the files");
+  write.release();
+  await writing.outcome;
+  const rename = held.holdRename(path);
+  const renaming = clock.watch(held.files.rename(`${path}.tmp`, path));
+  await rename.reached;
+  await clock.disk.settled();
+  assert.deepEqual(clock.disk.calls, ["writeFile"], "the held rename has not reached the files");
+  rename.release();
+  await renaming.outcome;
+  assert.deepEqual(clock.disk.calls, ["writeFile", "rename"]);
+  assert.equal(await readFile(path, "utf8"), "b");
 });
 
 test("a tick moves the time at once when no disk work is pending, and once it has ended when some is", async (t) => {
@@ -187,7 +211,7 @@ test("a move to a time waits for a write already in flight before the first due 
   assert.equal(await readFile(path, "utf8"), "b");
 });
 
-test("a move waits before each due timer for the disk work the last one started, so its continuation can clear a later timer", async (t) => {
+test("a move waits before each due timer for the disk work the last one started after its turn, so its continuation can clear a later timer", async (t) => {
   const scope = cleanupScope(t);
   const path = await file(scope);
   const step = held<void>(scope);
@@ -198,7 +222,13 @@ test("a move waits before each due timer for the disk work the last one started,
   clock.timers.setTimeout(() => {
     ran.push(["first", clock.timers.now()]);
     clock.changed();
-    continued.push(clock.watch(clock.files.writeFile(path, "b").then(() => clock.timers.clearTimeout(later))).outcome);
+    // The write starts after a chain of microtasks the callback queued, all of
+    // which run on the turn the move gives the callback before it waits.
+    continued.push(clock.watch((async () => {
+      for (let hop = 0; hop < 100; hop++) await Promise.resolve();
+      await clock.files.writeFile(path, "b");
+      clock.timers.clearTimeout(later);
+    })()).outcome);
   }, 10);
   const moving = clock.to(30);
   await clock.until(() => ran.length === 1);

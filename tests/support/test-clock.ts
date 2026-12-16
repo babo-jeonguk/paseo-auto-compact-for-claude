@@ -46,13 +46,17 @@ export function testClock(start = 1_000_000, disk: RecordedFiles = recordedFiles
   // Moves the time on by `ms` at once, as `timers.tick` does, within the call
   // when no recorded disk work is pending, and otherwise once it has ended.
   const tick = (ms: number): Promise<void> => disk.busy() ? disk.settled().then(() => timers.tick(ms)) : timers.tick(ms);
+  // Moves the time on by `ms` as the fake timers' `jump` does, waiting for the
+  // recorded disk work before each due timer and before it ends: the one move
+  // `to`, `finish` and a test's own `jump` all make.
+  const jump = (ms: number) => timers.jump(ms, disk.settled);
   // Moves the time to `at` on the timers' own clock, running each timer due by
   // then at its due time, as `jump` does, and then everything that work started
   // (`drained()`), so what the test reads next is the state at `at`. A test
   // names the time it moves to.
   async function to(at: number) {
     assert.ok(at >= timers.now(), `the clock moves on, not back from ${timers.now()} to ${at}`);
-    await timers.jump(at - timers.now(), disk.settled);
+    await jump(at - timers.now());
     await drained();
   }
   // Keeps when `work` settles, on the timers' own clock, and wakes the change
@@ -84,13 +88,13 @@ export function testClock(start = 1_000_000, disk: RecordedFiles = recordedFiles
   // way, and the work must have settled by then.
   async function finish<T>(work: Promise<T>, ms: number): Promise<T> {
     const watched = watch(work);
-    await timers.jump(ms, disk.settled);
+    await jump(ms);
     await drained();
     assert.equal(watched.settled, true, `settled within ${ms} ms`);
     return work;
   }
   return { now: () => start + timers.now() + stepped, timers: scheduled, files: disk.files, disk, tick,
-    jump: (ms: number) => timers.jump(ms, disk.settled), to, watch, drained, endsAt, finish,
+    jump, to, watch, drained, endsAt, finish,
     // Moves the wall clock `now()` alone by `ms` (back when negative), as a
     // clock correction or a sleep does: the elapsed time the timers run on, and
     // every bound and interval measured on it, stays where it is.

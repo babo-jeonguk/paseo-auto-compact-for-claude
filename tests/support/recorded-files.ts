@@ -5,8 +5,7 @@ import { systemFiles, type FileReader, type Files } from "../../server/files";
 // The files a test gives the code under test: `base` (the real file system
 // unless a test wraps it), with every call recorded by name in `calls` and
 // counted as in flight from the call until it settles, a call on a file it
-// opened included. The caller gets the call's own value or rejection, and a
-// call that throws at once still throws.
+// opened included. The caller gets the call's own value or rejection.
 //
 // `settled()` resolves at a point where no recorded call is in flight and the
 // code continuing after each call that ended has had an event-loop turn, which
@@ -22,19 +21,16 @@ export type RecordedFiles = { files: Files; calls: readonly string[]; busy(): bo
 export function recordedFiles(base: Files = systemFiles): RecordedFiles {
   const group = createGroup();
   const calls: string[] = [];
-  // Advances as a recorded call starts and as one settles; `seen` is its value
-  // when `settled()` last looked, so a call that started and ended within the
-  // turn it waited is still seen.
-  let activity = 0;
+  // How many recorded calls have started; `seen` is its value when `settled()`
+  // last looked, so a call that started and ended within the turn it waited is
+  // still seen.
+  let started = 0;
   let seen = 0;
   const turn = () => new Promise<void>(resolve => setImmediate(resolve));
   function record<T>(name: string, call: () => Promise<T>): Promise<T> {
     calls.push(name);
-    activity++;
-    const work = call();
-    return group.track((async () => {
-      try { return await work; } finally { activity++; }
-    })());
+    started++;
+    return group.track(call());
   }
   const reader = (file: FileReader): FileReader => ({
     stat: () => record("stat", () => file.stat()),
@@ -57,12 +53,12 @@ export function recordedFiles(base: Files = systemFiles): RecordedFiles {
   // caller that came in during its turn would otherwise read `seen` as clean
   // before the code after a call that ended had its turn.
   let settling: Promise<void> | null = null;
-  const busy = () => settling !== null || group.busy() || activity !== seen;
+  const busy = () => settling !== null || group.busy() || started !== seen;
   async function settle() {
     try {
-      while (group.busy() || activity !== seen) {
+      while (group.busy() || started !== seen) {
         await group.idle();
-        seen = activity;
+        seen = started;
         await turn();
       }
     } finally {
