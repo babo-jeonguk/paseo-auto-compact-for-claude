@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { changes } from "./changes";
 import { drainer } from "./drained";
 import { fakeTimers } from "./timers";
+import { recordedFiles, type RecordedFiles } from "./recorded-files";
 
 // A server test's clock and timers: how the scheduler, the operation worker and
 // the gateway tests drive time. Time moves only when the test moves it, by an
@@ -20,7 +21,7 @@ import { fakeTimers } from "./timers";
 // and checks a time limit with `endsAt`. Arming a timer wakes no wait, so a
 // wait the work under test never signals fails at the runner's bound instead
 // of passing on a timer.
-export function testClock(start = 1_000_000) {
+export function testClock(start = 1_000_000, disk: RecordedFiles = recordedFiles()) {
   const signal = changes();
   const timers = fakeTimers();
   // What the code under test schedules on and a test reads (`now`, `pending`,
@@ -76,7 +77,7 @@ export function testClock(start = 1_000_000) {
     assert.equal(watched.settled, true, `settled within ${ms} ms`);
     return work;
   }
-  return { now: () => start + timers.now() + stepped, timers: scheduled, tick: (ms: number) => timers.tick(ms),
+  return { now: () => start + timers.now() + stepped, timers: scheduled, files: disk.files, disk, tick: (ms: number) => timers.tick(ms),
     jump: (ms: number) => timers.jump(ms), to, watch, drained, endsAt, finish,
     // Moves the wall clock `now()` alone by `ms` (back when negative), as a
     // clock correction or a sleep does: the elapsed time the timers run on, and
