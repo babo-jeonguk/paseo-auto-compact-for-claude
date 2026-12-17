@@ -72,14 +72,14 @@ export async function runChecks(checks, report, scope, { diagnose } = {}) {
   for (const { name, run } of checks) {
     // No check starts once the run is interrupted.
     scope.signal.throwIfAborted();
-    const started = Date.now();
+    const started = scope.run.clock.now();
     console.log(`RUN  ${name}`);
     try {
       await run(scope);
-      report.checks.push({ name, result: 'passed', durationMs: Date.now() - started });
+      report.checks.push({ name, result: 'passed', durationMs: scope.run.clock.now() - started });
       console.log(`PASS ${name}`);
     } catch (error) {
-      report.checks.push({ name, result: 'failed', durationMs: Date.now() - started, error: String(error.stack ?? error) });
+      report.checks.push({ name, result: 'failed', durationMs: scope.run.clock.now() - started, error: String(error.stack ?? error) });
       if (diagnose && !scope.signal.aborted) {
         try {
           await diagnose();
@@ -94,12 +94,12 @@ export async function runChecks(checks, report, scope, { diagnose } = {}) {
 
 // A script's one report of a finished run (the `publish` of its run): the
 // outcome, how each daemon the fixture spawned was stopped, the checks that
-// did not run, report.json and the closing line.
-export function publishReport(report, checks, outcome, { reportDir, model, fixture, refused }) {
+// did not run, report.json and the closing line. `clock` is the run's.
+export function publishReport(report, checks, outcome, { clock, reportDir, model, fixture, refused }) {
   Object.assign(report, reported(outcome));
   report.requests = model?.count ?? 0;
   report.daemonStops = fixture?.stops ?? [];
-  report.finishedAt = new Date().toISOString();
+  report.finishedAt = new Date(clock.wallNow()).toISOString();
   report.checks.push(...checks.slice(report.checks.length).map(({ name }) => ({ name, result: 'not-run' })));
   const path = join(reportDir, 'report.json');
   writeReport(path, JSON.stringify(report, null, 2) + '\n');

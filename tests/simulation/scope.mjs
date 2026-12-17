@@ -24,13 +24,10 @@ const PORT_MS = 5000;
 // The pause between two attempts of a polling wait.
 const POLL_MS = 150;
 
-// The runners keep real time. Unlike the plugin's own timers these hold the
-// process open: a runner that is waiting must not exit.
-export const realTimers = {
-  setTimeout: (callback, ms) => setTimeout(callback, ms),
-  clearTimeout: handle => clearTimeout(handle),
-  now: () => performance.now(),
-};
+// Every wait and the run read time only from the clock they are given (the
+// harness clock, tests/simulation/real-clock.mjs in a runner, a fake in a
+// test). One started without it fails at once and starts nothing.
+const missingClock = what => new TypeError(`${what} needs the run's clock`);
 
 // A wait reached its limit. The work it waited for may still be running.
 export class TimedOut extends Error {
@@ -73,9 +70,8 @@ export class Interrupted extends Error {
 const textOf = error => (error instanceof Error ? error.stack ?? `${error.name}: ${error.message}` : String(error));
 
 // The run of this process, once a runner script has started it (`runProcess`).
-// A runner is one process with one run, so a wait its scenarios start without
-// naming a run is that run's: its interrupt ends the wait, and what the wait
-// leaves behind is noted there.
+// A runner is one process with one run, so what a wait its scenarios start
+// without naming a run leaves behind is noted there.
 let processRun = null;
 
 // A failure with no caller goes to the process's run, and without one still
@@ -95,7 +91,8 @@ function noteAnywhere(failure) {
 // failure the work ends with later goes to `note`, unless it is that very
 // error or carries it as its cause, which is the work honouring the abort.
 // Work that fails in time reaches the caller alone.
-export function bounded(what, work, { ms, signal, timers = realTimers, note = noteAnywhere, deadline = new TimedOut(what, ms) }) {
+export function bounded(what, work, { ms, signal, clock, note = noteAnywhere, deadline = new TimedOut(what, ms) }) {
+  if (!clock) return Promise.reject(missingClock(`bounded wait "${what}"`));
   if (signal?.aborted) return Promise.reject(signal.reason);
   const own = new AbortController();
   // The error this wait gave up with, once it has.
@@ -107,7 +104,7 @@ export function bounded(what, work, { ms, signal, timers = realTimers, note = no
     if (error === gaveUp || error?.cause === gaveUp) return;
     note({ phase: "late", name: what, error });
   };
-  return deadlineWait(started, ms, timers, late, signal).catch(error => {
+  return deadlineWait(started, ms, clock, late, signal).catch(error => {
     if (failed) throw error;
     if (error instanceof DeadlineExceeded) gaveUp = deadline;
     else if (error instanceof Stopped) gaveUp = signal.reason;
@@ -118,9 +115,10 @@ export function bounded(what, work, { ms, signal, timers = realTimers, note = no
 }
 
 // A pause of `ms` that an abort of `signal` ends with its reason.
-export async function pause(ms, { signal, timers = realTimers } = {}) {
+export async function pause(ms, { signal, clock } = {}) {
+  if (!clock) throw missingClock("pause");
   try {
-    await pauseFor(ms, timers, signal);
+    await pauseFor(ms, clock, signal);
   } catch (error) {
     if (error instanceof Stopped) throw signal.reason;
     throw error;
@@ -130,23 +128,25 @@ export async function pause(ms, { signal, timers = realTimers } = {}) {
 // Polls `fn` until it returns a truthy value or `timeout` passes. `fn` gets a
 // signal aborted when the wait ends. A falsy value means "not yet"; a thrown
 // error rejects at once unless `retry` names it, so a wait retries only what
-// its caller knows to be "not yet".
-export async function waitFor(fn, label, timeout = 45_000, { retry, signal = processRun?.signal, timers = realTimers, note = noteAnywhere } = {}) {
-  const until = timers.now() + timeout;
+// its caller knows to be "not yet". `signal` is the caller's: the run's for
+// work, none for a step after the work, so an interrupt never cuts teardown.
+export async function waitFor(fn, label, timeout, { retry, signal, clock, note = noteAnywhere } = {}) {
+  if (!clock) throw missingClock(`wait "${label}"`);
+  const until = clock.now() + timeout;
   let lastRetried;
   for (;;) {
-    const left = until - timers.now();
+    const left = until - clock.now();
     const deadline = new WaitTimedOut(label, timeout, lastRetried);
     if (left <= 0) throw deadline;
     try {
-      const value = await bounded(label, attemptSignal => fn({ signal: attemptSignal }), { ms: left, signal, timers, note, deadline });
+      const value = await bounded(label, attemptSignal => fn({ signal: attemptSignal }), { ms: left, signal, clock, note, deadline });
       if (value) return value;
     } catch (error) {
       if (error === deadline || (signal?.aborted && error === signal.reason)) throw error;
       if (!retry?.(error)) throw error;
       lastRetried = error;
     }
-    await pause(Math.min(POLL_MS, Math.max(0, until - timers.now())), { signal, timers });
+    await pause(Math.min(POLL_MS, Math.max(0, until - clock.now())), { signal, clock });
   }
 }
 
@@ -204,7 +204,7 @@ class Scope {
     const failures = [];
     for (const { name, release, ms } of this.#releases.splice(0).reverse()) {
       try {
-        await bounded(`release ${name}`, () => release({ failed: failures.length > 0 }), { ms, timers: this.run.timers, note: this.run.note });
+        await bounded(`release ${name}`, () => release({ failed: failures.length > 0 }), { ms, clock: this.run.clock, note: this.run.note });
       } catch (error) {
         const failure = { phase: "release", name, error };
         failures.push(failure);
@@ -236,7 +236,7 @@ export function writeReport(path, text) {
 // refuses, a process group that no longer exists, a child that has exited.
 async function leakOf(run, proc, target) {
   if ("port" in target) {
-    const state = await bounded(`port ${target.port}`, () => portState(target.port), { ms: PORT_MS, timers: run.timers, note: run.note });
+    const state = await bounded(`port ${target.port}`, () => portState(target.port), { ms: PORT_MS, clock: run.clock, note: run.note });
     if (state === null) return null;
     return state === true ? new Error(`Port ${target.port} still accepts connections`) : state;
   }
@@ -281,8 +281,10 @@ function portState(port) {
 //   that the run ends rests on this one.
 // - The run exits by itself once published, so work a wait left behind cannot
 //   hold the process open.
+// - `clock` is required: the run and every wait in it read time from it.
 export async function runHarness(work, { publish, postRelease, leakCheck, retention, teardownMs = TEARDOWN_MS,
-  timers = realTimers, process: proc = process, signals = ["SIGINT", "SIGTERM"], adopt }) {
+  clock, process: proc = process, signals = ["SIGINT", "SIGTERM"], adopt }) {
+  if (!clock) throw missingClock("the run");
   const controller = new AbortController();
   const failures = [];
   let interrupted = null;
@@ -295,7 +297,7 @@ export async function runHarness(work, { publish, postRelease, leakCheck, retent
     proc.exitCode = 1;
     proc.stderr.write(`${textOf(failure.error)}\n`);
   };
-  const run = { signal: controller.signal, timers, note, leaks: [] };
+  const run = { signal: controller.signal, clock, note, leaks: [] };
   adopt?.(run);
   for (const name of signals) {
     proc.on(name, () => {
@@ -329,7 +331,7 @@ export async function runHarness(work, { publish, postRelease, leakCheck, retent
 
   const root = new Scope(run);
   await step("work", () => work(root));
-  const watchdog = timers.setTimeout(() => {
+  const watchdog = clock.setTimeout(() => {
     failures.push({ phase: "teardown", error: new TimedOut("the run's end", teardownMs) });
     finish();
     proc.exit(1);
@@ -345,7 +347,7 @@ export async function runHarness(work, { publish, postRelease, leakCheck, retent
     }
   });
   if (retention && interrupted === null && failures.length === 0) await step("retention", () => retention(run));
-  timers.clearTimeout(watchdog);
+  clock.clearTimeout(watchdog);
   if (outcome !== null) return outcome;
   finish();
   // The exit waits for what was already written to the two streams.

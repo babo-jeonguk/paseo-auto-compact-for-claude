@@ -12,6 +12,7 @@ import { scenarios } from './scenarios.mjs';
 import { checkPluginReports, stderrOf } from '../e2e/common.mjs';
 import { PreflightMismatch, ToolsAbsent, acquireNativeSlot, requireClaudeVersion, requireMatch, resolveCli } from './execution.mjs';
 import { runCommand } from './process-tree.mjs';
+import { realClock } from './real-clock.mjs';
 import { reported, runProcess, writeReport } from './scope.mjs';
 import { paseoPackages, requiredCapabilities } from './paseo-versions.mjs';
 
@@ -34,7 +35,9 @@ const reportDir = join(reportRoot, `paseo-${paseoRequested}`);
 const tools = resolve(value('--tools', process.env.SIMULATION_TOOLS ?? here));
 await mkdir(reportDir, { recursive: true });
 const root = await mkdtemp(join(tmpdir(), 'Auto Compact simulation 한글 '));
-const report = { startedAt: new Date().toISOString(), result: 'running', platform: process.platform,
+// The run's clock: every wait, stamp and duration of this run reads it.
+const clock = realClock;
+const report = { startedAt: new Date(clock.wallNow()).toISOString(), result: 'running', platform: process.platform,
   arch: process.arch, osRelease: release(), node: process.version, checks: [],
   model: 'synthetic-loopback; no paid model requests', root, sourceFiles: {} };
 report.revision = process.env.GITHUB_SHA ?? null;
@@ -51,15 +54,15 @@ const context = { expectedReports: [] };
 async function check(name, work) {
   // No check starts once the run is interrupted.
   runSignal.throwIfAborted();
-  const started = Date.now();
+  const started = clock.now();
   console.log(`RUN  ${name}`);
   try {
     const detail = await work();
     const skipped = detail?.skipped;
-    report.checks.push({ name, result: skipped ? 'skipped' : 'passed', durationMs: Date.now() - started, ...(detail ? { detail } : {}) });
+    report.checks.push({ name, result: skipped ? 'skipped' : 'passed', durationMs: clock.now() - started, ...(detail ? { detail } : {}) });
     console.log(`${skipped ? 'SKIP' : 'PASS'} ${name}${detail ? ` ${JSON.stringify(detail)}` : ''}`);
   } catch (error) {
-    report.checks.push({ name, result: 'failed', durationMs: Date.now() - started, error: describe(error) });
+    report.checks.push({ name, result: 'failed', durationMs: clock.now() - started, error: describe(error) });
     throw error;
   }
 }
@@ -76,7 +79,7 @@ await runProcess(async scope => {
   requireMatch('platform', process.platform, expected, 'run this using that OS\'s Node executable');
   // The slot is kept when anything this run started could not be stopped, so
   // the next run does not start beside it.
-  await scope.use('native slot', () => acquireNativeSlot(), (release, { failed }) => (failed ? undefined : release()));
+  await scope.use('native slot', () => acquireNativeSlot(clock), (release, { failed }) => (failed ? undefined : release()));
   const requireTools = createRequire(join(tools, 'package.json'));
   let cliPackage;
   try {
@@ -111,7 +114,7 @@ await runProcess(async scope => {
   report.simulationFiles = {};
   for (const path of ['matrix.mjs', 'run.mjs', 'run.main.mjs', 'execution.mjs', 'fixture.mjs', 'model.mjs', 'proxy.mjs', 'scenarios.mjs', 'scope.mjs', 'process-tree.mjs', 'paseo-versions.mjs', 'package.json', 'package-lock.json'])
     report.simulationFiles[path] = sha(await readFile(join(here, path)));
-  model = await scope.use('model', () => startModel(), started => started.close());
+  model = await scope.use('model', () => startModel({ clock }), started => started.close());
   fixture = await startFixture({ scope, root, plugin, cliPackage, appVersion: report.appVersion,
     binary, model, reportDir, readyTimeoutMs: 240_000 });
   Object.assign(context, { fixture, model });
@@ -144,6 +147,7 @@ await runProcess(async scope => {
     throw error;
   }
 }, {
+  clock,
   // The temporary root goes only after a run with no failure; a failed run keeps it for inspection.
   retention: async () => { await fixture.remove(); delete report.root; },
   publish(outcome) {
@@ -152,7 +156,7 @@ await runProcess(async scope => {
     if (mismatch) report.mismatch = { check: mismatch.check, found: mismatch.found, expected: mismatch.expected };
     report.requests = model?.requests ?? [];
     report.daemonStops = fixture?.stops ?? [];
-    report.finishedAt = new Date().toISOString();
+    report.finishedAt = new Date(clock.wallNow()).toISOString();
     report.checks.push(...scenarios.slice(report.checks.length).map(scenario => ({ name: scenario.name, result: 'not-run' })));
     writeReport(join(reportDir, 'report.json'), JSON.stringify(report, null, 2) + '\n');
     const tests = report.checks.map(check => `<testcase name="${xml(check.name)}" time="${(check.durationMs ?? 0) / 1000}">${

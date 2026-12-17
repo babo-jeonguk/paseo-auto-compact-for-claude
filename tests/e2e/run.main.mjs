@@ -13,6 +13,7 @@ import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { scenarios } from '../simulation/scenarios.mjs';
 import { runCommand } from '../simulation/process-tree.mjs';
+import { realClock } from '../simulation/real-clock.mjs';
 import { runProcess } from '../simulation/scope.mjs';
 import { cliPackagePath, checkPluginReports, installedPlugin, parseOptions, PLUGIN, publishReport, refusingProxy, remoteRevision,
   revisionOf, runChecks, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
@@ -31,7 +32,13 @@ const selected = arg('--min') === '1' ? scenarios.filter(s => !LONG.some(name =>
 const reportDir = join(resolve(arg('--report-dir')), `${process.platform}-paseo-${PASEO}`);
 await mkdir(reportDir, { recursive: true });
 const root = await mkdtemp(join(tmpdir(), 'Auto Compact e2e 한글 '));
-const report = { startedAt: new Date().toISOString(), result: 'running', platform: process.platform, arch: process.arch,
+// The run's clock: every wait, stamp and duration of this run reads it.
+const clock = realClock;
+// How long a check waits for one step of the daemon, the app or the plugin
+// when the step names no limit of its own: seconds on a loaded runner, so this
+// only bounds a step that hangs.
+const STEP_MS = 45_000;
+const report = { startedAt: new Date(clock.wallNow()).toISOString(), result: 'running', platform: process.platform, arch: process.arch,
   osRelease: release(), node: process.version, from: FROM, to: TO, source: SOURCE, revisions: {}, checks: [],
   model: 'synthetic-loopback; no paid model requests', root };
 const checks = [];
@@ -48,7 +55,7 @@ async function moveTo(ref, key) {
   const info = await waitFor(async () => {
     const current = await plugin();
     return current.status === 'running' && revisionOf(current) !== before ? current : null;
-  }, `plugin running at ${ref}`, 120_000);
+  }, `plugin running at ${ref}`, 120_000, fixture.waits);
   report.revisions[key] = revisionOf(info);
   const expected = await remoteRevision(SOURCE, ref);
   if (expected) assert.equal(report.revisions[key], expected, `installed revision for ${ref}`);
@@ -78,16 +85,16 @@ check(`${FROM} records settings, a reservation, a conversation OFF and a complet
     await fixture.turn(legacy[key], `LEGACY_${key.toUpperCase()}: reply without tools.`);
   }
   legacy.row = await waitFor(async () => { const row = await fixture.row(legacy.reserved);
-    return row.status === 'scheduled' && row.dueAt ? row : null; }, `${FROM} reservation`);
+    return row.status === 'scheduled' && row.dueAt ? row : null; }, `${FROM} reservation`, STEP_MS, fixture.waits);
   assert((await fixture.rpc('toggle', { agentId: legacy.off, enabled: false })).changed);
   const ready = await waitFor(async () => { const row = await fixture.row(legacy.compacted);
-    return row.status === 'scheduled' ? row : null; }, `${FROM} compactable row`);
+    return row.status === 'scheduled' ? row : null; }, `${FROM} compactable row`, STEP_MS, fixture.waits);
   const requests = model.count;
   const result = await fixture.rpc('now', { agentId: legacy.compacted, revision: ready.revision });
   // v1.0.2 answers Compact now when it finishes; v1.1.0 and later accept a durable operation first.
   if (result.status !== 'completed') {
     assert.equal(result.code, 'accepted', JSON.stringify(result));
-    await waitFor(async () => (await fixture.row(legacy.compacted)).latestOperation?.state === 'succeeded', `${FROM} Compact now`);
+    await waitFor(async () => (await fixture.row(legacy.compacted)).latestOperation?.state === 'succeeded', `${FROM} Compact now`, STEP_MS, fixture.waits);
   }
   assert.equal(model.count, requests + 1);
   const state = await readState();
@@ -102,7 +109,7 @@ check(`${FROM} records settings, a reservation, a conversation OFF and a complet
 // ---- 3. update to the version under test -----------------------------------------------------------
 check(`update to ${TO} keeps state v1, settings, policy, reservation and compaction history`, async () => {
   await moveTo(TO, 'to');
-  const state = await waitFor(async () => { const s = await readState(); return Array.isArray(s.operations) ? s : null; }, 'operation history');
+  const state = await waitFor(async () => { const s = await readState(); return Array.isArray(s.operations) ? s : null; }, 'operation history', STEP_MS, fixture.waits);
   assert.equal(state.version, 1, 'additive fields keep the version the release reads');
   assert.deepEqual(await fixture.settings(), legacy.settings, 'settings survive');
   assert.equal((await fixture.row(legacy.off)).enabled, false, 'conversation OFF survives');
@@ -110,7 +117,7 @@ check(`update to ${TO} keeps state v1, settings, policy, reservation and compact
   // Until an ordinary message has done so, the plugin compacts nothing there (docs/runtime.md), so the
   // reservation of a conversation opened before the update is held.
   const held = await waitFor(async () => { const row = await fixture.row(legacy.reserved);
-    return row.status === 'blocked' ? row : null; }, 'reservation held until the session resumes');
+    return row.status === 'blocked' ? row : null; }, 'reservation held until the session resumes', STEP_MS, fixture.waits);
   assert.equal(held.blockedReason, 'resume_required', held.detail);
   const compacted = await fixture.row(legacy.compacted);
   assert.equal(compacted.status, 'completed');
@@ -132,19 +139,19 @@ check(`update to ${TO} keeps state v1, settings, policy, reservation and compact
   // An ordinary message reopens the session; its activity earns a new reservation.
   await fixture.turn(legacy.reserved, 'RESUME: reply without tools.');
   const resumed = await waitFor(async () => { const row = await fixture.row(legacy.reserved);
-    return row.status === 'scheduled' && row.dueAt > legacy.row.dueAt ? row : null; }, 'reservation after the session resumed');
+    return row.status === 'scheduled' && row.dueAt > legacy.row.dueAt ? row : null; }, 'reservation after the session resumed', STEP_MS, fixture.waits);
   assert.notEqual(resumed.revision, legacy.row.revision);
   legacy.requests = model.count;
   // An activity this release compacts, for the rollback to check.
   legacy.fresh = await fixture.agent();
   await fixture.turn(legacy.fresh, 'FRESH: reply without tools.');
   const fresh = await waitFor(async () => { const row = await fixture.row(legacy.fresh);
-    return row.status === 'scheduled' ? row : null; }, `${TO} compactable row`);
+    return row.status === 'scheduled' ? row : null; }, `${TO} compactable row`, STEP_MS, fixture.waits);
   const beforeCompact = model.count;
   const accepted = await fixture.rpc('now', { agentId: legacy.fresh, revision: fresh.revision,
     target: fresh.target, operationId: randomUUID() });
   assert.equal(accepted.code, 'accepted', accepted.detail);
-  await waitFor(async () => (await fixture.row(legacy.fresh)).latestOperation?.state === 'succeeded', `${TO} Compact now`);
+  await waitFor(async () => (await fixture.row(legacy.fresh)).latestOperation?.state === 'succeeded', `${TO} Compact now`, STEP_MS, fixture.waits);
   assert.equal(model.count, beforeCompact + 1, 'Compact now sends one request');
   legacy.requests = model.count;
   // Leave later scenarios a quiet host: their one-minute timers would otherwise also reach these.
@@ -166,7 +173,7 @@ check(`rollback to ${FROM} keeps working on this state and sees what was compact
   await moveTo(FROM, 'rollback');
   assert(Array.isArray((await fixture.rpc('list')).rows), `${FROM} reads the state`);
   // The daemon restart scenario left these conversations unopened; open them like a user would.
-  const row = async id => { await fixture.client.refreshAgent(id); return waitFor(() => fixture.row(id), `${FROM} row ${id}`); };
+  const row = async id => { await fixture.client.refreshAgent(id); return waitFor(() => fixture.row(id), `${FROM} row ${id}`, STEP_MS, fixture.waits); };
   assert.equal((await row(legacy.off)).enabled, false, 'conversation OFF survives rollback');
   // A finished job status is what keeps the release's timer from compacting an activity again.
   for (const id of [legacy.compacted, legacy.fresh])
@@ -180,7 +187,7 @@ check(`updating to ${TO} again restores operation without replay`, async () => {
   assert((await readState()).disabled.includes(legacy.off), 'conversation OFF survives rollback');
   // The daemon restart scenario left this conversation unopened; open it like a user would.
   await fixture.client.refreshAgent(legacy.off);
-  assert.equal((await waitFor(() => fixture.row(legacy.off), 'reopened OFF conversation')).enabled, false);
+  assert.equal((await waitFor(() => fixture.row(legacy.off), 'reopened OFF conversation', STEP_MS, fixture.waits)).enabled, false);
   // A release without operations dropped their history on rollback; it comes back from the jobs as
   // legacy history. A release with operations kept it. Either way the finished job keeps the timer
   // from compacting that activity again. (A manual guard needs the native activity identity, which
@@ -217,7 +224,7 @@ await runProcess(async scope => {
 
   report.blocked = [];
   const proxy = await scope.use('refusing proxy', () => refusingProxy(report.blocked), started => started.close());
-  model = await scope.use('model', () => startModel(), started => started.close());
+  model = await scope.use('model', () => startModel({ clock }), started => started.close());
   // A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
   fixture = await startFixture({ scope, root, plugin: null, cliPackage, appVersion: report.paseo, binary, model, reportDir,
     readyTimeoutMs: 240_000, providerEnv: proxy.env,
@@ -225,9 +232,10 @@ await runProcess(async scope => {
   context = { fixture, model, expectedReports: [] };
   await runChecks(checks, report, scope);
 }, {
+  clock,
   // The temporary root goes only after a run with no failure; a failed run keeps it for inspection.
   retention: async () => { await fixture.remove(); delete report.root; },
   publish(outcome) {
-    publishReport(report, checks, outcome, { reportDir, model, fixture, refused: `${report.blocked?.length ?? 0} refused connections` });
+    publishReport(report, checks, outcome, { clock, reportDir, model, fixture, refused: `${report.blocked?.length ?? 0} refused connections` });
   },
 });

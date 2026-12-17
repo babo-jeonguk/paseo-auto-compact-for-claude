@@ -40,7 +40,8 @@ export function requireClaudeVersion(output, expected) {
 
 // All checkouts share one native-test slot on this machine. Do not wait for
 // capacity while a daemon/emulator from another run competes for resources.
-export async function acquireNativeSlot(directory = join(tmpdir(), 'auto-compact-native-test.lock')) {
+// `clock` is the run's: its wall time stamps when the owner took the slot.
+export async function acquireNativeSlot(clock, directory = join(tmpdir(), 'auto-compact-native-test.lock')) {
   try {
     await mkdir(directory);
   } catch (error) {
@@ -54,7 +55,7 @@ export async function acquireNativeSlot(directory = join(tmpdir(), 'auto-compact
     throw new NativeSlotOwned(directory, owner, error);
   }
   try {
-    await writeFile(join(directory, 'owner.json'), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), cwd: process.cwd() }));
+    await writeFile(join(directory, 'owner.json'), JSON.stringify({ pid: process.pid, startedAt: new Date(clock.wallNow()).toISOString(), cwd: process.cwd() }));
   } catch (error) {
     try { await rm(directory, { recursive: true, force: true }); } catch (undoError) { throw failureOf([error, undoError]); }
     throw error;

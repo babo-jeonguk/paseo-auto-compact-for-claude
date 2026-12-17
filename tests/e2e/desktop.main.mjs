@@ -16,6 +16,7 @@ import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { withUiSession } from '../simulation/ui.mjs';
 import { hasExited, pidAlive as alive, spawnTracked, stopPid, stopTree } from '../simulation/process-tree.mjs';
+import { realClock } from '../simulation/real-clock.mjs';
 import { TimedOut, bounded, runProcess } from '../simulation/scope.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
 import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, pluginStderr as stderrOf, publishReport, refusingProxy,
@@ -37,7 +38,13 @@ const appExecutable = join(appDir, isWin ? 'Paseo.exe' : 'Paseo');
 const reportDir = join(resolve(arg('--report-dir')), `desktop-${process.platform}-paseo-${PASEO}`);
 await mkdir(reportDir, { recursive: true });
 const root = await mkdtemp(join(tmpdir(), 'Auto Compact desktop 한글 '));
-const report = { startedAt: new Date().toISOString(), result: 'running', platform: process.platform, arch: process.arch,
+// The run's clock: every wait, stamp and duration of this run reads it.
+const clock = realClock;
+// How long a check waits for one step of the daemon, the app or the plugin
+// when the step names no limit of its own: seconds on a loaded runner, so this
+// only bounds a step that hangs.
+const STEP_MS = 45_000;
+const report = { startedAt: new Date(clock.wallNow()).toISOString(), result: 'running', platform: process.platform, arch: process.arch,
   osRelease: release(), node: process.version, to: TO, source: SOURCE, app: appDir, checks: [], appStartupRetries: [],
   model: 'synthetic-loopback; no paid model requests', root };
 const checks = [];
@@ -97,6 +104,10 @@ const APP_STARTUP_TIMEOUT_MS = 240_000;
 
 function createDesktop(scope) {
   let app, browser, page, environment, logPath, launches = 0;
+  // A wait while the app starts, before the fixture exists: the run's clock and signal.
+  const waits = { clock: scope.run.clock, signal: scope.run.signal, note: scope.run.note };
+  // A step that stops the app takes no signal: an interrupt never cuts it.
+  const stopping = { clock: scope.run.clock, note: scope.run.note };
   // Every app this run started, for the run's end to sweep.
   const launched = [];
   async function openApp() {
@@ -127,9 +138,9 @@ function createDesktop(scope) {
     browser = await waitFor(() => {
       assert(running(), 'the desktop app exited while starting; see its app log');
       return playwright.chromium.connectOverCDP(`http://127.0.0.1:${cdp}`);
-    }, 'desktop app DevTools', 120_000, { retry: running });
+    }, 'desktop app DevTools', 120_000, { ...waits, retry: running });
     page = await waitFor(() => browser.contexts().flatMap(c => c.pages()).find(p => p.url().startsWith('paseo://')),
-      'desktop app window', 120_000);
+      'desktop app window', 120_000, waits);
     await page.waitForLoadState('domcontentloaded');
     await withUiSession(page, appReady);
   }
@@ -144,7 +155,7 @@ function createDesktop(scope) {
       await ready.or(error).first().waitFor({ timeout: APP_STARTUP_TIMEOUT_MS });
       if (await ready.isVisible()) return;
       const message = (await activePage.locator('body').innerText()).split('\n').find(line => /server id|start/i.test(line));
-      const retry = { launch: launches, attempt, message, at: new Date().toISOString() };
+      const retry = { launch: launches, attempt, message, at: new Date(clock.wallNow()).toISOString() };
       report.appStartupRetries.push(retry);
       // The screenshot explains the retry; without one the retry still goes ahead.
       try { await activePage.screenshot({ path: join(reportDir, `startup-error-${launches}-${attempt}.png`) }); }
@@ -172,13 +183,13 @@ function createDesktop(scope) {
       try {
         // The close runs after the call has answered, so the call does not end with its own page.
         // A window that does not answer is not waited for: the app is then stopped as a process tree.
-        await bounded('window close request', () => window.evaluate(() => { setTimeout(() => window.close(), 0); }), { ms: CONNECTION_CLOSE_MS });
-        await bounded('app quit after its window closed', () => closing.exited, { ms: APP_QUIT_MS, deadline: limit });
+        await bounded('window close request', () => window.evaluate(() => { setTimeout(() => window.close(), 0); }), { ...stopping, ms: CONNECTION_CLOSE_MS });
+        await bounded('app quit after its window closed', () => closing.exited, { ...stopping, ms: APP_QUIT_MS, deadline: limit });
         graceful = true;
       } catch (error) { if (error !== limit) failures.push(error); }
     }
     try {
-      if (connection?.isConnected()) await bounded('DevTools connection close', () => connection.close(), { ms: CONNECTION_CLOSE_MS });
+      if (connection?.isConnected()) await bounded('DevTools connection close', () => connection.close(), { ...stopping, ms: CONNECTION_CLOSE_MS });
     } catch (error) { failures.push(error); }
     if (!graceful) {
       try { await stopTree(scope.run, 'desktop app', closing); } catch (error) { failures.push(error); }
@@ -269,8 +280,8 @@ check('a conversation started by the desktop daemon loads the observer and earns
   state.id = await fixture.agent();
   await fixture.turn(state.id, 'DESKTOP_READY: reply without tools.');
   const row = await waitFor(async () => { const r = await fixture.row(state.id);
-    return r.status === 'scheduled' && r.cache?.source === 'transcript' ? r : null; }, 'desktop reservation');
-  assert(row.dueAt > Date.now() + 54 * 60_000 && row.dueAt < Date.now() + 56 * 60_000);
+    return r.status === 'scheduled' && r.cache?.source === 'transcript' ? r : null; }, 'desktop reservation', STEP_MS, fixture.waits);
+  assert(row.dueAt > clock.wallNow() + 54 * 60_000 && row.dueAt < clock.wallNow() + 56 * 60_000);
   state.sessionId = (await fixture.refresh(state.id)).persistence.sessionId;
 });
 check('Skip and Undo in the desktop window update the daemon', () => desktop.run(async (page) => {
@@ -281,14 +292,14 @@ check('Skip and Undo in the desktop window update the daemon', () => desktop.run
   assert.equal((await fixture.row(state.id)).status, 'skipped');
   await shot(page, 'skipped');
   await page.getByText('Undo skip', { exact: true }).click();
-  await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'desktop undo');
+  await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'desktop undo', STEP_MS, fixture.waits);
 }));
 check('confirmed Compact now in the desktop window compacts once in the same session', () => desktop.run(async (page) => {
   const requests = model.count;
   await page.getByText('Compact now', { exact: true }).click();
   await page.getByText('Confirm compact', { exact: true }).click();
   const row = await waitFor(async () => { const r = await fixture.row(state.id);
-    return r.status === 'completed' && r.latestOperation?.state === 'succeeded' ? r : null; }, 'desktop compaction', 90_000);
+    return r.status === 'completed' && r.latestOperation?.state === 'succeeded' ? r : null; }, 'desktop compaction', 90_000, fixture.waits);
   state.operation = row.latestOperation;
   assert.equal(model.count, requests + 1);
   assert.equal((await fixture.refresh(state.id)).persistence.sessionId, state.sessionId);
@@ -312,7 +323,7 @@ check('closing the window quits the app and its daemon; reopening restores the l
   const before = await daemonInstance(), requests = model.count;
   assert(await desktop.closeApp(), 'the app quits when its window closes');
   // Default desktop setting: a desktop-managed daemon stops with the app (keepRunningAfterQuit off).
-  await waitFor(() => !alive(before.pid), 'desktop daemon stopping with the app', 60_000);
+  await waitFor(() => !alive(before.pid), 'desktop daemon stopping with the app', 60_000, fixture.waits);
   await fixture.restart();
   const after = await daemonInstance();
   assert.notEqual(after.pid, before.pid); assert.equal(after.desktopManaged, true);
@@ -361,7 +372,7 @@ await runProcess(async scope => {
   report.blocked = []; report.appBlocked = [];
   const proxy = await scope.use('refusing proxy', () => refusingProxy(report.blocked), started => started.close());
   appProxy = await scope.use('refusing app proxy', () => refusingProxy(report.appBlocked), started => started.close());
-  model = await scope.use('model', () => startModel(), started => started.close());
+  model = await scope.use('model', () => startModel({ clock }), started => started.close());
   desktop = createDesktop(scope);
   // Released after the fixture, which stops the app it started; this covers a startup that failed before that.
   scope.add('desktop app', () => desktop.shutdown(), { ms: 150_000 });
@@ -371,10 +382,11 @@ await runProcess(async scope => {
   // What the window showed when a check failed.
   await runChecks(checks, report, scope, { diagnose: () => desktop.screenshot(join(reportDir, 'failure.png')) });
 }, {
+  clock,
   // The temporary root goes only after a run with no failure; a failed run keeps it for inspection.
   retention: async () => { await fixture.remove(); delete report.root; },
   publish(outcome) {
-    publishReport(report, checks, outcome, { reportDir, model,
+    publishReport(report, checks, outcome, { clock, reportDir, model,
       refused: `${report.blocked?.length ?? 0} refused Claude and ${report.appBlocked?.length ?? 0} refused app connections` });
   },
 });

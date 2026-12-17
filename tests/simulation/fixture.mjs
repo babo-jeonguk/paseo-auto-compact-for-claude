@@ -13,8 +13,8 @@ import { failureOf } from '../../shared/wait-all.ts';
 import { hasExited, runCommand, spawnTracked, stopTree } from './process-tree.mjs';
 import { bounded, waitFor } from './scope.mjs';
 
-// The polling wait every runner and scenario uses; it lives with the run.
-export { WaitTimedOut, waitFor } from './scope.mjs';
+// The polling wait and the pause every runner and scenario uses; they live with the run.
+export { WaitTimedOut, pause, waitFor } from './scope.mjs';
 
 // For a wait that reads a file the plugin or Claude has yet to write: the file
 // not being there is "not yet", and every other failure of the read is real.
@@ -197,7 +197,7 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
     await waitFor(({ signal }) => {
       assert(!started.exited(), 'Isolated Paseo daemon exited; inspect daemon log');
       return accepting(`ws://${target}/ws`, WebSocket, signal);
-    }, 'the isolated Paseo daemon accepts connections', readyTimeoutMs, { signal: run.signal, timers: run.timers, note: run.note });
+    }, 'the isolated Paseo daemon accepts connections', readyTimeoutMs, { signal: run.signal, clock: run.clock, note: run.note });
     const candidate = newClient({ url: `ws://${target}/ws`, clientId: 'auto-compact-simulation',
       connectTimeoutMs: CONNECT_MS, reconnect: { enabled: false } });
     await connected(candidate);
@@ -219,7 +219,7 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
     if (client) {
       const closing = client;
       client = undefined;
-      try { await bounded('fixture client close', () => closing.close(), { ms: CLIENT_CLOSE_MS, timers: run.timers, note: run.note }); }
+      try { await bounded('fixture client close', () => closing.close(), { ms: CLIENT_CLOSE_MS, clock: run.clock, note: run.note }); }
       catch (error) { failures.push(error); }
     }
     if (daemon) {
@@ -236,10 +236,17 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
   // first, then at most every second: the daemon is local, so a slower client only slows a scenario
   // that drops its connection, and none waits on a real network.
   const CONNECT_TIMEOUT_MS = 1000;
+  // How long a turn waits for Claude's own reply through the synthetic model:
+  // seconds on a loaded CI runner, so this only bounds a turn that hangs.
+  const REPLY_MS = 45_000;
   const RECONNECT_BASE_MS = 200;
   const RECONNECT_MAX_MS = 1000;
   const fixture = {
     root, home, claude, binary, target, stops, get client() { return client; },
+    // The run's clock, and what a wait during the run's work takes: the clock,
+    // the run's signal and where a failure it leaves behind is noted.
+    clock: run.clock,
+    waits: { clock: run.clock, signal: run.signal, note: run.note },
     rpc: (name, input = {}) => client.invokePluginRpc('auto-compact-for-claude', `auto-compact.${name}`, input),
     // Another client of this daemon that reconnects on its own after its
     // connection drops, as an app does. `via` routes it through a forwarding
@@ -294,7 +301,7 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
         const own = rows.findLast(e => e.item.type === 'assistant_message' && !seen.has(e.item.text));
         const row = await fixture.row(id);
         return own && row.status !== 'busy' ? { text: own.item.text, row } : null;
-      }, `native reply: ${label}`);
+      }, `native reply: ${label}`, REPLY_MS, fixture.waits);
     },
     async timeline(id) { return (await client.fetchAgentTimeline(id, { limit: 200 })).entries; },
     async refresh(id) { return (await client.fetchAgent(id)).agent; },
@@ -305,7 +312,7 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
       return waitFor(async () => {
         const manifest = JSON.parse(await readFile(join(parent, 'current.json'), 'utf8'));
         return JSON.parse(await readFile(join(parent, manifest.launchId, 'ledger.json'), 'utf8'));
-      }, `the whole ledger of ${id}`, TORN_MS, { retry: torn, signal: run.signal, timers: run.timers, note: run.note });
+      }, `the whole ledger of ${id}`, TORN_MS, { retry: torn, signal: run.signal, clock: run.clock, note: run.note });
     },
     async receipt(id, operationId) {
       const parent = join(home, 'plugin-data/auto-compact-for-claude/observers',

@@ -13,6 +13,7 @@ import { withUiSession } from './ui.mjs';
 import { connectionProxy } from './proxy.mjs';
 import { acquireNativeSlot, resolveCli } from './execution.mjs';
 import { runCommand } from './process-tree.mjs';
+import { realClock } from './real-clock.mjs';
 import { reported, runProcess, writeReport } from './scope.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url)), plugin = resolve(here, '../..');
@@ -40,14 +41,20 @@ const binary = join(dirname(nativeTools.resolve(`@anthropic-ai/claude-code-${pro
 const reportDir = resolve(option('--report-dir', join(plugin, 'test-results', `restart-reconnect-${version}`)));
 await mkdir(reportDir, { recursive: true });
 const root = await mkdtemp(join(tmpdir(), 'paseo-restart-reconnect-'));
+// The run's clock: every wait, stamp and duration of this run reads it.
+const clock = realClock;
+// How long a check waits for one step of the daemon, Claude or the plugin
+// when the step names no limit of its own: seconds on a loaded CI runner, so
+// this only bounds a step that hangs.
+const STEP_MS = 45_000;
 const report = { version, suite, platform: process.platform, arch: process.arch, osRelease: release(), node: process.version, root,
   bundledPlugins: minimalBuiltins ? 'omitted by test-only loader; default bundled-plugin coexistence not tested' : 'stock defaults',
-  startedAt: new Date().toISOString(), model: 'synthetic loopback only', sources: {}, checks: [] };
+  startedAt: new Date(clock.wallNow()).toISOString(), model: 'synthetic loopback only', sources: {}, checks: [] };
 let model, fixture, browser, proxy, runSignal;
 const scheduled = id => waitFor(async () => {
   const row = await fixture.row(id);
   return row?.status === 'scheduled' && row.dueAt ? row : null;
-}, 'ordinary reply creates reservation');
+}, 'ordinary reply creates reservation', STEP_MS, fixture.waits);
 const operation = async id => (await fixture.rpc('operation', { operationId: id })).operation;
 const compactCommands = rows => rows.filter(e => e.item.type === 'user_message' && e.item.text === '/compact');
 async function storedAgent(id) {
@@ -72,16 +79,16 @@ const check = async (name, fn) => {
   // No check starts once the run is interrupted.
   runSignal.throwIfAborted();
   console.log(`RUN ${name}`);
-  const started = Date.now(), entry = { name, result: 'running' };
+  const started = clock.now(), entry = { name, result: 'running' };
   report.checks.push(entry);
   try { entry.evidence = await fn(); entry.result = 'passed'; console.log(`PASS ${name}`); }
   catch (error) { entry.result = 'failed'; entry.error = String(error.stack ?? error); throw error; }
-  finally { entry.durationMs = Date.now() - started; }
+  finally { entry.durationMs = clock.now() - started; }
 };
 
 await runProcess(async scope => {
   runSignal = scope.signal;
-  await scope.use('native slot', () => acquireNativeSlot(), (release, { failed }) => (failed ? undefined : release()));
+  await scope.use('native slot', () => acquireNativeSlot(clock), (release, { failed }) => (failed ? undefined : release()));
   if (run('interrupted') || run('recovery')) assert.equal(process.platform, 'linux',
     'This restart suite distinguishes Linux graceful shutdown and process-group SIGKILL; use --suite browser|hooks on other systems');
   report.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: 30_000, signal: scope.signal })).stdout.trim();
@@ -89,7 +96,7 @@ await runProcess(async scope => {
     'server/scheduler.ts', 'client/conversation.tsx', 'client/conversations.tsx', 'client/cadence.ts', 'client/clock.ts', 'client/surface.ts', 'client/session-state.ts',
     'tests/simulation/restart-reconnect.main.mjs', 'tests/simulation/fixture.mjs', 'tests/simulation/model.mjs', 'tests/simulation/ui.mjs'])
     report.sources[path] = createHash('sha256').update(await readFile(join(plugin, path))).digest('hex');
-  model = await scope.use('model', () => startModel(), started => started.close());
+  model = await scope.use('model', () => startModel({ clock }), started => started.close());
   if (minimalBuiltins) report.sources['tests/simulation/minimal-builtins-loader.mjs'] = createHash('sha256')
     .update(await readFile(join(here, 'minimal-builtins-loader.mjs'))).digest('hex');
   fixture = await startFixture({ scope, root, plugin, cliPackage, appVersion: version, binary, model, reportDir,
@@ -122,7 +129,7 @@ await runProcess(async scope => {
     const events = await waitFor(async () => {
       const rows = (await readFile(eventsPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line)).filter(e => e.id === id);
       return ['agent.create.after', 'agent.open.before', 'agent.turn.before', 'agent.turn.after'].every(name => rows.some(e => e.name === name)) ? rows : null;
-    }, 'new hook names receive real lifecycle events');
+    }, 'new hook names receive real lifecycle events', STEP_MS, fixture.waits);
     await fixture.rpc('toggle', { agentId: id, enabled: false });
     // Removing the probe avoids changing the tested plugin's hook ownership on
     // later restarts. Its successful turn also proves env merging preserved the Mod.
@@ -135,7 +142,7 @@ await runProcess(async scope => {
     const row = await scheduled(id), operationId = randomUUID();
     const input = { agentId: id, revision: row.revision, target: row.target, operationId };
     await fixture.rpc('now', input);
-    await waitFor(async () => (await operation(operationId))?.state === 'succeeded', 'baseline compaction succeeds', 60_000);
+    await waitFor(async () => (await operation(operationId))?.state === 'succeeded', 'baseline compaction succeeds', 60_000, fixture.waits);
     const receipt = await fixture.receipt(id, operationId), requests = model.count;
     const liveCommands = compactCommands(await fixture.timeline(id));
     assert.equal(liveCommands.length, 1); assert.equal(liveCommands[0].item.clientMessageId, operationId);
@@ -157,11 +164,11 @@ await runProcess(async scope => {
       const input = { agentId: id, revision: row.revision, target: row.target, operationId };
       const gate = model.holdNext();
       const accepted = await fixture.rpc('now', input); assert.equal(accepted.status, 'running');
-      await waitFor(() => gate.requestId, 'native compaction reaches held model request');
+      await waitFor(() => gate.requestId, 'native compaction reaches held model request', STEP_MS, fixture.waits);
       await waitFor(async () => {
         const state = JSON.parse(await readFile(join(fixture.home, 'plugin-data/auto-compact-for-claude/state.json'), 'utf8'));
         return state.operations.find(op => op.id === operationId)?.evidence?.dispatchStartedAt;
-      }, 'dispatch recorded durably');
+      }, 'dispatch recorded durably', STEP_MS, fixture.waits);
       const beforeRestartRequests = model.count;
       const beforeRestartAgent = await fixture.refresh(id);
       const diagnostics = report.checks.at(-1).evidence = { beforeRestartAgent, operationId, beforeRestartRequests,
@@ -186,7 +193,7 @@ await runProcess(async scope => {
         // conversation's one observer folder (docs/runtime.md, Session setup).
         return answer && ledger.launchId === oldLedger.launchId && ledger.generation !== oldLedger.generation &&
           ledger.ordinaryEndedAt && !ledger.activeTurns.length ? { prompt, answer, ledger } : null;
-      }, 'new launch completes the new ordinary reply', 90_000, { retry: notYetWritten });
+      }, 'new launch completes the new ordinary reply', 90_000, { ...fixture.waits, retry: notYetWritten });
       assert.equal(resumed.ledger.sessionId, oldLedger.sessionId);
       assert.notEqual((await operation(operationId)).state, 'succeeded', 'ordinary recovery reply must not prove compact success');
       const repeated = await fixture.rpc('now', input);
@@ -195,7 +202,7 @@ await runProcess(async scope => {
         const op = await operation(operationId);
         assert.notEqual(op?.state, 'succeeded', 'interrupted compaction must never become a success');
         return op && !['requested', 'dispatching', 'observing'].includes(op.state) ? op : null;
-      }, 'interrupted operation reaches an honest final result', 200_000);
+      }, 'interrupted operation reaches an honest final result', 200_000, fixture.waits);
       const commands = compactCommands(await fixture.timeline(id));
       // An interrupted /compact is not necessarily retained in Claude history.
       // Check the durable request ledger as well as model work, rather than
@@ -222,7 +229,7 @@ await runProcess(async scope => {
   if (run('recovery')) await check(`ordinary running work is automatically resumed after ${suite === 'graceful-recovery' ? 'graceful shutdown' : 'forced daemon termination'}`, async () => {
     const id = await fixture.agent(), gate = model.holdNext();
     await fixture.send(id, 'ORDINARY_INTERRUPTED: reply without tools.');
-    await waitFor(() => gate.requestId, 'ordinary model request is in flight');
+    await waitFor(() => gate.requestId, 'ordinary model request is in flight', STEP_MS, fixture.waits);
     const before = await fixture.refresh(id); assert.equal(before.status, 'running');
     const old = await fixture.ledger(id), requests = model.count;
     const diagnostics = report.checks.at(-1).evidence = { before, storedBefore: await storedAgent(id) };
@@ -267,7 +274,7 @@ await runProcess(async scope => {
     assert.match(await panel.innerText(), /Compact in \d+[ms]/);
     proxy.offline();
     await fixture.rpc('skip', { agentId: id, revision: baseline.revision });
-    await waitFor(async () => !/Compact in \d+[ms]/.test(await panel.innerText()), 'stale countdown is removed', 35_000);
+    await waitFor(async () => !/Compact in \d+[ms]/.test(await panel.innerText()), 'stale countdown is removed', 35_000, fixture.waits);
     assert.equal(await panel.getByRole('button', { name: 'Compact now', exact: true }).isDisabled(), true);
     const offline = await panel.innerText(); await page.screenshot({ path: join(reportDir, 'offline.png') });
     proxy.online();
@@ -286,16 +293,16 @@ await runProcess(async scope => {
     const gate = model.holdNext();
     await panel.getByRole('button', { name: 'Compact now', exact: true }).click();
     await panel.getByRole('button', { name: 'Confirm compact', exact: true }).click();
-    await waitFor(() => gate.requestId, 'UI compaction reaches native Claude');
+    await waitFor(() => gate.requestId, 'UI compaction reaches native Claude', STEP_MS, fixture.waits);
     await panel.getByText('Compacting…', { exact: true }).waitFor();
     const running = (await fixture.row(id)).activeOperation;
     assert(running?.id); proxy.offline(); gate.release();
-    await waitFor(async () => (await operation(running.id))?.state === 'succeeded', 'disconnected compact completes', 60_000);
+    await waitFor(async () => (await operation(running.id))?.state === 'succeeded', 'disconnected compact completes', 60_000, fixture.waits);
     proxy.online();
     await waitFor(async () => {
       const text = await panel.innerText();
       return /Last compaction: Conversation compacted/.test(text) && !/Compacting…|Compaction requested/.test(text) ? text : null;
-    }, 'screen replaces progress with completed result', 60_000);
+    }, 'screen replaces progress with completed result', 60_000, fixture.waits);
     assert.equal(await page.evaluate(() => window.__reconnectTestIdentity), 'same-document');
     const commands = compactCommands(await fixture.timeline(id)); assert.equal(commands.length, 1);
     assert.equal(commands[0].item.clientMessageId, running.id);
@@ -318,9 +325,10 @@ await runProcess(async scope => {
   }
   }
 }, {
+  clock,
   publish(outcome) {
     Object.assign(report, reported(outcome));
-    report.requests = model?.requests; report.daemonStops = fixture?.stops ?? []; report.finishedAt = new Date().toISOString();
+    report.requests = model?.requests; report.daemonStops = fixture?.stops ?? []; report.finishedAt = new Date(clock.wallNow()).toISOString();
     writeReport(join(reportDir, 'report.json'), JSON.stringify(report, null, 2) + '\n');
     if (report.error) console.error(report.error);
     console.log(`${report.result.toUpperCase()}: ${report.checks.filter(c => c.result === 'passed').length}/${report.checks.length}; ${reportDir}/report.json`);

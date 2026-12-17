@@ -5,6 +5,7 @@ import { access, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { realClock as clock } from './simulation/real-clock.mjs';
 
 // A check or simulation run that did not end cleanly; `code` and `signal` are how it ended.
 class TestRunFailed extends Error {
@@ -45,9 +46,9 @@ await access(join(root, 'node_modules'));
 if (suite !== 'check') await access(join(root, 'tests/simulation/node_modules'));
 const directory = await mkdtemp(join(tmpdir(), 'compact-snapshot-'));
 const checkout = join(directory, 'checkout');
-const reportDir = join(root, 'test-results', 'snapshots', `${revision}-${Date.now()}`);
+const reportDir = join(root, 'test-results', 'snapshots', `${revision}-${clock.wallNow()}`);
 await mkdir(reportDir, { recursive: true });
-const report = { revision, suite, paseo, platform: process.platform, startedAt: new Date().toISOString(), result: 'running' };
+const report = { revision, suite, paseo, platform: process.platform, startedAt: new Date(clock.wallNow()).toISOString(), result: 'running' };
 const run = (args) => new Promise((done, fail) => {
   const child = spawn(process.execPath, args, { cwd: checkout, stdio: 'inherit', windowsHide: true,
     env: { ...process.env, GITHUB_SHA: revision } });
@@ -93,7 +94,7 @@ try {
   } catch (error) {
     report.cleanupError = String(error); report.result = 'failed'; process.exitCode = 1;
   }
-  report.finishedAt = new Date().toISOString();
+  report.finishedAt = new Date(clock.wallNow()).toISOString();
   await writeFile(join(reportDir, 'snapshot.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(`${report.result.toUpperCase()}: ${revision}; ${join(reportDir, 'snapshot.json')}`);
   if (report.error) console.error(report.error);

@@ -1304,7 +1304,7 @@ test('the observer and the shared modules it embeds use only the globals Claude\
       "new DOMException('x');", 'setTimeout(run, POLL_MS);'])
       flags(file, code, ...findings('server/a.ts', code).filter(message => !absent.test(message)).map(() => /./), absent);
     for (const code of ['crypto.randomUUID();', 'Temporal.Now.instant();', "new URL('https://example.com');",
-      'new TextEncoder().encode(text);', 'structuredClone(value);', 'console.log(text);', 'performance.now();',
+      'new TextEncoder().encode(text);', 'structuredClone(value);', 'console.log(text);', 'performance.timeOrigin;',
       "atob('eA==');", 'new AbortController();', 'JSON.parse(text);', 'Number.isSafeInteger(value);'])
       passes(file, code);
   }

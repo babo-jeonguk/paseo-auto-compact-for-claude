@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID, createHash } from 'node:crypto';
 import { inspect } from 'node:util';
 import { notYetWritten, startFixture, waitFor } from './fixture.mjs';
+import { realClock } from './real-clock.mjs';
 import { runProcess } from './scope.mjs';
 import { startModel } from './model.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
@@ -31,10 +32,16 @@ assert(new Set(['reload', 'automatic', 'cleanup']).has(scenario),
 const root = await mkdtemp(join(tmpdir(), 'paseo-lifecycle-'));
 const reportDir = join(root, 'logs'); await mkdir(reportDir);
 const marker = join(root, 'cleanup');
+// The run's clock: every wait and stamp of this run reads it.
+const clock = realClock;
+// How long a check waits for one step of the daemon, Claude or the plugin
+// when the step names no limit of its own: seconds on a loaded CI runner, so
+// this only bounds a step that hangs.
+const STEP_MS = 45_000;
 let lifecycleFixture;
-const scheduled = id => waitFor(async () => { const row = await lifecycleFixture.row(id); return row.status === 'scheduled' && row.dueAt ? row : null; }, 'scheduled');
+const scheduled = id => waitFor(async () => { const row = await lifecycleFixture.row(id); return row.status === 'scheduled' && row.dueAt ? row : null; }, 'scheduled', STEP_MS, lifecycleFixture.waits);
 await runProcess(async scope => {
- const model = await scope.use('model', () => startModel(), started => started.close());
+ const model = await scope.use('model', () => startModel({ clock }), started => started.close());
  lifecycleFixture = await startFixture({scope, root, plugin, cliPackage, appVersion:version, binary, model, reportDir, readyTimeoutMs:180_000,
    daemonEnv:scenario !== 'cleanup' ? {} : {NODE_OPTIONS:`--experimental-loader=${join(here,'lifecycle-loader.mjs')}`, LIFECYCLE_CLEANUP_MARKER:marker}});
  await lifecycleFixture.settings({idleMinutes:50});
@@ -71,7 +78,7 @@ await runProcess(async scope => {
  const nextId = randomUUID(), preCompact = model.count;
  const next = await lifecycleFixture.rpc('now',{agentId:id, revision:fresh.revision, target:fresh.target, operationId:nextId});
  assert.equal(next.status,'running');
- const completed = await waitFor(async () => { const op = (await lifecycleFixture.rpc('operation',{operationId:nextId})).operation; return op?.state === 'succeeded' ? op : null; }, 'fresh compact succeeds', 60000);
+ const completed = await waitFor(async () => { const op = (await lifecycleFixture.rpc('operation',{operationId:nextId})).operation; return op?.state === 'succeeded' ? op : null; }, 'fresh compact succeeds', 60000, lifecycleFixture.waits);
  const nextTimeline = await lifecycleFixture.timeline(id), commands = nextTimeline.filter(e=>e.item.type==='user_message' && e.item.clientMessageId===nextId);
  const boundaries = nextTimeline.filter(e=>e.item.type==='compaction' && e.item.status==='completed');
  const nextReceipt = await lifecycleFixture.receipt(id,nextId);
@@ -90,8 +97,8 @@ await runProcess(async scope => {
  const id = await lifecycleFixture.agent(); await lifecycleFixture.turn(id,'AUTOMATIC_RELOAD_READY: reply without tools.');
  const reserved = await scheduled(id), old = await lifecycleFixture.ledger(id), session = (await lifecycleFixture.refresh(id)).persistence.sessionId;
  const before = model.count;
- assert(reserved.dueAt > Date.now(), 'reservation must still be due in the future');
- assert(reserved.dueAt < Date.now()+60_000);
+ assert(reserved.dueAt > clock.wallNow(), 'reservation must still be due in the future');
+ assert(reserved.dueAt < clock.wallNow()+60_000);
  assert.equal((await lifecycleFixture.client.reloadPlugin('auto-compact-for-claude')).status,'running');
  const unchanged = await lifecycleFixture.ledger(id);
  assert.equal(unchanged.launchId,old.launchId); assert.equal(unchanged.generation,old.generation);
@@ -99,11 +106,11 @@ await runProcess(async scope => {
  await lifecycleFixture.row(id);
  const statePath = join(lifecycleFixture.home,'plugin-data/auto-compact-for-claude/state.json');
  const persisted = await waitFor(async () => {
-   if (Date.now() < reserved.dueAt) return null;
+   if (clock.wallNow() < reserved.dueAt) return null;
    const state = JSON.parse(await readFile(statePath,'utf8'));
    const job = state.jobs.find(entry=>entry.agentId===id);
    return job?.status === 'blocked' && job.blockedReason === 'resume_required' ? {job,state} : null;
- }, 'automatic due tick blocks stale observer', 100_000);
+ }, 'automatic due tick blocks stale observer', 100_000, lifecycleFixture.waits);
  const row = await lifecycleFixture.row(id), timeline = await lifecycleFixture.timeline(id);
  const receiptDir = join(lifecycleFixture.home,'plugin-data/auto-compact-for-claude/observers',createHash('sha256').update(id).digest('hex'),'receipts');
  const receipts = await readdir(receiptDir).catch(error=> { if (error.code === 'ENOENT') return []; throw error; });
@@ -124,10 +131,10 @@ await runProcess(async scope => {
  const cleanupId = await lifecycleFixture.agent(); await lifecycleFixture.turn(cleanupId,'CLEANUP_READY: reply without tools.');
  const reservation = await scheduled(cleanupId), oldCleanup = await lifecycleFixture.ledger(cleanupId), cleanupSession = (await lifecycleFixture.refresh(cleanupId)).persistence.sessionId;
  await writeFile(marker,'go');
- const closed = await waitFor(async () => { const l = await lifecycleFixture.ledger(cleanupId); return l.closed ? l : null; }, 'cleanup observer closed', 15000, { retry: notYetWritten });
+ const closed = await waitFor(async () => { const l = await lifecycleFixture.ledger(cleanupId); return l.closed ? l : null; }, 'cleanup observer closed', 15000, { ...lifecycleFixture.waits, retry: notYetWritten });
  await rm(marker);
  const statePath = join(lifecycleFixture.home, 'plugin-data/auto-compact-for-claude/state.json');
- const invalidated = await waitFor(async () => { const state = JSON.parse(await readFile(statePath, 'utf8')); const job = state.jobs.find(job => job.agentId === cleanupId); return job?.status === 'skipped' ? job : null; }, 'closed lifecycle invalidates reservation');
+ const invalidated = await waitFor(async () => { const state = JSON.parse(await readFile(statePath, 'utf8')); const job = state.jobs.find(job => job.agentId === cleanupId); return job?.status === 'skipped' ? job : null; }, 'closed lifecycle invalidates reservation', STEP_MS, lifecycleFixture.waits);
  const cleanupLog = await readFile(join(reportDir, 'daemon-1.log'), 'utf8');
  assert(cleanupLog.includes('Collected idle agent runtime'));
  const closedRow = await lifecycleFixture.row(cleanupId); const closedAgent = await lifecycleFixture.refresh(cleanupId);
@@ -143,6 +150,7 @@ await runProcess(async scope => {
  }
  console.log('PASS lifecycle');
 }, {
+ clock,
  // The root and its logs are kept, whatever the outcome.
  publish(outcome) {
   for (const failure of outcome.failures) console.error(`${failure.phase}${failure.name ? ` ${failure.name}` : ''}:`, inspect(failure.error, { depth: 6 }));

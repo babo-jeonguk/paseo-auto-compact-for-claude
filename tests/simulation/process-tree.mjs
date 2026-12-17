@@ -1,7 +1,7 @@
 // Process stop in the harness: spawn a child in its own group, request a stop,
 // wait a bounded time for the direct child, force the tree, wait again, and
 // give back one outcome. Each function runs its steps in order and awaits each
-// one; a `run` supplies the timers, the sink for failures with no caller and
+// one; a `run` supplies the clock, the sink for failures with no caller and
 // the list its leak check reads. Every OS call goes through the injected
 // `host`, so the unit tests drive it.
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from "node:child_process";
@@ -83,7 +83,7 @@ export async function spawnTracked(run, name, command, args, { host = nodeHost, 
 async function endedWithin(run, what, work, ms) {
   const deadline = new TimedOut(what, ms);
   try {
-    await bounded(what, work, { ms, timers: run.timers, note: run.note, deadline });
+    await bounded(what, work, { ms, clock: run.clock, note: run.note, deadline });
     return true;
   } catch (error) {
     if (error === deadline) return false;
@@ -96,7 +96,7 @@ async function endedWithin(run, what, work, ms) {
 async function ask(run, name, request, ms) {
   if (!request) return "none";
   try {
-    await bounded(`stop request for ${name}`, () => request(), { ms, timers: run.timers, note: run.note });
+    await bounded(`stop request for ${name}`, () => request(), { ms, clock: run.clock, note: run.note });
     return "ok";
   } catch (error) {
     return error;
@@ -136,9 +136,9 @@ function forceWindows(host, child, forceMs) {
 // the group can outlive the child), and the exit is awaited up to `forceMs`.
 export async function stopTree(run, name, tracked, { request = null, graceMs = 0, forceMs = FORCE_MS, host = nodeHost } = {}) {
   const child = tracked.child;
-  const graceEnds = run.timers.now() + graceMs;
+  const graceEnds = run.clock.now() + graceMs;
   const outcome = { requested: await ask(run, name, request, graceMs), graceful: false, forced: "skipped", exited: false };
-  const graceLeft = graceEnds - run.timers.now();
+  const graceLeft = graceEnds - run.clock.now();
   outcome.graceful = hasExited(child) || (graceLeft > 0 && await endedWithin(run, `exit of ${name}`, () => tracked.exited, graceLeft));
   if (host.platform !== "win32") outcome.forced = forceGroup(host, tracked.pid);
   else if (!outcome.graceful) outcome.forced = forceWindows(host, child, forceMs);
@@ -171,12 +171,12 @@ export const pidAlive = (pid, host = nodeHost) => alivePid(host, pid);
 
 // Polls up to `ms` for the pid to go; true when it has.
 async function goneWithin(run, host, pid, ms) {
-  const until = run.timers.now() + ms;
+  const until = run.clock.now() + ms;
   for (;;) {
     if (!alivePid(host, pid)) return true;
-    const left = until - run.timers.now();
+    const left = until - run.clock.now();
     if (left <= 0) return false;
-    await pause(Math.min(PID_POLL_MS, left), { timers: run.timers });
+    await pause(Math.min(PID_POLL_MS, left), { clock: run.clock });
   }
 }
 
@@ -189,13 +189,13 @@ async function goneWithin(run, host, pid, ms) {
 export async function stopPid(run, name, pid, { owned, request = null, graceMs = 0, forceMs = FORCE_MS, host = nodeHost }) {
   const outcome = { requested: "none", graceful: false, forced: "skipped", exited: false };
   const mine = async () => alivePid(host, pid)
-    && await bounded(`identity of ${name}`, () => owned(), { ms: forceMs, timers: run.timers, note: run.note });
+    && await bounded(`identity of ${name}`, () => owned(), { ms: forceMs, clock: run.clock, note: run.note });
   try {
     if (!await mine()) outcome.graceful = true;
     else {
-      const graceEnds = run.timers.now() + graceMs;
+      const graceEnds = run.clock.now() + graceMs;
       outcome.requested = await ask(run, name, request, graceMs);
-      outcome.graceful = await goneWithin(run, host, pid, Math.max(0, graceEnds - run.timers.now()));
+      outcome.graceful = await goneWithin(run, host, pid, Math.max(0, graceEnds - run.clock.now()));
     }
     outcome.exited = outcome.graceful;
     if (!outcome.graceful) {
@@ -242,7 +242,7 @@ export async function runCommand(run, name, command, args, { input, signal, time
 
   let stop;
   try {
-    await bounded(name, () => tracked.exited, { ms: timeout, signal, timers: run.timers, note: run.note });
+    await bounded(name, () => tracked.exited, { ms: timeout, signal, clock: run.clock, note: run.note });
   } catch (cut) {
     cause = cut;
     try {

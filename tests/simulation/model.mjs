@@ -24,13 +24,15 @@ function isCompactionPrompt(messages) {
 // Only the external model is simulated. Paseo, Claude, the installed plugin,
 // native transcripts and the automatic timer remain real.
 // `scope` is a unit test's cleanup scope (tests/support/scope.ts), which closes the model when the test ends.
-export async function startModel({ scope } = {}) {
+// `clock` is the run's harness clock (tests/simulation/real-clock.mjs), which stamps each request.
+export async function startModel({ scope, clock } = {}) {
+  if (!clock) throw new TypeError("startModel needs the run's clock");
   let ttl = '1h', nextGate, nextAgentBatch = false, nextBackgroundShell = false, notificationStep = 0, count = 0;
   const held = new Set();
   const requests = [];
   const server = createServer(async (req, res) => {
     // Stamped on arrival, before the body is read, so ordering checks see when the request started.
-    const arrivedAt = Date.now();
+    const arrivedAt = clock.wallNow();
     try {
       let text = '';
       for await (const chunk of req) text += chunk;
@@ -52,7 +54,7 @@ export async function startModel({ scope } = {}) {
       const entry = { id, ttl: mode, answered: false, cancelled: false, at: arrivedAt,
         texts: userTexts.map(text => String(text).slice(0, 4000)) };
       requests.push(entry);
-      res.on('close', () => { entry.closedAt = Date.now(); if (!entry.answered) entry.cancelled = true; });
+      res.on('close', () => { entry.closedAt = clock.wallNow(); if (!entry.answered) entry.cancelled = true; });
       if (nextGate) {
         const gate = nextGate; nextGate = null;
         gate.requestId = id; gate.arrived(id);

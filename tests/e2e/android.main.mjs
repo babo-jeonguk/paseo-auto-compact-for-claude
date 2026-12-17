@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { hasExited, runCommand, spawnTracked, stopTree } from '../simulation/process-tree.mjs';
+import { realClock } from '../simulation/real-clock.mjs';
 import { pause, runProcess } from '../simulation/scope.mjs';
 import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, publishReport, refusingProxy, remoteRevision, revisionOf,
   runChecks, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
@@ -38,7 +39,13 @@ const AVD = 'auto-compact-e2e';
 const reportDir = join(resolve(arg('--report-dir')), `android-paseo-${PASEO}`);
 await mkdir(reportDir, { recursive: true });
 const root = await mkdtemp(join(tmpdir(), 'Auto Compact android 한글 '));
-const report = { startedAt: new Date().toISOString(), result: 'running', host: process.platform, arch: process.arch,
+// The run's clock: every wait, stamp and duration of this run reads it.
+const clock = realClock;
+// How long a check waits for one step of the daemon, the app or the plugin
+// when the step names no limit of its own: seconds on a loaded runner, so this
+// only bounds a step that hangs.
+const STEP_MS = 45_000;
+const report = { startedAt: new Date(clock.wallNow()).toISOString(), result: 'running', host: process.platform, arch: process.arch,
   osRelease: release(), node: process.version, to: TO, source: SOURCE, apk, checks: [], anrDismissed: 0,
   model: 'synthetic-loopback; no paid model requests', root };
 const checks = [];
@@ -91,7 +98,7 @@ async function bootEmulator(scope) {
   await waitFor(async () => {
     assert(!hasExited(emulator.child), 'emulator exited; see emulator.log');
     return (await shell('getprop', 'sys.boot_completed')).trim() === '1';
-  }, 'emulator boot', 600_000, { retry: adbRefused });
+  }, 'emulator boot', 600_000, { ...fixture.waits, retry: adbRefused });
   report.android = (await shell('getprop', 'ro.build.version.release')).trim();
   report.androidSdk = Number((await shell('getprop', 'ro.build.version.sdk')).trim());
 }
@@ -115,7 +122,7 @@ async function find(label, what = String(label), timeout = 120_000) {
     const anr = list.find(n => /isn.t responding/.test(n.text)) && list.find(n => n.text === 'Wait');
     if (anr) { report.anrDismissed++; await shell('input', 'tap', String(anr.x), String(anr.y)); return null; }
     return list.find(n => matches(n, label)) ?? null;
-  }, what, timeout, { retry: adbRefused });
+  }, what, timeout, { ...fixture.waits, retry: adbRefused });
 }
 const tap = async (label, what) => { const node = await find(label, what); await shell('input', 'tap', String(node.x), String(node.y)); };
 // The field itself, not its visible label of the same name.
@@ -136,30 +143,30 @@ const launch = () => shell('monkey', '-p', PACKAGE, '-c', 'android.intent.catego
 // seconds to show its pill on the emulator, so wait before acting again.
 const openConversation = () => { let since = 0, tries = 0, selectedAt = 0; return waitFor(async () => {
   const list = await nodes();
-  if (list.length && !list.some(n => n.pkg === PACKAGE)) { await launch(); selectedAt = Date.now(); return null; }
+  if (list.length && !list.some(n => n.pkg === PACKAGE)) { await launch(); selectedAt = clock.now(); return null; }
   const label = value => list.some(n => n.text === value || n.desc === value);
   const drawer = label('New workspace') && label('Schedules');
   const pill = list.some(n => /^Compact (on|in \d+m)$/.test(n.text));
-  if (pill && !drawer) { since ||= Date.now(); return Date.now() - since >= 8_000; }
+  if (pill && !drawer) { since ||= clock.now(); return clock.now() - since >= 8_000; }
   since = 0;
-  if (!drawer && Date.now() - selectedAt < 30_000) return null;
+  if (!drawer && clock.now() - selectedAt < 30_000) return null;
   if (drawer) {
     const conversation = list.find(n => /^Auto Compact simulation/.test(n.desc) || n.text === 'Auto Compact simulation');
     // Alternate: select the conversation, and if the drawer stays over it, close the drawer.
     if (conversation && tries++ % 2 === 0) {
       await shell('input', 'tap', String(conversation.x), String(conversation.y));
-      selectedAt = Date.now();
+      selectedAt = clock.now();
     } else {
       const close = list.find(n => /^Close (menu|sidebar)$/.test(n.desc));
       if (close) await shell('input', 'tap', String(close.x), String(close.y));
     }
-    await pause(3_000);
+    await pause(3_000, fixture.waits);
   } else {
     const menu = list.find(n => n.desc === 'Open menu');
     if (menu) await shell('input', 'tap', String(menu.x), String(menu.y));
   }
   return null;
-}, 'the conversation with the plugin pill', 180_000, { retry: adbRefused }); };
+}, 'the conversation with the plugin pill', 180_000, { ...fixture.waits, retry: adbRefused }); };
 
 // ---- checks -------------------------------------------------------------------------------------
 const state = {};
@@ -171,7 +178,7 @@ check(`the plugin installs from GitHub at ${TO} and a conversation earns a 55-mi
   if (expected) assert.equal(report.revision, expected);
   state.id = await fixture.agent();
   await fixture.turn(state.id, 'ANDROID_READY: reply without tools.');
-  await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'reservation');
+  await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'reservation', STEP_MS, fixture.waits);
   state.sessionId = (await fixture.refresh(state.id)).persistence.sessionId;
 });
 check('the Android app installs and connects to the isolated daemon by direct connection', async (scope) => {
@@ -204,9 +211,9 @@ check('the plugin pill renders natively with the reservation', async () => {
 check('Skip and Undo in the native sheet update the daemon', async () => {
   await tap(/^Compact \d+[mh]$/, 'the plugin pill');
   await tap('Skip this time');
-  await waitFor(async () => (await fixture.row(state.id)).status === 'skipped', 'skip on the daemon');
+  await waitFor(async () => (await fixture.row(state.id)).status === 'skipped', 'skip on the daemon', STEP_MS, fixture.waits);
   await tap('Undo skip');
-  await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'undo on the daemon');
+  await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'undo on the daemon', STEP_MS, fixture.waits);
   await shot('undone');
 });
 check('confirmed Compact now on the device compacts once with an operation ID made on the device', async () => {
@@ -214,7 +221,7 @@ check('confirmed Compact now on the device compacts once with an operation ID ma
   await tap('Compact now');
   await tap('Confirm compact');
   const row = await waitFor(async () => { const r = await fixture.row(state.id);
-    return r.status === 'completed' && r.latestOperation?.state === 'succeeded' ? r : null; }, 'device compaction', 180_000);
+    return r.status === 'completed' && r.latestOperation?.state === 'succeeded' ? r : null; }, 'device compaction', 180_000, fixture.waits);
   state.operation = row.latestOperation;
   assert.equal(state.operation.kind, 'manual');
   assert.match(state.operation.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
@@ -262,16 +269,17 @@ await runProcess(async scope => {
 
   report.blocked = [];
   const proxy = await scope.use('refusing proxy', () => refusingProxy(report.blocked), started => started.close());
-  model = await scope.use('model', () => startModel(), started => started.close());
+  model = await scope.use('model', () => startModel({ clock }), started => started.close());
   fixture = await startFixture({ scope, root, plugin: null, cliPackage, appVersion: report.paseo, binary, model, reportDir,
     readyTimeoutMs: 240_000, providerEnv: proxy.env,
     install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', TO, '--json'); } });
   // What the device showed when a check failed, once there is a device.
   await runChecks(checks, report, scope, { diagnose: async () => { if (emulator) await shot('failure'); } });
 }, {
+  clock,
   // The temporary root goes only after a run with no failure; a failed run keeps it for inspection.
   retention: async () => { await fixture.remove(); delete report.root; },
   publish(outcome) {
-    publishReport(report, checks, outcome, { reportDir, model, fixture, refused: `${report.blocked?.length ?? 0} refused connections` });
+    publishReport(report, checks, outcome, { clock, reportDir, model, fixture, refused: `${report.blocked?.length ?? 0} refused connections` });
   },
 });
