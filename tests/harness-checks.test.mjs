@@ -1,0 +1,155 @@
+// The one check loop every runner uses (tests/simulation/checks.mjs): setup,
+// then each check in order in its own scope, the run's end, and one report
+// (JSON and JUnit) and one closing screen line for whatever happened.
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { RequiredSkipped, runChecks } from './simulation/checks.mjs';
+import { NativeSlotOwned } from './simulation/execution.mjs';
+import { anInstanceOf, assertSame } from './support/same.ts';
+import { cleanupScope, removeFolder } from './support/scope.ts';
+import { fakeHarnessClock } from './support/timers.ts';
+
+// A process stand-in: the test emits its signals, and its exits and stderr are
+// recorded. An exit ends nothing here.
+function fakeProcess() {
+  const host = new EventEmitter();
+  Object.assign(host, { exitCode: undefined, exits: [], errors: [] });
+  host.exit = code => { host.exits.push(code); };
+  host.stderr = { write: (text, done) => { if (text) host.errors.push(text); done?.(); } };
+  host.stdout = { write: (text, done) => { done?.(); } };
+  return host;
+}
+// Runs the loop on fakes into a report folder of the test's: what it printed,
+// and the report and JUnit it wrote.
+async function loop(t, options) {
+  const reportDir = await cleanupScope(t).folder('compact-checks-');
+  const clock = fakeHarnessClock(1_800_000_000_000);
+  const host = fakeProcess();
+  const lines = [];
+  const outcome = await runChecks({ name: 'simulation', reportDir, clock, process: host, signals: [],
+    screen: line => { lines.push(line); }, inventory: async () => ({ package: { 'index.server.ts': 'aa' }, harness: { 'tests/simulation/checks.mjs': 'bb' } }),
+    rootPrefix: 'compact-checks-root-', ...options });
+  const report = JSON.parse(await readFile(join(reportDir, 'report.json'), 'utf8'));
+  // A failed run keeps its temporary root for inspection; the test removes it.
+  if (report.root) cleanupScope(t).defer(() => removeFolder(report.root));
+  const junit = await readFile(join(reportDir, 'junit.xml'), 'utf8');
+  return { outcome, report, junit, lines, host, reportDir };
+}
+const results = report => report.checks.map(({ name, result }) => [name, result]);
+
+test('each check runs in order in its own scope, its detail and evidence are kept, and the report names every check', async (t) => {
+  const released = [];
+  const { report, junit, lines, host } = await loop(t, {
+    setup: async root => ({ fixture: 'up', root }),
+    checks: [
+      { name: 'first', run: async (context, { scope, evidence }) => {
+        assert.equal(context.fixture, 'up');
+        scope.add('check scope', () => { released.push('first'); });
+        evidence({ partial: true });
+        return { requests: 2 };
+      } },
+      { name: 'second', capability: 'session.persistence', run: async () => ({ skipped: 'not on this host' }) },
+    ],
+  });
+  assert.deepEqual(released, ['first']);
+  assert.deepEqual(results(report), [['first', 'passed'], ['second', 'skipped']]);
+  assertSame(report.checks[0].detail, { requests: 2 });
+  assertSame(report.checks[0].evidence, { partial: true });
+  assert.equal(report.result, 'passed');
+  assert.equal(report.startedAt, '2027-01-15T08:00:00.000Z');
+  assertSame(report.sources, { package: { 'index.server.ts': 'aa' }, harness: { 'tests/simulation/checks.mjs': 'bb' } });
+  assert.equal(report.platform, process.platform);
+  assert.equal('root' in report, false, 'a passing run removes its temporary root');
+  assert.match(junit, /<testcase name="first"/);
+  assert.match(junit, /<testcase name="second"[^>]*><skipped message="not on this host"\/>/);
+  assert.deepEqual(lines.slice(0, 4), ['RUN  first', 'PASS first', 'RUN  second', 'SKIP second']);
+  assert.match(lines.at(-1), /^PASSED 2\/2; .*report\.json$/);
+  assert.deepEqual(host.exits, [0]);
+});
+
+test('the first failing check ends the list: the rest are not run, diagnose runs before the releases, and its own failure is kept beside', async (t) => {
+  const order = [];
+  const failure = new Error('the row never scheduled'), unreadable = new Error('the page is gone');
+  const { report, junit, lines, host } = await loop(t, {
+    setup: async root => { root.add('daemon', () => { order.push('daemon stopped'); }); return {}; },
+    diagnose: async (context, error) => { order.push(['diagnose', error === failure]); throw unreadable; },
+    checks: [
+      { name: 'failing', run: async () => { throw failure; } },
+      { name: 'after', run: async () => { order.push('after ran'); } },
+    ],
+  });
+  assert.deepEqual(order, [['diagnose', true], 'daemon stopped']);
+  assert.deepEqual(results(report), [['failing', 'failed'], ['after', 'not-run']]);
+  assert.match(report.checks[0].error, /the row never scheduled/);
+  assert.match(JSON.stringify(report.evidence.diagnostics), /the page is gone/);
+  assert.equal(report.result, 'failed');
+  assert.match(junit, /<testcase name="failing"[^>]*><failure>/);
+  assert.match(junit, /<testcase name="after"[^>]*><skipped\/>/);
+  assert.ok(lines.includes('FAIL failing: Error: the row never scheduled'));
+  assert.ok(lines.every(line => !line.includes('    at ')), 'no stack on the screen');
+  assert.match(lines.at(-2), /^FAILED 0\/2; .*report\.json$/);
+  assert.match(lines.at(-1), /read the report/i);
+  assert.deepEqual(host.exits, [1]);
+});
+
+test('a setup that fails after acquiring releases what it registered, keeps its stop evidence, and runs no check', async (t) => {
+  const failure = new Error('the daemon never accepted');
+  const { report, junit } = await loop(t, {
+    setup: async root => {
+      root.add('daemon', () => { root.run.evidence.daemonStops.push({ start: 1, outcome: 'stopped' }); });
+      throw failure;
+    },
+    checks: [{ name: 'only', run: async () => assert.fail('no check runs after a failed setup') }],
+  });
+  assert.deepEqual(results(report), [['only', 'not-run']]);
+  assertSame(report.failures.map(({ phase }) => phase), ['setup']);
+  assert.match(report.failures[0].error, /the daemon never accepted/);
+  assertSame(report.evidence.daemonStops, [{ start: 1, outcome: 'stopped' }]);
+  assert.match(junit, /<testcase name="setup or cleanup"><failure>setup: /);
+});
+
+test('no check starts once the run is interrupted, the first one included', async (t) => {
+  const emitter = fakeProcess();
+  const { report } = await loop(t, {
+    process: emitter,
+    signals: ['SIGINT'],
+    // The interrupt arrives while the setup is finishing.
+    setup: async () => { emitter.emit('SIGINT'); return {}; },
+    checks: [{ name: 'first', run: async () => assert.fail('not admitted') }],
+  });
+  assert.deepEqual(results(report), [['first', 'not-run']]);
+  assert.equal(report.interrupted, 'SIGINT');
+});
+
+test('a skip of a capability the host must exercise fails its check', async (t) => {
+  const { report, outcome } = await loop(t, {
+    setup: async () => ({}),
+    required: new Set(['session.persistence']),
+    checks: [{ name: 'persistence', capability: 'session.persistence', run: async () => ({ skipped: 'no persistence' }) }],
+  });
+  assert.deepEqual(results(report), [['persistence', 'failed']]);
+  assertSame(outcome.failures[0].error, anInstanceOf(RequiredSkipped, { check: 'persistence', capability: 'session.persistence' }));
+});
+
+test('the closing line gives the next step for a failure whose cause it knows', async (t) => {
+  const { lines } = await loop(t, {
+    setup: async () => { throw new NativeSlotOwned('/tmp/lock', '{"pid":1}', new Error('EEXIST')); },
+    checks: [{ name: 'only', run: async () => {} }],
+  });
+  assert.match(lines.at(-2), /^FAILED 0\/1;/);
+  assert.match(lines.at(-1), /another native run/i);
+});
+
+test('a failed run keeps its temporary root and the report names it', async (t) => {
+  let temp;
+  const { report } = await loop(t, {
+    setup: async (root, given) => { temp = given.temp; return {}; },
+    checks: [{ name: 'only', run: async () => { throw new Error('failed'); } }],
+  });
+  assert.equal(report.root, temp);
+  assert.equal(existsSync(temp), true);
+});
