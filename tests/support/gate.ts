@@ -1,10 +1,16 @@
-import type { CleanupScope, TestEndedHolding } from "./scope";
 
 // The rejection a step still held when its owner ends is settled with: the
 // unit-test cleanup scope's TestEndedHolding and the run's RunEndedHolding
 // extend it, so a work can tell its owner's end by type.
 export class EndedHolding extends Error {
   override readonly name: string = "EndedHolding";
+}
+
+// What holds a step: a unit test's cleanup scope (tests/support/scope.ts) or
+// the harness's run (tests/simulation/scope.mjs). When it ends while the step
+// is still held, it calls `end` with its one EndedHolding.
+export interface Hold {
+  hold(end: (ended: EndedHolding) => void): void;
 }
 
 // The one place a promise hands its resolver out, so a held step and a wait
@@ -17,15 +23,15 @@ export function settleable<T>() {
 }
 
 // A work the test settles when it chooses, with a value or a rejection. It is
-// held through the test's cleanup scope: when the test ends while still
-// holding it, the scope rejects it with the end of the test (TestEndedHolding),
+// held through `scope`, the test's cleanup scope or the run: when that ends
+// while still holding it, it rejects it with its end (an EndedHolding),
 // so the code under test waiting on it takes its failure path, and a release
 // waiting on that code does not wait for the runner's bound. A step the test
 // settled is left as it is.
-export function held<T>(scope: CleanupScope) {
+export function held<T>(scope: Hold) {
   const step = settleable<T>();
   let settled = false;
-  scope.hold((ended: TestEndedHolding) => {
+  scope.hold((ended: EndedHolding) => {
     if (settled) return;
     settled = true;
     // Nothing may be awaiting the step, so the end's own rejection is marked
@@ -47,7 +53,7 @@ export function held<T>(scope: CleanupScope) {
 // release is held through the test's cleanup scope as held() is, so `pass`
 // rejects with the end of the test if the test ends first, as that same handled
 // promise, even where nothing awaits it; `reached` is the test's own signal.
-export function gate(scope: CleanupScope) {
+export function gate(scope: Hold) {
   const reach = settleable<void>(), released = held<void>(scope);
   return { reached: reach.promise, release: () => released.resolve(), fail: (error: unknown) => released.reject(error),
     pass: () => { reach.resolve(); return released.promise; } };

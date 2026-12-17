@@ -17,7 +17,7 @@ import { startModel } from '../simulation/model.mjs';
 import { withUiSession } from '../simulation/ui.mjs';
 import { hasExited, pidAlive as alive, spawnTracked, stopPid, stopTree } from '../simulation/process-tree.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
-import { TimedOut, bounded, runProcess } from '../simulation/scope.mjs';
+import { TimedOut, bounded, runHarness } from '../simulation/scope.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
 import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, pluginStderr as stderrOf, publishReport, refusingProxy,
   remoteRevision, revisionOf, runChecks, SOURCE as DEFAULT_SOURCE } from './common.mjs';
@@ -105,9 +105,9 @@ const APP_STARTUP_TIMEOUT_MS = 240_000;
 function createDesktop(scope) {
   let app, browser, page, environment, logPath, launches = 0;
   // A wait while the app starts, before the fixture exists: the run's clock and signal.
-  const waits = { clock: scope.run.clock, signal: scope.run.signal, note: scope.run.note };
+  const waits = { clock: scope.run.clock, signal: scope.run.signal, owner: scope.run };
   // A step that stops the app takes no signal: an interrupt never cuts it.
-  const stopping = { clock: scope.run.clock, note: scope.run.note };
+  const stopping = { clock: scope.run.clock, owner: scope.run };
   // Every app this run started, for the run's end to sweep.
   const launched = [];
   async function openApp() {
@@ -346,7 +346,7 @@ check('daemon log has no plugin errors', async () => {
 });
 
 // ---- run ----------------------------------------------------------------------------------------
-await runProcess(async scope => {
+await runHarness(async scope => {
   assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
   assert.equal(process.platform, arg('--expect-platform'), 'Native OS mismatch: run this using that OS\'s Node executable');
   assert(isWin || process.env.DISPLAY || process.env.WAYLAND_DISPLAY, 'No display: run under xvfb-run on Linux (see README.md)');

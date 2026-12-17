@@ -1,10 +1,12 @@
 // Process stop in the harness: spawn a child in its own group, request a stop,
 // wait a bounded time for the direct child, force the tree, wait again, and
 // give back one outcome. Each function runs its steps in order and awaits each
-// one; a `run` supplies the clock, the sink for failures with no caller and
-// the list its leak check reads. Every OS call goes through the injected
-// `host`, so the unit tests drive it.
+// one; a `run` supplies the clock, the sink for failures with no caller, the
+// list its leak check reads and the registration of the work it waits for
+// (`run.start`). Every OS call goes through the injected `host`, so the unit
+// tests drive it.
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from "node:child_process";
+import { failureOf } from "../../shared/wait-all.ts";
 import { TimedOut, bounded, pause } from "./scope.mjs";
 
 // How long a forced stop waits for the child to exit after the force signal,
@@ -36,16 +38,19 @@ export class StopFailed extends Error {
   }
 }
 
-// A command did not succeed: it exited non-zero, was cut by its timeout or an
-// interrupt (the `cause`), its stdin failed (the `cause`), or its output did
-// not end (the `cause`). `stop` is the StopFailed of a cut command whose stop
-// failed too.
+// A command did not succeed, by its own outcome: it exited non-zero (`code`,
+// `signal`), it was cut (`cut` is "timeout" when its own limit ended it and
+// "signal" when its caller's signal did, and `cause` is that limit's error or
+// the signal's reason), or its input or output failed (`io`: its stdin broke,
+// or its output did not end; both together as one failureOf). `stdout` and
+// `stderr` are what it wrote, Buffers when it ran with encoding "buffer". A
+// stop of a cut command that failed is not here: it was noted to the run.
 export class CommandFailed extends Error {
   name = "CommandFailed";
 
-  constructor(what, { code, signal, stdout, stderr, cause, stop }) {
-    super(`Command ${what} failed (exit ${code}, signal ${signal})`);
-    Object.assign(this, { what, code, signal, stdout, stderr, cause, stop });
+  constructor(what, { code, signal, stdout, stderr, cause, cut, io }) {
+    super(`Command ${what} failed (exit ${code}, signal ${signal}${cut ? `, cut by its ${cut}` : ""})`, { cause });
+    Object.assign(this, { what, code, signal, stdout, stderr, cut, io });
   }
 }
 
@@ -56,7 +61,9 @@ const failed = outcome => outcome.requested instanceof Error || outcome.forced i
 // A child started in its own process group on POSIX (so the group can be
 // signalled), with the group or the child registered for the run's leak check.
 // Rejects with the spawn's error when it could not start; an error the child
-// emits later has no caller and is noted.
+// emits later has no caller and is noted. Its exit is registered with the run
+// once, as `exit` (`exit of <name>`): every later wait for it joins that one
+// registration, so a child that never exits is named once when the run ends.
 export async function spawnTracked(run, name, command, args, { host = nodeHost, ...options } = {}) {
   const detached = host.platform !== "win32";
   const child = host.spawn(command, args, { ...options, detached });
@@ -74,16 +81,16 @@ export async function spawnTracked(run, name, command, args, { host = nodeHost, 
       else reject(error);
     });
   });
-  const tracked = { child, pid: child.pid, exited };
+  const tracked = { child, pid: child.pid, exited, exit: run.start(`exit of ${name}`, () => exited) };
   run.leaks.push(detached ? { group: tracked } : { child: tracked });
   return tracked;
 }
 
-// Whether `work` ended within `ms`; any failure but this wait's own limit is thrown.
-async function endedWithin(run, what, work, ms) {
-  const deadline = new TimedOut(what, ms);
+// Whether a child's exit (its one registration) came within `ms`.
+async function exitedWithin(run, tracked, ms) {
+  const deadline = new TimedOut(tracked.exit.name, ms);
   try {
-    await bounded(what, work, { ms, clock: run.clock, note: run.note, deadline });
+    await tracked.exit.join({ ms, clock: run.clock, deadline });
     return true;
   } catch (error) {
     if (error === deadline) return false;
@@ -96,7 +103,7 @@ async function endedWithin(run, what, work, ms) {
 async function ask(run, name, request, ms) {
   if (!request) return "none";
   try {
-    await bounded(`stop request for ${name}`, () => request(), { ms, clock: run.clock, note: run.note });
+    await bounded(`stop request for ${name}`, () => request(), { ms, clock: run.clock, owner: run });
     return "ok";
   } catch (error) {
     return error;
@@ -139,10 +146,10 @@ export async function stopTree(run, name, tracked, { request = null, graceMs = 0
   const graceEnds = run.clock.now() + graceMs;
   const outcome = { requested: await ask(run, name, request, graceMs), graceful: false, forced: "skipped", exited: false };
   const graceLeft = graceEnds - run.clock.now();
-  outcome.graceful = hasExited(child) || (graceLeft > 0 && await endedWithin(run, `exit of ${name}`, () => tracked.exited, graceLeft));
+  outcome.graceful = hasExited(child) || (graceLeft > 0 && await exitedWithin(run, tracked, graceLeft));
   if (host.platform !== "win32") outcome.forced = forceGroup(host, tracked.pid);
   else if (!outcome.graceful) outcome.forced = forceWindows(host, child, forceMs);
-  outcome.exited = outcome.graceful || await endedWithin(run, `exit of ${name}`, () => tracked.exited, forceMs);
+  outcome.exited = outcome.graceful || await exitedWithin(run, tracked, forceMs);
   if (!outcome.exited) {
     // The child is let go: its pipes are destroyed and its handle unref'd, so
     // the run's process can still exit.
@@ -189,7 +196,7 @@ async function goneWithin(run, host, pid, ms) {
 export async function stopPid(run, name, pid, { owned, request = null, graceMs = 0, forceMs = FORCE_MS, host = nodeHost }) {
   const outcome = { requested: "none", graceful: false, forced: "skipped", exited: false };
   const mine = async () => alivePid(host, pid)
-    && await bounded(`identity of ${name}`, () => owned(), { ms: forceMs, clock: run.clock, note: run.note });
+    && await bounded(`identity of ${name}`, () => owned(), { ms: forceMs, clock: run.clock, owner: run });
   try {
     if (!await mine()) outcome.graceful = true;
     else {
@@ -218,43 +225,57 @@ export async function stopPid(run, name, pid, { owned, request = null, graceMs =
 }
 
 // Runs a command to its end and resolves its output, or rejects CommandFailed.
-// A `timeout` or an abort of `signal` stops its tree; without either it runs
-// as long as it needs. Its output must end (each pipe read to its end) within
-// `forceMs` of the command ending, so output a descendant holds open fails it
-// instead of holding it.
+// A `timeout` or an abort of `signal` cuts it: its tree is stopped, and a stop
+// that fails is noted to the run at once (phase "stop"), so no retry of the
+// command and no caller that handles its failure can hide it. Without either
+// it runs as long as it needs. Its output must end (each pipe read to its end)
+// within `forceMs` of the command ending, so output a descendant holds open
+// fails it instead of holding it. With `encoding: "buffer"` its output is kept
+// as Buffers (an image); otherwise as UTF-8 text.
 export async function runCommand(run, name, command, args, { input, signal, timeout = Infinity, shell = false, env, cwd,
-  host = nodeHost, forceMs = FORCE_MS } = {}) {
+  encoding = "utf8", host = nodeHost, forceMs = FORCE_MS } = {}) {
   // A shell command is one fixed string the host resolves (Windows npm.cmd);
   // arguments to it could be spliced into the shell line.
   if (shell && args.length > 0) throw new TypeError(`A shell command takes a fixed string and no arguments: ${command}`);
+  signal?.throwIfAborted();
   const tracked = await spawnTracked(run, name, command, args, { host, shell, env, cwd, windowsHide: true });
   const child = tracked.child;
-  const output = { stdout: "", stderr: "" };
+  const chunks = { stdout: [], stderr: [] };
   const pipes = [["stdout", child.stdout], ["stderr", child.stderr]].filter(([, pipe]) => pipe);
-  for (const [key, pipe] of pipes) {
-    pipe.setEncoding?.("utf8");
-    pipe.on("data", chunk => { output[key] += chunk; });
-  }
+  for (const [key, pipe] of pipes) pipe.on("data", chunk => { chunks[key].push(Buffer.from(chunk)); });
   const outputEnded = Promise.all(pipes.map(([, pipe]) => new Promise(resolve => { pipe.once("end", resolve); })));
-  let cause;
-  child.stdin?.on("error", error => { cause ??= error; });
+  const output = () => Object.fromEntries(["stdout", "stderr"].map(key => {
+    const bytes = Buffer.concat(chunks[key]);
+    return [key, encoding === "buffer" ? bytes : bytes.toString("utf8")];
+  }));
+  const io = [];
+  child.stdin?.on("error", error => { io.push(error); });
   child.stdin?.end(input);
 
-  let stop;
+  const limit = new TimedOut(name, timeout);
+  let cause, cut;
   try {
-    await bounded(name, () => tracked.exited, { ms: timeout, signal, clock: run.clock, note: run.note });
-  } catch (cut) {
-    cause = cut;
+    await tracked.exit.join({ ms: timeout, clock: run.clock, signal, deadline: limit });
+  } catch (error) {
+    cause = error;
+    cut = error === limit ? "timeout" : "signal";
     try {
       await stopTree(run, name, tracked, { graceMs: 0, forceMs, host });
-    } catch (error) {
-      stop = error;
+    } catch (stopError) {
+      run.note({ phase: "stop", name, error: stopError });
     }
   }
-  if (hasExited(child) && !await endedWithin(run, `output of ${name}`, () => outputEnded, forceMs)) {
-    cause ??= new TimedOut(`output of ${name}`, forceMs);
-    for (const [, pipe] of pipes) pipe.destroy();
+  if (hasExited(child)) {
+    const unended = new TimedOut(`output of ${name}`, forceMs);
+    try {
+      await bounded(`output of ${name}`, () => outputEnded, { ms: forceMs, clock: run.clock, owner: run, deadline: unended });
+    } catch (error) {
+      if (error !== unended) throw error;
+      io.push(unended);
+      for (const [, pipe] of pipes) pipe.destroy();
+    }
   }
-  if (cause === undefined && child.exitCode === 0) return output;
-  throw new CommandFailed(name, { code: child.exitCode, signal: child.signalCode, ...output, cause, stop });
+  if (cut === undefined && io.length === 0 && child.exitCode === 0) return output();
+  throw new CommandFailed(name, { code: child.exitCode, signal: child.signalCode, ...output(), cause, cut,
+    io: io.length === 0 ? undefined : failureOf(io) });
 }

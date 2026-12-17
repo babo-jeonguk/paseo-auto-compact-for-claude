@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startFixture, waitFor } from './fixture.mjs';
 import { startModel } from './model.mjs';
 import { realClock } from './real-clock.mjs';
-import { reported, runProcess, writeReport } from './scope.mjs';
+import { reported, runHarness, writeReport } from './scope.mjs';
 import { withUiSession } from './ui.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
 const here=dirname(fileURLToPath(import.meta.url)), plugin=resolve(here,'../..');
@@ -35,7 +35,7 @@ const clock = realClock;
 const STEP_MS = 45_000;
 let fixture;
 const report={version, platform:process.platform, arch:process.arch, node:process.version, checks:[], sources:{}, startedAt:new Date(clock.wallNow()).toISOString()};
-await runProcess(async scope => {
+await runHarness(async scope => {
  for (const path of ['index.client.tsx','client/conversation.tsx','client/compact-submission.ts','client/conversations.tsx','client/format.ts','client/cadence.ts','client/clock.ts','client/surface.ts','client/session-state.ts','client/state-events.ts','client/settings-list.ts','client/settings.tsx','client/toggle.tsx','index.server.ts',
    'server/cache.ts','server/observer.ts','server/observer-source.mjs','server/observer-assets.generated.ts',
    'server/gateway.ts','server/scheduler.ts','server/model.ts','server/store.ts','server/state-changes.ts','server/operations.ts',

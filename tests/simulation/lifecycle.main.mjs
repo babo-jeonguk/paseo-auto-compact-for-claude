@@ -8,7 +8,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { inspect } from 'node:util';
 import { notYetWritten, startFixture, waitFor } from './fixture.mjs';
 import { realClock } from './real-clock.mjs';
-import { runProcess } from './scope.mjs';
+import { runHarness } from './scope.mjs';
 import { startModel } from './model.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
 const here = dirname(fileURLToPath(import.meta.url)), plugin = resolve(here, '../..');
@@ -40,7 +40,7 @@ const clock = realClock;
 const STEP_MS = 45_000;
 let lifecycleFixture;
 const scheduled = id => waitFor(async () => { const row = await lifecycleFixture.row(id); return row.status === 'scheduled' && row.dueAt ? row : null; }, 'scheduled', STEP_MS, lifecycleFixture.waits);
-await runProcess(async scope => {
+await runHarness(async scope => {
  const model = await scope.use('model', () => startModel({ clock }), started => started.close());
  lifecycleFixture = await startFixture({scope, root, plugin, cliPackage, appVersion:version, binary, model, reportDir, readyTimeoutMs:180_000,
    daemonEnv:scenario !== 'cleanup' ? {} : {NODE_OPTIONS:`--experimental-loader=${join(here,'lifecycle-loader.mjs')}`, LIFECYCLE_CLEANUP_MARKER:marker}});

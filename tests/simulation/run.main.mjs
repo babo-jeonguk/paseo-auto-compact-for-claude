@@ -13,7 +13,7 @@ import { checkPluginReports, stderrOf } from '../e2e/common.mjs';
 import { PreflightMismatch, ToolsAbsent, acquireNativeSlot, requireClaudeVersion, requireMatch, resolveCli } from './execution.mjs';
 import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
-import { reported, runProcess, writeReport } from './scope.mjs';
+import { reported, runHarness, writeReport } from './scope.mjs';
 import { paseoPackages, requiredCapabilities } from './paseo-versions.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -66,7 +66,7 @@ async function check(name, work) {
     throw error;
   }
 }
-await runProcess(async scope => {
+await runHarness(async scope => {
   runSignal = scope.signal;
   const accepted = new Set(['--paseo', '--expect-platform', '--expect-claude', '--claude', '--tools', '--report-dir']);
   for (let i = 2; i < process.argv.length; i += 2) {

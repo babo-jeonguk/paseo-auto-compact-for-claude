@@ -197,7 +197,7 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
     await waitFor(({ signal }) => {
       assert(!started.exited(), 'Isolated Paseo daemon exited; inspect daemon log');
       return accepting(`ws://${target}/ws`, WebSocket, signal);
-    }, 'the isolated Paseo daemon accepts connections', readyTimeoutMs, { signal: run.signal, clock: run.clock, note: run.note });
+    }, 'the isolated Paseo daemon accepts connections', readyTimeoutMs, { signal: run.signal, clock: run.clock, owner: run });
     const candidate = newClient({ url: `ws://${target}/ws`, clientId: 'auto-compact-simulation',
       connectTimeoutMs: CONNECT_MS, reconnect: { enabled: false } });
     await connected(candidate);
@@ -219,7 +219,7 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
     if (client) {
       const closing = client;
       client = undefined;
-      try { await bounded('fixture client close', () => closing.close(), { ms: CLIENT_CLOSE_MS, clock: run.clock, note: run.note }); }
+      try { await bounded('fixture client close', () => closing.close(), { ms: CLIENT_CLOSE_MS, clock: run.clock, owner: run }); }
       catch (error) { failures.push(error); }
     }
     if (daemon) {
@@ -244,9 +244,9 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
   const fixture = {
     root, home, claude, binary, target, stops, get client() { return client; },
     // The run's clock, and what a wait during the run's work takes: the clock,
-    // the run's signal and where a failure it leaves behind is noted.
+    // the run's signal, and the run as the owner its work is registered with.
     clock: run.clock,
-    waits: { clock: run.clock, signal: run.signal, note: run.note },
+    waits: { clock: run.clock, signal: run.signal, owner: run },
     rpc: (name, input = {}) => client.invokePluginRpc('auto-compact-for-claude', `auto-compact.${name}`, input),
     // Another client of this daemon that reconnects on its own after its
     // connection drops, as an app does. `via` routes it through a forwarding
@@ -312,7 +312,7 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
       return waitFor(async () => {
         const manifest = JSON.parse(await readFile(join(parent, 'current.json'), 'utf8'));
         return JSON.parse(await readFile(join(parent, manifest.launchId, 'ledger.json'), 'utf8'));
-      }, `the whole ledger of ${id}`, TORN_MS, { retry: torn, signal: run.signal, clock: run.clock, note: run.note });
+      }, `the whole ledger of ${id}`, TORN_MS, { retry: torn, signal: run.signal, clock: run.clock, owner: run });
     },
     async receipt(id, operationId) {
       const parent = join(home, 'plugin-data/auto-compact-for-claude/observers',

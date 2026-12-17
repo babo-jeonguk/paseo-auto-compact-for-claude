@@ -180,7 +180,7 @@ test('the scope\'s end error is an EndedHolding, so a work can tell its owner\'s
   assert.ok(await ended instanceof EndedHolding);
 });
 
-test('work the scope tracks runs after the holds are settled and the releases have run, and its failure is one of the test\'s cleanup failures', async () => {
+test('work the scope tracks sees the end of its held step, is waited for after the releases, and its failure is one of the test\'s cleanup failures', async () => {
   const t = context();
   const scope = cleanupScope(t);
   const order = [];
@@ -194,7 +194,8 @@ test('work the scope tracks runs after the holds are settled and the releases ha
   scope.defer(() => { order.push('release'); });
   await step.reached;
   await assert.rejects(t.end(), error => error === failure);
-  assert.deepEqual(order, [['work', true], 'release']);
+  // The first release is called in the turn the holds are settled; the drain then waits for the work.
+  assert.deepEqual(order, ['release', ['work', true]]);
   assert.equal(t.notes.length, 1);
 });
 

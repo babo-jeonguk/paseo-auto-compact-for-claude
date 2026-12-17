@@ -114,8 +114,11 @@ test('a release that does not end fails at its limit and the next release still 
   await drained();
   assert.deepEqual(order, [], 'the release is still waited for one millisecond before its limit');
   await timers.tick(1);
-  const outcome = await done;
+  await drained();
   assert.deepEqual(order, ['first']);
+  // The release given up on is still the run's work: the drain waits for it.
+  stuck.resolve();
+  const outcome = await done;
   assertSame(outcome.failures, [{ phase: 'release', name: 'stuck', error: anInstanceOf(TimedOut, { what: 'release stuck', ms: 1000 }) }]);
 });
 
@@ -149,6 +152,8 @@ test('an interrupt never cuts a release, and a second signal exits at once with 
   });
   await waiting.reached;
   host.emit('SIGTERM');
+  // The step the interrupt gave up on ends, as it would on its own.
+  waiting.release();
   await releasing.reached;
   await drained();
   assert.deepEqual(host.exits, [], 'the release is still running after the interrupt');
@@ -166,6 +171,7 @@ test('after an interrupt the post-release checks and retention are skipped, and 
   }, { postRelease: () => { ran.push('post-release'); }, leakCheck: () => { ran.push('leak'); }, retention: () => { ran.push('retention'); } });
   await waiting.reached;
   host.emit('SIGINT');
+  waiting.release();
   await done;
   assert.deepEqual(ran, ['leak']);
 });

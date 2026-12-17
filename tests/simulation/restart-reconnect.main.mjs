@@ -14,7 +14,7 @@ import { connectionProxy } from './proxy.mjs';
 import { acquireNativeSlot, resolveCli } from './execution.mjs';
 import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
-import { reported, runProcess, writeReport } from './scope.mjs';
+import { reported, runHarness, writeReport } from './scope.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url)), plugin = resolve(here, '../..');
 if (process.argv.includes('--help')) {
@@ -86,7 +86,7 @@ const check = async (name, fn) => {
   finally { entry.durationMs = clock.now() - started; }
 };
 
-await runProcess(async scope => {
+await runHarness(async scope => {
   runSignal = scope.signal;
   await scope.use('native slot', () => acquireNativeSlot(clock), (release, { failed }) => (failed ? undefined : release()));
   if (run('interrupted') || run('recovery')) assert.equal(process.platform, 'linux',

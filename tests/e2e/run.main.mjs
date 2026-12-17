@@ -14,7 +14,7 @@ import { startModel } from '../simulation/model.mjs';
 import { scenarios } from '../simulation/scenarios.mjs';
 import { runCommand } from '../simulation/process-tree.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
-import { runProcess } from '../simulation/scope.mjs';
+import { runHarness } from '../simulation/scope.mjs';
 import { cliPackagePath, checkPluginReports, installedPlugin, parseOptions, PLUGIN, publishReport, refusingProxy, remoteRevision,
   revisionOf, runChecks, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 
@@ -206,7 +206,7 @@ check('the plugin log holds exactly the reports the scenarios declared', async (
 });
 
 // ---- run ----------------------------------------------------------------------------------------
-await runProcess(async scope => {
+await runHarness(async scope => {
   assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
   assert.equal(process.platform, arg('--expect-platform'), 'Native OS mismatch: run this using that OS\'s Node executable');
   const tools = createRequire(join(resolve(arg('--tools')), 'package.json'));

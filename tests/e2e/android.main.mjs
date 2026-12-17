@@ -16,7 +16,7 @@ import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { hasExited, runCommand, spawnTracked, stopTree } from '../simulation/process-tree.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
-import { pause, runProcess } from '../simulation/scope.mjs';
+import { pause, runHarness } from '../simulation/scope.mjs';
 import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, publishReport, refusingProxy, remoteRevision, revisionOf,
   runChecks, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 
@@ -252,7 +252,7 @@ check('the plugin log has no plugin errors', async () => {
 });
 
 // ---- run ----------------------------------------------------------------------------------------
-await runProcess(async scope => {
+await runHarness(async scope => {
   assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
   for (const path of [apk, tool('platform-tools', 'adb'), tool('emulator', 'emulator')]) await access(path);
   const tools = createRequire(join(resolve(arg('--tools')), 'package.json'));
