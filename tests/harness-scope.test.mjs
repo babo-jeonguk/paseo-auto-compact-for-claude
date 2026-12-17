@@ -6,7 +6,11 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 import { DeadlineExceeded, Stopped } from '../server/deadline.ts';
-import { Interrupted, TimedOut, bounded, pause, runHarness, waitFor } from './simulation/scope.mjs';
+import { Interrupted, RunEnded, RunEndedHolding, TimedOut, bounded, pause, runHarness, waitFor } from './simulation/scope.mjs';
+import { EndedHolding } from './support/gate.ts';
+import { TrackedAfterRelease, Unsettled, trackedWorks } from './support/tracked.ts';
+import { existsSync } from 'node:fs';
+import { removeFolder } from './support/scope.ts';
 import { drainer } from './support/drained.ts';
 import { gate, held } from './support/gate.ts';
 import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
@@ -24,6 +28,9 @@ function fakeProcess() {
   host.stdout = { write: (text, done) => { done?.(); } };
   return host;
 }
+// The part of a published outcome these tests compare whole: its evidence and
+// retained root have tests of their own.
+const summary = ({ result, interrupted, failures }) => ({ result, interrupted, failures });
 // Starts a run on fakes; `published` holds each outcome the run handed to its
 // reports, as the run's one synchronous write.
 function start(work, options = {}) {
@@ -45,7 +52,7 @@ test('releases run in reverse registration order, a failed release does not stop
   });
   const outcome = await done;
   assert.deepEqual(order, ['C', 'b', 'a']);
-  assertSame(outcome, { result: 'failed', interrupted: null,
+  assertSame(summary(outcome), { result: 'failed', interrupted: null,
     failures: [{ phase: 'work', error: workFailure }, { phase: 'release', name: 'b', error: releaseFailure }] });
   assertSame(published, [outcome]);
   assert.equal(host.exitCode, 1);
@@ -65,7 +72,7 @@ test('a release is told whether a release before it failed', async () => {
 test('a run with no failure passes, publishes once and exits 0', async () => {
   const { done, host, published } = start(async scope => { scope.add('a', () => {}); });
   const outcome = await done;
-  assertSame(outcome, { result: 'passed', interrupted: null, failures: [] });
+  assertSame(summary(outcome), { result: 'passed', interrupted: null, failures: [] });
   assert.equal(published.length, 1);
   assert.deepEqual(host.exits, [0]);
 });
@@ -127,7 +134,7 @@ test('the first signal aborts the run: a value still acquired is registered and 
   const outcome = await done;
   await drained();
   assert.deepEqual(order, ['after use', 'released v']);
-  assertSame(outcome, { result: 'failed', interrupted: 'SIGINT',
+  assertSame(summary(outcome), { result: 'failed', interrupted: 'SIGINT',
     failures: [{ phase: 'work', error: anInstanceOf(Interrupted, { signal: 'SIGINT' }) }] });
   assert.deepEqual(host.exits, [1]);
 });
@@ -138,7 +145,7 @@ test('an interrupt never cuts a release, and a second signal exits at once with 
   const waiting = gate(cleanupScope(t));
   const { done, host } = start(async scope => {
     scope.add('slow release', () => releasing.pass());
-    await bounded('step', () => waiting.pass(), { ms: 60_000, signal: scope.signal, clock: scope.run.clock, note: scope.run.note });
+    await bounded('step', () => waiting.pass(), { ms: 60_000, signal: scope.signal, clock: scope.run.clock, owner: scope.run });
   });
   await waiting.reached;
   host.emit('SIGTERM');
@@ -155,7 +162,7 @@ test('after an interrupt the post-release checks and retention are skipped, and 
   const waiting = gate(cleanupScope(t));
   const ran = [];
   const { done, host } = start(async scope => {
-    await bounded('step', () => waiting.pass(), { ms: 60_000, signal: scope.signal, clock: scope.run.clock, note: scope.run.note });
+    await bounded('step', () => waiting.pass(), { ms: 60_000, signal: scope.signal, clock: scope.run.clock, owner: scope.run });
   }, { postRelease: () => { ran.push('post-release'); }, leakCheck: () => { ran.push('leak'); }, retention: () => { ran.push('retention'); } });
   await waiting.reached;
   host.emit('SIGINT');
@@ -178,9 +185,11 @@ test('the end runs post-release checks, the leak check and retention in order, a
 test('work left behind at a deadline is not followed: its own failure is noted, the abort it honours is not', async (t) => {
   const timers = fakeTimers();
   const notes = [];
-  const options = { ms: 1000, clock: timers, note: failure => notes.push(failure) };
+  const owner = trackedWorks({ note: failure => notes.push(failure), clock: timers });
+  const options = { ms: 1000, clock: timers, owner };
   const late = held(cleanupScope(t));
   const failing = bounded('read', () => late.promise, options);
+  const [read] = owner.open();
   // Work that honours its signal rejects with the reason, or with an AbortError carrying it.
   const honouring = wrap => bounded('poll', signal => new Promise((resolve, reject) => {
     signal.addEventListener('abort', () => reject(wrap(signal.reason)), { once: true });
@@ -196,14 +205,15 @@ test('work left behind at a deadline is not followed: its own failure is noted, 
   const failure = new Error('the read failed after its deadline');
   late.reject(failure);
   await timers.tick(0);
-  assertSame(notes, [{ phase: 'late', name: 'read', error: failure }]);
+  assertSame(notes, [{ phase: 'tracked', id: read.id, name: 'read', error: failure }]);
 });
 
 test('work that fails in time reaches its caller alone, also when it fails with another wait\'s deadline', async () => {
   const timers = fakeTimers();
   // The plugin's own deadline and stop errors are what the wait underneath ends with, so they are the ones to tell apart.
   for (const inner of [new TimedOut('inner', 5), new DeadlineExceeded(), new Stopped()]) {
-    await assert.rejects(bounded('outer', async () => { throw inner; }, { ms: 1000, clock: timers, note: () => assert.fail('nothing is left behind') }),
+    const owner = trackedWorks({ note: () => assert.fail('nothing is left behind'), clock: timers });
+    await assert.rejects(bounded('outer', async () => { throw inner; }, { ms: 1000, clock: timers, owner }),
       sameAs(inner));
   }
   assert.equal(timers.pending, 0);
@@ -214,9 +224,11 @@ test('a wait that starts after the interrupt rejects with it and never starts it
   const controller = new AbortController();
   const reason = new Interrupted('SIGINT');
   controller.abort(reason);
-  await assert.rejects(bounded('step', () => assert.fail('not started'), { ms: 1000, signal: controller.signal, clock: timers, note: () => {} }),
+  const owner = trackedWorks({ note: () => assert.fail('nothing is noted'), clock: timers });
+  await assert.rejects(bounded('step', () => assert.fail('not started'), { ms: 1000, signal: controller.signal, clock: timers, owner }),
     sameAs(reason));
   assert.equal(timers.pending, 0);
+  assert.deepEqual(owner.open(), [], 'W0: nothing is registered');
 });
 
 test('a failure with no caller is reported: in the reports before they are written, on stderr with a failing exit code after', async (t) => {
@@ -248,8 +260,11 @@ test('an end that outlasts its one outer limit still publishes a failed outcome 
   assert.deepEqual(published, []);
   await timers.tick(1);
   await drained();
-  assertSame(published, [{ result: 'failed', interrupted: null,
-    failures: [{ phase: 'teardown', error: anInstanceOf(TimedOut, { what: 'the run\'s end', ms: 5000 }) }] }]);
+  assertSame(published.map(({ result, failures }) => ({ result, failures })), [{ result: 'failed', failures: [
+    { phase: 'teardown', error: anInstanceOf(TimedOut, { what: 'the run\'s end', ms: 5000 }) },
+    { phase: 'unsettled', error: anInstanceOf(Unsettled) }] }]);
+  assertSame(published[0].failures[1].error.works.map(({ name, route }) => ({ name, route })), [{ name: 'release stuck', route: 'caller' }],
+    'B12: the watchdog names the release still running');
   assert.deepEqual(host.exits, [1]);
   assert.equal(timers.now(), 5000);
 });
@@ -268,9 +283,10 @@ test('a release that failed before the end outlasted its limit is in the failed 
   assert.deepEqual(published, []);
   await timers.tick(1);
   await drained();
-  assertSame(published, [{ result: 'failed', interrupted: null, failures: [
+  assertSame(published.map(({ result, failures }) => ({ result, failures })), [{ result: 'failed', failures: [
     { phase: 'release', name: 'daemon', error: refused },
-    { phase: 'teardown', error: anInstanceOf(TimedOut, { what: 'the run\'s end', ms: 5000 }) }] }]);
+    { phase: 'teardown', error: anInstanceOf(TimedOut, { what: 'the run\'s end', ms: 5000 }) },
+    { phase: 'unsettled', error: anInstanceOf(Unsettled) }] }]);
   assert.equal(timers.now(), 5000);
 });
 
@@ -296,8 +312,9 @@ test('a signal after the reports are written exits at once with 130', async () =
 test('a wait or a run started without a clock throws a TypeError and starts nothing', async () => {
   let started = false;
   const work = async () => { started = true; };
-  await assert.rejects(bounded('step', work, { ms: 1000, note: () => {} }), TypeError);
-  await assert.rejects(waitFor(work, 'row', 1000, { note: () => {} }), TypeError);
+  const owner = trackedWorks({ note: () => {}, clock: fakeTimers() });
+  await assert.rejects(bounded('step', work, { ms: 1000, owner }), TypeError);
+  await assert.rejects(waitFor(work, 'row', 1000, { owner }), TypeError);
   await assert.rejects(pause(1000, {}), TypeError);
   const host = fakeProcess();
   await assert.rejects(runHarness(work, { process: host, publish: () => {} }), TypeError);
@@ -321,7 +338,140 @@ test('an interrupt during a release leaves that release, the later stop, the lea
   releasing.release();
   const outcome = await done;
   assert.deepEqual(ran, ['browser closed', ['daemon stop', { failed: false }], 'leak']);
-  assertSame(outcome, { result: 'failed', interrupted: 'SIGINT', failures: [] });
+  assertSame(summary(outcome), { result: 'failed', interrupted: 'SIGINT', failures: [] });
   assertSame(published, [outcome]);
   assert.deepEqual(host.exits, [1]);
+});
+
+test('B2, B4, B-I3, B5: each hold of the work is ended with the run\'s one RunEndedHolding before any release runs, and nothing is held after', async () => {
+  const order = [];
+  let run;
+  const outcome = await start(async scope => {
+    run = scope.run;
+    scope.add('release', () => { order.push('release'); });
+    run.hold(ended => { order.push(['first', ended]); });
+    run.hold(ended => { order.push(['second', ended]); });
+  }).done;
+  const [[, first], [, second], last] = order;
+  assert.equal(first, second, 'one RunEndedHolding for the whole run');
+  assert.ok(first instanceof RunEndedHolding && first instanceof EndedHolding);
+  assert.equal(last, 'release');
+  assert.throws(() => run.hold(() => {}), sameAs(anInstanceOf(RunEnded)));
+  assert.equal(outcome.result, 'passed');
+});
+
+test('B1, B-I1: a work the run tracks that fails is in the published failures by its id and name', async (t) => {
+  const step = held(cleanupScope(t));
+  const failure = new Error('the handler failed');
+  let id;
+  const outcome = await start(async scope => {
+    id = scope.run.track('model request r1', () => step.promise).id;
+    step.reject(failure);
+  }).done;
+  assertSame(outcome.failures, [{ phase: 'tracked', id, name: 'model request r1', error: failure }]);
+  assert.equal(outcome.result, 'failed');
+});
+
+test('B6, B8, B8a: work tracked during the releases is admitted, and the drain waits for it before the checks', async (t) => {
+  const answered = gate(cleanupScope(t));
+  const ran = [];
+  const { done } = start(async scope => {
+    scope.add('daemon stop', () => {
+      scope.run.track('model request r2', async () => { await answered.pass(); ran.push('answered'); });
+      ran.push('stopped');
+    });
+  }, { leakCheck: () => { ran.push('leak'); } });
+  await answered.reached;
+  answered.release();
+  const outcome = await done;
+  assert.deepEqual(ran, ['stopped', 'answered', 'leak']);
+  assertSame(summary(outcome), { result: 'passed', interrupted: null, failures: [] });
+});
+
+test('B9: work tracked during the drain is noted as after release, and the drain waits for it within the same limit', async (t) => {
+  const drained = drainer();
+  const first = gate(cleanupScope(t)), second = gate(cleanupScope(t));
+  const ran = [];
+  let run;
+  const { done } = start(async scope => {
+    run = scope.run;
+    run.track('plugin approval', async () => { await first.pass(); ran.push('first'); });
+  }, { leakCheck: () => { ran.push('leak'); } });
+  await first.reached;
+  await drained();
+  const late = run.track('late approval', async () => { await second.pass(); ran.push('second'); });
+  first.release();
+  await second.reached;
+  await drained();
+  assert.deepEqual(ran, ['first'], 'the drain still waits for the late work');
+  second.release();
+  const outcome = await done;
+  assert.deepEqual(ran, ['first', 'second', 'leak']);
+  assertSame(outcome.failures, [{ phase: 'tracked', id: late.id, name: 'late approval',
+    error: anInstanceOf(TrackedAfterRelease, { id: late.id, what: 'late approval' }) }]);
+});
+
+test('B10, B11, B16: a work still running when the drain\'s limit passes keeps the root, and the report names it once', async (t) => {
+  const drained = drainer();
+  const hanging = held(cleanupScope(t));
+  const ran = [];
+  let id;
+  const { done, timers, published } = start(async scope => {
+    id = scope.run.track('plugin approval', () => hanging.promise).id;
+  }, { drainMs: 1000, leakCheck: () => { ran.push('leak'); }, retention: () => { ran.push('retention'); } });
+  await drained();
+  await timers.tick(999);
+  await drained();
+  assert.deepEqual(ran, [], 'the drain still waits one millisecond before its limit');
+  await timers.tick(1);
+  const outcome = await done;
+  assert.deepEqual(ran, ['leak'], 'retention needs every work settled');
+  assertSame(outcome.failures, [{ phase: 'unsettled', error: anInstanceOf(Unsettled) }]);
+  assertSame(outcome.failures[0].error.works.map(({ id, name, route }) => ({ id, name, route })),
+    [{ id, name: 'plugin approval', route: 'owner' }]);
+  assert.equal(published.length, 1);
+});
+
+test('B15: an interrupt during the drain does not cut it; the leak check still runs, the post-release checks and retention do not', async (t) => {
+  const drained = drainer();
+  const approval = gate(cleanupScope(t));
+  const ran = [];
+  const { done, host } = start(async scope => {
+    scope.run.track('plugin approval', async () => { await approval.pass(); ran.push('approved'); });
+  }, { postRelease: () => { ran.push('post-release'); }, leakCheck: () => { ran.push('leak'); }, retention: () => { ran.push('retention'); } });
+  await approval.reached;
+  await drained();
+  host.emit('SIGINT');
+  await drained();
+  assert.deepEqual(host.exits, []);
+  approval.release();
+  const outcome = await done;
+  assert.deepEqual(ran, ['approved', 'leak']);
+  assertSame(summary(outcome), { result: 'failed', interrupted: 'SIGINT', failures: [] });
+});
+
+test('the run\'s evidence is filled as things happen and published, also when the work fails', async () => {
+  const failure = new Error('setup failed');
+  const outcome = await start(async scope => {
+    scope.run.evidence.daemonStops.push({ start: 1, outcome: 'ok' });
+    throw failure;
+  }).done;
+  assertSame(outcome.evidence, { daemonStops: [{ start: 1, outcome: 'ok' }], diagnostics: [], approvals: [] });
+});
+
+test('the temporary root goes after a run with no failure, and stays, named in the outcome, after a failure', async (t) => {
+  const scope = cleanupScope(t);
+  let passedRoot;
+  const passed = await start(async s => { passedRoot = await s.run.tempRoot('compact-run-test-'); }).done;
+  assert.equal(existsSync(passedRoot), false);
+  assert.equal(passed.root, undefined);
+  let failedRoot;
+  const failure = new Error('check failed');
+  const failed = await start(async s => {
+    failedRoot = await s.run.tempRoot('compact-run-test-');
+    scope.defer(() => removeFolder(failedRoot));
+    throw failure;
+  }).done;
+  assert.equal(existsSync(failedRoot), true);
+  assert.equal(failed.root, failedRoot);
 });

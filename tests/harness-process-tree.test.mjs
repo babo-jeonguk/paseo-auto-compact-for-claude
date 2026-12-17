@@ -14,6 +14,7 @@ import { held } from './support/gate.ts';
 import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 import { fakeTimers } from './support/timers.ts';
+import { trackedWorks } from './support/tracked.ts';
 
 const coded = (code) => Object.assign(new Error(code), { code });
 function fakeChild(pid) {
@@ -45,12 +46,16 @@ function fakeHost({ platform = 'linux', kill = () => {}, spawnSync } = {}) {
   };
 }
 // What the stop functions need of a run: its clock, its sink for failures
-// with no caller, and the list its leak check reads.
+// with no caller, the list its leak check reads, and the owner's registration
+// of the works they wait for (`started` names each one as it starts).
 const setup = (hostOptions) => {
   const timers = fakeTimers();
-  const notes = [];
-  const run = { clock: timers, note: failure => notes.push(failure), leaks: [] };
-  return { timers, notes, run, host: fakeHost(hostOptions) };
+  const notes = [], started = [];
+  const note = failure => notes.push(failure);
+  const works = trackedWorks({ note, clock: timers });
+  const run = { clock: timers, note, leaks: [], track: works.track,
+    start: (name, work) => { started.push(name); return works.start(name, work); } };
+  return { timers, notes, started, works, run, host: fakeHost(hostOptions) };
 };
 const killsGroup = host => (pid, signal) => { if (signal === 'SIGKILL') host.children[0].finish(null, 'SIGKILL'); };
 
@@ -259,18 +264,19 @@ test('a failed command reaches its caller alone, with its code and output', asyn
   await timers.tick(0);
   host.children[0].stderr.write('device offline');
   host.children[0].finish(1);
-  await assert.rejects(running, sameAs(anInstanceOf(CommandFailed, { what: 'adb', code: 1, signal: null, stdout: '', stderr: 'device offline', cause: undefined })));
+  await assert.rejects(running, sameAs(anInstanceOf(CommandFailed, { what: 'adb', code: 1, signal: null, stdout: '', stderr: 'device offline',
+    cause: undefined, cut: undefined, io: undefined })));
   assert.deepEqual(notes, []);
 });
 
-test('a command whose stdin fails fails, even when it exits 0', async () => {
+test('a command whose stdin fails fails, even when it exits 0, with the failure as its own input or output failure', async () => {
   const { run, host, timers } = setup();
   const broken = coded('EPIPE');
   const running = runCommand(run, 'avdmanager', 'avdmanager', ['create', 'avd'], { input: 'no\n', timeout: 60_000, host });
   await timers.tick(0);
   host.children[0].stdin.destroy(broken);
   host.children[0].finish(0);
-  await assert.rejects(running, sameAs(anInstanceOf(CommandFailed, { code: 0, cause: broken })));
+  await assert.rejects(running, sameAs(anInstanceOf(CommandFailed, { code: 0, cause: undefined, cut: undefined, io: broken })));
 });
 
 test('a command that times out or is interrupted is stopped, and fails with that reason as its cause', async () => {
@@ -288,7 +294,7 @@ test('a command that times out or is interrupted is stopped, and fails with that
   await timers.tick(1);
   await timedOut;
   assert.deepEqual(host.kills, [[-1000, 'SIGKILL', 1000]], 'the command is stopped at its limit');
-  assertSame(outcome, anInstanceOf(CommandFailed, { signal: 'SIGKILL', cause: anInstanceOf(TimedOut, { what: 'adb', ms: 1000 }) }));
+  assertSame(outcome, anInstanceOf(CommandFailed, { signal: 'SIGKILL', cut: 'timeout', cause: anInstanceOf(TimedOut, { what: 'adb', ms: 1000 }) }));
   const controller = new AbortController();
   const reason = new Interrupted('SIGINT');
   host.kill = (pid, signal) => { if (signal === 'SIGKILL') host.children[1].finish(null, 'SIGKILL'); };
@@ -296,7 +302,7 @@ test('a command that times out or is interrupted is stopped, and fails with that
     .then(() => assert.fail('the command was interrupted'), error => error);
   await timers.tick(0);
   controller.abort(reason);
-  assertSame(await interrupted, anInstanceOf(CommandFailed, { cause: reason }));
+  assertSame(await interrupted, anInstanceOf(CommandFailed, { cut: 'signal', cause: reason }));
 });
 
 test('output a descendant still holds open fails the command at the output limit', async () => {
@@ -318,7 +324,8 @@ test('output a descendant still holds open fails the command at the output limit
   assert.equal(outcome, undefined);
   await timers.tick(1);
   await running;
-  assertSame(outcome, { at: 1000, error: anInstanceOf(CommandFailed, { code: 0, cause: anInstanceOf(TimedOut, { ms: 1000 }) }) });
+  assertSame(outcome, { at: 1000, error: anInstanceOf(CommandFailed, { code: 0, cause: undefined, cut: undefined,
+    io: anInstanceOf(TimedOut, { what: 'output of gradle', ms: 1000 }) }) });
   assert(child.stdout.destroyed);
 });
 
@@ -330,8 +337,72 @@ test('a shell command takes a fixed string and no arguments', async () => {
 
 test('a real detached child is stopped through its group', { skip: process.platform === 'win32' }, async (t) => {
   const child = await cleanupScope(t).spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { timeout: 30_000, stdio: 'ignore' });
-  const tracked = { child, pid: child.pid, exited: new Promise(resolve => { child.once('exit', resolve); }) };
-  const outcome = await stopTree({ clock: realClock, note: failure => assert.fail(failure.error), leaks: [] }, 'sleeper', tracked,
+  const note = failure => assert.fail(failure.error);
+  const works = trackedWorks({ note, clock: realClock });
+  const exited = new Promise(resolve => { child.once('exit', resolve); });
+  // The child's exit, registered once as spawnTracked registers it.
+  const tracked = { child, pid: child.pid, exited, exit: works.start('exit of sleeper', () => exited) };
+  const outcome = await stopTree({ clock: realClock, note, leaks: [], start: works.start, track: works.track }, 'sleeper', tracked,
     { graceMs: 0, forceMs: 5000 });
   assertSame(outcome, { requested: 'none', graceful: false, forced: 'sent', exited: true });
+});
+
+// The stop of a cut command is its own outcome: a stop that fails is noted to
+// the run at once, so no retry of the command and no caller that handles its
+// failure can hide it, and the command fails with only its own outcome.
+for (const [cut, start] of [
+  ['timeout', (run, host) => ({ running: runCommand(run, 'adb', 'adb', ['shell'], { timeout: 1000, host, forceMs: 500 }), cutAt: 1000 })],
+  ['signal', (run, host) => {
+    const controller = new AbortController();
+    const reason = new Interrupted('SIGINT');
+    return { running: runCommand(run, 'adb', 'adb', ['shell'], { signal: controller.signal, host, forceMs: 500 }), reason,
+      interrupt: () => { controller.abort(reason); } };
+  }],
+]) {
+  test(`a command cut by its ${cut} whose stop fails notes that stop at once and fails with its own outcome`, async () => {
+    const drained = drainer();
+    const { run, host, timers, notes } = setup({ kill: () => { throw coded('EPERM'); } });
+    const { running, reason, interrupt } = start(run, host);
+    let outcome;
+    const settled = running.then(() => assert.fail('the command was cut'), error => { outcome = error; });
+    await drained();
+    if (interrupt) interrupt(); else await timers.tick(1000);
+    await drained();
+    await timers.tick(500);
+    await settled;
+    assertSame(notes, [{ phase: 'stop', name: 'adb', error: anInstanceOf(StopFailed, { what: 'adb' }) }],
+      'the stop is noted once, before the command fails');
+    assertSame(outcome, anInstanceOf(CommandFailed, { what: 'adb', code: null, cut,
+      cause: reason ?? anInstanceOf(TimedOut, { what: 'adb', ms: 1000 }) }));
+    assert.equal('stop' in outcome, false, 'the stop no longer travels on the command\'s failure');
+  });
+}
+
+test('a command\'s exit is registered once, and its cut and its stop\'s waits join it', async () => {
+  const { run, host, timers, started } = setup();
+  host.kill = (pid, signal) => { if (signal === 'SIGKILL') host.children[0].finish(null, 'SIGKILL'); };
+  const running = runCommand(run, 'adb', 'adb', ['shell'], { timeout: 1000, host }).then(() => assert.fail('cut'), error => error);
+  await timers.tick(0);
+  await timers.tick(1000);
+  assertSame(await running, anInstanceOf(CommandFailed, { cut: 'timeout' }));
+  assert.deepEqual(started.filter(name => name === 'exit of adb'), ['exit of adb']);
+});
+
+test('a command run with encoding "buffer" keeps its output as Buffers, also on its failure', async () => {
+  const { run, host, timers } = setup();
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+  const running = runCommand(run, 'adb screencap', 'adb', ['exec-out', 'screencap', '-p'], { timeout: 60_000, host, encoding: 'buffer' });
+  await timers.tick(0);
+  host.children[0].stdout.write(png);
+  host.children[0].finish(0);
+  const { stdout, stderr } = await running;
+  assert.ok(Buffer.isBuffer(stdout) && Buffer.isBuffer(stderr));
+  assert.deepEqual(stdout, png);
+  const failing = runCommand(run, 'adb screencap', 'adb', ['exec-out', 'screencap', '-p'], { timeout: 60_000, host, encoding: 'buffer' });
+  await timers.tick(0);
+  host.children[1].stderr.write(Buffer.from('no device'));
+  host.children[1].finish(1);
+  const error = await failing.then(() => assert.fail('it failed'), failure => failure);
+  assert.ok(Buffer.isBuffer(error.stdout) && Buffer.isBuffer(error.stderr));
+  assert.equal(error.stderr.toString(), 'no device');
 });

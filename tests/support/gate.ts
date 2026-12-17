@@ -1,5 +1,12 @@
 import type { CleanupScope, TestEndedHolding } from "./scope";
 
+// The rejection a step still held when its owner ends is settled with: the
+// unit-test cleanup scope's TestEndedHolding and the run's RunEndedHolding
+// extend it, so a work can tell its owner's end by type.
+export class EndedHolding extends Error {
+  override readonly name: string = "EndedHolding";
+}
+
 // The one place a promise hands its resolver out, so a held step and a wait
 // for a change each have one implementation: what settles the promise is given
 // to whoever holds it.

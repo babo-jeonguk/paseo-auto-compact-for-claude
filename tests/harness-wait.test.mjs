@@ -9,12 +9,15 @@ import { held } from './support/gate.ts';
 import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 import { fakeTimers } from './support/timers.ts';
+import { trackedWorks } from './support/tracked.ts';
 
 const coded = (code) => Object.assign(new Error(code), { code });
 const setup = () => {
   const timers = fakeTimers();
   const notes = [];
-  return { timers, notes, options: { clock: timers, note: failure => notes.push(failure) } };
+  // A stand-in owner: the tracked works a run keeps, telling `notes` what failed with no caller.
+  const owner = trackedWorks({ note: failure => notes.push(failure), clock: timers });
+  return { timers, notes, owner, options: { clock: timers, owner } };
 };
 
 test('an error the caller did not name rejects at once', async () => {
@@ -48,12 +51,13 @@ test('a falsy result polls again after the pause, and a truthy one is returned',
 
 test('the deadline rejects on time and aborts the attempt, whose later failure is noted', async (t) => {
   const drained = drainer();
-  const { timers, notes, options } = setup();
+  const { timers, notes, owner, options } = setup();
   const attempt = held(cleanupScope(t));
   let attemptSignal, outcome;
   const waiting = waitFor(({ signal }) => { attemptSignal = signal; return attempt.promise; }, 'ledger', 1000, options)
     .then(() => assert.fail('the wait ends at its deadline'), error => { outcome = { error, at: timers.now() }; });
   await drained();
+  const [{ id: attemptId }] = owner.open();
   await timers.tick(999);
   await drained();
   assert.equal(outcome, undefined);
@@ -65,7 +69,7 @@ test('the deadline rejects on time and aborts the attempt, whose later failure i
   const late = new Error('read failed after the deadline');
   attempt.reject(late);
   await timers.tick(0);
-  assertSame(notes, [{ phase: 'late', name: 'ledger', error: late }]);
+  assertSame(notes, [{ phase: 'tracked', id: attemptId, name: 'ledger', error: late }]);
 });
 
 test('an attempt that fails with another wait\'s timeout is not this wait\'s deadline', async () => {

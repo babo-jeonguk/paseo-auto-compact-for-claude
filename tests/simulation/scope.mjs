@@ -66,6 +66,16 @@ export class Interrupted extends Error {
   }
 }
 
+// Something was to be held after the run's work had ended.
+export class RunEnded extends Error {
+  name = "RunEnded";
+}
+
+// The one rejection a step the run still holds when its work ends is settled with.
+export class RunEndedHolding extends Error {
+  name = "RunEndedHolding";
+}
+
 // Text for stderr for a failure of any value.
 const textOf = error => (error instanceof Error ? error.stack ?? `${error.name}: ${error.message}` : String(error));
 
