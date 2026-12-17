@@ -36,6 +36,10 @@ const PORT_MS = 5000;
 // a model request or an approval still in flight ends within seconds once the
 // daemon and the browser are gone, so this bounds only work that hangs.
 const DRAIN_MS = 30_000;
+// How often, and how far apart, removing the temporary root is tried again: a
+// Windows handle that closes late gets time to go.
+const REMOVE_RETRIES = 12;
+const REMOVE_RETRY_DELAY_MS = 400;
 // The pause between two attempts of a polling wait.
 const POLL_MS = 150;
 
@@ -413,7 +417,7 @@ export async function runHarness(work, { publish, postRelease, leakCheck, retent
   if (interrupted === null && failures.length === 0 && works.open().length === 0) {
     if (retention) await step("retention", () => retention(run));
     if (root !== null && failures.length === 0) await step("retention", async () => {
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: REMOVE_RETRIES, retryDelay: REMOVE_RETRY_DELAY_MS });
       root = null;
     });
   }

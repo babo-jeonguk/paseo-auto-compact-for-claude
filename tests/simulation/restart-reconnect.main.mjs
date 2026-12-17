@@ -1,12 +1,11 @@
 // Real Paseo + native Claude + rendered web UI; only model replies are synthetic.
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { mkdir, mkdtemp, readFile, writeFile, readdir } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, readdir } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { tmpdir, release } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { inspect } from 'node:util';
+import { runChecks } from './checks.mjs';
 import { notYetWritten, startFixture, waitFor } from './fixture.mjs';
 import { startModel } from './model.mjs';
 import { withUiSession } from './ui.mjs';
@@ -14,7 +13,6 @@ import { connectionProxy } from './proxy.mjs';
 import { acquireNativeSlot, resolveCli } from './execution.mjs';
 import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
-import { reported, runHarness, writeReport } from './scope.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url)), plugin = resolve(here, '../..');
 if (process.argv.includes('--help')) {
@@ -39,18 +37,17 @@ const cliPackage = resolveCli(tools, version, { prefer: 'plain' });
 const binary = join(dirname(nativeTools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
   process.platform === 'win32' ? 'claude.exe' : 'claude');
 const reportDir = resolve(option('--report-dir', join(plugin, 'test-results', `restart-reconnect-${version}`)));
-await mkdir(reportDir, { recursive: true });
-const root = await mkdtemp(join(tmpdir(), 'paseo-restart-reconnect-'));
 // The run's clock: every wait, stamp and duration of this run reads it.
 const clock = realClock;
 // How long a check waits for one step of the daemon, Claude or the plugin
 // when the step names no limit of its own: seconds on a loaded CI runner, so
 // this only bounds a step that hangs.
 const STEP_MS = 45_000;
-const report = { version, suite, platform: process.platform, arch: process.arch, osRelease: release(), node: process.version, root,
+// The runner's own report fields, filled as the run learns them.
+const extra = { version, suite, claude: null, chromium: null,
   bundledPlugins: minimalBuiltins ? 'omitted by test-only loader; default bundled-plugin coexistence not tested' : 'stock defaults',
-  startedAt: new Date(clock.wallNow()).toISOString(), model: 'synthetic loopback only', sources: {}, checks: [] };
-let model, fixture, browser, proxy, runSignal;
+  model: 'synthetic loopback only', requests: [], daemonStops: [] };
+let fixture;
 const scheduled = id => waitFor(async () => {
   const row = await fixture.row(id);
   return row?.status === 'scheduled' && row.dueAt ? row : null;
@@ -75,38 +72,9 @@ async function deliveredRequests(id) {
   }
   return rows;
 }
-const check = async (name, fn) => {
-  // No check starts once the run is interrupted.
-  runSignal.throwIfAborted();
-  console.log(`RUN ${name}`);
-  const started = clock.now(), entry = { name, result: 'running' };
-  report.checks.push(entry);
-  try { entry.evidence = await fn(); entry.result = 'passed'; console.log(`PASS ${name}`); }
-  catch (error) { entry.result = 'failed'; entry.error = String(error.stack ?? error); throw error; }
-  finally { entry.durationMs = clock.now() - started; }
-};
-
-await runHarness(async scope => {
-  runSignal = scope.signal;
-  await scope.use('native slot', () => acquireNativeSlot(clock), (release, { failed }) => (failed ? undefined : release()));
-  if (run('interrupted') || run('recovery')) assert.equal(process.platform, 'linux',
-    'This restart suite distinguishes Linux graceful shutdown and process-group SIGKILL; use --suite browser|hooks on other systems');
-  report.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: 30_000, signal: scope.signal })).stdout.trim();
-  for (const path of ['index.server.ts', 'server/gateway.ts', 'server/operations.ts', 'server/observer.ts',
-    'server/scheduler.ts', 'client/conversation.tsx', 'client/conversations.tsx', 'client/cadence.ts', 'client/clock.ts', 'client/surface.ts', 'client/session-state.ts',
-    'tests/simulation/restart-reconnect.main.mjs', 'tests/simulation/fixture.mjs', 'tests/simulation/model.mjs', 'tests/simulation/ui.mjs'])
-    report.sources[path] = createHash('sha256').update(await readFile(join(plugin, path))).digest('hex');
-  model = await scope.use('model', () => startModel({ clock }), started => started.close());
-  if (minimalBuiltins) report.sources['tests/simulation/minimal-builtins-loader.mjs'] = createHash('sha256')
-    .update(await readFile(join(here, 'minimal-builtins-loader.mjs'))).digest('hex');
-  fixture = await startFixture({ scope, root, plugin, cliPackage, appVersion: version, binary, model, reportDir,
-    webUi: true, readyTimeoutMs: 240_000,
-    daemonEnv: minimalBuiltins ? { NODE_OPTIONS: `--experimental-loader=${pathToFileURL(join(here, 'minimal-builtins-loader.mjs')).href}` } : {},
-    recoverySettings: { resumeOnStartup: true, resumePrompt: 'RESTART_RECOVERY: reply without tools.' } });
-  await fixture.settings({ idleMinutes: 55 });
-
-  if (run('hooks')) await check('the beta host supplies addHook directly to an installed plugin', async () => {
-    const probe = join(root, 'hook-probe'), eventsPath = join(probe, 'events.jsonl');
+const checks = [];
+if (run('hooks')) checks.push({ name: 'the beta host supplies addHook directly to an installed plugin', async run({ temp }) {
+    const probe = join(temp, 'hook-probe'), eventsPath = join(probe, 'events.jsonl');
     await mkdir(probe);
     await writeFile(join(probe, 'paseo-plugin.json'), JSON.stringify({ id: 'compact-hook-probe',
       name: 'Auto Compact hook verification', requirements: { paseo: '>=0.15.0-beta.1' } }));
@@ -135,9 +103,9 @@ await runHarness(async scope => {
     // later restarts. Its successful turn also proves env merging preserved the Mod.
     await fixture.client.removePlugin('compact-hook-probe');
     return { events, ordinaryReplyAndReservationObserved: true };
-  });
+} });
 
-  if (run('completed')) await check('completed compaction survives restart; repeating the same request sends nothing', async () => {
+if (run('completed')) checks.push({ name: 'completed compaction survives restart; repeating the same request sends nothing', async run({ model }) {
     const id = await fixture.agent(); await fixture.turn(id, 'COMPLETE_BASELINE: reply without tools.');
     const row = await scheduled(id), operationId = randomUUID();
     const input = { agentId: id, revision: row.revision, target: row.target, operationId };
@@ -155,10 +123,11 @@ await runHarness(async scope => {
     assert.equal(commands.length, 1);
     assert.equal(receipt.status, 'completed');
     return { operation: same.operation, liveCommands, commands, receipt, extraModelRequests: model.count - requests };
-  });
+} });
 
-  for (const abrupt of run('interrupted') ? suite === 'forced-interrupted' ? [true] : [false, true] : []) await check(
-    `${abrupt ? 'forced termination' : 'graceful restart'} during compaction: a new ordinary reply is not compact success and compact is not resent`, async () => {
+for (const abrupt of run('interrupted') ? suite === 'forced-interrupted' ? [true] : [false, true] : []) checks.push({
+  name: `${abrupt ? 'forced termination' : 'graceful restart'} during compaction: a new ordinary reply is not compact success and compact is not resent`,
+  async run({ model }, { evidence }) {
       const id = await fixture.agent(); await fixture.turn(id, 'INTERRUPT_BASELINE: reply without tools.');
       const row = await scheduled(id), oldLedger = await fixture.ledger(id), operationId = randomUUID();
       const input = { agentId: id, revision: row.revision, target: row.target, operationId };
@@ -171,8 +140,9 @@ await runHarness(async scope => {
       }, 'dispatch recorded durably', STEP_MS, fixture.waits);
       const beforeRestartRequests = model.count;
       const beforeRestartAgent = await fixture.refresh(id);
-      const diagnostics = report.checks.at(-1).evidence = { beforeRestartAgent, operationId, beforeRestartRequests,
+      const diagnostics = { beforeRestartAgent, operationId, beforeRestartRequests,
         storedBefore: await storedAgent(id), deliveredBefore: await deliveredRequests(id) };
+      evidence(diagnostics);
       assert.equal(compactCommands(await fixture.timeline(id)).length, 1);
       await fixture.restart({ abrupt, graceful: !abrupt, onStopped: async () => { diagnostics.storedAfterStop = await storedAgent(id); } });
       assert.equal(model.requests.find(request => request.id === gate.requestId)?.cancelled, true,
@@ -224,15 +194,17 @@ await runHarness(async scope => {
       await fixture.rpc('toggle', { agentId: id, enabled: false });
       return { ...diagnostics, settled, deliveredAfter, recoveryExpected, recoveryText, originalLaunch: oldLedger.launchId, generations: { before: oldLedger.generation, after: resumed.ledger.generation }, resumed, commands,
         recoveryModelRequests: model.count - beforeRestartRequests };
-    });
+  } });
 
-  if (run('recovery')) await check(`ordinary running work is automatically resumed after ${suite === 'graceful-recovery' ? 'graceful shutdown' : 'forced daemon termination'}`, async () => {
+if (run('recovery')) checks.push({ name: `ordinary running work is automatically resumed after ${suite === 'graceful-recovery' ? 'graceful shutdown' : 'forced daemon termination'}`,
+  async run({ model }, { evidence }) {
     const id = await fixture.agent(), gate = model.holdNext();
     await fixture.send(id, 'ORDINARY_INTERRUPTED: reply without tools.');
     await waitFor(() => gate.requestId, 'ordinary model request is in flight', STEP_MS, fixture.waits);
     const before = await fixture.refresh(id); assert.equal(before.status, 'running');
     const old = await fixture.ledger(id), requests = model.count;
-    const diagnostics = report.checks.at(-1).evidence = { before, storedBefore: await storedAgent(id) };
+    const diagnostics = { before, storedBefore: await storedAgent(id) };
+    evidence(diagnostics);
     await fixture.restart({ abrupt: suite !== 'graceful-recovery', graceful: suite === 'graceful-recovery',
       onStopped: async () => { diagnostics.storedAfterStop = await storedAgent(id); } }); gate.release();
     const row = await scheduled(id), rows = await fixture.timeline(id), ledger = await fixture.ledger(id);
@@ -243,34 +215,42 @@ await runHarness(async scope => {
     assert.equal(model.count, requests + 1); assert.equal(compactCommands(rows).length, 0);
     await fixture.rpc('toggle', { agentId: id, enabled: false });
     return { row, launch: ledger.launchId, generations: { before: old.generation, after: ledger.generation }, automaticRecoveryRequests: model.count - requests };
-  });
+  } });
 
-  if (run('browser')) {
+// The browser checks share one page on one conversation: the first opens it on
+// the run's root scope, with the proxy it connects through.
+async function openBrowser(context, root) {
   const executablePath = option('--browser');
   assert(executablePath, 'Specify --browser /path/to/chromium for rendered reconnect tests');
   const loaded = await import(pathToFileURL(nativeTools.resolve('playwright-core')));
   const { chromium } = loaded.chromium ? loaded : loaded.default;
   // Registered before the browser, so the browser that connects through it closes first.
-  proxy = await scope.use('connection proxy', () => connectionProxy(fixture.target), started => started.close());
+  const proxy = await root.use('connection proxy', () => connectionProxy(fixture.target), started => started.close());
   // The run owns the signals, so the browser's own handlers stay off.
-  browser = await scope.use('browser', () => chromium.launch({ headless: true, executablePath: resolve(executablePath), args: ['--no-sandbox'],
+  const browser = await root.use('browser', () => chromium.launch({ headless: true, executablePath: resolve(executablePath), args: ['--no-sandbox'],
     handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }), launched => launched.close());
-  report.chromium = browser.version();
-  const screen = await browser.newPage();
-  try {
-  await withUiSession(screen, async (page) => {
-  page.setDefaultTimeout(60_000);
-  const id = await fixture.agent();
-  await fixture.turn(id, 'BROWSER_BASELINE: reply without tools.');
-  const baseline = await scheduled(id);
-  await page.goto(proxy.url, { waitUntil: 'domcontentloaded' });
-  await page.getByText('Auto Compact simulation', { exact: true }).first().click();
-  await page.screenshot({ path: join(reportDir, 'initial-conversation.png') });
-  await page.getByText(/^Compact \d+[msh]$/).first().click();
-  const panel = page.getByTestId(`compact-conversation-${id}`);
-  await panel.waitFor();
-  await page.evaluate(() => { window.__reconnectTestIdentity = 'same-document'; });
-  await check('disconnect removes stale countdown; reconnect shows changed schedule without reloading the page', async () => {
+  extra.chromium = browser.version();
+  context.screen = await browser.newPage();
+  return withUiSession(context.screen, async (page) => {
+    page.setDefaultTimeout(60_000);
+    const id = await fixture.agent();
+    await fixture.turn(id, 'BROWSER_BASELINE: reply without tools.');
+    const baseline = await scheduled(id);
+    await page.goto(proxy.url, { waitUntil: 'domcontentloaded' });
+    await page.getByText('Auto Compact simulation', { exact: true }).first().click();
+    await page.screenshot({ path: join(reportDir, 'initial-conversation.png') });
+    await page.getByText(/^Compact \d+[msh]$/).first().click();
+    const panel = page.getByTestId(`compact-conversation-${id}`);
+    await panel.waitFor();
+    await page.evaluate(() => { window.__reconnectTestIdentity = 'same-document'; });
+    return { proxy, page, panel, id, baseline };
+  });
+}
+if (run('browser')) checks.push({ name: 'disconnect removes stale countdown; reconnect shows changed schedule without reloading the page',
+  async run(context, { root }) {
+    context.browser = await openBrowser(context, root);
+    const { proxy, page, panel, id, baseline } = context.browser;
+    return withUiSession(page, async () => {
     assert.match(await panel.innerText(), /Compact in \d+[ms]/);
     proxy.offline();
     await fixture.rpc('skip', { agentId: id, revision: baseline.revision });
@@ -287,8 +267,10 @@ await runHarness(async scope => {
     await panel.getByRole('button', { name: 'Undo skip', exact: true }).click();
     await scheduled(id);
     return { offline, reconnected, disconnects: proxy.disconnects, sameDocument: true };
-  });
-  await check('compaction completing while disconnected replaces the old progress display after reconnect', async () => {
+    });
+  } }, { name: 'compaction completing while disconnected replaces the old progress display after reconnect',
+  async run({ model, browser: { proxy, page, panel, id } }) {
+    return withUiSession(page, async () => {
     await panel.getByText(/^Compact in \d+[ms]$/).waitFor();
     const gate = model.holdNext();
     await panel.getByRole('button', { name: 'Compact now', exact: true }).click();
@@ -308,29 +290,31 @@ await runHarness(async scope => {
     assert.equal(commands[0].item.clientMessageId, running.id);
     await page.screenshot({ path: join(reportDir, 'completed-reconnected.png') });
     return { operation: await operation(running.id), commands, body: await panel.innerText(), sameDocument: true };
-  });
-  });
-  } catch (error) {
-    // What the screen showed when the check failed, kept beside the failure;
-    // a screen that can no longer be read is kept too and replaces nothing.
-    if (!scope.signal.aborted) {
-      try {
-        await screen.screenshot({ path: join(reportDir, 'failure.png') });
-        report.failureBody = await screen.locator('body').innerText();
-      } catch (diagnosticError) {
-        report.diagnosticFailures = [inspect(diagnosticError, { depth: 6 })];
-      }
-    }
-    throw error;
-  }
-  }
-}, {
-  clock,
-  publish(outcome) {
-    Object.assign(report, reported(outcome));
-    report.requests = model?.requests; report.daemonStops = fixture?.stops ?? []; report.finishedAt = new Date(clock.wallNow()).toISOString();
-    writeReport(join(reportDir, 'report.json'), JSON.stringify(report, null, 2) + '\n');
-    if (report.error) console.error(report.error);
-    console.log(`${report.result.toUpperCase()}: ${report.checks.filter(c => c.result === 'passed').length}/${report.checks.length}; ${reportDir}/report.json`);
+    });
+  } });
+
+await runChecks({
+  name: 'restart-reconnect', reportDir, clock, extra, rootPrefix: 'paseo-restart-reconnect-',
+  async setup(scope, { temp }) {
+    await scope.use('native slot', () => acquireNativeSlot(clock), (release, { failed }) => (failed ? undefined : release()));
+    if (run('interrupted') || run('recovery')) assert.equal(process.platform, 'linux',
+      'This restart suite distinguishes Linux graceful shutdown and process-group SIGKILL; use --suite browser|hooks on other systems');
+    extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: 30_000, signal: scope.signal })).stdout.trim();
+    const model = await scope.use('model', () => startModel({ clock }), started => started.close());
+    extra.requests = model.requests;
+    fixture = await startFixture({ scope, root: temp, plugin, cliPackage, appVersion: version, binary, model, reportDir,
+      webUi: true, readyTimeoutMs: 240_000,
+      daemonEnv: minimalBuiltins ? { NODE_OPTIONS: `--experimental-loader=${pathToFileURL(join(here, 'minimal-builtins-loader.mjs')).href}` } : {},
+      recoverySettings: { resumeOnStartup: true, resumePrompt: 'RESTART_RECOVERY: reply without tools.' } });
+    extra.daemonStops = fixture.stops;
+    await fixture.settings({ idleMinutes: 55 });
+    return { model, temp };
+  },
+  checks,
+  // What the screen showed when a check failed, once a browser check opened it.
+  async diagnose({ screen }) {
+    if (!screen) return undefined;
+    await screen.screenshot({ path: join(reportDir, 'failure.png') });
+    return { body: await screen.locator('body').innerText() };
   },
 });

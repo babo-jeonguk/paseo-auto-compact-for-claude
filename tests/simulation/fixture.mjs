@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { exec, execFile } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdir, readFile, writeFile, rm, copyFile } from 'node:fs/promises';
 import { openSync, closeSync } from 'node:fs';
@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { PLUGIN, pluginLogOfRun } from '../e2e/common.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
+import { packageFiles } from './execution.mjs';
 import { hasExited, runCommand, spawnTracked, stopTree } from './process-tree.mjs';
 import { bounded, waitFor } from './scope.mjs';
 
@@ -24,21 +25,11 @@ export const notYetWritten = error => error.code === 'ENOENT';
 // yet. A ledger that stays unparsable times the read out with that as its cause.
 export const torn = error => error instanceof SyntaxError;
 const TORN_MS = 5000;
-// How long npm may take to list the package's files; it downloads nothing.
-const PACK_LIST_MS = 120_000;
-
 // Stage only the shipped package files (without node_modules or test files) so
 // Paseo compiles the plugin as a real user installation without devDependencies.
-export async function stagePlugin(source, target) {
-  // The shell resolves npm.cmd on Windows. Keep all paths out of the command.
-  const { stdout } = await promisify(exec)('npm pack --dry-run --ignore-scripts --json', {
-    cwd: source,
-    env: { ...process.env, npm_config_cache: join(dirname(target), 'npm-cache') },
-    windowsHide: true,
-    timeout: PACK_LIST_MS,
-  });
-  const [pack] = JSON.parse(stdout);
-  for (const { path } of pack.files) {
+export async function stagePlugin(run, source, target) {
+  const files = await packageFiles(run, source, { cache: join(dirname(target), 'npm-cache'), signal: run.signal });
+  for (const path of files) {
     const destination = join(target, path);
     await mkdir(dirname(destination), { recursive: true });
     await copyFile(join(source, path), destination);
@@ -345,7 +336,7 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
     await exclusive(start);
     if (install) await install(fixture);
     else {
-      const staged = await stagePlugin(plugin, join(root, 'plugin'));
+      const staged = await stagePlugin(scope.run, plugin, join(root, 'plugin'));
       assert.equal((await client.installDirectoryPlugin(staged)).status, 'running');
     }
     workspace = (await client.createWorkspace({ source: { kind: 'directory', path: root }, title: 'Auto Compact simulation' })).workspace;

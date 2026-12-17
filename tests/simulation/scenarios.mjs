@@ -538,7 +538,7 @@ export const scenarios = [
   },
   {
     name: 'an open state subscription hears a compaction start and finish, and a read after each event shows it',
-    async run({ fixture: f, model, scope }) {
+    async run({ fixture: f, model }, { scope }) {
       await f.settings({ idleMinutes: 50 });
       const id = await f.agent();
       const other = await f.agent();
@@ -583,7 +583,7 @@ export const scenarios = [
   },
   {
     name: 'a subscriber whose connection drops during a compaction reads the finished state once it reconnects',
-    async run({ fixture: f, model, scope }) {
+    async run({ fixture: f, model }, { scope }) {
       await f.settings({ idleMinutes: 50 });
       const id = await f.agent();
       await f.turn(id, 'RECONNECT_READY: reply without tools.');
@@ -732,7 +732,7 @@ export const scenarios = [
   },
   {
     name: 'a session whose observer never loads is missing only after a reply finishes, and Compact now is refused unsent',
-    async run({ fixture: f, model, scope }) {
+    async run({ fixture: f, model }, { scope }) {
       // Claude Code does not load Mods while hooks are disabled.
       await f.claudeSettings({ disableAllHooks: true });
       scope.add('Claude settings', () => f.claudeSettings({}));
@@ -820,7 +820,7 @@ export const scenarios = [
   },
   {
     name: 'a request the observer cannot read blocks a manual /compact until the conversation is reopened in a new launch',
-    async run({ fixture: f, model, expectedReports, scope }) {
+    async run({ fixture: f, model, expectedReports }, { scope }) {
       // The one fixed instruction a blocked /compact gives the user.
       const REOPEN = 'Auto Compact could not read its reservation. Reopen this conversation, then run /compact again.';
       const id = await f.agent();
@@ -942,7 +942,7 @@ export const scenarios = [
   },
   {
     name: 'a plugin restart keeps observing a live Claude session, and its next reply is scheduled',
-    async run({ fixture: f, scope }) {
+    async run({ fixture: f }, { scope }) {
       const id = await f.agent();
       const manifest = async () => JSON.parse(await readFile(join(f.home, 'plugin-data/auto-compact-for-claude/observers',
         createHash('sha256').update(id).digest('hex'), 'current.json'), 'utf8'));
@@ -1049,7 +1049,7 @@ export const scenarios = [
   },
   {
     name: 'an automatic reservation right after a pending thinking-level change fails promptly as a query restart',
-    async run({ fixture: f, model, scope }) {
+    async run({ fixture: f, model }, { scope }) {
       await f.settings({ idleMinutes: 1 });
       const id = await f.agent();
       scope.add('idle setting', () => f.settings({ idleMinutes: 50 }));
@@ -1157,7 +1157,7 @@ export const scenarios = [
   {
     name: 'timeline rewind retires a compacted turn and recovery reports its session change without resending',
     capability: timelineRewind,
-    async run({ fixture: f, model, scope }) {
+    async run({ fixture: f, model }, { scope }) {
       const id = await f.agent();
       scope.add('compaction off', () => f.rpc('toggle', { agentId: id, enabled: false }));
       await f.settings({ idleMinutes: 50 });
@@ -1245,7 +1245,7 @@ export const scenarios = [
   {
     name: 'switching Claude -> non-Claude -> Claude invalidates old reservations, blocks compaction on the other provider, and resumes fresh scheduling on return',
     capability: providerSwitching,
-    async run({ fixture: f, scope }) {
+    async run({ fixture: f }, { scope }) {
       if (typeof f.client.switchAgentProvider !== 'function')
         return { skipped: 'host does not support provider switching' };
 
