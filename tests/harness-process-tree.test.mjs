@@ -7,7 +7,8 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { CommandFailed, StopFailed, runCommand, spawnTracked, stopPid, stopTree } from './simulation/process-tree.mjs';
-import { Interrupted, TimedOut, realTimers } from './simulation/scope.mjs';
+import { realClock } from './simulation/real-clock.mjs';
+import { Interrupted, TimedOut } from './simulation/scope.mjs';
 import { drainer } from './support/drained.ts';
 import { held } from './support/gate.ts';
 import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
@@ -43,12 +44,12 @@ function fakeHost({ platform = 'linux', kill = () => {}, spawnSync } = {}) {
     kill: (pid, signal) => { kills.push([pid, signal]); return kill(pid, signal); },
   };
 }
-// What the stop functions need of a run: its timers, its sink for failures
+// What the stop functions need of a run: its clock, its sink for failures
 // with no caller, and the list its leak check reads.
 const setup = (hostOptions) => {
   const timers = fakeTimers();
   const notes = [];
-  const run = { timers, note: failure => notes.push(failure), leaks: [] };
+  const run = { clock: timers, note: failure => notes.push(failure), leaks: [] };
   return { timers, notes, run, host: fakeHost(hostOptions) };
 };
 const killsGroup = host => (pid, signal) => { if (signal === 'SIGKILL') host.children[0].finish(null, 'SIGKILL'); };
@@ -330,7 +331,7 @@ test('a shell command takes a fixed string and no arguments', async () => {
 test('a real detached child is stopped through its group', { skip: process.platform === 'win32' }, async (t) => {
   const child = await cleanupScope(t).spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { timeout: 30_000, stdio: 'ignore' });
   const tracked = { child, pid: child.pid, exited: new Promise(resolve => { child.once('exit', resolve); }) };
-  const outcome = await stopTree({ timers: realTimers, note: failure => assert.fail(failure.error), leaks: [] }, 'sleeper', tracked,
+  const outcome = await stopTree({ clock: realClock, note: failure => assert.fail(failure.error), leaks: [] }, 'sleeper', tracked,
     { graceMs: 0, forceMs: 5000 });
   assertSame(outcome, { requested: 'none', graceful: false, forced: 'sent', exited: true });
 });

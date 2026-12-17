@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 import { DeadlineExceeded, Stopped } from '../server/deadline.ts';
-import { Interrupted, TimedOut, bounded, runHarness } from './simulation/scope.mjs';
+import { Interrupted, TimedOut, bounded, pause, runHarness, waitFor } from './simulation/scope.mjs';
 import { drainer } from './support/drained.ts';
 import { gate, held } from './support/gate.ts';
 import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
@@ -30,7 +30,7 @@ function start(work, options = {}) {
   const timers = fakeTimers();
   const host = fakeProcess();
   const published = [];
-  const done = runHarness(work, { timers, process: host, publish: outcome => { published.push(outcome); }, ...options });
+  const done = runHarness(work, { clock: timers, process: host, publish: outcome => { published.push(outcome); }, ...options });
   return { timers, host, published, done };
 }
 
@@ -138,7 +138,7 @@ test('an interrupt never cuts a release, and a second signal exits at once with 
   const waiting = gate(cleanupScope(t));
   const { done, host } = start(async scope => {
     scope.add('slow release', () => releasing.pass());
-    await bounded('step', () => waiting.pass(), { ms: 60_000, signal: scope.signal, timers: scope.run.timers, note: scope.run.note });
+    await bounded('step', () => waiting.pass(), { ms: 60_000, signal: scope.signal, clock: scope.run.clock, note: scope.run.note });
   });
   await waiting.reached;
   host.emit('SIGTERM');
@@ -155,7 +155,7 @@ test('after an interrupt the post-release checks and retention are skipped, and 
   const waiting = gate(cleanupScope(t));
   const ran = [];
   const { done, host } = start(async scope => {
-    await bounded('step', () => waiting.pass(), { ms: 60_000, signal: scope.signal, timers: scope.run.timers, note: scope.run.note });
+    await bounded('step', () => waiting.pass(), { ms: 60_000, signal: scope.signal, clock: scope.run.clock, note: scope.run.note });
   }, { postRelease: () => { ran.push('post-release'); }, leakCheck: () => { ran.push('leak'); }, retention: () => { ran.push('retention'); } });
   await waiting.reached;
   host.emit('SIGINT');
@@ -178,7 +178,7 @@ test('the end runs post-release checks, the leak check and retention in order, a
 test('work left behind at a deadline is not followed: its own failure is noted, the abort it honours is not', async (t) => {
   const timers = fakeTimers();
   const notes = [];
-  const options = { ms: 1000, timers, note: failure => notes.push(failure) };
+  const options = { ms: 1000, clock: timers, note: failure => notes.push(failure) };
   const late = held(cleanupScope(t));
   const failing = bounded('read', () => late.promise, options);
   // Work that honours its signal rejects with the reason, or with an AbortError carrying it.
@@ -203,7 +203,7 @@ test('work that fails in time reaches its caller alone, also when it fails with 
   const timers = fakeTimers();
   // The plugin's own deadline and stop errors are what the wait underneath ends with, so they are the ones to tell apart.
   for (const inner of [new TimedOut('inner', 5), new DeadlineExceeded(), new Stopped()]) {
-    await assert.rejects(bounded('outer', async () => { throw inner; }, { ms: 1000, timers, note: () => assert.fail('nothing is left behind') }),
+    await assert.rejects(bounded('outer', async () => { throw inner; }, { ms: 1000, clock: timers, note: () => assert.fail('nothing is left behind') }),
       sameAs(inner));
   }
   assert.equal(timers.pending, 0);
@@ -214,7 +214,7 @@ test('a wait that starts after the interrupt rejects with it and never starts it
   const controller = new AbortController();
   const reason = new Interrupted('SIGINT');
   controller.abort(reason);
-  await assert.rejects(bounded('step', () => assert.fail('not started'), { ms: 1000, signal: controller.signal, timers, note: () => {} }),
+  await assert.rejects(bounded('step', () => assert.fail('not started'), { ms: 1000, signal: controller.signal, clock: timers, note: () => {} }),
     sameAs(reason));
   assert.equal(timers.pending, 0);
 });
@@ -289,4 +289,39 @@ test('a signal after the reports are written exits at once with 130', async () =
   await done;
   host.emit('SIGINT');
   assert.deepEqual(host.exits, [0, 130]);
+});
+
+// Every wait and the run itself read time from the clock they are given: one
+// started without it fails at once and starts nothing.
+test('a wait or a run started without a clock throws a TypeError and starts nothing', async () => {
+  let started = false;
+  const work = async () => { started = true; };
+  await assert.rejects(bounded('step', work, { ms: 1000, note: () => {} }), TypeError);
+  await assert.rejects(waitFor(work, 'row', 1000, { note: () => {} }), TypeError);
+  await assert.rejects(pause(1000, {}), TypeError);
+  const host = fakeProcess();
+  await assert.rejects(runHarness(work, { process: host, publish: () => {} }), TypeError);
+  assert.equal(started, false);
+  assert.deepEqual(host.exits, []);
+});
+
+test('an interrupt during a release leaves that release, the later stop, the leak check and the reports running, and keeps the root', async (t) => {
+  const drained = drainer();
+  const releasing = gate(cleanupScope(t));
+  const ran = [];
+  const { done, host, published } = start(async scope => {
+    scope.add('daemon stop', signalState => { ran.push(['daemon stop', signalState]); });
+    scope.add('browser close', async () => { await releasing.pass(); ran.push('browser closed'); });
+  }, { postRelease: () => { ran.push('post-release'); }, leakCheck: () => { ran.push('leak'); },
+    retention: () => { ran.push('retention'); } });
+  await releasing.reached;
+  host.emit('SIGINT');
+  await drained();
+  assert.deepEqual(host.exits, [], 'the interrupt does not end the run while a release runs');
+  releasing.release();
+  const outcome = await done;
+  assert.deepEqual(ran, ['browser closed', ['daemon stop', { failed: false }], 'leak']);
+  assertSame(outcome, { result: 'failed', interrupted: 'SIGINT', failures: [] });
+  assertSame(published, [outcome]);
+  assert.deepEqual(host.exits, [1]);
 });

@@ -14,7 +14,7 @@ const coded = (code) => Object.assign(new Error(code), { code });
 const setup = () => {
   const timers = fakeTimers();
   const notes = [];
-  return { timers, notes, options: { timers, note: failure => notes.push(failure) } };
+  return { timers, notes, options: { clock: timers, note: failure => notes.push(failure) } };
 };
 
 test('an error the caller did not name rejects at once', async () => {
