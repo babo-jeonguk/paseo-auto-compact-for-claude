@@ -11,7 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { runChecks } from '../simulation/checks.mjs';
-import { startFixture, waitFor } from '../simulation/fixture.mjs';
+import { WaitTimedOut, startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { hasExited, runCommand, spawnTracked, stopTree } from '../simulation/process-tree.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
@@ -70,6 +70,10 @@ const PILL_HOLD_MS = 8 * SECOND_MS;
 const SELECT_SETTLE_MS = 30 * SECOND_MS;
 // How long an element of the app or the plugin may take to appear.
 const SCREEN_MS = 2 * MINUTE_MS;
+// How long a tapped pill may take to show its popover before the run taps it once
+// more. The popover shows by the first screen read after a tap that lands; a
+// later one would be closed by the second tap, which the screen wait then reports.
+const POPOVER_MS = 20 * SECOND_MS;
 // How long the app may take to connect to the daemon after it starts.
 const CONNECT_MS = 3 * MINUTE_MS;
 // How long a compaction started on the device may take to its recorded
@@ -83,7 +87,7 @@ const VERSION_MS = 30 * SECOND_MS;
 // A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
 const DAEMON_READY_MS = 4 * MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
-const extra = { to: TO, source: SOURCE, apk, anrDismissed: 0, blocked: [],
+const extra = { to: TO, source: SOURCE, apk, anrDismissed: 0, pillRetaps: [], blocked: [],
   model: 'synthetic-loopback; no paid model requests', requests: [] };
 const NOTIFICATIONS = 'android.permission.POST_NOTIFICATIONS';
 // What setup starts, which the checks use, and the emulator the connect check boots.
@@ -161,6 +165,20 @@ const labelled = label => tree => [...allNodes(tree)].find(n => [n.text, n.desc]
 const control = name => tree => nodeById(tree, CONTROL_IDS[name]);
 // The plugin's composer pill, by its accessibility description, the pill title.
 const pill = tree => pillOf(tree, PILL_TITLE)?.node ?? null;
+// Opens the pill's popover. A busy emulator can lose a tap (a System UI dialog
+// takes it), which looks like a popover that never opens; a user taps again, and
+// so does the run, once, recording it in `pillRetaps`.
+async function openPopover(what, signal) {
+  await tap(pill, what, signal);
+  try {
+    return await find(control('header'), `the popover after tapping ${what}`, signal, POPOVER_MS);
+  } catch (error) {
+    if (!(error instanceof WaitTimedOut)) throw error;
+  }
+  extra.pillRetaps.push(what);
+  await tap(pill, `${what}, again`, signal);
+  return find(control('header'), `the popover after tapping ${what} again`, signal);
+}
 const lastCompaction = tree => [...allNodes(tree)].find(n => /^Last compaction: /.test(n.text)) ?? null;
 // The field itself, not its visible label of the same name.
 async function type(label, value, signal) {
@@ -253,7 +271,7 @@ const checks = [
   } },
   { name: 'Skip and Undo in the native sheet update the daemon', async run(context, { scope }) {
     const { signal } = scope;
-    await tap(pill, 'the plugin pill', signal);
+    await openPopover('the plugin pill', signal);
     await tap(control('skip'), 'Skip', signal);
     await waitFor(async () => (await fixture.row(state.id)).status === 'skipped', 'skip on the daemon', STEP_MS,
       { ...fixture.waits, signal });
@@ -290,7 +308,7 @@ const checks = [
     await launch(signal);
     await find(labelled('Open menu'), 'the reconnected app', signal, CONNECT_MS);
     await openConversation(signal);
-    await tap(pill, 'the plugin pill after restart', signal);
+    await openPopover('the plugin pill after restart', signal);
     await find(lastCompaction, 'the last compaction after restart', signal);
     await shot('after-app-restart', signal);
     assert.deepEqual((await fixture.rpc('operation', { operationId: state.operation.id })).operation, state.operation);
