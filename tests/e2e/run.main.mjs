@@ -5,19 +5,19 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
-import { access, mkdir, mkdtemp, readFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { tmpdir, release } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { runChecks } from '../simulation/checks.mjs';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
+import { requiredCapabilities } from '../simulation/paseo-versions.mjs';
 import { scenarios } from '../simulation/scenarios.mjs';
 import { runCommand } from '../simulation/process-tree.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
-import { runHarness } from '../simulation/scope.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
-import { cliPackagePath, checkPluginReports, installedPlugin, parseOptions, PLUGIN, publishReport, refusingProxy, remoteRevision,
-  revisionOf, runChecks, SOURCE as DEFAULT_SOURCE, stderrOf, removeRoot } from './common.mjs';
+import { cliPackagePath, checkPluginReports, installedPlugin, parseOptions, PLUGIN, refusingProxy, remoteRevision,
+  revisionOf, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
@@ -31,8 +31,6 @@ const LONG = ['real automatic timer', 'overdue reservation'];
 const selected = arg('--min') === '1' ? scenarios.filter(s => !LONG.some(name => s.name.includes(name))) : scenarios;
 
 const reportDir = join(resolve(arg('--report-dir')), `${process.platform}-paseo-${PASEO}`);
-await mkdir(reportDir, { recursive: true });
-const root = await mkdtemp(join(tmpdir(), 'Auto Compact e2e 한글 '));
 // The run's clock: every wait, stamp and duration of this run reads it.
 const clock = realClock;
 // How long a check waits for one step of the daemon, the app or the plugin
@@ -42,44 +40,48 @@ const STEP_MS = 45 * SECOND_MS;
 // How long a plugin update may take to run the new revision: Paseo fetches
 // it from GitHub, installs its dependencies and restarts the plugin.
 const UPDATE_MS = 2 * MINUTE_MS;
-const report = { startedAt: new Date(clock.wallNow()).toISOString(), result: 'running', platform: process.platform, arch: process.arch,
-  osRelease: release(), node: process.version, from: FROM, to: TO, source: SOURCE, revisions: {}, checks: [],
-  model: 'synthetic-loopback; no paid model requests', root };
-const checks = [];
-const check = (name, run) => checks.push({ name, run });
-let fixture, model, context;
+// How long a tool may take to print its version.
+const VERSION_MS = 30 * SECOND_MS;
+// A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
+const DAEMON_READY_MS = 4 * MINUTE_MS;
+// The runner's own report fields, filled as the run learns them.
+const extra = { from: FROM, to: TO, source: SOURCE, revisions: {}, paseo: null, claude: null, git: null, blocked: [],
+  model: 'synthetic-loopback; no paid model requests', requests: [] };
 
 // ---- helpers --------------------------------------------------------------------------------------
-const statePath = () => join(fixture.home, 'plugin-data', PLUGIN, 'state.json');
-const readState = async () => JSON.parse(await readFile(statePath(), 'utf8'));
-const plugin = () => installedPlugin(fixture);
-async function moveTo(ref, key) {
-  const before = revisionOf(await plugin());
+const statePath = fixture => join(fixture.home, 'plugin-data', PLUGIN, 'state.json');
+const readState = async fixture => JSON.parse(await readFile(statePath(fixture), 'utf8'));
+// Moves the installed plugin to `ref` and records the revision it runs, which
+// must be the one GitHub resolves `ref` to.
+async function moveTo({ fixture }, scope, ref, key) {
+  const before = revisionOf(await installedPlugin(fixture));
   const output = await fixture.paseo('plugin', 'update', PLUGIN, '--ref', ref, '--yes');
   const info = await waitFor(async () => {
-    const current = await plugin();
+    const current = await installedPlugin(fixture);
     return current.status === 'running' && revisionOf(current) !== before ? current : null;
   }, `plugin running at ${ref}`, UPDATE_MS, fixture.waits);
-  report.revisions[key] = revisionOf(info);
-  const expected = await remoteRevision(SOURCE, ref);
-  if (expected) assert.equal(report.revisions[key], expected, `installed revision for ${ref}`);
+  extra.revisions[key] = revisionOf(info);
+  const expected = await remoteRevision(scope.run, SOURCE, ref);
+  if (expected) assert.equal(extra.revisions[key], expected, `installed revision for ${ref}`);
   return output;
 }
 
 // ---- 1. install the release a user has ------------------------------------------------------------
+const checks = [];
+// What the older release wrote, which the later checks find again.
 const legacy = {};
-check(`install ${FROM} from GitHub with paseo plugin install`, async () => {
-  const info = await plugin();
+checks.push({ name: `install ${FROM} from GitHub with paseo plugin install`, async run({ fixture }, { scope }) {
+  const info = await installedPlugin(fixture);
   assert.equal(info.status, 'running', JSON.stringify(info));
-  report.revisions.from = revisionOf(info);
-  const expected = await remoteRevision(SOURCE, FROM);
-  if (expected) assert.equal(report.revisions.from, expected, `installed revision for ${FROM}`);
+  extra.revisions.from = revisionOf(info);
+  const expected = await remoteRevision(scope.run, SOURCE, FROM);
+  if (expected) assert.equal(extra.revisions.from, expected, `installed revision for ${FROM}`);
   assert.deepEqual((await fixture.rpc('list')).rows, []);
   assert.equal((await fixture.settings()).enabled, true);
-});
+} });
 
 // ---- 2. data the older release writes ------------------------------------------------------------
-check(`${FROM} records settings, a reservation, a conversation OFF and a completed Compact now`, async () => {
+checks.push({ name: `${FROM} records settings, a reservation, a conversation OFF and a completed Compact now`, async run({ fixture, model }) {
   // Settings a user changed, which the update must keep. Excluding a provider no scenario uses
   // leaves the Claude conversations below unaffected.
   legacy.defaults = await fixture.settings();
@@ -101,19 +103,20 @@ check(`${FROM} records settings, a reservation, a conversation OFF and a complet
     await waitFor(async () => (await fixture.row(legacy.compacted)).latestOperation?.state === 'succeeded', `${FROM} Compact now`, STEP_MS, fixture.waits);
   }
   assert.equal(model.count, requests + 1);
-  const state = await readState();
+  const state = await readState(fixture);
   assert.equal(state.version, 1);
   assert(state.disabled.includes(legacy.off));
   // A release with durable operations already records them; the update keeps them instead of migrating.
   legacy.durable = Array.isArray(state.operations);
   legacy.operations = state.operations?.length ?? 0;
   legacy.requests = model.count;
-});
+} });
 
 // ---- 3. update to the version under test -----------------------------------------------------------
-check(`update to ${TO} keeps state v1, settings, policy, reservation and compaction history`, async () => {
-  await moveTo(TO, 'to');
-  const state = await waitFor(async () => { const s = await readState(); return Array.isArray(s.operations) ? s : null; }, 'operation history', STEP_MS, fixture.waits);
+checks.push({ name: `update to ${TO} keeps state v1, settings, policy, reservation and compaction history`, async run(context, { scope }) {
+  const { fixture, model } = context;
+  await moveTo(context, scope, TO, 'to');
+  const state = await waitFor(async () => { const s = await readState(fixture); return Array.isArray(s.operations) ? s : null; }, 'operation history', STEP_MS, fixture.waits);
   assert.equal(state.version, 1, 'additive fields keep the version the release reads');
   assert.deepEqual(await fixture.settings(), legacy.settings, 'settings survive');
   assert.equal((await fixture.row(legacy.off)).enabled, false, 'conversation OFF survives');
@@ -162,19 +165,19 @@ check(`update to ${TO} keeps state v1, settings, policy, reservation and compact
   for (const id of Object.values(legacy).filter(v => typeof v === 'string'))
     await fixture.rpc('toggle', { agentId: id, enabled: false });
   await fixture.settings(legacy.defaults);
-});
+} });
 
 // ---- 4. main features on the updated install --------------------------------------------------------
-// What a scenario registers with its scope is released when it ends, however it ends.
-for (const scenario of selected)
-  check(scenario.name, scope => scope.within(own => { context.scope = own; return scenario.run(context); }));
+// Each scenario runs as the simulation runs it, in its own scope, with its capability.
+checks.push(...selected);
 
 // ---- 5. rollback and roll forward ----------------------------------------------------------------
-check(`rollback to ${FROM} keeps working on this state and sees what was compacted`, async () => {
+checks.push({ name: `rollback to ${FROM} keeps working on this state and sees what was compacted`, async run(context, { scope }) {
+  const { fixture, model } = context;
   // Scenario reservations could legitimately fall due during the rollback; keep the host quiet.
   await fixture.settings({ enabled: false });
   const requests = model.count;
-  await moveTo(FROM, 'rollback');
+  await moveTo(context, scope, FROM, 'rollback');
   assert(Array.isArray((await fixture.rpc('list')).rows), `${FROM} reads the state`);
   // The daemon restart scenario left these conversations unopened; open them like a user would.
   const row = async id => { await fixture.client.refreshAgent(id); return waitFor(() => fixture.row(id), `${FROM} row ${id}`, STEP_MS, fixture.waits); };
@@ -183,12 +186,13 @@ check(`rollback to ${FROM} keeps working on this state and sees what was compact
   for (const id of [legacy.compacted, legacy.fresh])
     assert.equal((await row(id)).status, 'completed', `${FROM} sees the earlier compaction of ${id}`);
   assert.equal(model.count, requests, `${FROM} sends nothing`);
-});
-check(`updating to ${TO} again restores operation without replay`, async () => {
+} });
+checks.push({ name: `updating to ${TO} again restores operation without replay`, async run(context, { scope }) {
+  const { fixture, model } = context;
   const requests = model.count;
-  await moveTo(TO, 'forward');
+  await moveTo(context, scope, TO, 'forward');
   assert(Array.isArray((await fixture.rpc('list')).rows), 'list after roll forward');
-  assert((await readState()).disabled.includes(legacy.off), 'conversation OFF survives rollback');
+  assert((await readState(fixture)).disabled.includes(legacy.off), 'conversation OFF survives rollback');
   // The daemon restart scenario left this conversation unopened; open it like a user would.
   await fixture.client.refreshAgent(legacy.off);
   assert.equal((await waitFor(() => fixture.row(legacy.off), 'reopened OFF conversation', STEP_MS, fixture.waits)).enabled, false);
@@ -202,44 +206,46 @@ check(`updating to ${TO} again restores operation without replay`, async () => {
   assert.equal(fresh.status, 'completed');
   assert.equal(model.count, requests);
   await fixture.settings({ enabled: true });
-});
+} });
 
 // ---- 6. plugin log ------------------------------------------------------------------------------
-check('the plugin log holds exactly the reports the scenarios declared', async () => {
-  checkPluginReports(stderrOf(await fixture.pluginLog()), context.expectedReports, report);
-});
+checks.push({ name: 'the plugin log holds exactly the reports the scenarios declared', async run({ fixture, expectedReports }) {
+  checkPluginReports(stderrOf(await fixture.pluginLog()), expectedReports, extra);
+} });
 
 // ---- run ----------------------------------------------------------------------------------------
-await runHarness(async scope => {
-  assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
-  assert.equal(process.platform, arg('--expect-platform'), 'Native OS mismatch: run this using that OS\'s Node executable');
-  const tools = createRequire(join(resolve(arg('--tools')), 'package.json'));
-  const cliPackage = cliPackagePath(tools, PASEO);
-  report.paseo = JSON.parse(await readFile(cliPackage, 'utf8')).version;
-  assert.equal(report.paseo, PASEO);
-  let binary = arg('--claude');
-  if (!binary) binary = join(dirname(tools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
-    process.platform === 'win32' ? 'claude.exe' : 'claude');
-  await access(binary);
-  const version = (name, command) => runCommand(scope.run, name, command, ['--version'], { timeout: 30_000, signal: scope.signal });
-  report.claude = (await version('claude --version', binary)).stdout.trim();
-  report.git = (await version('git --version', 'git')).stdout.trim();
-  console.log(`E2E ${process.platform}/${process.arch}; Node ${process.version}; Paseo ${report.paseo}; Claude ${report.claude}; ${FROM} -> ${TO}`);
-
-  report.blocked = [];
-  const proxy = await scope.use('refusing proxy', () => refusingProxy(report.blocked), started => started.close());
-  model = await startModel({ owner: scope.run, clock });
-  // A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
-  fixture = await startFixture({ scope, root, plugin: null, cliPackage, appVersion: report.paseo, binary, model, reportDir,
-    readyTimeoutMs: 240_000, providerEnv: proxy.env,
-    install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', FROM, '--json'); } });
-  context = { fixture, model, expectedReports: [] };
-  await runChecks(checks, report, scope);
-}, {
-  clock,
-  // The temporary root goes only after a run with no failure; a failed run keeps it for inspection.
-  retention: async () => { await removeRoot(root); delete report.root; },
-  publish(outcome) {
-    publishReport(report, checks, outcome, { clock, reportDir, model, refused: `${report.blocked?.length ?? 0} refused connections` });
+await runChecks({
+  name: 'e2e', reportDir, clock, extra, rootPrefix: 'Auto Compact e2e 한글 ',
+  required: requiredCapabilities.get(PASEO) ?? new Set(),
+  async setup(scope, { temp }) {
+    assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
+    assert.equal(process.platform, arg('--expect-platform'), 'Native OS mismatch: run this using that OS\'s Node executable');
+    const tools = createRequire(join(resolve(arg('--tools')), 'package.json'));
+    const cliPackage = cliPackagePath(tools, PASEO);
+    extra.paseo = JSON.parse(await readFile(cliPackage, 'utf8')).version;
+    assert.equal(extra.paseo, PASEO);
+    let binary = arg('--claude');
+    if (!binary) binary = join(dirname(tools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
+      process.platform === 'win32' ? 'claude.exe' : 'claude');
+    await access(binary);
+    const version = (name, command) => runCommand(scope.run, name, command, ['--version'], { timeout: VERSION_MS, signal: scope.signal });
+    extra.claude = (await version('claude --version', binary)).stdout.trim();
+    extra.git = (await version('git --version', 'git')).stdout.trim();
+    console.log(`E2E ${process.platform}/${process.arch}; Node ${process.version}; Paseo ${extra.paseo}; Claude ${extra.claude}; ${FROM} -> ${TO}`);
+    const proxy = await scope.use('refusing proxy', () => refusingProxy(extra.blocked), started => started.close());
+    const model = await startModel({ owner: scope.run, clock });
+    extra.requests = model.requests;
+    const fixture = await startFixture({ scope, root: temp, plugin: null, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
+      readyTimeoutMs: DAEMON_READY_MS, providerEnv: proxy.env,
+      install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', FROM, '--json'); } });
+    return { fixture, model, expectedReports: [] };
+  },
+  checks,
+  // What the conversation looked like when a scenario failed, read while the
+  // daemon is still up.
+  async diagnose({ fixture, id }) {
+    if (!id) return undefined;
+    return { row: await fixture.row(id),
+      lastAssistant: (await fixture.timeline(id)).findLast(e => e.item.type === 'assistant_message')?.item.text };
   },
 });

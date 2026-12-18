@@ -1,23 +1,17 @@
-// Helpers shared by the E2E scripts: options, the refusing proxy, the check
-// loop and its report, the installed plugin and its GitHub revision, and the
-// plugin's own stderr in daemon logs.
+// Helpers shared by the E2E scripts: options, the refusing proxy, the installed
+// plugin and its GitHub revision, and the plugin's own stderr in daemon logs.
+// Their check loop and report are the simulation's (tests/simulation/checks.mjs).
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { readFile, rm } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { paseoPackages } from '../simulation/paseo-versions.mjs';
-import { reported, writeReport } from '../simulation/scope.mjs';
+import { runCommand } from '../simulation/process-tree.mjs';
 import { MINUTE_MS } from '../../shared/units.ts';
 
 export const PLUGIN = 'auto-compact-for-claude';
 
-// Removes a passing run's temporary root; the retries give a Windows handle
-// that closes late time to go.
-export const removeRoot = root => rm(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 400 });
 export const SOURCE = 'git:babo-jeonguk/paseo-auto-compact-for-claude';
 
 // `--name value` pairs over `defaults`. Options in `required` ([name, hint]) have
@@ -69,51 +63,6 @@ export async function refusingProxy(blocked) {
   };
 }
 
-// Runs a script's checks in order into `report.checks` and stops at the first
-// failure. Each check gets the run's scope. `diagnose` records what the run
-// looked like when a check failed (a screenshot); its own failure is kept on
-// the report beside the check's and does not replace it.
-export async function runChecks(checks, report, scope, { diagnose } = {}) {
-  for (const { name, run } of checks) {
-    // No check starts once the run is interrupted.
-    scope.signal.throwIfAborted();
-    const started = scope.run.clock.now();
-    console.log(`RUN  ${name}`);
-    try {
-      await run(scope);
-      report.checks.push({ name, result: 'passed', durationMs: scope.run.clock.now() - started });
-      console.log(`PASS ${name}`);
-    } catch (error) {
-      report.checks.push({ name, result: 'failed', durationMs: scope.run.clock.now() - started, error: String(error.stack ?? error) });
-      if (diagnose && !scope.signal.aborted) {
-        try {
-          await diagnose();
-        } catch (diagnosticError) {
-          report.diagnosticFailures = [String(diagnosticError.stack ?? diagnosticError)];
-        }
-      }
-      throw error;
-    }
-  }
-}
-
-// A script's one report of a finished run (the `publish` of its run): the
-// outcome, each daemon start and every stop attempt, the checks that
-// did not run, report.json and the closing line. `clock` is the run's.
-export function publishReport(report, checks, outcome, { clock, reportDir, model, refused }) {
-  Object.assign(report, reported(outcome));
-  report.requests = model?.count ?? 0;
-  report.daemonStarts = outcome.evidence.daemonStarts;
-  report.daemonStops = outcome.evidence.daemonStops;
-  report.finishedAt = new Date(clock.wallNow()).toISOString();
-  report.checks.push(...checks.slice(report.checks.length).map(({ name }) => ({ name, result: 'not-run' })));
-  const path = join(reportDir, 'report.json');
-  writeReport(path, JSON.stringify(report, null, 2) + '\n');
-  if (report.result !== 'passed') console.error(report.error);
-  console.log(`${report.result.toUpperCase()}: ${report.checks.filter(c => c.result === 'passed').length}/${checks.length}; ` +
-    `${report.requests} synthetic model requests; ${refused}; ${path}`);
-}
-
 export async function installedPlugin(fixture) {
   const listed = JSON.parse(await fixture.paseo('plugin', 'ls', PLUGIN, '--json'));
   return Array.isArray(listed) ? listed.find(p => p.id === PLUGIN) ?? listed[0] : listed;
@@ -123,11 +72,14 @@ export const revisionOf = info => info?.installation?.currentRevision ?? info?.c
 // How long GitHub may take to answer one ls-remote.
 const LS_REMOTE_MS = MINUTE_MS;
 
-// The commit GitHub resolves `ref` to, or null for a non-GitHub source.
-export async function remoteRevision(source, ref) {
+// The commit GitHub resolves `ref` to, or null for a non-GitHub source. The
+// query runs as one of the run's commands, so the run's signal and its limit
+// stop it.
+export async function remoteRevision(run, source, ref) {
   if (!source.startsWith('git:')) return null;
-  const { stdout } = await promisify(execFile)('git', ['ls-remote', `https://github.com/${source.slice(4)}.git`, ref, `${ref}^{}`],
-    { windowsHide: true, timeout: LS_REMOTE_MS, cwd: tmpdir() });
+  const { stdout } = await runCommand(run, 'git ls-remote', 'git',
+    ['ls-remote', `https://github.com/${source.slice(4)}.git`, ref, `${ref}^{}`],
+    { timeout: LS_REMOTE_MS, signal: run.signal, cwd: tmpdir() });
   const rows = stdout.trim().split('\n').filter(Boolean).map(line => line.split('\t'));
   return (rows.find(([, name]) => name.endsWith('^{}')) ?? rows[0])?.[0] ?? null;
 }

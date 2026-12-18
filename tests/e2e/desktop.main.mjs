@@ -3,30 +3,27 @@
 // GitHub and driven in the app window through the Chrome DevTools protocol. Simulated: model
 // responses only (tests/simulation/model.mjs); other Claude traffic goes to a refusing proxy.
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
-import { access, mkdir, mkdtemp, readFile, readdir, readlink, rm, writeFile } from 'node:fs/promises';
+import { access, readFile, readdir, readlink, rm, writeFile } from 'node:fs/promises';
 import { closeSync, openSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
-import { tmpdir, release } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { notYetWritten, startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { withUiSession } from '../simulation/ui.mjs';
-import { hasExited, pidAlive as alive, stopTree } from '../simulation/process-tree.mjs';
+import { CommandFailed, hasExited, pidAlive as alive, runCommand, stopTree } from '../simulation/process-tree.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
-import { TimedOut, bounded, runHarness } from '../simulation/scope.mjs';
+import { TimedOut, bounded } from '../simulation/scope.mjs';
+import { runChecks } from '../simulation/checks.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
-import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, pluginStderr as stderrOf, publishReport, refusingProxy,
-  remoteRevision, revisionOf, runChecks, SOURCE as DEFAULT_SOURCE, removeRoot } from './common.mjs';
+import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, pluginStderr as stderrOf, refusingProxy,
+  remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
 const isWin = process.platform === 'win32';
-const run = promisify(execFile);
 const arg = parseOptions('desktop.mjs', [['--paseo', '0.16.2'], ['--to', 'main'], ['--app', ''],
   ['--source', DEFAULT_SOURCE], ['--expect-platform', process.platform],
   ['--claude', ''], ['--tools', simulation], ['--report-dir', join(resolve(here, '../..'), 'test-results', 'e2e')]],
@@ -37,8 +34,6 @@ const appDir = resolve(arg('--app'));
 const appExecutable = join(appDir, isWin ? 'Paseo.exe' : 'Paseo');
 
 const reportDir = join(resolve(arg('--report-dir')), `desktop-${process.platform}-paseo-${PASEO}`);
-await mkdir(reportDir, { recursive: true });
-const root = await mkdtemp(join(tmpdir(), 'Auto Compact desktop 한글 '));
 // The run's clock: every wait, stamp and duration of this run reads it.
 const clock = realClock;
 // How long a check waits for one step of the daemon, the app or the plugin
@@ -53,12 +48,15 @@ const UI_MS = MINUTE_MS;
 const COMPACTION_MS = 2 * MINUTE_MS;
 // How long the app's runtime may take to report its versions.
 const RUNTIME_QUERY_MS = MINUTE_MS;
-const report = { startedAt: new Date(clock.wallNow()).toISOString(), result: 'running', platform: process.platform, arch: process.arch,
-  osRelease: release(), node: process.version, to: TO, source: SOURCE, app: appDir, checks: [], appStartupRetries: [],
-  model: 'synthetic-loopback; no paid model requests', root };
+// How long a tool may take to print its version.
+const VERSION_MS = 30 * SECOND_MS;
+// The runner's own report fields, filled as the run learns them.
+const extra = { to: TO, source: SOURCE, app: appDir, appStartupRetries: [], blocked: [], appBlocked: [],
+  model: 'synthetic-loopback; no paid model requests', requests: [] };
 const checks = [];
 const check = (name, fn) => checks.push({ name, run: fn });
-let fixture, model, appProxy, playwright, desktop;
+// What setup starts, which the checks use: the run, its temporary root, and the app's parts.
+let harness, root, fixture, model, appProxy, playwright, desktop;
 
 // ---- desktop app ----------------------------------------------------------------------------------
 const pidFile = () => join(fixture?.home ?? join(root, 'paseo'), 'paseo.pid');
@@ -79,11 +77,11 @@ const DAEMON_GRACE_MS = 15 * SECOND_MS;
 async function endDaemon(pid) {
   if (isWin) {
     try {
-      await run(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/taskkill.exe'), ['/PID', String(pid), '/T', '/F'],
-        { windowsHide: true, timeout: INSPECT_MS });
+      await runCommand(harness, 'taskkill', join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/taskkill.exe'),
+        ['/PID', String(pid), '/T', '/F'], { timeout: INSPECT_MS });
     } catch (error) {
       // taskkill exits with a code when the daemon went before it; a taskkill that was cut or could not run is a failure.
-      if (typeof error.code !== 'number' || error.killed || alive(pid)) throw error;
+      if (!(error instanceof CommandFailed) || error.cut || typeof error.code !== 'number' || alive(pid)) throw error;
     }
     return;
   }
@@ -93,8 +91,8 @@ async function endDaemon(pid) {
 }
 async function executableOf(pid) {
   if (!isWin) return readlink(`/proc/${pid}/exe`);
-  const { stdout } = await run('powershell.exe', ['-NoProfile', '-Command',
-    `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").ExecutablePath`], { windowsHide: true, timeout: INSPECT_MS });
+  const { stdout } = await runCommand(harness, 'process path', 'powershell.exe', ['-NoProfile', '-Command',
+    `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").ExecutablePath`], { timeout: INSPECT_MS });
   return stdout.trim();
 }
 // Whether a file belongs to the app under test.
@@ -153,7 +151,7 @@ function createDesktop(scope) {
       if (await ready.isVisible()) return;
       const message = (await activePage.locator('body').innerText()).split('\n').find(line => /server id|start/i.test(line));
       const retry = { launch: launches, attempt, message, at: new Date(clock.wallNow()).toISOString() };
-      report.appStartupRetries.push(retry);
+      extra.appStartupRetries.push(retry);
       // The screenshot explains the retry; without one the retry still goes ahead.
       try { await activePage.screenshot({ path: join(reportDir, `startup-error-${launches}-${attempt}.png`) }); }
       catch (screenshotError) { retry.screenshotError = String(screenshotError); }
@@ -293,19 +291,19 @@ const state = {};
 check('the desktop app starts its own daemon on its Electron runtime in an isolated home', async () => {
   const instance = await daemonInstance();
   assert.equal(instance.desktopManaged, true, JSON.stringify(instance));
-  report.daemonExecutable = await executableOf(instance.pid);
-  assert.match(report.daemonExecutable, isWin ? /Paseo\.exe$/i : /Paseo\.bin$/, 'daemon must run on the app runtime');
-  assert(underApp(report.daemonExecutable), `daemon runs from ${report.daemonExecutable}`);
+  extra.daemonExecutable = await executableOf(instance.pid);
+  assert.match(extra.daemonExecutable, isWin ? /Paseo\.exe$/i : /Paseo\.bin$/, 'daemon must run on the app runtime');
+  assert(underApp(extra.daemonExecutable), `daemon runs from ${extra.daemonExecutable}`);
   const status = JSON.parse(await fixture.paseo('daemon', 'status', '--json'));
-  report.daemonVersion = JSON.stringify(status).match(/"daemonVersion":"([^"]+)"/)?.[1] ?? null;
-  assert.equal(report.daemonVersion, PASEO, 'the desktop app must match the requested Paseo version');
+  extra.daemonVersion = JSON.stringify(status).match(/"daemonVersion":"([^"]+)"/)?.[1] ?? null;
+  assert.equal(extra.daemonVersion, PASEO, 'the desktop app must match the requested Paseo version');
 });
 check(`the plugin installs from GitHub at ${TO} into the desktop daemon`, async () => {
   const info = await installedPlugin(fixture);
   assert.equal(info.status, 'running', JSON.stringify(info));
-  report.revision = revisionOf(info);
-  const expected = await remoteRevision(SOURCE, TO);
-  if (expected) assert.equal(report.revision, expected);
+  extra.revision = revisionOf(info);
+  const expected = await remoteRevision(harness, SOURCE, TO);
+  if (expected) assert.equal(extra.revision, expected);
   // Paseo 0.16's app loads plugin client bundles when the window loads, so a plugin installed
   // through the CLI while the window is open shows no UI until it reloads. Earlier apps load it live.
   await desktop.run(page => page.reload());
@@ -373,53 +371,50 @@ check('the app downloaded no update of itself', async () => {
   let cached = true;
   try { await access(cache); } catch (error) { if (error.code !== 'ENOENT') throw error; cached = false; }
   const entries = cached ? await readdir(cache, { recursive: true }) : [];
-  report.appUpdateFiles = entries.filter(name => /getpaseodesktop-updater/.test(name) && /\.(exe|AppImage|deb|rpm|zip)$/i.test(name));
-  assert.deepEqual(report.appUpdateFiles, []);
+  extra.appUpdateFiles = entries.filter(name => /getpaseodesktop-updater/.test(name) && /\.(exe|AppImage|deb|rpm|zip)$/i.test(name));
+  assert.deepEqual(extra.appUpdateFiles, []);
 });
 check('daemon log has no plugin errors', async () => {
-  checkPluginReports(await pluginStderr(), [], report);
+  checkPluginReports(await pluginStderr(), [], extra);
 });
 
 // ---- run ----------------------------------------------------------------------------------------
-await runHarness(async scope => {
-  assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
-  assert.equal(process.platform, arg('--expect-platform'), 'Native OS mismatch: run this using that OS\'s Node executable');
-  assert(isWin || process.env.DISPLAY || process.env.WAYLAND_DISPLAY, 'No display: run under xvfb-run on Linux (see README.md)');
-  await access(appExecutable);
-  const tools = createRequire(join(resolve(arg('--tools')), 'package.json'));
-  const loaded = await import(pathToFileURL(tools.resolve('playwright-core')));
-  playwright = loaded.chromium ? loaded : loaded.default;
-  const cliPackage = cliPackagePath(tools, PASEO);
-  report.paseo = JSON.parse(await readFile(cliPackage, 'utf8')).version;
-  assert.equal(report.paseo, PASEO);
-  const runtime = JSON.parse((await run(join(appDir, isWin ? 'Paseo.exe' : 'Paseo.bin'), ['-e',
-    'console.log(JSON.stringify({ electron: process.versions.electron, node: process.versions.node }))'],
-    { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: RUNTIME_QUERY_MS })).stdout);
-  report.electron = runtime.electron; report.electronNode = runtime.node;
-  let binary = arg('--claude');
-  if (!binary) binary = join(dirname(tools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
-    isWin ? 'claude.exe' : 'claude');
-  await access(binary);
-  report.claude = (await run(binary, ['--version'], { timeout: 30_000, windowsHide: true })).stdout.trim();
-  report.playwright = JSON.parse(await readFile(tools.resolve('playwright-core/package.json'), 'utf8')).version;
-  console.log(`Desktop E2E ${process.platform}/${process.arch}; Paseo ${PASEO} app (Electron ${report.electron}, Node ${report.electronNode}); Claude ${report.claude}; ${TO}`);
-
-  report.blocked = []; report.appBlocked = [];
-  const proxy = await scope.use('refusing proxy', () => refusingProxy(report.blocked), started => started.close());
-  appProxy = await scope.use('refusing app proxy', () => refusingProxy(report.appBlocked), started => started.close());
-  model = await startModel({ owner: scope.run, clock });
-  desktop = createDesktop(scope);
-  fixture = await startFixture({ scope, root, plugin: null, cliPackage, appVersion: report.paseo, binary, model, reportDir,
-    readyTimeoutMs: APP_STARTUP_TIMEOUT_MS, launcher: desktop.launcher, providerEnv: proxy.env,
-    install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', TO, '--json'); } });
-  // What the window showed when a check failed.
-  await runChecks(checks, report, scope, { diagnose: () => desktop.screenshot(join(reportDir, 'failure.png')) });
-}, {
-  clock,
-  // The temporary root goes only after a run with no failure; a failed run keeps it for inspection.
-  retention: async () => { await removeRoot(root); delete report.root; },
-  publish(outcome) {
-    publishReport(report, checks, outcome, { clock, reportDir, model,
-      refused: `${report.blocked?.length ?? 0} refused Claude and ${report.appBlocked?.length ?? 0} refused app connections` });
+await runChecks({
+  name: 'desktop', reportDir, clock, extra, rootPrefix: 'Auto Compact desktop 한글 ',
+  async setup(scope, { temp }) {
+    harness = scope.run; root = temp;
+    assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
+    assert.equal(process.platform, arg('--expect-platform'), 'Native OS mismatch: run this using that OS\'s Node executable');
+    assert(isWin || process.env.DISPLAY || process.env.WAYLAND_DISPLAY, 'No display: run under xvfb-run on Linux (see README.md)');
+    await access(appExecutable);
+    const tools = createRequire(join(resolve(arg('--tools')), 'package.json'));
+    const loaded = await import(pathToFileURL(tools.resolve('playwright-core')));
+    playwright = loaded.chromium ? loaded : loaded.default;
+    const cliPackage = cliPackagePath(tools, PASEO);
+    extra.paseo = JSON.parse(await readFile(cliPackage, 'utf8')).version;
+    assert.equal(extra.paseo, PASEO);
+    const runtime = JSON.parse((await runCommand(scope.run, 'app runtime versions', join(appDir, isWin ? 'Paseo.exe' : 'Paseo.bin'), ['-e',
+      'console.log(JSON.stringify({ electron: process.versions.electron, node: process.versions.node }))'],
+      { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, timeout: RUNTIME_QUERY_MS, signal: scope.signal })).stdout);
+    extra.electron = runtime.electron; extra.electronNode = runtime.node;
+    let binary = arg('--claude');
+    if (!binary) binary = join(dirname(tools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
+      isWin ? 'claude.exe' : 'claude');
+    await access(binary);
+    extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: VERSION_MS, signal: scope.signal })).stdout.trim();
+    extra.playwright = JSON.parse(await readFile(tools.resolve('playwright-core/package.json'), 'utf8')).version;
+    console.log(`Desktop E2E ${process.platform}/${process.arch}; Paseo ${PASEO} app (Electron ${extra.electron}, Node ${extra.electronNode}); Claude ${extra.claude}; ${TO}`);
+    const proxy = await scope.use('refusing proxy', () => refusingProxy(extra.blocked), started => started.close());
+    appProxy = await scope.use('refusing app proxy', () => refusingProxy(extra.appBlocked), started => started.close());
+    model = await startModel({ owner: scope.run, clock });
+    extra.requests = model.requests;
+    desktop = createDesktop(scope);
+    fixture = await startFixture({ scope, root, plugin: null, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
+      readyTimeoutMs: APP_STARTUP_TIMEOUT_MS, launcher: desktop.launcher, providerEnv: proxy.env,
+      install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', TO, '--json'); } });
+    return {};
   },
+  checks,
+  // What the window showed when a check failed.
+  diagnose: () => desktop.screenshot(join(reportDir, 'failure.png')),
 });

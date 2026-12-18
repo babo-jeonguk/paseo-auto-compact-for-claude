@@ -1,0 +1,62 @@
+// What the Android E2E reads from the device: uiautomator's dump of the screen
+// as a tree, and whether a failed adb command was the device refusing.
+import { CommandFailed } from '../simulation/process-tree.mjs';
+
+// The device is not answering yet: adb exited with a code and nothing else of
+// it failed (no device, or the device refused), or its own limit cut it. A
+// command the run's signal cut, one whose pipes failed, or one that could not
+// start is not that, and is never retried.
+export const adbRefused = error => error instanceof CommandFailed &&
+  (error.cut === 'timeout' || (error.cut === undefined && error.io === undefined && typeof error.code === 'number'));
+
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: '\'' };
+const decoded = value => value.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, name) =>
+  name[0] === '#' ? String.fromCodePoint(Number(name[1] === 'x' || name[1] === 'X' ? `0${name.slice(1)}` : name.slice(1)))
+    : ENTITIES[name] ?? whole);
+const attributes = tag => Object.fromEntries([...tag.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, name, value]) => [name, decoded(value)]));
+
+// A node of the screen: its resource-id (a React Native test ID as written),
+// accessibility description, text, class and package, the centre of its
+// bounds, and its children in order.
+function nodeOf(tag) {
+  const a = attributes(tag);
+  const [x1, y1, x2, y2] = (a.bounds?.match(/-?\d+/g) ?? []).map(Number);
+  return { resourceId: a['resource-id'] ?? '', desc: a['content-desc'] ?? '', text: a.text ?? '', cls: a.class ?? '',
+    pkg: a.package ?? '', x: (x1 + x2) / 2, y: (y1 + y2) / 2, children: [] };
+}
+
+// The screen uiautomator dumped, as a tree under one root. Output after the
+// closing tag (the dump's own "dumped to" line) is not part of it.
+export function uiTree(xml) {
+  const root = { resourceId: '', desc: '', text: '', cls: '', pkg: '', x: NaN, y: NaN, children: [] };
+  const open = [root];
+  for (const [tag] of xml.matchAll(/<\/?node\b[^>]*>/g)) {
+    if (tag.startsWith('</')) {
+      if (open.length > 1) open.pop();
+      continue;
+    }
+    const node = nodeOf(tag);
+    open.at(-1).children.push(node);
+    if (!tag.endsWith('/>')) open.push(node);
+  }
+  return root;
+}
+
+// Every node under `node`, depth first, in screen order.
+export function* allNodes(node) {
+  for (const child of node.children) {
+    yield child;
+    yield* allNodes(child);
+  }
+}
+
+// The first node with resource-id `id`, or null.
+export const nodeById = (tree, id) => [...allNodes(tree)].find(node => node.resourceId === id) ?? null;
+
+// The composer pill: the node whose description is exactly `title`, with its
+// label, the first text inside it; or null when no such node is on screen.
+export function pillOf(tree, title) {
+  const node = [...allNodes(tree)].find(candidate => candidate.desc === title);
+  if (!node) return null;
+  return { node, label: [...allNodes(node)].find(child => child.text)?.text ?? '' };
+}
