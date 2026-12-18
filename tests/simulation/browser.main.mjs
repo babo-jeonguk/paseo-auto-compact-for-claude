@@ -39,9 +39,9 @@ const STEP_MS = 45 * SECOND_MS;
 const COMPACTION_MS = 2 * MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
 const extra = { version, chromium: null, requests: [] };
-// Opens the conversation by its deep link, on the page's own origin.
+// Opens the conversation by the sidebar row of its own workspace.
 async function openConversation(page, fixture, id) {
-  await page.goto(new URL(fixture.conversationPath(id), page.url()).href, { waitUntil: 'domcontentloaded' });
+  await page.getByTestId(fixture.workspaceRow(id)).click();
 }
 // The plugin's composer pill, by its accessible name: the pill title.
 const pill = page => page.getByRole('button', { name: PILL_TITLE, exact: true });
@@ -52,7 +52,7 @@ await runChecks({
     const model=await startModel({ owner: scope.run, clock });
     extra.requests = model.requests;
     const fixture=await startFixture({scope,root:temp,plugin,cliPackage:req.resolve(`${alias}/package.json`),appVersion:version,binary:join(req.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`),process.platform === 'win32' ? '../claude.exe' : '../claude'),model,reportDir,webUi:true});
-    const id=await fixture.agent(); await fixture.turn(id,'UI_READY: reply without tools.');
+    const id=await fixture.agent('claude', { ownWorkspace: true }); await fixture.turn(id,'UI_READY: reply without tools.');
     await waitFor(async()=> (await fixture.row(id)).status==='scheduled', 'UI reservation', STEP_MS, fixture.waits);
     // The run owns the signals, so the browser's own handlers stay off.
     const browser=await scope.use('browser',()=>chromium.launch({headless:true,executablePath:resolve(executablePath),args:['--no-sandbox'],

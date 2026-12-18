@@ -255,12 +255,13 @@ async function openBrowser(context, root) {
   context.screen = await browser.newPage();
   return withUiSession(context.screen, async (page) => {
     page.setDefaultTimeout(UI_MS);
-    const id = await fixture.agent();
+    const id = await fixture.agent('claude', { ownWorkspace: true });
     await fixture.turn(id, 'BROWSER_BASELINE: reply without tools.');
     const baseline = await scheduled(id);
-    // The conversation this check holds, by its deep link: every fixture
-    // conversation has the same title.
-    await page.goto(new URL(fixture.conversationPath(id), proxy.url).href, { waitUntil: 'domcontentloaded' });
+    await page.goto(proxy.url, { waitUntil: 'domcontentloaded' });
+    // The conversation this check holds, by its own workspace's sidebar row:
+    // every fixture conversation has the same title.
+    await page.getByTestId(fixture.workspaceRow(id)).click();
     await page.screenshot({ path: join(reportDir, 'initial-conversation.png') });
     await page.getByRole('button', { name: PILL_TITLE, exact: true }).click();
     const panel = page.getByTestId(`compact-conversation-${id}`);

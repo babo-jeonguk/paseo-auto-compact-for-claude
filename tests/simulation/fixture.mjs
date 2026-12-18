@@ -85,23 +85,35 @@ export class PluginLogNotKept extends Error {
 }
 
 // The fixture's client has heard no server info from its daemon, so the
-// address of a conversation under that daemon's server ID is unknown.
+// sidebar row of a workspace under that daemon's server ID is unknown.
 export class NoServerInfo extends Error {
   name = 'NoServerInfo';
 
+  constructor(workspaceId) {
+    super(`No server info from the daemon to name the sidebar row of workspace ${workspaceId}`);
+    this.workspaceId = workspaceId;
+  }
+}
+
+// A conversation shares the fixture's workspace, whose sidebar row opens
+// whichever of its conversations the app last showed.
+export class SharedWorkspace extends Error {
+  name = 'SharedWorkspace';
+
   constructor(agentId) {
-    super(`No server info from the daemon to address conversation ${agentId}`);
+    super(`Conversation ${agentId} shares the fixture's workspace; create it with { ownWorkspace: true } to open it from the sidebar`);
     this.agentId = agentId;
   }
 }
 
-// The web app's address of one conversation: Paseo's agent deep link
-// (buildAgentDeepLink in the app), under the server ID the daemon announced.
-// Every fixture conversation has the same title, so a runner opens the one it
-// holds by this address and never by its title.
-export function conversationPath(serverInfo, agentId) {
-  if (!serverInfo) throw new NoServerInfo(agentId);
-  return `/h/${encodeURIComponent(serverInfo.serverId)}/agent/${encodeURIComponent(agentId)}`;
+// Paseo's test ID of a workspace's sidebar row: the workspace key, the server
+// ID the daemon announced and the workspace ID. Every fixture conversation has
+// the same title, and Paseo's agent deep link decides on a fresh page load
+// before the app has loaded its conversations, so a runner opens the
+// conversation it holds by the row of the workspace it alone is in.
+export function workspaceRow(serverInfo, workspaceId) {
+  if (!serverInfo) throw new NoServerInfo(workspaceId);
+  return `sidebar-workspace-row-${serverInfo.serverId}:${workspaceId}`;
 }
 
 // The socket errors of a port that is not taking connections yet: it refuses,
@@ -189,6 +201,10 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
   // The daemon instance that is ready, if any (daemon.mjs); its client; and
   // whether a start or stop is under way.
   let daemon, client, workspace, generation = 0, busy = false;
+  // The workspaces `agent()` created for a conversation of its own, by
+  // conversation, and how many it created.
+  const own = new Map();
+  let workspaces = 0;
   // The clients connect() opened straight to the daemon, while they are open.
   const direct = new Set();
   const paseoBin = join(cliRoot, 'bin/paseo');
@@ -344,16 +360,29 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
         revision: current.revision, values: { ...current.values, ...values } });
       return { ...current.values, ...values };
     },
-    async agent(provider = 'claude') {
-      const result = await client.createAgent({ provider, cwd: root, workspaceId: workspace.id,
+    // A conversation in the fixture's workspace, or, with `ownWorkspace`, in a
+    // workspace of its own on a folder of its own, which a screen opens by
+    // that workspace's sidebar row (`workspaceRow`).
+    async agent(provider = 'claude', { ownWorkspace = false } = {}) {
+      let cwd = root, workspaceId = workspace.id;
+      if (ownWorkspace) {
+        cwd = join(root, 'workspaces', String(++workspaces));
+        await mkdir(cwd, { recursive: true });
+        workspaceId = (await client.createWorkspace({ source: { kind: 'directory', path: cwd }, title: 'Auto Compact simulation' })).workspace.id;
+      }
+      const result = await client.createAgent({ provider, cwd, workspaceId,
         model: 'claude-sonnet-4-6[1m]', modeId: 'default', title: 'Auto Compact simulation' });
+      if (ownWorkspace) own.set(result.id, workspaceId);
       return result.id;
     },
     async row(id) { return (await fixture.rpc('session', { agentId: id })).row; },
-    // The web app's address of conversation `id` on the daemon that is ready now.
-    conversationPath(id) {
+    // The test ID of the sidebar row that opens conversation `id`, which
+    // `agent()` created in a workspace of its own, on the daemon that is ready now.
+    workspaceRow(id) {
       if (!client) throw new NoDaemon();
-      return conversationPath(client.getLastServerInfoMessage(), id);
+      const workspaceId = own.get(id);
+      if (workspaceId === undefined) throw new SharedWorkspace(id);
+      return workspaceRow(client.getLastServerInfoMessage(), workspaceId);
     },
     async send(id, text, options) { return client.sendMessage(id, text, options); },
     async turn(id, label) {

@@ -278,12 +278,12 @@ function createDesktop(scope) {
 // The plugin's composer pill, by its accessible name: the pill title.
 const pill = page => page.getByRole('button', { name: PILL_TITLE, exact: true });
 const shot = (page, name) => page.screenshot({ path: join(reportDir, `${name}.png`) });
-// The conversation the run holds, by its deep link on the window's own origin.
+// The conversation the run holds, by its own workspace's sidebar row.
 const openConversation = async (page) => {
-  await page.goto(new URL(fixture.conversationPath(state.id), page.url()).href, { waitUntil: 'domcontentloaded', timeout: UI_MS });
   // Paseo 0.16 opens a first-run setup dialog over a fresh profile; it intercepts every click.
   const skip = page.getByText('Skip setup', { exact: true });
   if (await skip.isVisible()) await skip.click();
+  await page.getByTestId(fixture.workspaceRow(state.id)).click({ timeout: UI_MS });
 };
 const pluginStderr = () => stderrOf(join(fixture.home, 'daemon.log'));
 
@@ -310,7 +310,7 @@ check(`the plugin installs from GitHub at ${TO} into the desktop daemon`, async 
   await desktop.run(page => page.reload());
 });
 check('a conversation started by the desktop daemon loads the observer and earns a 55-minute reservation', async () => {
-  state.id = await fixture.agent();
+  state.id = await fixture.agent('claude', { ownWorkspace: true });
   await fixture.turn(state.id, 'DESKTOP_READY: reply without tools.');
   const row = await waitFor(async () => { const r = await fixture.row(state.id);
     return r.status === 'scheduled' && r.cache?.source === 'transcript' ? r : null; }, 'desktop reservation', STEP_MS, fixture.waits);
