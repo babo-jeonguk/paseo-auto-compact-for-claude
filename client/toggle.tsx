@@ -40,6 +40,7 @@ export function Toggle(props: {
   disabled?: boolean;
   accessibilityLabel: string;
   theme: PluginScreenProps["theme"];
+  testID?: string;
 }) {
   const { value, disabled, theme } = props;
   const progress = useRef(new Animated.Value(value ? 1 : 0)).current;
@@ -59,6 +60,7 @@ export function Toggle(props: {
   const offThumb = isDark(theme.colors.surface0) ? theme.colors.foreground : theme.colors.surface0;
   return (
     <Pressable
+      testID={props.testID}
       onPress={() => {
         if (!disabled) props.onValueChange(!value);
       }}

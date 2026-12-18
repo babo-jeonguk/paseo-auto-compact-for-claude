@@ -8,6 +8,7 @@ import { ActivityIndicator, AppState } from "react-native";
 import { useEffect } from "react";
 import { hostFailed, hostReconnected, onHostReconnected, onSessionRecovered, surfaceActive } from "./cadence";
 import { ConversationControls, useConversation } from "./conversation";
+import { PILL_TITLE } from "./controls";
 import { installDiscovery, type DiscoveredAgent } from "./discovery";
 import { ReporterContext, type ClientReport } from "./report";
 import { onSurfaceChange } from "./surface";
@@ -31,7 +32,7 @@ export function installConversationControls(client: PluginClientContext, report:
       workspaceId,
       agentId: agent.id,
       button: {
-        title: "Auto Compact",
+        title: PILL_TITLE,
         icon: (props) => (
           <ReporterContext.Provider value={report}><StatusIcon {...props} /></ReporterContext.Provider>
         ),
