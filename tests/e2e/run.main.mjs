@@ -224,7 +224,7 @@ await runHarness(async scope => {
 
   report.blocked = [];
   const proxy = await scope.use('refusing proxy', () => refusingProxy(report.blocked), started => started.close());
-  model = await scope.use('model', () => startModel({ clock }), started => started.close());
+  model = await startModel({ owner: scope.run, clock });
   // A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
   fixture = await startFixture({ scope, root, plugin: null, cliPackage, appVersion: report.paseo, binary, model, reportDir,
     readyTimeoutMs: 240_000, providerEnv: proxy.env,

@@ -40,7 +40,7 @@ async function openConversation(page) {
 await runChecks({
   name: 'browser', reportDir, clock, extra, rootPrefix: 'paseo-ui-validation-',
   async setup(scope, { temp }) {
-    const model=await scope.use('model',()=>startModel({ clock }),started=>started.close());
+    const model=await startModel({ owner: scope.run, clock });
     extra.requests = model.requests;
     const fixture=await startFixture({scope,root:temp,plugin,cliPackage:req.resolve(`${alias}/package.json`),appVersion:version,binary:join(req.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`),process.platform === 'win32' ? '../claude.exe' : '../claude'),model,reportDir,webUi:true});
     const id=await fixture.agent(); await fixture.turn(id,'UI_READY: reply without tools.');

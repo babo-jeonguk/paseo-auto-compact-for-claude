@@ -300,7 +300,7 @@ await runChecks({
     if (run('interrupted') || run('recovery')) assert.equal(process.platform, 'linux',
       'This restart suite distinguishes Linux graceful shutdown and process-group SIGKILL; use --suite browser|hooks on other systems');
     extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: 30_000, signal: scope.signal })).stdout.trim();
-    const model = await scope.use('model', () => startModel({ clock }), started => started.close());
+    const model = await startModel({ owner: scope.run, clock });
     extra.requests = model.requests;
     fixture = await startFixture({ scope, root: temp, plugin, cliPackage, appVersion: version, binary, model, reportDir,
       webUi: true, readyTimeoutMs: 240_000,

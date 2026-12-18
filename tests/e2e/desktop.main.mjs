@@ -380,7 +380,7 @@ await runHarness(async scope => {
   report.blocked = []; report.appBlocked = [];
   const proxy = await scope.use('refusing proxy', () => refusingProxy(report.blocked), started => started.close());
   appProxy = await scope.use('refusing app proxy', () => refusingProxy(report.appBlocked), started => started.close());
-  model = await scope.use('model', () => startModel({ clock }), started => started.close());
+  model = await startModel({ owner: scope.run, clock });
   desktop = createDesktop(scope);
   fixture = await startFixture({ scope, root, plugin: null, cliPackage, appVersion: report.paseo, binary, model, reportDir,
     readyTimeoutMs: APP_STARTUP_TIMEOUT_MS, launcher: desktop.launcher, providerEnv: proxy.env,

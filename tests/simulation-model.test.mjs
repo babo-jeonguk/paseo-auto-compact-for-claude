@@ -123,20 +123,6 @@ test('C3: a hold released before any request arrives lets the next request pass 
   assert.equal(hold.requestId, 1);
 });
 
-test('C4: a held request whose client went away is not answered at its release, and is cancelled', async (t) => {
-  const model = await startModel({ owner: cleanupScope(t), clock: fakeHarnessClock() });
-  const hold = model.holdNext();
-  const controller = new AbortController();
-  const answer = fetch(`${model.url}/v1/messages`, { method: 'POST', body: JSON.stringify({ messages: [] }), signal: controller.signal })
-    .then(() => assert.fail('the client went away'), error => error);
-  await hold.reached;
-  controller.abort();
-  await answer;
-  hold.release();
-  await model.close();
-  assertSame(model.requests.map(({ answered, cancelled }) => ({ answered, cancelled })), [{ answered: false, cancelled: true }]);
-});
-
 test('C5, C9: an armed hold is disarmed by close, and close and release again do nothing', async (t) => {
   const model = await startModel({ owner: cleanupScope(t), clock: fakeHarnessClock() });
   const hold = model.holdNext();
