@@ -462,7 +462,7 @@ test('the run\'s evidence is filled as things happen and published, also when th
     scope.run.evidence.daemonStops.push({ start: 1, outcome: 'ok' });
     throw failure;
   }).done;
-  assertSame(outcome.evidence, { daemonStops: [{ start: 1, outcome: 'ok' }], diagnostics: [], approvals: [] });
+  assertSame(outcome.evidence, { daemonStarts: [], daemonStops: [{ start: 1, outcome: 'ok' }], diagnostics: [], approvals: [] });
 });
 
 test('the temporary root goes after a run with no failure, and stays, named in the outcome, after a failure', async (t) => {

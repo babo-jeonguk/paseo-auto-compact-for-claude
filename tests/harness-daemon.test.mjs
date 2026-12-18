@@ -1,0 +1,529 @@
+// The daemon module (tests/simulation/daemon.mjs, Table A of the run's design):
+// one start reads the listening lines its daemon writes after the start's
+// offset, registers each port at once, probes the newest, and is ready only
+// when the newest line accepted and nothing newer was written. Every process a
+// start launches is owned from its spawn until a stop of it succeeds, and each
+// stop attempt is one evidence entry. Driven by a fake adapter that writes the
+// log, a scripted probe, fake processes and a fake clock.
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { test } from 'node:test';
+import { DAEMON_POLL_MS, DaemonNotReady, DaemonUnowned, daemonOwner, listeningPort, logFiles } from './simulation/daemon.mjs';
+import { waitAll } from '../shared/wait-all.ts';
+import { Interrupted } from './simulation/scope.mjs';
+import { drainer } from './support/drained.ts';
+import { held } from './support/gate.ts';
+import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
+import { cleanupScope } from './support/scope.ts';
+import { fakeHarnessClock } from './support/timers.ts';
+import { trackedWorks } from './support/tracked.ts';
+
+function fakeChild(pid) {
+  const child = new EventEmitter();
+  Object.assign(child, { pid, exitCode: null, signalCode: null, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  child.finish = (code, signal = null) => {
+    child.exitCode = code; child.signalCode = signal;
+    child.emit('exit', code, signal);
+  };
+  return child;
+}
+// A host whose spawn hands back fake children (`fail` makes the next spawn
+// fail), and which records whether the leak check could see a child before
+// its spawn event.
+function fakeHost(run) {
+  const children = [];
+  const host = {
+    children, platform: 'linux', leaksAtSpawnEvent: [],
+    fail: null,
+    spawn: () => {
+      const failure = host.fail;
+      host.fail = null;
+      const child = fakeChild(failure ? undefined : 2000 + children.length);
+      children.push(child);
+      queueMicrotask(() => {
+        if (failure) { child.emit('error', failure); return; }
+        host.leaksAtSpawnEvent.push(run.leaks.length);
+        child.emit('spawn');
+      });
+      return child;
+    },
+    kill: () => {},
+  };
+  return host;
+}
+
+// A log in memory, written by the test and read by the module through its
+// files seam as the real file system would serve it.
+function memoryFiles() {
+  const contents = new Map();
+  return {
+    append(path, text) { contents.set(path, Buffer.concat([contents.get(path) ?? Buffer.alloc(0), Buffer.from(text)])); },
+    size: async path => contents.get(path)?.length ?? 0,
+    read: async (path, from) => (contents.get(path) ?? Buffer.alloc(0)).subarray(from),
+  };
+}
+// A promise's outcome as it settles, for a test that moves time between.
+function watch(promise) {
+  const seen = { settled: false };
+  promise.then(value => Object.assign(seen, { settled: true, value }), error => Object.assign(seen, { settled: true, error }));
+  return seen;
+}
+const listening = port => `${JSON.stringify({ level: 30, module: 'bootstrap', host: '127.0.0.1', port, msg: `Server listening on http://127.0.0.1:${port}` })}\n`;
+
+// One owner on a run stand-in: the run's signal, clock, leak list, evidence and
+// the owner of its works; the scope's releases are kept for the test to run.
+async function setup(t) {
+  const cleanup = cleanupScope(t);
+  const clock = fakeHarnessClock();
+  const notes = [];
+  const note = failure => { notes.push(failure); };
+  const works = trackedWorks({ note, clock });
+  const controller = new AbortController();
+  const run = { signal: controller.signal, clock, note, leaks: [], start: works.start, track: works.track,
+    evidence: { daemonStarts: [], daemonStops: [], diagnostics: [], approvals: [] } };
+  const releases = [];
+  const scope = { run, signal: run.signal, add: (name, release) => { releases.push({ name, release }); } };
+  // What the probe answers for each port: 'accept', 'refuse' (the default) or an error.
+  const answers = new Map();
+  const probed = [];
+  const probe = async port => {
+    probed.push(port);
+    const answer = answers.get(port);
+    if (answer instanceof Error) throw answer;
+    return answer === 'accept' ? true : null;
+  };
+  const files = memoryFiles();
+  const owner = daemonOwner(scope, { probe, files });
+  const log = '/logs/daemon.log';
+  const host = fakeHost(run);
+  const stops = [];
+  // A process stop that ends the fake child, recording what it was asked.
+  const ending = name => (tracked, how) => {
+    stops.push([name, how]);
+    tracked.child.finish(0);
+    return { exited: true };
+  };
+  // An adapter that spawns one critical fake daemon, as the spawned adapter does.
+  const adapter = (extra = {}) => ({ name: 'fake', log,
+    launch: ctx => ctx.spawn('fake daemon', 'paseo', ['daemon', 'run'], { host }, { critical: true, stop: ending('fake daemon') }),
+    ...extra });
+  return {
+    cleanup, clock, run, notes, works, controller, releases, answers, probed, owner, log, host, stops, ending, adapter, files,
+    drained: drainer(),
+    // The daemon writes to its log.
+    write: async text => { files.append(log, text); },
+    // An owner of its own on the same run, with another probe.
+    ownerProbing: probing => daemonOwner(scope, { probe: probing, files }),
+    // Polls of fake time, each on a later turn.
+    async step(polls = 1) {
+      for (let i = 0; i < polls; i++) await clock.tick(DAEMON_POLL_MS);
+    },
+  };
+}
+
+test('a listening line is read whole: JSON with the bound port, anything else is not one', () => {
+  assert.equal(listeningPort(listening(41234).trimEnd()), 41234);
+  assert.equal(listeningPort('{"msg":"Server listening on /tmp/paseo.sock"}'), null);
+  assert.equal(listeningPort('{"msg":"Bootstrap complete, ready to start listening"}'), null);
+  assert.equal(listeningPort('paseo: starting'), null);
+  assert.equal(listeningPort('{"msg":"Server listening on http://127.0.0.1:4'), null);
+});
+
+test('S1: a start on an interrupted run rejects with the interrupt and launches nothing', async (t) => {
+  const f = await setup(t);
+  const interrupt = new Interrupted('SIGINT');
+  f.controller.abort(interrupt);
+  let launched = false;
+  await assert.rejects(f.owner.start(f.adapter({ launch: () => { launched = true; } }), { readyMs: 10_000 }), sameAs(interrupt));
+  assert.equal(launched, false);
+  assertSame(f.run.evidence.daemonStarts, []);
+});
+
+test('S2, S7, S8, S13: the newest line of this start that accepts is the target; a section before the start is not read', async (t) => {
+  const f = await setup(t);
+  f.files.append(f.log, listening(40001));
+  f.answers.set(40001, 'accept').set(40002, 'accept');
+  const starting = watch(f.owner.start(f.adapter({ launch: async ctx => {
+    await f.adapter().launch(ctx);
+    await f.write(listening(40002));
+  } }), { readyMs: 10_000 }));
+  await f.drained();
+  assert.equal(starting.settled, true, 'ready on the first read once the line accepted');
+  assert.equal(starting.value.target, '127.0.0.1:40002');
+  assert.equal(starting.value.port, 40002);
+  assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40002 }]);
+  assertSame(f.probed, [40002]);
+  assertSame(f.run.evidence.daemonStarts, [sameAs({ start: 1, adapter: 'fake', lines: [{ seq: 1, port: 40002 }], accepted: 1,
+    adapterReady: false, superseded: [], replacedAfterReady: [], unadopted: [], target: '127.0.0.1:40002' })]);
+});
+
+test('S3: the daemon process is owned and its leak target registered before its spawn event', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40011, 'accept');
+  const starting = f.owner.start(f.adapter({ launch: async ctx => {
+    await f.adapter().launch(ctx);
+    await f.write(listening(40011));
+  } }), { readyMs: 10_000 });
+  await f.drained();
+  await starting;
+  assertSame(f.host.leaksAtSpawnEvent, [1]);
+  assertSame(f.run.leaks[0], { group: sameAs({ pid: 2000 }) });
+});
+
+test('S9 then S8: a port that refuses is polled again until it accepts', async (t) => {
+  const f = await setup(t);
+  const starting = watch(f.owner.start(f.adapter({ launch: async ctx => {
+    await f.adapter().launch(ctx);
+    await f.write(listening(40021));
+  } }), { readyMs: 10_000 }));
+  await f.drained();
+  await f.step(2);
+  assert.equal(starting.settled, false);
+  f.answers.set(40021, 'accept');
+  await f.step();
+  assert.equal(starting.value.target, '127.0.0.1:40021');
+  assertSame(f.probed, [40021, 40021, 40021, 40021]);
+});
+
+test('A refuses, then B is logged and accepts: B is the target, and both ports are registered', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40032, 'accept');
+  const starting = watch(f.owner.start(f.adapter({ launch: async ctx => {
+    await f.adapter().launch(ctx);
+    await f.write(listening(40031));
+  } }), { readyMs: 10_000 }));
+  await f.drained();
+  await f.write(listening(40032));
+  await f.step();
+  assert.equal(starting.value.target, '127.0.0.1:40032');
+  assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40031 }, { port: 40032 }]);
+});
+
+test('S7: a line split across two writes is read once it is whole', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40041, 'accept');
+  const line = listening(40041);
+  const starting = watch(f.owner.start(f.adapter({ launch: async ctx => {
+    await f.adapter().launch(ctx);
+    await f.write(line.slice(0, 30));
+  } }), { readyMs: 10_000 }));
+  await f.drained();
+  await f.step();
+  assert.equal(starting.settled, false);
+  assertSame(f.probed, []);
+  await f.write(line.slice(30));
+  await f.step();
+  assert.equal(starting.value.target, '127.0.0.1:40041');
+});
+
+test('S13: a newer line seen by the last read wins over one that already accepted', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40051, 'accept').set(40052, 'accept');
+  const owner = f.ownerProbing(async port => {
+    f.probed.push(port);
+    // While the first port is probed the daemon is replaced and logs again.
+    if (port === 40051) await f.write(listening(40052));
+    return true;
+  });
+  const starting = watch(owner.start(f.adapter({ launch: async ctx => {
+    await f.adapter().launch(ctx);
+    await f.write(listening(40051));
+  } }), { readyMs: 10_000 }));
+  await f.drained();
+  await f.step();
+  assert.equal(starting.value.target, '127.0.0.1:40052');
+  assertSame(f.run.evidence.daemonStarts[0].lines, [{ seq: 1, port: 40051 }, { seq: 2, port: 40052 }]);
+});
+
+test('a probe of an older line that answers after a newer line was read is superseded and changes nothing', async (t) => {
+  const f = await setup(t);
+  const firstAnswer = held(f.cleanup);
+  const owner = f.ownerProbing(async port => {
+    f.probed.push(port);
+    return port === 40061 ? firstAnswer.promise : null;
+  });
+  const starting = watch(owner.start(f.adapter({ launch: async ctx => {
+    await f.adapter().launch(ctx);
+    await f.write(listening(40061));
+  } }), { readyMs: 1000 }));
+  await f.drained();
+  // The second line is logged while the first is still being probed.
+  await f.write(listening(40062));
+  firstAnswer.resolve(true);
+  await f.drained();
+  await f.step(8);
+  assert.equal(starting.settled, true);
+  assert.ok(starting.error instanceof DaemonNotReady);
+  const record = f.run.evidence.daemonStarts[0];
+  assertSame(record.superseded, [1]);
+  assert.equal(record.accepted, null);
+});
+
+test('S10: a probe that fails another way fails the start, after the process is stopped', async (t) => {
+  const f = await setup(t);
+  const broken = new Error('TLS answered');
+  f.answers.set(40071, broken);
+  const starting = f.owner.start(f.adapter({ launch: async ctx => {
+    await f.adapter().launch(ctx);
+    await f.write(listening(40071));
+  } }), { readyMs: 10_000 });
+  await assert.rejects(starting, sameAs(broken));
+  assertSame(f.stops, [['fake daemon', { mode: {}, target: null }]]);
+  assertSame(f.run.evidence.daemonStops, [{ start: 1, process: 'fake daemon', attempt: 1, mode: {}, outcome: { exited: true } }]);
+  assert.equal(f.run.evidence.daemonStarts[0].error, broken);
+});
+
+test('S11: an adapter with its own readiness is ready only once that resolves too', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40081, 'accept');
+  const appReady = held(f.cleanup);
+  const starting = watch(f.owner.start(f.adapter({
+    launch: async ctx => { await f.adapter().launch(ctx); await f.write(listening(40081)); },
+    ready: () => appReady.promise,
+  }), { readyMs: 10_000 }));
+  await f.drained();
+  await f.step(2);
+  assert.equal(starting.settled, false);
+  appReady.resolve();
+  await f.step();
+  assert.equal(starting.value.target, '127.0.0.1:40081');
+  assert.equal(f.run.evidence.daemonStarts[0].adapterReady, true);
+});
+
+test('S12: the adapter\'s readiness failing fails the start with its failure', async (t) => {
+  const f = await setup(t);
+  const noWindow = new Error('the app window never opened');
+  const starting = f.owner.start(f.adapter({ ready: async () => { throw noWindow; } }), { readyMs: 10_000 });
+  await f.drained();
+  await f.step();
+  await assert.rejects(starting, sameAs(noWindow));
+});
+
+test('S14: the critical process exiting fails the start as not ready, exited', async (t) => {
+  const f = await setup(t);
+  const starting = watch(f.owner.start(f.adapter(), { readyMs: 10_000 }));
+  await f.drained();
+  f.host.children[0].finish(1);
+  await f.step();
+  assert.ok(starting.error instanceof DaemonNotReady);
+  assertSame(starting.error, anInstanceOf(DaemonNotReady, { reason: 'exited', lines: [], accepted: null, adapterReady: false }));
+});
+
+test('S15: at the deadline the start fails as not ready with what it saw, and both ports stay registered', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40091, 'accept');
+  const starting = watch(f.owner.start(f.adapter({
+    launch: async ctx => { await f.adapter().launch(ctx); await f.write(listening(40091)); },
+    // The app never says it is ready; it ends when the start does.
+    ready: signal => new Promise((resolve, reject) => { signal.addEventListener('abort', () => reject(signal.reason), { once: true }); }),
+  }), { readyMs: 1000 }));
+  await f.drained();
+  // A accepted, then B appears and never answers.
+  await f.write(listening(40092));
+  await f.step(7);
+  assert.equal(starting.settled, true);
+  assertSame(starting.error, anInstanceOf(DaemonNotReady, { reason: 'deadline',
+    lines: [{ seq: 1, port: 40091 }, { seq: 2, port: 40092 }], accepted: 1, adapterReady: false }));
+  assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40091 }, { port: 40092 }]);
+  assertSame(f.stops.map(([name]) => name), ['fake daemon']);
+});
+
+test('S16: an interrupt while waiting fails the start with the interrupt, after the stop', async (t) => {
+  const f = await setup(t);
+  const starting = f.owner.start(f.adapter(), { readyMs: 10_000 });
+  await f.drained();
+  const interrupt = new Interrupted('SIGTERM');
+  f.controller.abort(interrupt);
+  await assert.rejects(starting, sameAs(interrupt));
+  assertSame(f.stops.map(([name]) => name), ['fake daemon']);
+});
+
+test('S4: a spawn that fails owns nothing and is recorded; the launch gets its failure', async (t) => {
+  const f = await setup(t);
+  const missing = Object.assign(new Error('spawn paseo ENOENT'), { code: 'ENOENT' });
+  f.host.fail = missing;
+  await assert.rejects(f.owner.start(f.adapter(), { readyMs: 10_000 }), sameAs(missing));
+  assertSame(f.run.evidence.daemonStops, [{ start: 1, process: 'fake daemon', spawned: false, error: missing }]);
+  assertSame(f.run.leaks, []);
+  assertSame(f.stops, []);
+});
+
+test('S5, S17: a launch that fails after spawning stops what it spawned and rejects with its own failure', async (t) => {
+  const f = await setup(t);
+  const broken = new Error('could not write the app settings');
+  const starting = f.owner.start(f.adapter({ launch: async ctx => { await f.adapter().launch(ctx); throw broken; } }), { readyMs: 10_000 });
+  await assert.rejects(starting, sameAs(broken));
+  assertSame(f.stops.map(([name]) => name), ['fake daemon']);
+});
+
+test('S17: a failing start runs quit, keeps a stop failure beside its cause, and reads the log one last time', async (t) => {
+  const f = await setup(t);
+  const stuck = new Error('the daemon would not stop');
+  const order = [];
+  const starting = watch(f.owner.start(f.adapter({
+    launch: ctx => ctx.spawn('fake daemon', 'paseo', [], { host: f.host }, { critical: true, stop: async () => { order.push('stop'); throw stuck; } }),
+    quit: async () => { order.push('quit'); await f.write(listening(40101)); },
+  }), { readyMs: 1000 }));
+  await f.drained();
+  await f.step(7);
+  await f.drained();
+  assert.equal(starting.settled, true);
+  assert.ok(starting.error instanceof AggregateError);
+  assert.ok(starting.error.errors[0] instanceof DaemonNotReady, 'the cause comes first');
+  assert.equal(starting.error.errors[1], stuck);
+  assertSame(order, ['quit', 'stop']);
+  assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40101 }], 'a line written while failing is registered');
+});
+
+test('S3, S17: once the start is failing, a spawn by the launch still running rejects and starts nothing', async (t) => {
+  const f = await setup(t);
+  const resumed = held(f.cleanup);
+  let spawnLate;
+  const starting = watch(f.owner.start(f.adapter({ launch: async ctx => {
+    await resumed.promise;
+    spawnLate = ctx.spawn('late daemon', 'paseo', [], { host: f.host }, { stop: f.ending('late daemon') });
+    await spawnLate;
+  } }), { readyMs: 1000 }));
+  await f.drained();
+  await f.step(7);
+  assert.ok(starting.error instanceof DaemonNotReady);
+  resumed.resolve();
+  await f.drained();
+  await assert.rejects(spawnLate, sameAs(starting.error));
+  assert.equal(f.host.children.length, 0);
+});
+
+test('I1: a stop quits, then stops each process newest first with its mode and target, and records a line after ready', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40111, 'accept');
+  const order = [];
+  const starting = f.owner.start(f.adapter({
+    launch: async ctx => {
+      await ctx.spawn('helper', 'helper', [], { host: f.host }, { stop: f.ending('helper') });
+      await f.adapter().launch(ctx);
+      await f.write(listening(40111));
+    },
+    quit: async () => { order.push('quit'); },
+  }), { readyMs: 10_000 });
+  await f.drained();
+  const instance = await starting;
+  await f.write(listening(40112));
+  await instance.stop({ graceful: true });
+  assertSame(order, ['quit']);
+  assertSame(f.stops, [['fake daemon', { mode: { graceful: true }, target: '127.0.0.1:40111' }],
+    ['helper', { mode: { graceful: true }, target: '127.0.0.1:40111' }]]);
+  assertSame(f.run.evidence.daemonStops.map(({ process, attempt }) => [process, attempt]), [['fake daemon', 1], ['helper', 1]]);
+  assertSame(f.run.evidence.daemonStarts[0].replacedAfterReady, [40112]);
+  assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40111 }, { port: 40112 }]);
+});
+
+test('I2: a stop that comes while one is running joins it', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40121, 'accept');
+  const stopping = held(f.cleanup);
+  const starting = f.owner.start(f.adapter({ launch: async ctx => {
+    await ctx.spawn('fake daemon', 'paseo', [], { host: f.host }, { critical: true, stop: async () => { f.stops.push('stop'); await stopping.promise; return { exited: true }; } });
+    await f.write(listening(40121));
+  } }), { readyMs: 10_000 });
+  await f.drained();
+  const instance = await starting;
+  const first = instance.stop();
+  const second = instance.stop({ abrupt: true });
+  stopping.resolve();
+  await waitAll([first, second]);
+  assertSame(f.stops, ['stop']);
+});
+
+test('I4, I5: a failed stop keeps the process owned, and the next stop retries only it as a new attempt', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40131, 'accept');
+  const stuck = new Error('still running');
+  let fails = 1;
+  const starting = f.owner.start(f.adapter({ launch: async ctx => {
+    await ctx.spawn('helper', 'helper', [], { host: f.host }, { stop: f.ending('helper') });
+    await ctx.spawn('fake daemon', 'paseo', [], { host: f.host }, { critical: true, stop: async tracked => {
+      if (fails-- > 0) throw stuck;
+      tracked.child.finish(0);
+      return { exited: true };
+    } });
+    await f.write(listening(40131));
+  } }), { readyMs: 10_000 });
+  await f.drained();
+  const instance = await starting;
+  await assert.rejects(instance.stop(), sameAs(stuck));
+  await instance.stop();
+  assertSame(f.run.evidence.daemonStops.map(({ process, attempt, error }) => [process, attempt, error === stuck]),
+    [['fake daemon', 1, true], ['helper', 1, false], ['fake daemon', 2, false]]);
+});
+
+test('I6: the owner\'s release stops what is still owned, of every start newest first, and with nothing owned does nothing', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40141, 'accept');
+  const stuck = new Error('still running'), launchFailed = new Error('launch failed');
+  let fails = 1;
+  // A start that failed with its stop failing, then one that is ready.
+  const failing = f.owner.start(f.adapter({ launch: async ctx => {
+    await ctx.spawn('first daemon', 'paseo', [], { host: f.host }, { stop: async tracked => {
+      if (fails-- > 0) throw stuck;
+      tracked.child.finish(0);
+      return { exited: true };
+    } });
+    throw launchFailed;
+  } }), { readyMs: 10_000 });
+  await assert.rejects(failing, sameAs(anInstanceOf(AggregateError, { errors: [launchFailed, stuck] })));
+  const starting = f.owner.start(f.adapter({ launch: async ctx => {
+    await f.adapter().launch(ctx);
+    await f.write(listening(40141));
+  } }), { readyMs: 10_000 });
+  await f.drained();
+  await starting;
+  assertSame(f.releases.map(({ name }) => name), ['daemons']);
+  await f.releases[0].release();
+  assertSame(f.run.evidence.daemonStops.map(({ start, process, attempt, mode }) => [start, process, attempt, mode]),
+    [[1, 'first daemon', 1, {}], [2, 'fake daemon', 1, {}], [1, 'first daemon', 2, {}]]);
+  await f.releases[0].release();
+  assert.equal(f.run.evidence.daemonStops.length, 3);
+});
+
+test('bound: the newest line is ready only once the adapter adopted its daemon; one never adopted is recorded and fails the stop while it accepts', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40151, 'accept').set(40152, 'accept');
+  const offered = [];
+  let adoptable = false;
+  // The adopted daemon is gone by the time it is stopped.
+  const gone = { kill: () => { throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' }); } };
+  const starting = watch(f.owner.start(f.adapter({
+    launch: async ctx => { await f.adapter().launch(ctx); await f.write(listening(40151)); },
+    bound: async (port, ctx) => {
+      offered.push(port);
+      if (!adoptable) return false;
+      ctx.adoptPid('app daemon', 3001, { owned: async () => true, host: gone });
+      return true;
+    },
+  }), { readyMs: 10_000 }));
+  await f.drained();
+  await f.step();
+  assert.equal(starting.settled, false, 'not ready while its daemon is not owned');
+  adoptable = true;
+  await f.step();
+  assert.equal(starting.value.target, '127.0.0.1:40151');
+  await f.write(listening(40152));
+  adoptable = false;
+  await assert.rejects(starting.value.stop(), sameAs(anInstanceOf(DaemonUnowned, { port: 40152 })));
+  assertSame(offered, [40151, 40151, 40151, 40152]);
+  assertSame(f.run.evidence.daemonStarts[0].unadopted, [40152]);
+  assertSame(f.run.evidence.daemonStops.map(({ process }) => process), ['app daemon', 'fake daemon']);
+});
+
+test('the default files seam reads the real log: a missing log is empty, and a read starts at its offset', async (t) => {
+  const folder = await cleanupScope(t).folder('compact-daemon-log-');
+  const path = join(folder, 'daemon.log');
+  assert.equal(await logFiles.size(path), 0);
+  assertSame(await logFiles.read(path, 0), Buffer.alloc(0));
+  await writeFile(path, 'before\nafter\n');
+  assert.equal(await logFiles.size(path), 14);
+  assert.equal((await logFiles.read(path, 7)).toString('utf8'), 'after\n');
+});
