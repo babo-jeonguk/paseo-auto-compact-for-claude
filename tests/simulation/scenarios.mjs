@@ -589,7 +589,7 @@ export const scenarios = [
       await f.turn(id, 'RECONNECT_READY: reply without tools.');
       const row = await scheduled(f, id);
       scope.add('compaction off', () => f.rpc('toggle', { agentId: id, enabled: false }));
-      const proxy = await scope.use('connection proxy', () => connectionProxy(f.target), started => started.close());
+      const proxy = await scope.use('connection proxy', () => connectionProxy(() => f.target), started => started.close());
       // A client that reconnects on its own after its connection drops, as an app does.
       const app = await scope.use('app client', () => f.connect({ via: proxy.url }), client => client.close());
       const subscription = await f.subscribe({ agentId: id }, app);

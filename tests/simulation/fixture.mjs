@@ -1,17 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { mkdir, readFile, writeFile, rm, copyFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, copyFile } from 'node:fs/promises';
 import { openSync, closeSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { createRequire } from 'node:module';
 import { join, dirname, delimiter } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { PLUGIN, pluginLogOfRun } from '../e2e/common.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
+import { daemonOwner } from './daemon.mjs';
 import { packageFiles } from './execution.mjs';
-import { hasExited, runCommand, spawnTracked, stopTree } from './process-tree.mjs';
+import { runCommand, stopTree } from './process-tree.mjs';
 import { bounded, waitFor } from './scope.mjs';
 
 // The polling wait and the pause every runner and scenario uses; they live with the run.
@@ -47,8 +45,33 @@ const TERM_GRACE_MS = 15_000;
 // and exit; the daemon then gets as long again to be seen gone.
 const STOP_COMMAND_MS = 40_000;
 const GRACEFUL_MS = STOP_COMMAND_MS + 30_000;
-// The fixture's whole release: the client's close and the slowest stop.
-const CLOSE_MS = CLIENT_CLOSE_MS + GRACEFUL_MS + 15_000;
+// The fixture's own release: the client's close, before the daemons' own
+// release stops the daemon.
+const CLOSE_MS = CLIENT_CLOSE_MS + 15_000;
+// How long one `paseo` CLI call may take.
+const CLI_MS = 300_000;
+
+// A client of the fixture's daemon opened without the proxy is still open
+// when the daemon would be replaced: its URL and credential belong to the
+// daemon that is stopping.
+export class DirectClientOpen extends Error {
+  name = 'DirectClientOpen';
+
+  constructor(count) {
+    super(`${count} client(s) opened by connect() without \`via\` are still open; a client that outlives a restart connects through the proxy`);
+    this.count = count;
+  }
+}
+
+// No daemon of this fixture is ready: between a stop and the next start, or
+// after a start that failed. A call that needs the daemon fails at once.
+export class NoDaemon extends Error {
+  name = 'NoDaemon';
+
+  constructor() {
+    super('No daemon of the fixture is running');
+  }
+}
 
 // The socket errors of a port that is not taking connections yet: it refuses,
 // or (on Windows) it accepts and then resets a connection that reaches a
@@ -88,10 +111,14 @@ export function accepting(url, WebSocket, signal) {
   });
 }
 
-// `scope` is the run's scope the fixture registers its one release with: the
-// fixture keeps which daemon is running itself, across restarts.
+// `scope` is the run's scope the fixture registers its releases with. Each
+// daemon start goes through the daemon module (daemon.mjs), which owns its
+// processes and the port its daemon bound; the fixture keeps which instance is
+// running, across restarts, and every call reads that instance's endpoint when
+// it is made. The daemon listens on port 0, so no port is shared or guessed.
 // `install` replaces the default checkout install, e.g. with a GitHub install through the CLI.
-// `launcher` replaces `paseo daemon run`, e.g. with the desktop app that starts its own daemon.
+// `launcher({ environment, home, logPath })` gives the launch adapter that
+// replaces `paseo daemon run`, e.g. the desktop app that starts its own daemon.
 export async function startFixture({ scope, root, plugin, cliPackage, appVersion, binary, model, reportDir, webUi = false,
   install, launcher, providerEnv: extraProviderEnv = {}, readyTimeoutMs = 90_000,
   daemonEnv = {}, recoverySettings = {} }) {
@@ -104,19 +131,12 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
   const home = join(root, 'paseo'), user = join(root, 'user'), claude = join(root, 'claude');
   for (const path of [home, user, claude, join(user, 'AppData/Roaming'), join(user, 'AppData/Local')])
     await mkdir(path, { recursive: true });
-  const port = await new Promise((resolve, reject) => {
-    const probe = createServer(); probe.on('error', reject);
-    probe.listen(0, '127.0.0.1', () => { const port = probe.address().port; probe.close(() => resolve(port)); });
-  });
-  // Whatever becomes of the daemon, its port must refuse connections once the run has ended.
-  run.leaks.push({ port });
-  const target = `127.0.0.1:${port}`;
   // Do not inherit real API credentials, provider settings or daemon locations.
   // Windows needs its OS environment and PATH to launch native child processes.
   const environment = { HOME: user, USERPROFILE: user, APPDATA: join(user, 'AppData/Roaming'),
     LOCALAPPDATA: join(user, 'AppData/Local'), TMPDIR: root, TMP: root, TEMP: root,
     PATH: dirname(process.execPath) + delimiter + (process.env.PATH ?? ''),
-    PASEO_HOME: home, PASEO_LISTEN: target, PASEO_RELAY_ENABLED: 'false' };
+    PASEO_HOME: home, PASEO_RELAY_ENABLED: 'false' };
   // Paseo 0.15 inspects terminal workers through Windows PowerShell. Without its
   // module search path, CIM module discovery in a fresh profile can exceed the
   // worker's 15-second readiness limit on Windows CI.
@@ -128,20 +148,27 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
     ANTHROPIC_BASE_URL: model.url, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     DISABLE_AUTOUPDATER: '1', DISABLE_AUTO_COMPACT: '1', ...extraProviderEnv };
   await writeFile(join(home, 'config.json'), JSON.stringify({ version: 1, pluginsEnabled: true,
-    daemon: { listen: target, relay: { enabled: false }, mcp: { enabled: false } },
+    daemon: { listen: '127.0.0.1:0', relay: { enabled: false }, mcp: { enabled: false } },
     features: { dictation: { enabled: false }, voiceMode: { enabled: false }, webUi: { enabled: webUi } },
     agents: { ...recoverySettings, providers: {
       claude: { command: [binary], env: providerEnv },
       'claude-env': { extends: 'claude', label: 'Simulation explicit TTL', env: { CLAUDE_CODE_PROMPT_CACHE_TTL: '1h' } },
     } },
   }));
-  // The daemon that is running, if any, as what stops it and whether it has
-  // exited; its client; and whether a start or stop is under way.
+  // The daemon instance that is ready, if any (daemon.mjs); its client; and
+  // whether a start or stop is under way.
   let daemon, client, workspace, generation = 0, busy = false;
-  // How each daemon this fixture spawned was stopped: what was asked, and whether it needed force.
-  const stops = [];
+  // The clients connect() opened straight to the daemon, while they are open.
+  const direct = new Set();
   const paseoBin = join(cliRoot, 'bin/paseo');
-  const newClient = options => new DaemonClient({ clientType: 'cli', appVersion,
+  // The endpoint of the instance that is ready, read when a call is made.
+  const currentTarget = () => {
+    if (!daemon) throw new NoDaemon();
+    return daemon.target;
+  };
+  const daemons = daemonOwner(scope, { probe: (port, signal) => accepting(`ws://127.0.0.1:${port}/ws`, WebSocket, signal) });
+  // A client of the daemon at `target`: its URL and its credential lookup belong to that one daemon.
+  const newClient = (target, options) => new DaemonClient({ clientType: 'cli', appVersion,
     localCredential: async () => readLocalCredentialForTarget(home, target) ?? undefined,
     webSocketFactory: (url, socketOptions) => new WebSocket(url, socketOptions?.protocols, { headers: socketOptions?.headers }),
     ...options });
@@ -157,42 +184,38 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
   // so the daemon captures running work before its children exit; signalling
   // the whole group at once would race that capture. Windows has no such
   // request and ends the tree.
-  const stopSpawned = (tracked, { abrupt = false, graceful = false }) => {
+  const stopSpawned = (tracked, { mode: { abrupt = false, graceful = false }, target }) => {
     if (process.platform === 'win32' || abrupt) return stopTree(run, 'fixture daemon', tracked);
     if (graceful) {
       return stopTree(run, 'fixture daemon', tracked, { graceMs: GRACEFUL_MS,
         request: () => runCommand(run, 'paseo daemon stop', process.execPath, [paseoBin, 'daemon', 'stop', '--home', home, '--timeout', '30'],
-          { env: environment, timeout: STOP_COMMAND_MS }) });
+          { env: { ...environment, PASEO_LISTEN: target }, timeout: STOP_COMMAND_MS }) });
     }
     return stopTree(run, 'fixture daemon', tracked, { graceMs: TERM_GRACE_MS, request: () => {
       try { process.kill(-tracked.pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
     } });
   };
+  // The launch adapter of `paseo daemon run`: its stdout and stderr go to a
+  // log of its own for each start, which is where it logs the port it bound.
+  const spawned = logPath => ({
+    name: 'paseo daemon run', log: logPath,
+    async launch(ctx) {
+      const log = openSync(logPath, 'w');
+      try {
+        await ctx.spawn('fixture daemon', process.execPath, ['--no-maglev', paseoBin, 'daemon', 'run', '--home', home],
+          { env: { ...environment, ...daemonEnv }, stdio: ['ignore', log, log], windowsHide: true },
+          { critical: true, stop: stopSpawned });
+      } finally { closeSync(log); }
+    },
+  });
   async function start() {
     // Nothing starts once the run is interrupted.
     run.signal.throwIfAborted();
     const logPath = join(reportDir, `daemon-${++generation}.log`);
-    if (launcher) {
-      const launched = await launcher.start({ environment, home, target, logPath });
-      daemon = { exited: () => launched.exitCode !== null, stop: () => launched.stop() };
-    } else {
-      const log = openSync(logPath, 'w');
-      try {
-        const tracked = await spawnTracked(run, 'fixture daemon', process.execPath, ['--no-maglev', paseoBin, 'daemon', 'run', '--home', home],
-          { env: { ...environment, ...daemonEnv }, stdio: ['ignore', log, log], windowsHide: true });
-        daemon = { exited: () => hasExited(tracked.child),
-          stop: mode => stopSpawned(tracked, mode) };
-      } finally { closeSync(log); }
-    }
-    const started = daemon;
-    await waitFor(({ signal }) => {
-      assert(!started.exited(), 'Isolated Paseo daemon exited; inspect daemon log');
-      return accepting(`ws://${target}/ws`, WebSocket, signal);
-    }, 'the isolated Paseo daemon accepts connections', readyTimeoutMs, { signal: run.signal, clock: run.clock, owner: run });
-    const candidate = newClient({ url: `ws://${target}/ws`, clientId: 'auto-compact-simulation',
-      connectTimeoutMs: CONNECT_MS, reconnect: { enabled: false } });
-    await connected(candidate);
-    client = candidate;
+    const adapter = launcher ? launcher({ environment, home, logPath }) : spawned(logPath);
+    daemon = await daemons.start(adapter, { readyMs: readyTimeoutMs });
+    client = await connected(newClient(daemon.target, { url: `ws://${daemon.target}/ws`, clientId: 'auto-compact-simulation',
+      connectTimeoutMs: CONNECT_MS, reconnect: { enabled: false } }));
   }
   // Connects a new client, and closes it again when it could not connect.
   async function connected(candidate) {
@@ -202,22 +225,22 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
     }
     return candidate;
   }
+  // Closes the fixture's own client, if one is open.
+  async function closeClient() {
+    if (!client) return;
+    const closing = client;
+    client = undefined;
+    await bounded('fixture client close', () => closing.close(), { ms: CLIENT_CLOSE_MS, clock: run.clock, owner: run });
+  }
   // Closes the client and stops the daemon, each whatever the other did. A
-  // daemon whose stop failed stays the one running, so the next stop tries it
-  // again; a stop of one that has exited is clean.
+  // daemon whose stop failed stays the one running, so the next stop tries
+  // again what is still owned; one that has exited is stopped cleanly.
   async function stop(mode = {}) {
     const failures = [];
-    if (client) {
-      const closing = client;
-      client = undefined;
-      try { await bounded('fixture client close', () => closing.close(), { ms: CLIENT_CLOSE_MS, clock: run.clock, owner: run }); }
-      catch (error) { failures.push(error); }
-    }
+    try { await closeClient(); } catch (error) { failures.push(error); }
     if (daemon) {
       try {
-        const outcome = await daemon.stop(mode);
-        // A launcher's app stops its own daemon and keeps that outcome itself.
-        if (outcome) stops.push({ generation, ...mode, ...outcome });
+        await daemon.stop(mode);
         daemon = undefined;
       } catch (error) { failures.push(error); }
     }
@@ -233,7 +256,10 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
   const RECONNECT_BASE_MS = 200;
   const RECONNECT_MAX_MS = 1000;
   const fixture = {
-    root, home, claude, binary, target, stops, get client() { return client; },
+    root, home, claude, binary, get client() { return client; },
+    // The endpoint of the daemon that is ready, read at each call; null
+    // between a stop and the next start.
+    get target() { return daemon?.target ?? null; },
     // The run's clock, and what a wait during the run's work takes: the clock,
     // the run's signal, and the run as the owner its work is registered with.
     clock: run.clock,
@@ -241,11 +267,22 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
     rpc: (name, input = {}) => client.invokePluginRpc('auto-compact-for-claude', `auto-compact.${name}`, input),
     // Another client of this daemon that reconnects on its own after its
     // connection drops, as an app does. `via` routes it through a forwarding
-    // proxy (proxy.mjs) at that URL. The caller closes it.
+    // proxy (proxy.mjs) at that URL, which reaches whichever daemon is ready;
+    // one without `via` belongs to this daemon, and a restart refuses while it
+    // is open. The caller closes it.
     async connect({ via } = {}) {
-      return connected(newClient({ url: via ? `${via.replace(/^http/, 'ws')}/ws` : `ws://${target}/ws`,
+      const target = currentTarget();
+      const opened = await connected(newClient(target, { url: via ? `${via.replace(/^http/, 'ws')}/ws` : `ws://${target}/ws`,
         clientId: `auto-compact-simulation-${randomUUID()}`, connectTimeoutMs: CONNECT_TIMEOUT_MS,
         reconnect: { enabled: true, baseDelayMs: RECONNECT_BASE_MS, maxDelayMs: RECONNECT_MAX_MS } }));
+      if (via) return opened;
+      direct.add(opened);
+      const close = opened.close.bind(opened);
+      opened.close = async () => {
+        direct.delete(opened);
+        return close();
+      };
+      return opened;
     },
     // The plugin's state-changed subscription on `on` (this fixture's client by
     // default), as a screen subscribes: every event it receives, in order.
@@ -262,10 +299,11 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
       }
       return { events, close };
     },
-    // The real `paseo` CLI against this isolated daemon home.
+    // The real `paseo` CLI against this isolated daemon home and the daemon
+    // that is ready now.
     async paseo(...args) {
-      const { stdout } = await promisify(execFile)(process.execPath, [join(cliRoot, 'bin/paseo'), ...args, '--home', home],
-        { env: environment, timeout: 300_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+      const { stdout } = await runCommand(run, `paseo ${args[0]}`, process.execPath, [paseoBin, ...args, '--home', home],
+        { env: { ...environment, PASEO_LISTEN: currentTarget() }, timeout: CLI_MS, signal: run.signal });
       return stdout;
     },
     async settings(values) {
@@ -315,6 +353,7 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
     // before it stops; a launcher's daemon is stopped by its app before this is called.
     // Nothing new starts once the run is interrupted.
     restart: (options = {}) => exclusive(async () => {
+      if (direct.size > 0) throw new DirectClientOpen(direct.size);
       await pluginLog?.daemonEnding();
       await stop(options);
       await options.onStopped?.();
@@ -328,10 +367,11 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
       return pluginLog.entries();
     },
     close: () => exclusive(stop),
-    async remove() { await rm(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 400 }); },
   };
-  // Registered before the first start, so a daemon whose start fails half-way is stopped too.
-  scope.add('fixture', () => fixture.close(), { ms: CLOSE_MS });
+  // The client closes first; the daemons' own release, registered before
+  // this, then stops every process a start launched, a start that failed
+  // half-way included.
+  scope.add('fixture client', closeClient, { ms: CLOSE_MS });
   try {
     await exclusive(start);
     if (install) await install(fixture);

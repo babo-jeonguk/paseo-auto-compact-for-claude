@@ -32,7 +32,7 @@ const clock = realClock;
 // this only bounds a step that hangs.
 const STEP_MS = 45_000;
 // The runner's own report fields, filled as the run learns them.
-const extra = { version, chromium: null, requests: [], daemonStops: [] };
+const extra = { version, chromium: null, requests: [] };
 // Opens the conversation's popover from its composer pill.
 async function openConversation(page) {
   await page.getByText('Auto Compact simulation',{exact:true}).first().click();
@@ -43,7 +43,6 @@ await runChecks({
     const model=await scope.use('model',()=>startModel({ clock }),started=>started.close());
     extra.requests = model.requests;
     const fixture=await startFixture({scope,root:temp,plugin,cliPackage:req.resolve(`${alias}/package.json`),appVersion:version,binary:join(req.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`),process.platform === 'win32' ? '../claude.exe' : '../claude'),model,reportDir,webUi:true});
-    extra.daemonStops = fixture.stops;
     const id=await fixture.agent(); await fixture.turn(id,'UI_READY: reply without tools.');
     await waitFor(async()=> (await fixture.row(id)).status==='scheduled', 'UI reservation', STEP_MS, fixture.waits);
     // The run owns the signals, so the browser's own handlers stay off.

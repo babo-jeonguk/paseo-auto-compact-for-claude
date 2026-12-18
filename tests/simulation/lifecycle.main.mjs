@@ -37,7 +37,7 @@ const clock = realClock;
 // this only bounds a step that hangs.
 const STEP_MS = 45_000;
 // The runner's own report fields, filled as the run learns them.
-const extra = { version, scenario, requests: [], daemonStops: [] };
+const extra = { version, scenario, requests: [] };
 const scheduled = (fixture, id) => waitFor(async () => { const row = await fixture.row(id); return row.status === 'scheduled' && row.dueAt ? row : null; }, 'scheduled', STEP_MS, fixture.waits);
 // Each check keeps what it saw at each step as its evidence.
 const checks = {
@@ -165,7 +165,6 @@ await runChecks({
     extra.requests = model.requests;
     const fixture = await startFixture({ scope, root: temp, plugin, cliPackage, appVersion: version, binary, model, reportDir, readyTimeoutMs: 180_000,
       daemonEnv: scenario !== 'cleanup' ? {} : { NODE_OPTIONS: `--experimental-loader=${join(here, 'lifecycle-loader.mjs')}`, LIFECYCLE_CLEANUP_MARKER: marker } });
-    extra.daemonStops = fixture.stops;
     await fixture.settings({ idleMinutes: 50 });
     return { fixture, model, marker };
   },

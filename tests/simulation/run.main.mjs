@@ -35,7 +35,7 @@ const clock = realClock;
 // How long the first run may take to download the pinned tools.
 const TOOLS_INSTALL_MS = 900_000;
 // The runner's own report fields, filled as the run learns them.
-const extra = { paseo: null, claude: null, model: 'synthetic-loopback; no paid model requests', requests: [], daemonStops: [] };
+const extra = { paseo: null, claude: null, model: 'synthetic-loopback; no paid model requests', requests: [] };
 // Each scenario declares the plugin reports it causes; the run's last check
 // reads the plugin's log against them.
 const logCheck = {
@@ -90,7 +90,6 @@ await runChecks({
     extra.requests = model.requests;
     const fixture = await startFixture({ scope, root: temp, plugin, cliPackage, appVersion: extra.paseo,
       binary, model, reportDir, readyTimeoutMs: 240_000 });
-    extra.daemonStops = fixture.stops;
     return { fixture, model, expectedReports: [] };
   },
   // A scenario may return what the host did, for checks that accept more than

@@ -77,6 +77,7 @@ const listening = port => `${JSON.stringify({ level: 30, module: 'bootstrap', ho
 // the owner of its works; the scope's releases are kept for the test to run.
 async function setup(t) {
   const cleanup = cleanupScope(t);
+  const drained = drainer();
   const clock = fakeHarnessClock();
   const notes = [];
   const note = failure => { notes.push(failure); };
@@ -112,14 +113,17 @@ async function setup(t) {
     ...extra });
   return {
     cleanup, clock, run, notes, works, controller, releases, answers, probed, owner, log, host, stops, ending, adapter, files,
-    drained: drainer(),
+    drained,
     // The daemon writes to its log.
     write: async text => { files.append(log, text); },
     // An owner of its own on the same run, with another probe.
     ownerProbing: probing => daemonOwner(scope, { probe: probing, files }),
     // Polls of fake time, each on a later turn.
     async step(polls = 1) {
-      for (let i = 0; i < polls; i++) await clock.tick(DAEMON_POLL_MS);
+      for (let i = 0; i < polls; i++) {
+        await clock.tick(DAEMON_POLL_MS);
+        await drained();
+      }
     },
   };
 }
@@ -156,8 +160,8 @@ test('S2, S7, S8, S13: the newest line of this start that accepts is the target;
   assert.equal(starting.value.port, 40002);
   assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40002 }]);
   assertSame(f.probed, [40002]);
-  assertSame(f.run.evidence.daemonStarts, [sameAs({ start: 1, adapter: 'fake', lines: [{ seq: 1, port: 40002 }], accepted: 1,
-    adapterReady: false, superseded: [], replacedAfterReady: [], unadopted: [], target: '127.0.0.1:40002' })]);
+  assertSame(f.run.evidence.daemonStarts, [{ start: 1, adapter: 'fake', lines: [{ seq: 1, port: 40002 }], accepted: 1,
+    adapterReady: false, superseded: [], replacedAfterReady: [], unadopted: [], target: '127.0.0.1:40002' }]);
 });
 
 test('S3: the daemon process is owned and its leak target registered before its spawn event', async (t) => {
@@ -170,7 +174,7 @@ test('S3: the daemon process is owned and its leak target registered before its 
   await f.drained();
   await starting;
   assertSame(f.host.leaksAtSpawnEvent, [1]);
-  assertSame(f.run.leaks[0], { group: sameAs({ pid: 2000 }) });
+  assertSame(f.run.leaks[0], { group: { pid: 2000 } });
 });
 
 test('S9 then S8: a port that refuses is polled again until it accepts', async (t) => {
@@ -296,10 +300,10 @@ test('S11: an adapter with its own readiness is ready only once that resolves to
 test('S12: the adapter\'s readiness failing fails the start with its failure', async (t) => {
   const f = await setup(t);
   const noWindow = new Error('the app window never opened');
-  const starting = f.owner.start(f.adapter({ ready: async () => { throw noWindow; } }), { readyMs: 10_000 });
+  const rejected = assert.rejects(f.owner.start(f.adapter({ ready: async () => { throw noWindow; } }), { readyMs: 10_000 }), sameAs(noWindow));
   await f.drained();
   await f.step();
-  await assert.rejects(starting, sameAs(noWindow));
+  await rejected;
 });
 
 test('S14: the critical process exiting fails the start as not ready, exited', async (t) => {
@@ -522,8 +526,8 @@ test('the default files seam reads the real log: a missing log is empty, and a r
   const folder = await cleanupScope(t).folder('compact-daemon-log-');
   const path = join(folder, 'daemon.log');
   assert.equal(await logFiles.size(path), 0);
-  assertSame(await logFiles.read(path, 0), Buffer.alloc(0));
+  assert.equal((await logFiles.read(path, 0)).length, 0);
   await writeFile(path, 'before\nafter\n');
-  assert.equal(await logFiles.size(path), 14);
+  assert.equal(await logFiles.size(path), 13);
   assert.equal((await logFiles.read(path, 7)).toString('utf8'), 'after\n');
 });

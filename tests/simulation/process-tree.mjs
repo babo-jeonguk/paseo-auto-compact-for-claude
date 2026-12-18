@@ -59,7 +59,9 @@ export const hasExited = child => child.exitCode !== null || child.signalCode !=
 const failed = outcome => outcome.requested instanceof Error || outcome.forced instanceof Error || !outcome.exited;
 
 // A child started in its own process group on POSIX (so the group can be
-// signalled), with the group or the child registered for the run's leak check.
+// signalled), with the group or the child registered for the run's leak check
+// as it starts. It spawns before it first awaits, so a caller that owns what
+// it starts owns the child in the same step.
 // Rejects with the spawn's error when it could not start; an error the child
 // emits later has no caller and is noted. Its exit is registered with the run
 // once, as `exit` (`exit of <name>`): every later wait for it joins that one
@@ -67,6 +69,9 @@ const failed = outcome => outcome.requested instanceof Error || outcome.forced i
 export async function spawnTracked(run, name, command, args, { host = nodeHost, ...options } = {}) {
   const detached = host.platform !== "win32";
   const child = host.spawn(command, args, { ...options, detached });
+  // A child that started has its pid now: it is registered for the leak check
+  // in the step it starts in, before its spawn event.
+  if (child.pid !== undefined) run.leaks.push(detached ? { group: { pid: child.pid } } : { child: { child, pid: child.pid } });
   const exited = new Promise(resolve => {
     child.once("exit", (code, signal) => resolve({ code, signal }));
   });
@@ -81,9 +86,7 @@ export async function spawnTracked(run, name, command, args, { host = nodeHost, 
       else reject(error);
     });
   });
-  const tracked = { child, pid: child.pid, exited, exit: run.start(`exit of ${name}`, () => exited) };
-  run.leaks.push(detached ? { group: tracked } : { child: tracked });
-  return tracked;
+  return { child, pid: child.pid, exited, exit: run.start(`exit of ${name}`, () => exited) };
 }
 
 // Whether a child's exit (its one registration) came within `ms`.

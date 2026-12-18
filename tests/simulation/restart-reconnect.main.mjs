@@ -46,7 +46,7 @@ const STEP_MS = 45_000;
 // The runner's own report fields, filled as the run learns them.
 const extra = { version, suite, claude: null, chromium: null,
   bundledPlugins: minimalBuiltins ? 'omitted by test-only loader; default bundled-plugin coexistence not tested' : 'stock defaults',
-  model: 'synthetic loopback only', requests: [], daemonStops: [] };
+  model: 'synthetic loopback only', requests: [] };
 let fixture;
 const scheduled = id => waitFor(async () => {
   const row = await fixture.row(id);
@@ -225,7 +225,7 @@ async function openBrowser(context, root) {
   const loaded = await import(pathToFileURL(nativeTools.resolve('playwright-core')));
   const { chromium } = loaded.chromium ? loaded : loaded.default;
   // Registered before the browser, so the browser that connects through it closes first.
-  const proxy = await root.use('connection proxy', () => connectionProxy(fixture.target), started => started.close());
+  const proxy = await root.use('connection proxy', () => connectionProxy(() => fixture.target), started => started.close());
   // The run owns the signals, so the browser's own handlers stay off.
   const browser = await root.use('browser', () => chromium.launch({ headless: true, executablePath: resolve(executablePath), args: ['--no-sandbox'],
     handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }), launched => launched.close());
@@ -306,7 +306,6 @@ await runChecks({
       webUi: true, readyTimeoutMs: 240_000,
       daemonEnv: minimalBuiltins ? { NODE_OPTIONS: `--experimental-loader=${pathToFileURL(join(here, 'minimal-builtins-loader.mjs')).href}` } : {},
       recoverySettings: { resumeOnStartup: true, resumePrompt: 'RESTART_RECOVERY: reply without tools.' } });
-    extra.daemonStops = fixture.stops;
     await fixture.settings({ idleMinutes: 55 });
     return { model, temp };
   },

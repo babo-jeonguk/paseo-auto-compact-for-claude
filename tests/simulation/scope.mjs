@@ -341,7 +341,7 @@ export async function runHarness(work, { publish, postRelease, leakCheck, retent
   const holds = [];
   const run = {
     signal: controller.signal, clock, note, leaks: [],
-    evidence: { daemonStops: [], diagnostics: [], approvals: [] },
+    evidence: { daemonStarts: [], daemonStops: [], diagnostics: [], approvals: [] },
     hold(end) {
       if (workEnded) throw new RunEnded();
       holds.push(end);

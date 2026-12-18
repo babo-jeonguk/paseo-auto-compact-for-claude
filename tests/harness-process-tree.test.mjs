@@ -59,19 +59,21 @@ const setup = (hostOptions) => {
 };
 const killsGroup = host => (pid, signal) => { if (signal === 'SIGKILL') host.children[0].finish(null, 'SIGKILL'); };
 
-test('a POSIX child is spawned in its own group and registered for the leak check', async () => {
+test('a POSIX child is spawned in its own group and registered for the leak check as it starts', async () => {
   const { run, host } = setup();
-  const tracked = await spawnTracked(run, 'daemon', 'paseo', ['daemon', 'run'], { host });
+  const spawning = spawnTracked(run, 'daemon', 'paseo', ['daemon', 'run'], { host });
+  assertSame(run.leaks, [{ group: { pid: 1000 } }], 'registered before its spawn event');
+  const tracked = await spawning;
   assert.equal(host.children[0].options.detached, true);
   assert.equal(tracked.pid, 1000);
   assert.equal(run.leaks.length, 1);
-  assert.equal(run.leaks[0].group, tracked);
 });
 
 test('a spawn that fails rejects with its error, and an error after the spawn is noted', async () => {
   const { run, host, notes } = setup();
   const failure = coded('ENOENT'), later = coded('EPIPE');
-  const failing = { ...host, spawn: () => { const child = fakeChild(1); queueMicrotask(() => child.emit('error', failure)); return child; } };
+  // A child that could not start has no pid.
+  const failing = { ...host, spawn: () => { const child = fakeChild(undefined); queueMicrotask(() => child.emit('error', failure)); return child; } };
   await assert.rejects(spawnTracked(run, 'adb', 'adb', [], { host: failing }), sameAs(failure));
   assert.deepEqual(run.leaks, []);
   await spawnTracked(run, 'daemon', 'paseo', [], { host });
@@ -143,7 +145,7 @@ test('Windows force runs taskkill on the tree only while the child is unexited',
   host.kill = () => true;
   const tracked = await spawnTracked(run, 'app', 'Paseo.exe', [], { host });
   assert.equal(host.children[0].options.detached, false);
-  assert.equal(run.leaks[0].child, tracked);
+  assert.equal(run.leaks[0].child.child, tracked.child);
   const stopping = stopTree(run, 'app', tracked, { graceMs: 0, forceMs: 1000, host })
     .then(() => assert.fail('a failed taskkill fails the stop'), error => error);
   await timers.jump(1000);

@@ -16,7 +16,7 @@ import { runCommand } from '../simulation/process-tree.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
 import { runHarness } from '../simulation/scope.mjs';
 import { cliPackagePath, checkPluginReports, installedPlugin, parseOptions, PLUGIN, publishReport, refusingProxy, remoteRevision,
-  revisionOf, runChecks, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
+  revisionOf, runChecks, SOURCE as DEFAULT_SOURCE, stderrOf, removeRoot } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
@@ -234,8 +234,8 @@ await runHarness(async scope => {
 }, {
   clock,
   // The temporary root goes only after a run with no failure; a failed run keeps it for inspection.
-  retention: async () => { await fixture.remove(); delete report.root; },
+  retention: async () => { await removeRoot(root); delete report.root; },
   publish(outcome) {
-    publishReport(report, checks, outcome, { clock, reportDir, model, fixture, refused: `${report.blocked?.length ?? 0} refused connections` });
+    publishReport(report, checks, outcome, { clock, reportDir, model, refused: `${report.blocked?.length ?? 0} refused connections` });
   },
 });

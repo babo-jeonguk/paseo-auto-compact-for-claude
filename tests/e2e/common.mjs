@@ -6,13 +6,17 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { paseoPackages } from '../simulation/paseo-versions.mjs';
 import { reported, writeReport } from '../simulation/scope.mjs';
 
 export const PLUGIN = 'auto-compact-for-claude';
+
+// Removes a passing run's temporary root; the retries give a Windows handle
+// that closes late time to go.
+export const removeRoot = root => rm(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 400 });
 export const SOURCE = 'git:babo-jeonguk/paseo-auto-compact-for-claude';
 
 // `--name value` pairs over `defaults`. Options in `required` ([name, hint]) have
@@ -93,12 +97,13 @@ export async function runChecks(checks, report, scope, { diagnose } = {}) {
 }
 
 // A script's one report of a finished run (the `publish` of its run): the
-// outcome, how each daemon the fixture spawned was stopped, the checks that
+// outcome, each daemon start and every stop attempt, the checks that
 // did not run, report.json and the closing line. `clock` is the run's.
-export function publishReport(report, checks, outcome, { clock, reportDir, model, fixture, refused }) {
+export function publishReport(report, checks, outcome, { clock, reportDir, model, refused }) {
   Object.assign(report, reported(outcome));
   report.requests = model?.count ?? 0;
-  report.daemonStops = fixture?.stops ?? [];
+  report.daemonStarts = outcome.evidence.daemonStarts;
+  report.daemonStops = outcome.evidence.daemonStops;
   report.finishedAt = new Date(clock.wallNow()).toISOString();
   report.checks.push(...checks.slice(report.checks.length).map(({ name }) => ({ name, result: 'not-run' })));
   const path = join(reportDir, 'report.json');
