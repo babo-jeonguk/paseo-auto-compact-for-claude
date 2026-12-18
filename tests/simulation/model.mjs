@@ -147,3 +147,5 @@ export async function startModel({ scope, clock } = {}) {
     close,
   };
 }
+export class HoldAlreadyArmed extends Error {}
+export class ModelRequestFailed extends Error {}
