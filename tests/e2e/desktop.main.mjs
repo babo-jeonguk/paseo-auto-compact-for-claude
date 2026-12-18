@@ -18,6 +18,7 @@ import { hasExited, pidAlive as alive, stopTree } from '../simulation/process-tr
 import { realClock } from '../simulation/real-clock.mjs';
 import { TimedOut, bounded, runHarness } from '../simulation/scope.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
+import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, pluginStderr as stderrOf, publishReport, refusingProxy,
   remoteRevision, revisionOf, runChecks, SOURCE as DEFAULT_SOURCE, removeRoot } from './common.mjs';
 
@@ -42,7 +43,15 @@ const clock = realClock;
 // How long a check waits for one step of the daemon, the app or the plugin
 // when the step names no limit of its own: seconds on a loaded runner, so this
 // only bounds a step that hangs.
-const STEP_MS = 45_000;
+const STEP_MS = 45 * SECOND_MS;
+// How long the window may take for one action or one element it waits for.
+const UI_MS = MINUTE_MS;
+// How long a native compaction may take from its request to its recorded
+// outcome: Claude's compaction request, its summary turn and the plugin's
+// settle, on a loaded runner.
+const COMPACTION_MS = 2 * MINUTE_MS;
+// How long the app's runtime may take to report its versions.
+const RUNTIME_QUERY_MS = MINUTE_MS;
 const report = { startedAt: new Date(clock.wallNow()).toISOString(), result: 'running', platform: process.platform, arch: process.arch,
   osRelease: release(), node: process.version, to: TO, source: SOURCE, app: appDir, checks: [], appStartupRetries: [],
   model: 'synthetic-loopback; no paid model requests', root };
@@ -54,15 +63,15 @@ let fixture, model, appProxy, playwright, desktop;
 const pidFile = () => join(fixture?.home ?? join(root, 'paseo'), 'paseo.pid');
 const daemonInstance = async () => JSON.parse(await readFile(pidFile(), 'utf8'));
 // How long a question to the OS about one process may take.
-const INSPECT_MS = 10_000;
+const INSPECT_MS = 10 * SECOND_MS;
 // How long the app may take to quit once its window has closed.
-const APP_QUIT_MS = 60_000;
+const APP_QUIT_MS = MINUTE_MS;
 // How long the window may take to answer a request over DevTools, and the DevTools connection to close.
-const CONNECTION_CLOSE_MS = 30_000;
+const CONNECTION_CLOSE_MS = 30 * SECOND_MS;
 // How long the app may take to write its DevTools port, attach, and show its window.
-const DEVTOOLS_MS = 120_000;
+const DEVTOOLS_MS = 2 * MINUTE_MS;
 // How long the app's daemon gets to end once asked.
-const DAEMON_GRACE_MS = 15_000;
+const DAEMON_GRACE_MS = 15 * SECOND_MS;
 // Asks the app's daemon to end, with what it started: the process tree on Windows, its
 // process group elsewhere, or the process alone when it leads no group. A daemon that has
 // already gone has nothing to ask.
@@ -101,7 +110,19 @@ async function ownDaemon(pid) {
   }
 }
 // Slow isolated hosts can take several minutes to boot Electron and its daemon.
-const APP_STARTUP_TIMEOUT_MS = 240_000;
+const APP_STARTUP_TIMEOUT_MS = 4 * MINUTE_MS;
+// How many times the startup error's Retry is clicked before the start fails.
+const APP_STARTUP_RETRIES = 3;
+
+// The app showed its startup error after every retry.
+class AppNotReady extends Error {
+  name = 'AppNotReady';
+
+  constructor(retries) {
+    super(`The desktop app did not become ready after ${retries} retries`);
+    this.retries = retries;
+  }
+}
 
 // The desktop app as the fixture's launcher: each start is one app launch,
 // whose daemon the daemon module (tests/simulation/daemon.mjs) owns by the
@@ -122,7 +143,7 @@ function createDesktop(scope) {
   // that daemon is still starting. A slow host reaches it; retry as a user would, and record it.
   // Nothing is clicked once `signal` has aborted: the start is failing.
   async function appReady(activePage, signal) {
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    for (let attempt = 1; attempt <= APP_STARTUP_RETRIES; attempt++) {
       const ready = activePage.getByText('New workspace', { exact: true }).first();
       const error = activePage.getByText(/did not return a server id|Failed to start|failed to start/i).first();
       // One combined wait: two separate waits would leave the losing one polling in the
@@ -140,10 +161,10 @@ function createDesktop(scope) {
       // The old error stays rendered for a moment; without this the next round
       // counts it again and the three retries are spent within a second. An error
       // still shown after the wait is counted by the next round.
-      try { await error.waitFor({ state: 'hidden', timeout: 60_000 }); }
+      try { await error.waitFor({ state: 'hidden', timeout: UI_MS }); }
       catch (waitError) { if (!(waitError instanceof playwright.errors.TimeoutError)) throw waitError; }
     }
-    throw new Error('The desktop app did not become ready after three retries');
+    throw new AppNotReady(APP_STARTUP_RETRIES);
   }
   // Closes the window the way a user does, so the app runs its own quit lifecycle, and says
   // whether the app quit by itself. The daemon module stops whatever it did not end.
@@ -260,7 +281,7 @@ const openConversation = async (page) => {
   // Paseo 0.16 opens a first-run setup dialog over a fresh profile; it intercepts every click.
   const skip = page.getByText('Skip setup', { exact: true });
   if (await skip.isVisible()) await skip.click();
-  await page.getByText('Auto Compact simulation', { exact: true }).first().click({ timeout: 60_000 });
+  await page.getByText('Auto Compact simulation', { exact: true }).first().click({ timeout: UI_MS });
 };
 const pluginStderr = () => stderrOf(join(fixture.home, 'daemon.log'));
 
@@ -291,12 +312,12 @@ check('a conversation started by the desktop daemon loads the observer and earns
   await fixture.turn(state.id, 'DESKTOP_READY: reply without tools.');
   const row = await waitFor(async () => { const r = await fixture.row(state.id);
     return r.status === 'scheduled' && r.cache?.source === 'transcript' ? r : null; }, 'desktop reservation', STEP_MS, fixture.waits);
-  assert(row.dueAt > clock.wallNow() + 54 * 60_000 && row.dueAt < clock.wallNow() + 56 * 60_000);
+  assert(row.dueAt > clock.wallNow() + 54 * MINUTE_MS && row.dueAt < clock.wallNow() + 56 * MINUTE_MS);
   state.sessionId = (await fixture.refresh(state.id)).persistence.sessionId;
 });
 check('Skip and Undo in the desktop window update the daemon', () => desktop.run(async (page) => {
   await openConversation(page);
-  await page.getByText('Compact 55m', { exact: true }).first().click({ timeout: 60_000 });
+  await page.getByText('Compact 55m', { exact: true }).first().click({ timeout: UI_MS });
   await page.getByText('Skip this time', { exact: true }).click();
   await page.getByText('Undo skip', { exact: true }).waitFor();
   assert.equal((await fixture.row(state.id)).status, 'skipped');
@@ -309,7 +330,7 @@ check('confirmed Compact now in the desktop window compacts once in the same ses
   await page.getByText('Compact now', { exact: true }).click();
   await page.getByText('Confirm compact', { exact: true }).click();
   const row = await waitFor(async () => { const r = await fixture.row(state.id);
-    return r.status === 'completed' && r.latestOperation?.state === 'succeeded' ? r : null; }, 'desktop compaction', 90_000, fixture.waits);
+    return r.status === 'completed' && r.latestOperation?.state === 'succeeded' ? r : null; }, 'desktop compaction', COMPACTION_MS, fixture.waits);
   state.operation = row.latestOperation;
   assert.equal(model.count, requests + 1);
   assert.equal((await fixture.refresh(state.id)).persistence.sessionId, state.sessionId);
@@ -318,9 +339,9 @@ check('confirmed Compact now in the desktop window compacts once in the same ses
 }));
 const lastResultVisible = async (page, name) => {
   await openConversation(page);
-  await page.getByText('Context manually compacted', { exact: true }).waitFor({ timeout: 60_000 });
-  await page.getByText('Compact on', { exact: true }).first().click({ timeout: 60_000 });
-  await page.getByText(/^Last compaction:/).waitFor({ timeout: 60_000 });
+  await page.getByText('Context manually compacted', { exact: true }).waitFor({ timeout: UI_MS });
+  await page.getByText('Compact on', { exact: true }).first().click({ timeout: UI_MS });
+  await page.getByText(/^Last compaction:/).waitFor({ timeout: UI_MS });
   const body = await page.locator('body').innerText();
   assert.doesNotMatch(body, /Request status unconfirmed|compaction failed/i);
   await shot(page, name);
@@ -333,7 +354,7 @@ check('closing the window quits the app and its daemon; reopening restores the l
   const before = await daemonInstance(), requests = model.count;
   assert(await desktop.closeApp(), 'the app quits when its window closes');
   // Default desktop setting: a desktop-managed daemon stops with the app (keepRunningAfterQuit off).
-  await waitFor(() => !alive(before.pid), 'desktop daemon stopping with the app', 60_000, fixture.waits);
+  await waitFor(() => !alive(before.pid), 'desktop daemon stopping with the app', APP_QUIT_MS, fixture.waits);
   await fixture.restart();
   const after = await daemonInstance();
   assert.notEqual(after.pid, before.pid); assert.equal(after.desktopManaged, true);
@@ -369,7 +390,7 @@ await runHarness(async scope => {
   assert.equal(report.paseo, PASEO);
   const runtime = JSON.parse((await run(join(appDir, isWin ? 'Paseo.exe' : 'Paseo.bin'), ['-e',
     'console.log(JSON.stringify({ electron: process.versions.electron, node: process.versions.node }))'],
-    { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: 60_000 })).stdout);
+    { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: RUNTIME_QUERY_MS })).stdout);
   report.electron = runtime.electron; report.electronNode = runtime.node;
   let binary = arg('--claude');
   if (!binary) binary = join(dirname(tools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),

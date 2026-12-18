@@ -6,17 +6,37 @@ import { matchPluginReports, PLUGIN, stderrOf } from '../e2e/common.mjs';
 import { notYetWritten, pause, torn, waitFor } from './fixture.mjs';
 import { connectionProxy } from './proxy.mjs';
 import { providerSwitching, timelineRewind } from './paseo-versions.mjs';
+import { DAY_MS, HOUR_MS, MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 
 // How long a scenario waits for one step of the daemon, Claude or the plugin
 // when the step names no limit of its own: a native reply or a state change on
 // a loaded CI runner takes seconds, so this only bounds a step that hangs.
-const STEP_MS = 45_000;
+const STEP_MS = 45 * SECOND_MS;
+// How long a native compaction may take from its request to its recorded
+// outcome: Claude's compaction request, its summary turn and the plugin's
+// settle, on a loaded CI runner.
+const COMPACTION_MS = 2 * MINUTE_MS;
+// How long a step waits on the synthetic background shell (`sleep 20` in
+// model.mjs) or the turn its completion starts: the shell's twenty seconds and
+// a native turn on a loaded CI runner.
+const SHELL_TURN_MS = 90 * SECOND_MS;
 // How long a one-minute reservation may take to be compacted by the periodic
 // pass: its minute, the pass's period, and the compaction itself.
-const AUTOMATIC_MS = 100_000;
+const AUTOMATIC_MS = 100 * SECOND_MS;
 // How far past a reservation's deadline a check waits, so the deadline has
 // surely passed by the plugin's clock too.
 const PAST_DEADLINE_MS = 2000;
+// A line of Claude's transcript that does not parse after its turn has ended,
+// when Claude has written every line whole.
+export class TranscriptLineUnreadable extends Error {
+  name = 'TranscriptLineUnreadable';
+
+  constructor(path, line, cause) {
+    super(`${path}: line ${line} is not JSON`, { cause });
+    this.path = path;
+    this.line = line;
+  }
+}
 const scheduled = (f, id, source) => waitFor(async () => {
   const row = await f.row(id);
   return row.status === 'scheduled' && row.dueAt && (!source || row.cache?.source === source) ? row : null;
@@ -84,7 +104,7 @@ async function overlapSettled(f, model, id, held, label) {
 }
 // Paseo batches agent messages per recipient for two seconds. Waiting 750 ms
 // longer shows whether this host delivers one while the compaction runs.
-const AGENT_MESSAGE_BATCH_WAIT_MS = 2_750;
+const AGENT_MESSAGE_BATCH_WAIT_MS = 2 * SECOND_MS + 750;
 const replied = (f, id, request, label) => waitFor(async () => (await f.timeline(id)).some(row =>
   row.item.type === 'assistant_message' && row.item.text.includes(`SIMULATION_REPLY_${request.requestId}`)), label, STEP_MS, f.waits);
 
@@ -104,8 +124,8 @@ export const scenarios = [
         return row.status === 'scheduled' && row.cache?.source === 'transcript' ? row : null;
       }, 'observed one-hour TTL and scheduled reservation', STEP_MS, f.waits);
       assert.equal(context.baseline.cache.ttlMinutes, 60);
-      assert(context.baseline.dueAt > f.clock.wallNow() + 54 * 60_000);
-      assert(context.baseline.dueAt < f.clock.wallNow() + 56 * 60_000);
+      assert(context.baseline.dueAt > f.clock.wallNow() + 54 * MINUTE_MS);
+      assert(context.baseline.dueAt < f.clock.wallNow() + 56 * MINUTE_MS);
       context.sessionId = (await f.refresh(context.id)).persistence.sessionId;
     },
   },
@@ -120,7 +140,7 @@ export const scenarios = [
         const agent = await f.refresh(id);
         return state.revision >= 3 && state.ordinaryEndedAt && state.activeTurns.length === 0 &&
           agent.status === 'idle' && !agent.activeTurn ? state : null;
-      }, 'both background notifications consumed by the main session', 45_000, { ...f.waits, retry: notYetWritten });
+      }, 'both background notifications consumed by the main session', STEP_MS, { ...f.waits, retry: notYetWritten });
       assert.equal(ledger.pendingInputs, 0, 'all input was answered, so no pending-input warning should remain');
       const row = await f.row(id);
       assert.notEqual(row.status, 'busy');
@@ -142,12 +162,12 @@ export const scenarios = [
         const state = await f.ledger(id), agent = await f.refresh(id);
         return state.revision >= 2 && state.ordinaryEndedAt && state.transcriptPath &&
           !state.activeTurns.length && agent.status === 'idle' && !agent.activeTurn ? state : null;
-      }, 'background notification handled within the main turn', 45_000, { ...f.waits, retry: notYetWritten });
+      }, 'background notification handled within the main turn', STEP_MS, { ...f.waits, retry: notYetWritten });
       // The turn has ended, so Claude has written every line whole; one that does not parse fails the read.
       const transcript = (await readFile(ledger.transcriptPath, 'utf8')).split('\n').filter(line => line.trim())
         .map((line, index) => {
           try { return JSON.parse(line); }
-          catch (error) { throw new Error(`${ledger.transcriptPath}: line ${index + 1} is not JSON`, { cause: error }); }
+          catch (error) { throw new TranscriptLineUnreadable(ledger.transcriptPath, index + 1, error); }
         });
       assert(transcript.some(row => row.type === 'queue-operation' && row.reason === 'absorbed_mid_turn'),
         'The notification must actually be absorbed into this turn, rather than handled by a fresh turn');
@@ -169,7 +189,7 @@ export const scenarios = [
       const work = await waitFor(async () => {
         const rows = await f.client.listAgentBackgroundWork(id);
         return rows.length ? rows : null;
-      }, 'background shell still running', 30_000, f.waits);
+      }, 'background shell still running', STEP_MS, f.waits);
       const shellId = work[0].id;
       const row = await scheduled(f, id);
       const sessionId = agent.persistence.sessionId;
@@ -181,7 +201,7 @@ export const scenarios = [
       await waitFor(async () => {
         const current = (await f.rpc('operation', { operationId: accepted.operationId })).operation;
         return current?.state === 'succeeded' ? current : null;
-      }, 'compaction while background work runs', 120_000, f.waits);
+      }, 'compaction while background work runs', COMPACTION_MS, f.waits);
       assert.equal((await f.refresh(id)).persistence.sessionId, sessionId);
       const compactedTimeline = await f.timeline(id);
       assert.equal(boundaries(compactedTimeline).length, completedBefore + 1);
@@ -191,24 +211,24 @@ export const scenarios = [
       const notification = await waitFor(() => model.requests.slice(requestsBefore).find(request =>
         request.texts?.some(text => /task-notification|SYSTEM NOTIFICATION/i.test(text) &&
           /completed/i.test(text) && text.includes(shellId))),
-        'background completion notification request', 90_000, f.waits);
+        'background completion notification request', SHELL_TURN_MS, f.waits);
       assert(notification.texts.some(text => text.includes(shellId)),
         'the completion notification must name the background shell');
       await waitFor(async () => {
         const rows = await f.timeline(id);
         return rows.length > boundaryAt && rows.slice(boundaryAt + 1)
           .some(entry => entry.item.type === 'assistant_message') ? rows : null;
-      }, 'assistant reply after the completion notification', 90_000, f.waits);
+      }, 'assistant reply after the completion notification', SHELL_TURN_MS, f.waits);
       const state = await waitFor(async () => {
         const ledger = await f.ledger(id);
         return ledger.pendingInputs === 0 && ledger.activeTurns.length === 0 &&
           ledger.compact?.status === 'completed' ? ledger : null;
-      }, 'ledger settled after the notification turn', 30_000, { ...f.waits, retry: notYetWritten });
+      }, 'ledger settled after the notification turn', STEP_MS, { ...f.waits, retry: notYetWritten });
       assert.equal(state.pendingInputs, 0, 'a delivered completion notification must not remain queued');
       const fresh = await scheduled(f, id);
       assert.notEqual(fresh.revision, row.revision, 'the notification turn is new activity');
       await waitFor(async () => (await f.client.listAgentBackgroundWork(id)).length === 0,
-        'background shell end', 90_000, f.waits);
+        'background shell end', SHELL_TURN_MS, f.waits);
       const commands = (await f.timeline(id)).filter(entry =>
         entry.item.type === 'user_message' && entry.item.text === '/compact');
       assert.equal(commands.length, 1, 'compaction must not be resent');
@@ -364,7 +384,7 @@ export const scenarios = [
       const recovered = await waitFor(async () => {
         const operation = (await f.rpc('operation', { operationId })).operation;
         return operation?.state === 'succeeded' ? operation : null;
-      }, 'operation reconciled after plugin reload', 60_000, f.waits);
+      }, 'operation reconciled after plugin reload', COMPACTION_MS, f.waits);
       assert.equal(recovered.id, operationId);
       assert.equal(model.count, before + 1, 'recovery must not send another model request');
       const receipt = await f.receipt(id, operationId);
@@ -464,12 +484,12 @@ export const scenarios = [
       const state = JSON.parse(await readFile(statePath, 'utf8'));
       const old = state.operations.find(entry => entry.id === operationId);
       assert(old);
-      old.createdAt = old.updatedAt = f.clock.wallNow() - 8 * 24 * 60 * 60_000;
+      old.createdAt = old.updatedAt = f.clock.wallNow() - 8 * DAY_MS;
       state.operations.push({ ...structuredClone(old), id: recentId, agentId: 'retention-recent-fixture',
         createdAt: f.clock.wallNow(), updatedAt: f.clock.wallNow() });
       await mkdir(join(receiptPath('retention-recent-fixture', recentId), '..'), { recursive: true });
       await writeFile(receiptPath('retention-recent-fixture', recentId), JSON.stringify({ ...receipt, id: recentId }));
-      await writeFile(receiptPath(id, orphanId), JSON.stringify({ ...receipt, id: orphanId, observedAt: f.clock.wallNow() - 8 * 24 * 60 * 60_000 }));
+      await writeFile(receiptPath(id, orphanId), JSON.stringify({ ...receipt, id: orphanId, observedAt: f.clock.wallNow() - 8 * DAY_MS }));
       await writeFile(receiptPath(id, recentOrphanId), JSON.stringify({ ...receipt, id: recentOrphanId, observedAt: f.clock.wallNow() }));
       await writeFile(statePath, JSON.stringify(state));
       const requests = model.count;
@@ -487,7 +507,7 @@ export const scenarios = [
 
       await f.client.disablePlugin('auto-compact-for-claude');
       const pendingState = JSON.parse(await readFile(statePath, 'utf8'));
-      const pendingId = randomUUID(), future = f.clock.wallNow() + 60 * 60_000;
+      const pendingId = randomUUID(), future = f.clock.wallNow() + HOUR_MS;
       pendingState.operations.push({ ...structuredClone(old), id: pendingId, agentId: 'retention-pending-fixture',
         state: 'requested', result: null, sendBy: future, nextAttemptAt: future });
       await mkdir(join(receiptPath('retention-pending-fixture', pendingId), '..'), { recursive: true });
@@ -524,7 +544,7 @@ export const scenarios = [
       const result = await waitFor(async () => {
         const receipt = (await f.ledger(id)).compact;
         return receipt && receipt.status !== 'running' ? receipt : null;
-      }, 'native overlapping compact outcome', 45_000, { ...f.waits, retry: notYetWritten });
+      }, 'native overlapping compact outcome', STEP_MS, { ...f.waits, retry: notYetWritten });
       // Claude can acknowledge cancellation before the overlapping input is
       // observed. A confirmed cancellation is failed; an uncertain outcome is
       // unknown. Neither may be promoted to successful compaction.
@@ -612,13 +632,13 @@ export const scenarios = [
       proxy.offline();
       compact.release();
       await waitFor(async () => (await f.rpc('operation', { operationId: accepted.operationId })).operation
-        ?.state === 'succeeded', 'the compaction finishes while the subscriber is offline', 60_000, f.waits);
+        ?.state === 'succeeded', 'the compaction finishes while the subscriber is offline', COMPACTION_MS, f.waits);
       const missed = subscription.events.length;
       proxy.online();
       // Nothing missed is replayed. The client subscribes again by itself, and
       // the plugin starts that subscription by asking it to read everything.
       await waitFor(() => subscription.events.slice(missed).some(event => event.agentId === null),
-        'a read-everything event after the reconnect', 60_000, f.waits);
+        'a read-everything event after the reconnect', STEP_MS, f.waits);
       const current = (await app.invokePluginRpc('auto-compact-for-claude', 'auto-compact.session', { agentId: id })).row;
       assert.equal(current.latestOperation?.id, accepted.operationId);
       assert.equal(current.latestOperation?.state, 'succeeded');
@@ -805,7 +825,7 @@ export const scenarios = [
       const refused = await waitFor(async () => {
         const { compact } = await f.ledger(id);
         return compact?.id === left.id && compact.status === 'failed' && await idle() ? compact : null;
-      }, 'first /compact refused against the leftover', 45_000, { ...f.waits, retry: notYetWritten });
+      }, 'first /compact refused against the leftover', STEP_MS, { ...f.waits, retry: notYetWritten });
       assert.match(refused.reason ?? '', /expired/i);
       assert.equal(await compactions(), before, 'the refused command compacted nothing');
       // Every later command runs as the user's own, each with its own boundary,
@@ -816,7 +836,7 @@ export const scenarios = [
         await f.turn(id, `LEFTOVER_${label.toUpperCase()}: reply without tools.`);
         await f.send(id, '/compact');
         await waitFor(async () => await compactions() === before + index + 1 && await idle(),
-          `${label} /compact runs as the user's own`, 90_000, f.waits);
+          `${label} /compact runs as the user's own`, COMPACTION_MS, f.waits);
         assert.equal((await f.ledger(id)).compact?.id, null, label);
       }
       // Left by the instance a reload replaces: the next one retires it at
@@ -881,7 +901,7 @@ export const scenarios = [
         const { compact } = ledger;
         return compact?.id === null && compact.status === 'failed' && ledger.faults.some(fault => fault.stage === 'request.parse')
           && (await f.row(id)).status !== 'busy' ? ledger : null;
-      }, 'manual /compact refused against the unreadable request', 45_000, { ...f.waits, retry: notYetWritten });
+      }, 'manual /compact refused against the unreadable request', STEP_MS, { ...f.waits, retry: notYetWritten });
       assert.equal(refusal.compact.reason, REOPEN);
       assert.equal(await compactions(), before, 'the refused command compacted nothing');
       // The Mod recorded why in the launch's ledger; a read of that ledger reports it
@@ -916,7 +936,7 @@ export const scenarios = [
         if (current.launchId === launchId) return null;
         const ledger = await f.ledger(id);
         return ledger.launchId === current.launchId ? current : null;
-      }, 'a new launch written by the reopened session', 45_000, { ...f.waits, retry: notYetWritten });
+      }, 'a new launch written by the reopened session', STEP_MS, { ...f.waits, retry: notYetWritten });
       const second = await compactNow('Compact now in the new launch');
       assert.equal(second.receipt.launchId, reopened.launchId);
       // The old launch ends; the next plugin instance reads it once more while
@@ -924,7 +944,7 @@ export const scenarios = [
       // conversation if it has already opened or observed it (Paseo 0.16.2
       // reopens every session after a reload), else under the observer folder.
       await waitFor(async () => JSON.parse(await readFile(join(parent, launchId, 'ledger.json'), 'utf8')).closed === true,
-        'the old launch closed', 45_000, { ...f.waits, retry: torn });
+        'the old launch closed', STEP_MS, { ...f.waits, retry: torn });
       // The report must come from the next instance: Paseo logs that the old one stopped
       // once its process has closed, so only what follows that entry is the new one's.
       const reloadedAfter = (await f.client.getPluginLogs(PLUGIN)).at(-1).sequence;
@@ -1078,7 +1098,7 @@ export const scenarios = [
         // The observer can record the refusal before Paseo finishes closing the /compact turn.
         return op?.kind === 'automatic' && ['succeeded', 'failed', 'unknown'].includes(op.state) && current.status !== 'busy'
           ? { row: current, op } : null;
-      }, 'prompt query-restart refusal for automatic reservation', 100_000, f.waits);
+      }, 'prompt query-restart refusal for automatic reservation', AUTOMATIC_MS, f.waits);
       assert.equal(settled.row.status, 'failed', JSON.stringify(settled));
       assert.equal(settled.op.state, 'failed', JSON.stringify(settled));
       assert.equal(settled.op.result?.code, 'failed_after_dispatch', JSON.stringify(settled));

@@ -9,6 +9,7 @@ import { release } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
+import { SECOND_MS } from '../../shared/units.ts';
 import { NativeSlotOwned, PreflightMismatch, ToolsAbsent, packageFiles } from './execution.mjs';
 import { runCommand } from './process-tree.mjs';
 import { Interrupted, reported, runHarness, writeReport } from './scope.mjs';
@@ -82,7 +83,7 @@ const errorsAsText = (key, value) => (value instanceof Error ? inspect(value, { 
 // every failure that is not a check's own (setup, a release, a leak, work
 // still open, an interrupt).
 function junitOf(name, report, outcome) {
-  const cases = report.checks.map(check => `<testcase name="${xml(check.name)}" time="${(check.durationMs ?? 0) / 1000}">${
+  const cases = report.checks.map(check => `<testcase name="${xml(check.name)}" time="${(check.durationMs ?? 0) / SECOND_MS}">${
     check.result === 'not-run' ? '<skipped/>'
       : check.result === 'skipped' ? `<skipped message="${xml(check.detail.skipped)}"/>`
         : check.result === 'failed' ? `<failure>${xml(inspect(check.error, { depth: 6 }))}</failure>` : ''}</testcase>`);

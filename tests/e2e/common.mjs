@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { paseoPackages } from '../simulation/paseo-versions.mjs';
 import { reported, writeReport } from '../simulation/scope.mjs';
+import { MINUTE_MS } from '../../shared/units.ts';
 
 export const PLUGIN = 'auto-compact-for-claude';
 
@@ -119,11 +120,14 @@ export async function installedPlugin(fixture) {
 }
 export const revisionOf = info => info?.installation?.currentRevision ?? info?.commit ?? info?.revision ?? '';
 
+// How long GitHub may take to answer one ls-remote.
+const LS_REMOTE_MS = MINUTE_MS;
+
 // The commit GitHub resolves `ref` to, or null for a non-GitHub source.
 export async function remoteRevision(source, ref) {
   if (!source.startsWith('git:')) return null;
   const { stdout } = await promisify(execFile)('git', ['ls-remote', `https://github.com/${source.slice(4)}.git`, ref, `${ref}^{}`],
-    { windowsHide: true, timeout: 60_000, cwd: tmpdir() });
+    { windowsHide: true, timeout: LS_REMOTE_MS, cwd: tmpdir() });
   const rows = stdout.trim().split('\n').filter(Boolean).map(line => line.split('\t'));
   return (rows.find(([, name]) => name.endsWith('^{}')) ?? rows[0])?.[0] ?? null;
 }

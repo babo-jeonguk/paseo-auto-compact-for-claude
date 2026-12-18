@@ -6,7 +6,7 @@
 // (`run.start`). Every OS call goes through the injected `host`, so the unit
 // tests drive it.
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from "node:child_process";
-import { failureOf } from "../../shared/wait-all.ts";
+import { failureOf, waitAll } from "../../shared/wait-all.ts";
 import { TimedOut, bounded, pause } from "./scope.mjs";
 
 // How long a forced stop waits for the child to exit after the force signal,
@@ -137,7 +137,7 @@ function forceWindows(host, child, forceMs) {
       if (error.code === "ESRCH") return "gone";
     }
   }
-  return ended.error ?? new Error(`taskkill could not end process tree ${child.pid} (exit ${ended.status}): ${ended.stderr}`);
+  return ended.error ?? new CommandFailed("taskkill", { code: ended.status, signal: ended.signal, stdout: ended.stdout, stderr: ended.stderr });
 }
 
 // Stops a child the harness started and resolves its outcome, or rejects with
@@ -246,7 +246,7 @@ export async function runCommand(run, name, command, args, { input, signal, time
   const chunks = { stdout: [], stderr: [] };
   const pipes = [["stdout", child.stdout], ["stderr", child.stderr]].filter(([, pipe]) => pipe);
   for (const [key, pipe] of pipes) pipe.on("data", chunk => { chunks[key].push(Buffer.from(chunk)); });
-  const outputEnded = Promise.all(pipes.map(([, pipe]) => new Promise(resolve => { pipe.once("end", resolve); })));
+  const outputEnded = waitAll(pipes.map(([, pipe]) => new Promise(resolve => { pipe.once("end", resolve); })));
   const output = () => Object.fromEntries(["stdout", "stderr"].map(key => {
     const bytes = Buffer.concat(chunks[key]);
     return [key, encoding === "buffer" ? bytes : bytes.toString("utf8")];

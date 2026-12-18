@@ -14,6 +14,9 @@ import { acquireNativeSlot, resolveCli } from './execution.mjs';
 import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
 import { bounded } from './scope.mjs';
+import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
+import { OBSERVATION_MS } from '../../server/deadline.ts';
+import { SESSION_POLL_MS, STATUS_FRESH_MS } from '../../client/cadence.ts';
 
 const here = dirname(fileURLToPath(import.meta.url)), plugin = resolve(here, '../..');
 if (process.argv.includes('--help')) {
@@ -43,9 +46,24 @@ const clock = realClock;
 // How long a check waits for one step of the daemon, Claude or the plugin
 // when the step names no limit of its own: seconds on a loaded CI runner, so
 // this only bounds a step that hangs.
-const STEP_MS = 45_000;
+const STEP_MS = 45 * SECOND_MS;
 // How long the page may take to answer one script it is asked to run.
-const EVALUATE_MS = 15_000;
+const EVALUATE_MS = 15 * SECOND_MS;
+// How long a native compaction may take from its request to its recorded
+// outcome: Claude's compaction request, its summary turn and the plugin's
+// settle, on a loaded CI runner.
+const COMPACTION_MS = 2 * MINUTE_MS;
+// How long a restarted daemon may take to reopen the conversation in a new
+// Claude process and complete one ordinary reply there.
+const RESTART_REPLY_MS = 90 * SECOND_MS;
+// An operation interrupted by the restart settles at the latest when its
+// observation window ends; the margin covers the plugin's next tick and write.
+const INTERRUPTED_MS = OBSERVATION_MS + 20 * SECOND_MS;
+// The countdown goes once the screen's last status read is no longer fresh,
+// and the screen notices at its next poll.
+const STALE_COUNTDOWN_MS = STATUS_FRESH_MS + SESSION_POLL_MS;
+// How long the page may take for one action or one element it waits for.
+const UI_MS = MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
 const extra = { version, suite, claude: null, chromium: null,
   bundledPlugins: minimalBuiltins ? 'omitted by test-only loader; default bundled-plugin coexistence not tested' : 'stock defaults',
@@ -113,7 +131,7 @@ if (run('completed')) checks.push({ name: 'completed compaction survives restart
     const row = await scheduled(id), operationId = randomUUID();
     const input = { agentId: id, revision: row.revision, target: row.target, operationId };
     await fixture.rpc('now', input);
-    await waitFor(async () => (await operation(operationId))?.state === 'succeeded', 'baseline compaction succeeds', 60_000, fixture.waits);
+    await waitFor(async () => (await operation(operationId))?.state === 'succeeded', 'baseline compaction succeeds', COMPACTION_MS, fixture.waits);
     const receipt = await fixture.receipt(id, operationId), requests = model.count;
     const liveCommands = compactCommands(await fixture.timeline(id));
     assert.equal(liveCommands.length, 1); assert.equal(liveCommands[0].item.clientMessageId, operationId);
@@ -166,7 +184,7 @@ for (const abrupt of run('interrupted') ? suite === 'forced-interrupted' ? [true
         // conversation's one observer folder (docs/runtime.md, Session setup).
         return answer && ledger.launchId === oldLedger.launchId && ledger.generation !== oldLedger.generation &&
           ledger.ordinaryEndedAt && !ledger.activeTurns.length ? { prompt, answer, ledger } : null;
-      }, 'new launch completes the new ordinary reply', 90_000, { ...fixture.waits, retry: notYetWritten });
+      }, 'new launch completes the new ordinary reply', RESTART_REPLY_MS, { ...fixture.waits, retry: notYetWritten });
       assert.equal(resumed.ledger.sessionId, oldLedger.sessionId);
       assert.notEqual((await operation(operationId)).state, 'succeeded', 'ordinary recovery reply must not prove compact success');
       const repeated = await fixture.rpc('now', input);
@@ -175,7 +193,7 @@ for (const abrupt of run('interrupted') ? suite === 'forced-interrupted' ? [true
         const op = await operation(operationId);
         assert.notEqual(op?.state, 'succeeded', 'interrupted compaction must never become a success');
         return op && !['requested', 'dispatching', 'observing'].includes(op.state) ? op : null;
-      }, 'interrupted operation reaches an honest final result', 200_000, fixture.waits);
+      }, 'interrupted operation reaches an honest final result', INTERRUPTED_MS, fixture.waits);
       const commands = compactCommands(await fixture.timeline(id));
       // An interrupted /compact is not necessarily retained in Claude history.
       // Check the durable request ledger as well as model work, rather than
@@ -235,7 +253,7 @@ async function openBrowser(context, root) {
   extra.chromium = browser.version();
   context.screen = await browser.newPage();
   return withUiSession(context.screen, async (page) => {
-    page.setDefaultTimeout(60_000);
+    page.setDefaultTimeout(UI_MS);
     const id = await fixture.agent();
     await fixture.turn(id, 'BROWSER_BASELINE: reply without tools.');
     const baseline = await scheduled(id);
@@ -257,11 +275,11 @@ if (run('browser')) checks.push({ name: 'disconnect removes stale countdown; rec
     assert.match(await panel.innerText(), /Compact in \d+[ms]/);
     proxy.offline();
     await fixture.rpc('skip', { agentId: id, revision: baseline.revision });
-    await waitFor(async () => !/Compact in \d+[ms]/.test(await panel.innerText()), 'stale countdown is removed', 35_000, fixture.waits);
+    await waitFor(async () => !/Compact in \d+[ms]/.test(await panel.innerText()), 'stale countdown is removed', STALE_COUNTDOWN_MS, fixture.waits);
     assert.equal(await panel.getByRole('button', { name: 'Compact now', exact: true }).isDisabled(), true);
     const offline = await panel.innerText(); await page.screenshot({ path: join(reportDir, 'offline.png') });
     proxy.online();
-    await panel.getByText('Undo skip', { exact: true }).waitFor({ timeout: 60_000 });
+    await panel.getByText('Undo skip', { exact: true }).waitFor({ timeout: UI_MS });
     assert.doesNotMatch(await panel.innerText(), /Compact in \d+[ms]/);
     assert.equal((await fixture.row(id)).status, 'skipped');
     assert.equal(await bounded('read the document mark', () => page.evaluate(() => window.__reconnectTestIdentity), { ...fixture.waits, ms: EVALUATE_MS }), 'same-document');
@@ -282,12 +300,12 @@ if (run('browser')) checks.push({ name: 'disconnect removes stale countdown; rec
     await panel.getByText('Compacting…', { exact: true }).waitFor();
     const running = (await fixture.row(id)).activeOperation;
     assert(running?.id); proxy.offline(); gate.release();
-    await waitFor(async () => (await operation(running.id))?.state === 'succeeded', 'disconnected compact completes', 60_000, fixture.waits);
+    await waitFor(async () => (await operation(running.id))?.state === 'succeeded', 'disconnected compact completes', COMPACTION_MS, fixture.waits);
     proxy.online();
     await waitFor(async () => {
       const text = await panel.innerText();
       return /Last compaction: Conversation compacted/.test(text) && !/Compacting…|Compaction requested/.test(text) ? text : null;
-    }, 'screen replaces progress with completed result', 60_000, fixture.waits);
+    }, 'screen replaces progress with completed result', STEP_MS, fixture.waits);
     assert.equal(await bounded('read the document mark', () => page.evaluate(() => window.__reconnectTestIdentity), { ...fixture.waits, ms: EVALUATE_MS }), 'same-document');
     const commands = compactCommands(await fixture.timeline(id)); assert.equal(commands.length, 1);
     assert.equal(commands[0].item.clientMessageId, running.id);

@@ -11,6 +11,7 @@ import { startModel } from './model.mjs';
 import { realClock } from './real-clock.mjs';
 import { withUiSession } from './ui.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
+import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 const here=dirname(fileURLToPath(import.meta.url)), plugin=resolve(here,'../..');
 if (process.argv.includes('--help')) {
   console.log('node --no-maglev tests/simulation/browser.mjs --playwright /path/to/playwright-core/index.mjs --browser /path/to/chromium [--paseo <version>] [--report-dir /results]');
@@ -30,7 +31,11 @@ const clock = realClock;
 // How long a check waits for one step of the daemon, Claude or the plugin
 // when the step names no limit of its own: seconds on a loaded CI runner, so
 // this only bounds a step that hangs.
-const STEP_MS = 45_000;
+const STEP_MS = 45 * SECOND_MS;
+// How long a native compaction may take from its request to its recorded
+// outcome: Claude's compaction request, its summary turn and the plugin's
+// settle, on a loaded CI runner.
+const COMPACTION_MS = 2 * MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
 const extra = { version, chromium: null, requests: [] };
 // Opens the conversation's popover from its composer pill.
@@ -68,7 +73,7 @@ await runChecks({
     { name: 'Compact now completes through native session', run: ({ fixture, id, page, ui }) => withUiSession(page, async () => {
       await page.getByText('Compact now',{exact:true}).click();
       await page.getByText('Confirm compact',{exact:true}).click();
-      const completed=await waitFor(async()=>{const row=await fixture.row(id); return row.status==='completed' ? row : null;},'UI compact completion',60000, fixture.waits);
+      const completed=await waitFor(async()=>{const row=await fixture.row(id); return row.status==='completed' ? row : null;},'UI compact completion',COMPACTION_MS, fixture.waits);
       assert(completed.operationId);
     }, ui) },
     { name: 'Conversation remount after completion', run: ({ page, ui }) => withUiSession(page, async () => {

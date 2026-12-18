@@ -71,22 +71,22 @@ const turnWait = 'A unit test does not wait for a bare event-loop turn: work can
 const serverRealTime = 'Server code waits on time only through the injected timers (Timers), whose one real ' +
   'implementation is systemTimers in server/deadline.ts, so a unit test drives every wait and can tell when ' +
   'processing has ended (CODING_STANDARDS.md "Decisions apart from effects").';
-const combinedWait = 'Server code and unit tests wait on several works through waitAll in shared/wait-all.ts, ' +
+const combinedWait = 'Product code, unit tests and the suites wait on several works through waitAll in shared/wait-all.ts, ' +
   'which waits for every work and delivers every failure. A fail-fast combinator consumes the rejection of a work ' +
   'that fails after another already has, and race or any leaves the other works running unowned; a test that ' +
   'waits for whichever of two things happens first waits on observable state (CODING_STANDARDS.md ' +
   '"One rule, one place", "Tests").';
-const droppedError = 'This drops an error: a catch with no binding, a rejection or error handler that takes no ' +
-  'error (or only an underscored one), or a discarded allSettled turns every failure into nothing, whatever ' +
+const droppedError = 'This drops an error: a catch with no binding, or a rejection or error handler that takes no ' +
+  'error (or only an underscored one), turns every failure into nothing, whatever ' +
   'comment stands beside it. Take the error, handle the conditions it is classified as by type or code, and ' +
   'rethrow or report the rest (CODING_STANDARDS.md "Errors are classified").';
 const plainError = 'A plain Error can be told apart only by its wording: give each condition it throws for its own ' +
   'type or code, with what the failure concerns (a path, an ID) as a field, so an owner, a test and the reporter ' +
   'classify it by type (CODING_STANDARDS.md "Errors are classified").';
 const heldStep = 'A test holds a step the code under test waits on through held() or gate() in tests/support/gate.ts, ' +
-  'given the test\'s cleanup scope, which settles a step the test has not settled first when the test ends, so the ' +
-  'code waiting on it takes its failure path instead of holding the test, and every release behind it, until the ' +
-  'runner\'s bound. A resolver captured out of a promise executor or taken from Promise.withResolvers is held by ' +
+  'given its owner (a unit test\'s cleanup scope, or the run in a suite), which settles a step not yet settled ' +
+  'when its owner ends, so the code waiting on it takes its failure path instead of holding the test, and every ' +
+  'release behind it, until the runner\'s bound. A resolver captured out of a promise executor or taken from Promise.withResolvers is held by ' +
   'nothing (CODING_STANDARDS.md "Tests").';
 const discardedPromise = 'void discards a value, and a promise it discards has no owner: its failure goes nowhere. ' +
   'Await the promise where its outcome is observed, or hand it to its owner (CODING_STANDARDS.md "Errors are classified").';
@@ -454,15 +454,6 @@ const droppedErrorRules = [{
   ].join(", "),
   message: droppedError,
 }];
-// An allSettled whose outcomes nobody reads: a statement of its own, awaited
-// or not, or behind void. Where the combinators themselves are rejected, that
-// rule covers it.
-const allSettled = `CallExpression[callee.object.name='Promise']${writtenKey("allSettled", "callee.")}`;
-const discardedOutcomeRules = [{
-  selector: `ExpressionStatement > ${allSettled}, ExpressionStatement > AwaitExpression > ${allSettled}, ` +
-    `ExpressionStatement > UnaryExpression[operator='void'] > ${allSettled}`,
-  message: droppedError,
-}];
 
 // A TypeScript directive, read with TypeScript's own grammar (singleLinePragmaRegEx
 // and commentDirectiveRegEx* in typescript/lib/typescript.js): the check and
@@ -623,8 +614,8 @@ const serverSyntax = [...namedTimingRules, ...unitLiteralRules, ...serverRealTim
 const scriptSyntax = [...namedTimingRules, ...unitLiteralRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
   ...voidRules, ...combinatorRules, ...doubleAssertionRules, ...parsedAssertionRules, ...scriptClockRules];
 // What the simulation and E2E suites and the snapshot runner end with.
-const suiteSyntax = [...doubleAssertionRules, ...parsedAssertionRules, ...droppedErrorRules, ...discardedOutcomeRules,
-  ...suiteClockRules];
+const suiteSyntax = [...namedTimingRules, ...unitLiteralRules, ...plainErrorRules, ...combinatorRules, ...capturedResolverRules,
+  ...voidRules, ...definiteRules, ...doubleAssertionRules, ...parsedAssertionRules, ...droppedErrorRules, ...suiteClockRules];
 // What the client ends with; the client's one real clock takes this list less
 // its clock rule, and its operation-ID module takes this list less its random
 // rule.
@@ -686,10 +677,9 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...without(testSupportSyntax, entryStartRules[0])] },
   },
   {
-    // A value a test asserts present fails, when it is not, far from the cause.
-    // Process suites drive real processes and are left to review.
-    files: unitTests,
-    ignores: processSuites,
+    // A value a test or a suite asserts present fails, when it is not, far
+    // from the cause.
+    files: [...unitTests, ...processSuites, "tests/snapshot.mjs"],
     rules: { "@typescript-eslint/no-non-null-assertion": "error" },
   },
   {
@@ -776,9 +766,9 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], fileSystemRules[0])] },
   },
   {
-    // The simulation and E2E suites drive real processes; a fake built with a
-    // double assertion there still drifts from what it stands in for.
-    // They read real time only through the harness clock.
+    // The simulation and E2E suites and the snapshot runner keep the product's
+    // rules for timings, errors, waits and assertions; they hold steps through
+    // tests/support/gate.ts and read real time only through the harness clock.
     files: [...processSuites, "tests/snapshot.mjs"],
     rules: { "no-restricted-syntax": ["error", ...suiteSyntax] },
   },
@@ -795,7 +785,7 @@ export const projectRules = [
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
   sharedMockTimersRules, namedTimingRules, unitLiteralRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
   realClockRules, randomRules, clientClockRules, clientRandomRules, suiteClockRules, scriptClockRules, globalTimer, delayedTimeout, droppedErrorRules,
-  discardedOutcomeRules, capturedResolverRules, capturedResolver, voidRules, doubleAssertionRules, parsedAssertionRules,
+  capturedResolverRules, capturedResolver, voidRules, doubleAssertionRules, parsedAssertionRules,
   entryStartRules, fileSystemRules, modGlobalRules, modLoaderRules };
 
 // Rules that read types, so they apply where type information is: every

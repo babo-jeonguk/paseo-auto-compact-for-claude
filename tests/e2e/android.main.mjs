@@ -17,6 +17,7 @@ import { startModel } from '../simulation/model.mjs';
 import { hasExited, runCommand, spawnTracked, stopTree } from '../simulation/process-tree.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
 import { pause, runHarness } from '../simulation/scope.mjs';
+import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, publishReport, refusingProxy, remoteRevision, revisionOf,
   runChecks, SOURCE as DEFAULT_SOURCE, stderrOf, removeRoot } from './common.mjs';
 
@@ -44,9 +45,25 @@ const clock = realClock;
 // How long a check waits for one step of the daemon, the app or the plugin
 // when the step names no limit of its own: seconds on a loaded runner, so this
 // only bounds a step that hangs.
-const STEP_MS = 45_000;
+const STEP_MS = 45 * SECOND_MS;
 // How long the app's drawer takes to settle after a tap, before the screen is read again.
-const DRAWER_SETTLE_MS = 3000;
+const DRAWER_SETTLE_MS = 3 * SECOND_MS;
+// How long one adb query of the device (a UI dump, a screenshot) may take on a
+// loaded emulator.
+const ADB_QUERY_MS = MINUTE_MS;
+// How long the emulator may take to boot: a cold boot with a wiped data
+// partition and software rendering takes minutes on a CI runner.
+const EMULATOR_BOOT_MS = 10 * MINUTE_MS;
+// How long the emulator gets to stop on adb's kill request, and then on its
+// signals; its release is bounded by both.
+const EMULATOR_GRACE_MS = 30 * SECOND_MS;
+const EMULATOR_STOP_MS = 2 * EMULATOR_GRACE_MS;
+// How long reaching the conversation may take from whatever the app shows: its
+// start, its connection to the daemon, and the taps in between.
+const NAVIGATE_MS = 3 * MINUTE_MS;
+// How long a compaction started on the device may take to its recorded
+// outcome: a native compaction, reached through the device's slower client.
+const DEVICE_COMPACTION_MS = 3 * MINUTE_MS;
 const report = { startedAt: new Date(clock.wallNow()).toISOString(), result: 'running', host: process.platform, arch: process.arch,
   osRelease: release(), node: process.version, to: TO, source: SOURCE, apk, checks: [], anrDismissed: 0,
   model: 'synthetic-loopback; no paid model requests', root };
@@ -64,8 +81,8 @@ const shell = (...args) => adb(['shell', ...args]);
 // device refused), or its timeout cut it. A command that could not run is not that.
 const adbRefused = error => typeof error.code === 'number' || error.killed === true;
 // How long the SDK may take to list the virtual devices, and to create one.
-const AVD_LIST_MS = 60_000;
-const AVD_CREATE_MS = 300_000;
+const AVD_LIST_MS = MINUTE_MS;
+const AVD_CREATE_MS = 5 * MINUTE_MS;
 const NOTIFICATIONS = 'android.permission.POST_NOTIFICATIONS';
 // The emulator belongs to the run's scope from its spawn: whatever happens
 // after it, the scope's end asks it to quit and then ends its process group.
@@ -93,14 +110,14 @@ async function bootEmulator(scope) {
         '-no-audio', '-no-snapshot', '-no-boot-anim', '-gpu', 'swiftshader_indirect', '-cores', '2'],
       { env: androidEnv, stdio: ['ignore', log, log] }),
     async started => {
-      report.emulatorStop = await stopTree(scope.run, 'emulator', started, { request: () => adb(['emu', 'kill'], 30_000), graceMs: 30_000 });
+      report.emulatorStop = await stopTree(scope.run, 'emulator', started, { request: () => adb(['emu', 'kill'], EMULATOR_GRACE_MS), graceMs: EMULATOR_GRACE_MS });
     },
-    { ms: 60_000 });
+    { ms: EMULATOR_STOP_MS });
   } finally { closeSync(log); }
   await waitFor(async () => {
     assert(!hasExited(emulator.child), 'emulator exited; see emulator.log');
     return (await shell('getprop', 'sys.boot_completed')).trim() === '1';
-  }, 'emulator boot', 600_000, { ...fixture.waits, retry: adbRefused });
+  }, 'emulator boot', EMULATOR_BOOT_MS, { ...fixture.waits, retry: adbRefused });
   report.android = (await shell('getprop', 'ro.build.version.release')).trim();
   report.androidSdk = Number((await shell('getprop', 'ro.build.version.sdk')).trim());
 }
@@ -108,7 +125,7 @@ async function bootEmulator(scope) {
 // ---- UI through uiautomator -------------------------------------------------------------------
 const attribute = (node, name) => node.match(new RegExp(`${name}="([^"]*)"`))?.[1] ?? '';
 async function nodes() {
-  const xml = await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty'], 60_000);
+  const xml = await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty'], ADB_QUERY_MS);
   return [...xml.matchAll(/<node [^>]*>/g)].map(([node]) => {
     const [x1, y1, x2, y2] = (attribute(node, 'bounds').match(/\d+/g) ?? []).map(Number);
     return { text: attribute(node, 'text').replace(/&amp;/g, '&'), desc: attribute(node, 'content-desc').replace(/&amp;/g, '&'),
@@ -135,7 +152,7 @@ async function type(label, value) {
 }
 const shot = async name => writeFile(join(reportDir, `${name}.png`),
   (await run(tool('platform-tools', 'adb'), ['-s', serial, 'exec-out', 'screencap', '-p'],
-    { env: androidEnv, encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, timeout: 60_000 })).stdout);
+    { env: androidEnv, encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, timeout: ADB_QUERY_MS })).stdout);
 const launch = () => shell('monkey', '-p', PACKAGE, '-c', 'android.intent.category.LAUNCHER', '1');
 // Reach the conversation from whatever the app shows: it may reopen it, show a new chat, or leave
 // the drawer over an already selected conversation. After a restart the app can show the last
@@ -168,7 +185,7 @@ const openConversation = () => { let since = 0, tries = 0, selectedAt = 0; retur
     if (menu) await shell('input', 'tap', String(menu.x), String(menu.y));
   }
   return null;
-}, 'the conversation with the plugin pill', 180_000, { ...fixture.waits, retry: adbRefused }); };
+}, 'the conversation with the plugin pill', NAVIGATE_MS, { ...fixture.waits, retry: adbRefused }); };
 
 // ---- checks -------------------------------------------------------------------------------------
 const state = {};
@@ -223,7 +240,7 @@ check('confirmed Compact now on the device compacts once with an operation ID ma
   await tap('Compact now');
   await tap('Confirm compact');
   const row = await waitFor(async () => { const r = await fixture.row(state.id);
-    return r.status === 'completed' && r.latestOperation?.state === 'succeeded' ? r : null; }, 'device compaction', 180_000, fixture.waits);
+    return r.status === 'completed' && r.latestOperation?.state === 'succeeded' ? r : null; }, 'device compaction', DEVICE_COMPACTION_MS, fixture.waits);
   state.operation = row.latestOperation;
   assert.equal(state.operation.kind, 'manual');
   assert.match(state.operation.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);

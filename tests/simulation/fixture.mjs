@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { PLUGIN, pluginLogOfRun } from '../e2e/common.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
+import { SECOND_MS } from '../../shared/units.ts';
 import { daemonOwner } from './daemon.mjs';
 import { packageFiles } from './execution.mjs';
 import { runCommand, stopTree } from './process-tree.mjs';
@@ -70,6 +71,16 @@ export class NoDaemon extends Error {
 
   constructor() {
     super('No daemon of the fixture is running');
+  }
+}
+
+// The fixture was asked for the plugin's log while a launcher starts its
+// daemons: the launcher's app keeps their log itself, not this fixture.
+export class PluginLogNotKept extends Error {
+  name = 'PluginLogNotKept';
+
+  constructor() {
+    super('A launcher\'s daemons log where its app keeps them, not through this fixture');
   }
 }
 
@@ -249,12 +260,12 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
   // A client made by connect() gives up a connection attempt after a second and retries at once at
   // first, then at most every second: the daemon is local, so a slower client only slows a scenario
   // that drops its connection, and none waits on a real network.
-  const CONNECT_TIMEOUT_MS = 1000;
+  const CONNECT_TIMEOUT_MS = SECOND_MS;
   // How long a turn waits for Claude's own reply through the synthetic model:
   // seconds on a loaded CI runner, so this only bounds a turn that hangs.
   const REPLY_MS = 45_000;
   const RECONNECT_BASE_MS = 200;
-  const RECONNECT_MAX_MS = 1000;
+  const RECONNECT_MAX_MS = SECOND_MS;
   const fixture = {
     root, home, claude, binary, get client() { return client; },
     // The endpoint of the daemon that is ready, read at each call; null
@@ -363,7 +374,7 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
     // (pluginLogOfRun). A launcher's app starts and stops its own daemons and keeps
     // their log itself, so a fixture with a launcher has none.
     async pluginLog() {
-      if (!pluginLog) throw new Error('a launcher\'s daemons log where its app keeps them, not through this fixture');
+      if (!pluginLog) throw new PluginLogNotKept();
       return pluginLog.entries();
     },
     close: () => exclusive(stop),

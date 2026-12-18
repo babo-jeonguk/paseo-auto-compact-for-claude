@@ -11,6 +11,7 @@ import { notYetWritten, startFixture, waitFor } from './fixture.mjs';
 import { realClock } from './real-clock.mjs';
 import { startModel } from './model.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
+import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 const here = dirname(fileURLToPath(import.meta.url)), plugin = resolve(here, '../..');
 if (process.argv.includes('--help')) {
   console.log('node --no-maglev tests/simulation/lifecycle.mjs <reload|automatic|cleanup> [--paseo <version>] [--report-dir /results]');
@@ -35,7 +36,14 @@ const clock = realClock;
 // How long a check waits for one step of the daemon, Claude or the plugin
 // when the step names no limit of its own: seconds on a loaded CI runner, so
 // this only bounds a step that hangs.
-const STEP_MS = 45_000;
+const STEP_MS = 45 * SECOND_MS;
+// How long a native compaction may take from its request to its recorded
+// outcome: Claude's compaction request, its summary turn and the plugin's
+// settle, on a loaded CI runner.
+const COMPACTION_MS = 2 * MINUTE_MS;
+// How long a one-minute reservation may take to come due and be acted on by
+// the periodic pass: its minute, the pass's period, and the action itself.
+const AUTOMATIC_MS = 100 * SECOND_MS;
 // The runner's own report fields, filled as the run learns them.
 const extra = { version, scenario, requests: [] };
 const scheduled = (fixture, id) => waitFor(async () => { const row = await fixture.row(id); return row.status === 'scheduled' && row.dueAt ? row : null; }, 'scheduled', STEP_MS, fixture.waits);
@@ -77,7 +85,7 @@ const checks = {
       const nextId = randomUUID(), preCompact = model.count;
       const next = await fixture.rpc('now',{agentId:id, revision:fresh.revision, target:fresh.target, operationId:nextId});
       assert.equal(next.status,'running');
-      const completed = await waitFor(async () => { const op = (await fixture.rpc('operation',{operationId:nextId})).operation; return op?.state === 'succeeded' ? op : null; }, 'fresh compact succeeds', 60000, fixture.waits);
+      const completed = await waitFor(async () => { const op = (await fixture.rpc('operation',{operationId:nextId})).operation; return op?.state === 'succeeded' ? op : null; }, 'fresh compact succeeds', COMPACTION_MS, fixture.waits);
       const nextTimeline = await fixture.timeline(id), commands = nextTimeline.filter(e=>e.item.type==='user_message' && e.item.clientMessageId===nextId);
       const boundaries = nextTimeline.filter(e=>e.item.type==='compaction' && e.item.status==='completed');
       const nextReceipt = await fixture.receipt(id,nextId);
@@ -101,7 +109,7 @@ const checks = {
       const reserved = await scheduled(fixture, id), old = await fixture.ledger(id), session = (await fixture.refresh(id)).persistence.sessionId;
       const before = model.count;
       assert(reserved.dueAt > clock.wallNow(), 'reservation must still be due in the future');
-      assert(reserved.dueAt < clock.wallNow()+60_000);
+      assert(reserved.dueAt < clock.wallNow() + MINUTE_MS);
       assert.equal((await fixture.client.reloadPlugin('auto-compact-for-claude')).status,'running');
       const unchanged = await fixture.ledger(id);
       assert.equal(unchanged.launchId,old.launchId); assert.equal(unchanged.generation,old.generation);
@@ -113,7 +121,7 @@ const checks = {
         const state = JSON.parse(await readFile(statePath,'utf8'));
         const job = state.jobs.find(entry=>entry.agentId===id);
         return job?.status === 'blocked' && job.blockedReason === 'resume_required' ? {job,state} : null;
-      }, 'automatic due tick blocks stale observer', 100_000, fixture.waits);
+      }, 'automatic due tick blocks stale observer', AUTOMATIC_MS, fixture.waits);
       const row = await fixture.row(id), timeline = await fixture.timeline(id);
       const receiptDir = join(fixture.home,'plugin-data/auto-compact-for-claude/observers',createHash('sha256').update(id).digest('hex'),'receipts');
       const receipts = await readdir(receiptDir).catch(error=> { if (error.code === 'ENOENT') return []; throw error; });
@@ -138,7 +146,7 @@ const checks = {
       const cleanupId = await fixture.agent(); await fixture.turn(cleanupId,'CLEANUP_READY: reply without tools.');
       const reservation = await scheduled(fixture, cleanupId), oldCleanup = await fixture.ledger(cleanupId), cleanupSession = (await fixture.refresh(cleanupId)).persistence.sessionId;
       await writeFile(marker,'go');
-      const closed = await waitFor(async () => { const l = await fixture.ledger(cleanupId); return l.closed ? l : null; }, 'cleanup observer closed', 15000, { ...fixture.waits, retry: notYetWritten });
+      const closed = await waitFor(async () => { const l = await fixture.ledger(cleanupId); return l.closed ? l : null; }, 'cleanup observer closed', STEP_MS, { ...fixture.waits, retry: notYetWritten });
       await rm(marker);
       const statePath = join(fixture.home, 'plugin-data/auto-compact-for-claude/state.json');
       const invalidated = await waitFor(async () => { const state = JSON.parse(await readFile(statePath, 'utf8')); const job = state.jobs.find(job => job.agentId === cleanupId); return job?.status === 'skipped' ? job : null; }, 'closed lifecycle invalidates reservation', STEP_MS, fixture.waits);

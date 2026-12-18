@@ -15,6 +15,7 @@ import { scenarios } from '../simulation/scenarios.mjs';
 import { runCommand } from '../simulation/process-tree.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
 import { runHarness } from '../simulation/scope.mjs';
+import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { cliPackagePath, checkPluginReports, installedPlugin, parseOptions, PLUGIN, publishReport, refusingProxy, remoteRevision,
   revisionOf, runChecks, SOURCE as DEFAULT_SOURCE, stderrOf, removeRoot } from './common.mjs';
 
@@ -37,7 +38,10 @@ const clock = realClock;
 // How long a check waits for one step of the daemon, the app or the plugin
 // when the step names no limit of its own: seconds on a loaded runner, so this
 // only bounds a step that hangs.
-const STEP_MS = 45_000;
+const STEP_MS = 45 * SECOND_MS;
+// How long a plugin update may take to run the new revision: Paseo fetches
+// it from GitHub, installs its dependencies and restarts the plugin.
+const UPDATE_MS = 2 * MINUTE_MS;
 const report = { startedAt: new Date(clock.wallNow()).toISOString(), result: 'running', platform: process.platform, arch: process.arch,
   osRelease: release(), node: process.version, from: FROM, to: TO, source: SOURCE, revisions: {}, checks: [],
   model: 'synthetic-loopback; no paid model requests', root };
@@ -55,7 +59,7 @@ async function moveTo(ref, key) {
   const info = await waitFor(async () => {
     const current = await plugin();
     return current.status === 'running' && revisionOf(current) !== before ? current : null;
-  }, `plugin running at ${ref}`, 120_000, fixture.waits);
+  }, `plugin running at ${ref}`, UPDATE_MS, fixture.waits);
   report.revisions[key] = revisionOf(info);
   const expected = await remoteRevision(SOURCE, ref);
   if (expected) assert.equal(report.revisions[key], expected, `installed revision for ${ref}`);

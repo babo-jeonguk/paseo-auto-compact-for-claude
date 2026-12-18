@@ -22,7 +22,7 @@ if (process.argv.includes('--help')) {
 const value = (name, fallback) => {
   const at = process.argv.indexOf(name);
   if (at < 0) return fallback;
-  if (!process.argv[at + 1] || process.argv[at + 1].startsWith('--')) throw new Error(`Missing value: ${name}`);
+  assert(process.argv[at + 1] && !process.argv[at + 1].startsWith('--'), `Missing value: ${name}`);
   return process.argv[at + 1];
 };
 const paseoRequested = value('--paseo', '0.16.2');
@@ -66,9 +66,10 @@ await runChecks({
       cliPackage = resolveCli(requireTools, paseoRequested);
     } catch (error) {
       if (!(error instanceof ToolsAbsent)) throw error;
-      if (tools !== here) throw new Error('Simulation tools unavailable at --tools', { cause: error });
+      // Only the pinned tools folder installs itself, and only through the npm
+      // that started the run; otherwise the report says how to install them.
       const npm = process.env.npm_execpath;
-      if (!npm) throw new Error('Run npm ci --prefix tests/simulation first, or start using npm run test:simulation', { cause: error });
+      if (tools !== here || !npm) throw error;
       console.log('Installing pinned simulation tools (first run)...');
       await runCommand(scope.run, 'npm ci', process.execPath, [npm, 'ci', '--prefix', here, '--ignore-scripts', '--no-audit', '--no-fund'],
         { signal: scope.signal, timeout: TOOLS_INSTALL_MS });
