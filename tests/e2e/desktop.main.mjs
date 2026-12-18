@@ -114,6 +114,8 @@ function createDesktop(scope) {
   const devToolsFile = join(userData, 'DevToolsActivePort');
   // A step that stops the app takes no signal: an interrupt never cuts it.
   const stopping = { clock: scope.run.clock, owner: scope.run };
+  // The run owns every approval a UI session starts, and keeps their evidence.
+  const ui = { owner: scope.run, evidence: scope.run.evidence.approvals };
   // The app that is running, and whether its window closed it by itself.
   let current = null;
   // The app waits 30 seconds for the daemon it starts, then shows a startup error with Retry while
@@ -171,7 +173,7 @@ function createDesktop(scope) {
   return {
     run: fn => {
       assert(page, 'desktop app window is not open');
-      return withUiSession(page, fn);
+      return withUiSession(page, fn, ui);
     },
     // What the window shows, when there is a window.
     async screenshot(path) { if (page) await page.screenshot({ path }); },
@@ -228,7 +230,7 @@ function createDesktop(scope) {
             'desktop app window', DEVTOOLS_MS, waits);
           signal.throwIfAborted();
           await page.waitForLoadState('domcontentloaded');
-          await withUiSession(page, activePage => appReady(activePage, signal));
+          await withUiSession(page, activePage => appReady(activePage, signal), ui);
         },
         // The daemon that bound `port` is the one paseo.pid names with that listen target, once
         // its executable is confirmed to be the app's own.

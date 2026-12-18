@@ -49,28 +49,29 @@ await runChecks({
     const browser=await scope.use('browser',()=>chromium.launch({headless:true,executablePath:resolve(executablePath),args:['--no-sandbox'],
       handleSIGINT:false,handleSIGTERM:false,handleSIGHUP:false}),launched=>launched.close());
     extra.chromium=browser.version();
-    return { fixture, id, page: await browser.newPage() };
+    // The run owns every approval a UI session starts, and keeps their evidence.
+    return { fixture, id, page: await browser.newPage(), ui: { owner: scope.run, evidence: scope.run.evidence.approvals } };
   },
   checks: [
-    { name: 'Skip updates UI and daemon state', run: ({ fixture, id, page }) => withUiSession(page, async () => {
+    { name: 'Skip updates UI and daemon state', run: ({ fixture, id, page, ui }) => withUiSession(page, async () => {
       await page.goto('http://'+fixture.target,{waitUntil:'domcontentloaded'});
       await openConversation(page);
       await page.getByText('Compact 55m',{exact:true}).first().click();
       await page.getByText('Skip this time',{exact:true}).click();
       await page.getByText('Undo skip',{exact:true}).waitFor();
       assert.equal((await fixture.row(id)).status,'skipped');
-    }) },
-    { name: 'Undo restores reservation', run: ({ fixture, id, page }) => withUiSession(page, async () => {
+    }, ui) },
+    { name: 'Undo restores reservation', run: ({ fixture, id, page, ui }) => withUiSession(page, async () => {
       await page.getByText('Undo skip',{exact:true}).click();
       await waitFor(async()=> (await fixture.row(id)).status==='scheduled','UI undo', STEP_MS, fixture.waits);
-    }) },
-    { name: 'Compact now completes through native session', run: ({ fixture, id, page }) => withUiSession(page, async () => {
+    }, ui) },
+    { name: 'Compact now completes through native session', run: ({ fixture, id, page, ui }) => withUiSession(page, async () => {
       await page.getByText('Compact now',{exact:true}).click();
       await page.getByText('Confirm compact',{exact:true}).click();
       const completed=await waitFor(async()=>{const row=await fixture.row(id); return row.status==='completed' ? row : null;},'UI compact completion',60000, fixture.waits);
       assert(completed.operationId);
-    }) },
-    { name: 'Conversation remount after completion', run: ({ page }) => withUiSession(page, async () => {
+    }, ui) },
+    { name: 'Conversation remount after completion', run: ({ page, ui }) => withUiSession(page, async () => {
       await page.reload({waitUntil:'domcontentloaded'});
       await openConversation(page);
       await page.getByText('Context manually compacted',{exact:true}).waitFor();
@@ -80,7 +81,7 @@ await runChecks({
       assert.doesNotMatch(body, /Request status unconfirmed|compaction failed/i);
       await page.screenshot({path:join(reportDir,'completed.png')});
       return { body };
-    }) },
+    }, ui) },
   ],
   // What the page showed when a check failed, read while the browser is still up.
   async diagnose({ page }) {

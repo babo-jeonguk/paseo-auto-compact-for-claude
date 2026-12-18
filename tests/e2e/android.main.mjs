@@ -45,6 +45,8 @@ const clock = realClock;
 // when the step names no limit of its own: seconds on a loaded runner, so this
 // only bounds a step that hangs.
 const STEP_MS = 45_000;
+// How long the app's drawer takes to settle after a tap, before the screen is read again.
+const DRAWER_SETTLE_MS = 3000;
 const report = { startedAt: new Date(clock.wallNow()).toISOString(), result: 'running', host: process.platform, arch: process.arch,
   osRelease: release(), node: process.version, to: TO, source: SOURCE, apk, checks: [], anrDismissed: 0,
   model: 'synthetic-loopback; no paid model requests', root };
@@ -160,7 +162,7 @@ const openConversation = () => { let since = 0, tries = 0, selectedAt = 0; retur
       const close = list.find(n => /^Close (menu|sidebar)$/.test(n.desc));
       if (close) await shell('input', 'tap', String(close.x), String(close.y));
     }
-    await pause(3_000, fixture.waits);
+    await pause(DRAWER_SETTLE_MS, fixture.waits);
   } else {
     const menu = list.find(n => n.desc === 'Open menu');
     if (menu) await shell('input', 'tap', String(menu.x), String(menu.y));

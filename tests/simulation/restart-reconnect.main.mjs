@@ -13,6 +13,7 @@ import { connectionProxy } from './proxy.mjs';
 import { acquireNativeSlot, resolveCli } from './execution.mjs';
 import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
+import { bounded } from './scope.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url)), plugin = resolve(here, '../..');
 if (process.argv.includes('--help')) {
@@ -43,6 +44,8 @@ const clock = realClock;
 // when the step names no limit of its own: seconds on a loaded CI runner, so
 // this only bounds a step that hangs.
 const STEP_MS = 45_000;
+// How long the page may take to answer one script it is asked to run.
+const EVALUATE_MS = 15_000;
 // The runner's own report fields, filled as the run learns them.
 const extra = { version, suite, claude: null, chromium: null,
   bundledPlugins: minimalBuiltins ? 'omitted by test-only loader; default bundled-plugin coexistence not tested' : 'stock defaults',
@@ -242,9 +245,9 @@ async function openBrowser(context, root) {
     await page.getByText(/^Compact \d+[msh]$/).first().click();
     const panel = page.getByTestId(`compact-conversation-${id}`);
     await panel.waitFor();
-    await page.evaluate(() => { window.__reconnectTestIdentity = 'same-document'; });
+    await bounded('mark the document', () => page.evaluate(() => { window.__reconnectTestIdentity = 'same-document'; }), { ...fixture.waits, ms: EVALUATE_MS });
     return { proxy, page, panel, id, baseline };
-  });
+  }, context.ui);
 }
 if (run('browser')) checks.push({ name: 'disconnect removes stale countdown; reconnect shows changed schedule without reloading the page',
   async run(context, { root }) {
@@ -261,15 +264,15 @@ if (run('browser')) checks.push({ name: 'disconnect removes stale countdown; rec
     await panel.getByText('Undo skip', { exact: true }).waitFor({ timeout: 60_000 });
     assert.doesNotMatch(await panel.innerText(), /Compact in \d+[ms]/);
     assert.equal((await fixture.row(id)).status, 'skipped');
-    assert.equal(await page.evaluate(() => window.__reconnectTestIdentity), 'same-document');
+    assert.equal(await bounded('read the document mark', () => page.evaluate(() => window.__reconnectTestIdentity), { ...fixture.waits, ms: EVALUATE_MS }), 'same-document');
     await page.screenshot({ path: join(reportDir, 'schedule-reconnected.png') });
     const reconnected = await panel.innerText();
     await panel.getByRole('button', { name: 'Undo skip', exact: true }).click();
     await scheduled(id);
     return { offline, reconnected, disconnects: proxy.disconnects, sameDocument: true };
-    });
+    }, context.ui);
   } }, { name: 'compaction completing while disconnected replaces the old progress display after reconnect',
-  async run({ model, browser: { proxy, page, panel, id } }) {
+  async run({ model, ui, browser: { proxy, page, panel, id } }) {
     return withUiSession(page, async () => {
     await panel.getByText(/^Compact in \d+[ms]$/).waitFor();
     const gate = model.holdNext();
@@ -285,12 +288,12 @@ if (run('browser')) checks.push({ name: 'disconnect removes stale countdown; rec
       const text = await panel.innerText();
       return /Last compaction: Conversation compacted/.test(text) && !/Compacting…|Compaction requested/.test(text) ? text : null;
     }, 'screen replaces progress with completed result', 60_000, fixture.waits);
-    assert.equal(await page.evaluate(() => window.__reconnectTestIdentity), 'same-document');
+    assert.equal(await bounded('read the document mark', () => page.evaluate(() => window.__reconnectTestIdentity), { ...fixture.waits, ms: EVALUATE_MS }), 'same-document');
     const commands = compactCommands(await fixture.timeline(id)); assert.equal(commands.length, 1);
     assert.equal(commands[0].item.clientMessageId, running.id);
     await page.screenshot({ path: join(reportDir, 'completed-reconnected.png') });
     return { operation: await operation(running.id), commands, body: await panel.innerText(), sameDocument: true };
-    });
+    }, ui);
   } });
 
 await runChecks({
@@ -307,7 +310,8 @@ await runChecks({
       daemonEnv: minimalBuiltins ? { NODE_OPTIONS: `--experimental-loader=${pathToFileURL(join(here, 'minimal-builtins-loader.mjs')).href}` } : {},
       recoverySettings: { resumeOnStartup: true, resumePrompt: 'RESTART_RECOVERY: reply without tools.' } });
     await fixture.settings({ idleMinutes: 55 });
-    return { model, temp };
+    // The run owns every approval a UI session starts, and keeps their evidence.
+    return { model, temp, ui: { owner: scope.run, evidence: scope.run.evidence.approvals } };
   },
   checks,
   // What the screen showed when a check failed, once a browser check opened it.

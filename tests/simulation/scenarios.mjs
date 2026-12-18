@@ -11,6 +11,12 @@ import { providerSwitching, timelineRewind } from './paseo-versions.mjs';
 // when the step names no limit of its own: a native reply or a state change on
 // a loaded CI runner takes seconds, so this only bounds a step that hangs.
 const STEP_MS = 45_000;
+// How long a one-minute reservation may take to be compacted by the periodic
+// pass: its minute, the pass's period, and the compaction itself.
+const AUTOMATIC_MS = 100_000;
+// How far past a reservation's deadline a check waits, so the deadline has
+// surely passed by the plugin's clock too.
+const PAST_DEADLINE_MS = 2000;
 const scheduled = (f, id, source) => waitFor(async () => {
   const row = await f.row(id);
   return row.status === 'scheduled' && row.dueAt && (!source || row.cache?.source === source) ? row : null;
@@ -272,11 +278,17 @@ export const scenarios = [
     async run({ fixture: f, id, sessionId }) {
       await f.settings({ idleMinutes: 1 });
       await scheduled(f, id);
-      await waitFor(async () => (await f.row(id)).status === 'completed', 'automatic one-minute compaction', 100_000, f.waits);
+      await waitFor(async () => (await f.row(id)).status === 'completed', 'automatic one-minute compaction', AUTOMATIC_MS, f.waits);
       assert.equal((await f.refresh(id)).persistence.sessionId, sessionId);
       assert(boundaries(await f.timeline(id)).length > 0);
       const before = boundaries(await f.timeline(id)).length;
-      await new Promise(resolve => setTimeout(resolve, 11_000));
+      // The periodic pass runs again: a second conversation's own automatic
+      // compaction is the evidence that it did, and this one stays as it was.
+      const second = await f.agent();
+      await f.turn(second, 'AUTOMATIC_SECOND: reply without tools.');
+      await scheduled(f, second);
+      await waitFor(async () => (await f.row(second)).status === 'completed', 'a second automatic one-minute compaction', AUTOMATIC_MS, f.waits);
+      await f.rpc('toggle', { agentId: second, enabled: false });
       const row = await f.row(id);
       assert.equal(row.status, 'completed'); assert.equal(row.dueAt, null);
       assert.equal(boundaries(await f.timeline(id)).length, before);
@@ -978,7 +990,7 @@ export const scenarios = [
       await f.client.disablePlugin('auto-compact-for-claude');
       const requests = model.count;
       console.log('Waiting for the real reservation deadline while Auto Compact is stopped...');
-      await pause(Math.max(0, row.dueAt + 2000 - f.clock.wallNow()), f.waits);
+      await pause(Math.max(0, row.dueAt + PAST_DEADLINE_MS - f.clock.wallNow()), f.waits);
       assert.equal((await f.client.enablePlugin('auto-compact-for-claude')).status, 'running');
       const expired = await f.row(id);
       assert.equal(expired.status, 'expired'); assert.equal(expired.dueAt, null);
