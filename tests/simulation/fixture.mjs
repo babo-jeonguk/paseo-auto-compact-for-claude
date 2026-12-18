@@ -84,6 +84,26 @@ export class PluginLogNotKept extends Error {
   }
 }
 
+// The fixture's client has heard no server info from its daemon, so the
+// address of a conversation under that daemon's server ID is unknown.
+export class NoServerInfo extends Error {
+  name = 'NoServerInfo';
+
+  constructor(agentId) {
+    super(`No server info from the daemon to address conversation ${agentId}`);
+    this.agentId = agentId;
+  }
+}
+
+// The web app's address of one conversation: Paseo's agent deep link
+// (buildAgentDeepLink in the app), under the server ID the daemon announced.
+// Every fixture conversation has the same title, so a runner opens the one it
+// holds by this address and never by its title.
+export function conversationPath(serverInfo, agentId) {
+  if (!serverInfo) throw new NoServerInfo(agentId);
+  return `/h/${encodeURIComponent(serverInfo.serverId)}/agent/${encodeURIComponent(agentId)}`;
+}
+
 // The socket errors of a port that is not taking connections yet: it refuses,
 // or (on Windows) it accepts and then resets a connection that reaches a
 // force-stopped daemon's listener while it is torn down, or a daemon still
@@ -330,6 +350,11 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
       return result.id;
     },
     async row(id) { return (await fixture.rpc('session', { agentId: id })).row; },
+    // The web app's address of conversation `id` on the daemon that is ready now.
+    conversationPath(id) {
+      if (!client) throw new NoDaemon();
+      return conversationPath(client.getLastServerInfoMessage(), id);
+    },
     async send(id, text, options) { return client.sendMessage(id, text, options); },
     async turn(id, label) {
       const replies = await fixture.timeline(id);

@@ -39,9 +39,9 @@ const STEP_MS = 45 * SECOND_MS;
 const COMPACTION_MS = 2 * MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
 const extra = { version, chromium: null, requests: [] };
-// Opens the conversation from the sidebar.
-async function openConversation(page) {
-  await page.getByText('Auto Compact simulation',{exact:true}).first().click();
+// Opens the conversation by its deep link, on the page's own origin.
+async function openConversation(page, fixture, id) {
+  await page.goto(new URL(fixture.conversationPath(id), page.url()).href, { waitUntil: 'domcontentloaded' });
 }
 // The plugin's composer pill, by its accessible name: the pill title.
 const pill = page => page.getByRole('button', { name: PILL_TITLE, exact: true });
@@ -64,7 +64,7 @@ await runChecks({
   checks: [
     { name: 'Skip updates UI and daemon state', run: ({ fixture, id, page, ui }) => withUiSession(page, async () => {
       await page.goto('http://'+fixture.target,{waitUntil:'domcontentloaded'});
-      await openConversation(page);
+      await openConversation(page, fixture, id);
       await pill(page).click();
       // The header counts down to the reservation; the switch is the conversation's own.
       assert.match(await control(page,'header').innerText(), /^Compact in \d+m$/);
@@ -85,9 +85,9 @@ await runChecks({
       const completed=await waitFor(async()=>{const row=await fixture.row(id); return row.status==='completed' ? row : null;},'UI compact completion',COMPACTION_MS, fixture.waits);
       assert(completed.operationId);
     }, ui) },
-    { name: 'Conversation remount after completion', run: ({ page, ui }) => withUiSession(page, async () => {
+    { name: 'Conversation remount after completion', run: ({ fixture, id, page, ui }) => withUiSession(page, async () => {
       await page.reload({waitUntil:'domcontentloaded'});
-      await openConversation(page);
+      await openConversation(page, fixture, id);
       await page.getByText('Context manually compacted',{exact:true}).waitFor();
       await pill(page).click();
       await page.getByText(/^Last compaction:/).waitFor();

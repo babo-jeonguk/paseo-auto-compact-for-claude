@@ -278,11 +278,12 @@ function createDesktop(scope) {
 // The plugin's composer pill, by its accessible name: the pill title.
 const pill = page => page.getByRole('button', { name: PILL_TITLE, exact: true });
 const shot = (page, name) => page.screenshot({ path: join(reportDir, `${name}.png`) });
+// The conversation the run holds, by its deep link on the window's own origin.
 const openConversation = async (page) => {
+  await page.goto(new URL(fixture.conversationPath(state.id), page.url()).href, { waitUntil: 'domcontentloaded', timeout: UI_MS });
   // Paseo 0.16 opens a first-run setup dialog over a fresh profile; it intercepts every click.
   const skip = page.getByText('Skip setup', { exact: true });
   if (await skip.isVisible()) await skip.click();
-  await page.getByText('Auto Compact simulation', { exact: true }).first().click({ timeout: UI_MS });
 };
 const pluginStderr = () => stderrOf(join(fixture.home, 'daemon.log'));
 

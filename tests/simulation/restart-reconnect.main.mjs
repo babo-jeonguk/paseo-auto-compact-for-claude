@@ -258,8 +258,9 @@ async function openBrowser(context, root) {
     const id = await fixture.agent();
     await fixture.turn(id, 'BROWSER_BASELINE: reply without tools.');
     const baseline = await scheduled(id);
-    await page.goto(proxy.url, { waitUntil: 'domcontentloaded' });
-    await page.getByText('Auto Compact simulation', { exact: true }).first().click();
+    // The conversation this check holds, by its deep link: every fixture
+    // conversation has the same title.
+    await page.goto(new URL(fixture.conversationPath(id), proxy.url).href, { waitUntil: 'domcontentloaded' });
     await page.screenshot({ path: join(reportDir, 'initial-conversation.png') });
     await page.getByRole('button', { name: PILL_TITLE, exact: true }).click();
     const panel = page.getByTestId(`compact-conversation-${id}`);
