@@ -312,7 +312,7 @@ test('unit tests start child processes through their cleanup scope', () => {
 
 test('the unit-test real-time rule leaves process suites and product code alone', () => {
   for (const file of ['tests/simulation/run.mjs', 'tests/e2e/run.mjs', 'tests/simulation/a.test.mjs']) {
-    passes(file, 'await new Promise(resolve => setTimeout(resolve, 50));');
+    passes(file, 'await new Promise(resolve => setTimeout(resolve, POLL_MS));');
     passes(file, 'await new Promise(resolve => setImmediate(resolve));');
   }
   for (const file of ['client/a.tsx', 'scripts/a.ts']) {

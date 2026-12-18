@@ -151,7 +151,8 @@ test('Windows force runs taskkill on the tree only while the child is unexited',
   await timers.jump(1000);
   const failed = await stopping;
   assert.deepEqual(calls, [['taskkill', '/pid', '1000', '/T', '/F']]);
-  assertSame(failed.outcome, { requested: 'none', graceful: false, forced: anInstanceOf(Error), exited: false });
+  assertSame(failed.outcome, { requested: 'none', graceful: false,
+    forced: anInstanceOf(CommandFailed, { what: 'taskkill', code: 1, stderr: 'Access is denied.' }), exited: false });
   const gone = await spawnTracked(run, 'app', 'Paseo.exe', [], { host });
   host.children[1].finish(0);
   assertSame(await stopTree(run, 'app', gone, { graceMs: 0, host }), { requested: 'none', graceful: true, forced: 'skipped', exited: true });
