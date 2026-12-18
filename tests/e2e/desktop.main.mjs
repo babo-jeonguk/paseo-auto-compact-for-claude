@@ -19,6 +19,7 @@ import { realClock } from '../simulation/real-clock.mjs';
 import { TimedOut, bounded, runHarness } from '../simulation/scope.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
+import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
 import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, pluginStderr as stderrOf, publishReport, refusingProxy,
   remoteRevision, revisionOf, runChecks, SOURCE as DEFAULT_SOURCE, removeRoot } from './common.mjs';
 
@@ -276,6 +277,8 @@ function createDesktop(scope) {
     },
   };
 }
+// The plugin's composer pill, by its accessible name: the pill title.
+const pill = page => page.getByRole('button', { name: PILL_TITLE, exact: true });
 const shot = (page, name) => page.screenshot({ path: join(reportDir, `${name}.png`) });
 const openConversation = async (page) => {
   // Paseo 0.16 opens a first-run setup dialog over a fresh profile; it intercepts every click.
@@ -317,18 +320,19 @@ check('a conversation started by the desktop daemon loads the observer and earns
 });
 check('Skip and Undo in the desktop window update the daemon', () => desktop.run(async (page) => {
   await openConversation(page);
-  await page.getByText('Compact 55m', { exact: true }).first().click({ timeout: UI_MS });
-  await page.getByText('Skip this time', { exact: true }).click();
-  await page.getByText('Undo skip', { exact: true }).waitFor();
+  await pill(page).click({ timeout: UI_MS });
+  assert.match(await page.getByTestId(CONTROL_IDS.header).innerText(), /^Compact in 5[45]m$/);
+  await page.getByTestId(CONTROL_IDS.skip).click();
+  await page.getByTestId(CONTROL_IDS.undoSkip).waitFor();
   assert.equal((await fixture.row(state.id)).status, 'skipped');
   await shot(page, 'skipped');
-  await page.getByText('Undo skip', { exact: true }).click();
+  await page.getByTestId(CONTROL_IDS.undoSkip).click();
   await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'desktop undo', STEP_MS, fixture.waits);
 }));
 check('confirmed Compact now in the desktop window compacts once in the same session', () => desktop.run(async (page) => {
   const requests = model.count;
-  await page.getByText('Compact now', { exact: true }).click();
-  await page.getByText('Confirm compact', { exact: true }).click();
+  await page.getByTestId(CONTROL_IDS.compactNow).click();
+  await page.getByTestId(CONTROL_IDS.confirmCompact).click();
   const row = await waitFor(async () => { const r = await fixture.row(state.id);
     return r.status === 'completed' && r.latestOperation?.state === 'succeeded' ? r : null; }, 'desktop compaction', COMPACTION_MS, fixture.waits);
   state.operation = row.latestOperation;
@@ -340,7 +344,7 @@ check('confirmed Compact now in the desktop window compacts once in the same ses
 const lastResultVisible = async (page, name) => {
   await openConversation(page);
   await page.getByText('Context manually compacted', { exact: true }).waitFor({ timeout: UI_MS });
-  await page.getByText('Compact on', { exact: true }).first().click({ timeout: UI_MS });
+  await pill(page).click({ timeout: UI_MS });
   await page.getByText(/^Last compaction:/).waitFor({ timeout: UI_MS });
   const body = await page.locator('body').innerText();
   assert.doesNotMatch(body, /Request status unconfirmed|compaction failed/i);

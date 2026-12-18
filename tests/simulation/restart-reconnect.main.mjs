@@ -17,6 +17,7 @@ import { bounded } from './scope.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { OBSERVATION_MS } from '../../server/deadline.ts';
 import { SESSION_POLL_MS, STATUS_FRESH_MS } from '../../client/cadence.ts';
+import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
 
 const here = dirname(fileURLToPath(import.meta.url)), plugin = resolve(here, '../..');
 if (process.argv.includes('--help')) {
@@ -260,7 +261,7 @@ async function openBrowser(context, root) {
     await page.goto(proxy.url, { waitUntil: 'domcontentloaded' });
     await page.getByText('Auto Compact simulation', { exact: true }).first().click();
     await page.screenshot({ path: join(reportDir, 'initial-conversation.png') });
-    await page.getByText(/^Compact \d+[msh]$/).first().click();
+    await page.getByRole('button', { name: PILL_TITLE, exact: true }).click();
     const panel = page.getByTestId(`compact-conversation-${id}`);
     await panel.waitFor();
     await bounded('mark the document', () => page.evaluate(() => { window.__reconnectTestIdentity = 'same-document'; }), { ...fixture.waits, ms: EVALUATE_MS });
@@ -276,28 +277,28 @@ if (run('browser')) checks.push({ name: 'disconnect removes stale countdown; rec
     proxy.offline();
     await fixture.rpc('skip', { agentId: id, revision: baseline.revision });
     await waitFor(async () => !/Compact in \d+[ms]/.test(await panel.innerText()), 'stale countdown is removed', STALE_COUNTDOWN_MS, fixture.waits);
-    assert.equal(await panel.getByRole('button', { name: 'Compact now', exact: true }).isDisabled(), true);
+    assert.equal(await panel.getByTestId(CONTROL_IDS.compactNow).isDisabled(), true);
     const offline = await panel.innerText(); await page.screenshot({ path: join(reportDir, 'offline.png') });
     proxy.online();
-    await panel.getByText('Undo skip', { exact: true }).waitFor({ timeout: UI_MS });
+    await panel.getByTestId(CONTROL_IDS.undoSkip).waitFor({ timeout: UI_MS });
     assert.doesNotMatch(await panel.innerText(), /Compact in \d+[ms]/);
     assert.equal((await fixture.row(id)).status, 'skipped');
     assert.equal(await bounded('read the document mark', () => page.evaluate(() => window.__reconnectTestIdentity), { ...fixture.waits, ms: EVALUATE_MS }), 'same-document');
     await page.screenshot({ path: join(reportDir, 'schedule-reconnected.png') });
     const reconnected = await panel.innerText();
-    await panel.getByRole('button', { name: 'Undo skip', exact: true }).click();
+    await panel.getByTestId(CONTROL_IDS.undoSkip).click();
     await scheduled(id);
     return { offline, reconnected, disconnects: proxy.disconnects, sameDocument: true };
     }, context.ui);
   } }, { name: 'compaction completing while disconnected replaces the old progress display after reconnect',
   async run({ model, ui, browser: { proxy, page, panel, id } }) {
     return withUiSession(page, async () => {
-    await panel.getByText(/^Compact in \d+[ms]$/).waitFor();
+    await panel.getByTestId(CONTROL_IDS.header).filter({ hasText: /^Compact in \d+[ms]$/ }).waitFor();
     const gate = model.holdNext();
-    await panel.getByRole('button', { name: 'Compact now', exact: true }).click();
-    await panel.getByRole('button', { name: 'Confirm compact', exact: true }).click();
+    await panel.getByTestId(CONTROL_IDS.compactNow).click();
+    await panel.getByTestId(CONTROL_IDS.confirmCompact).click();
     await waitFor(() => gate.requestId, 'UI compaction reaches native Claude', STEP_MS, fixture.waits);
-    await panel.getByText('Compacting…', { exact: true }).waitFor();
+    await panel.getByTestId(CONTROL_IDS.header).filter({ hasText: /^Compacting…$/ }).waitFor();
     const running = (await fixture.row(id)).activeOperation;
     assert(running?.id); proxy.offline(); gate.release();
     await waitFor(async () => (await operation(running.id))?.state === 'succeeded', 'disconnected compact completes', COMPACTION_MS, fixture.waits);

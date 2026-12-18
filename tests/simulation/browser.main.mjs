@@ -12,6 +12,7 @@ import { realClock } from './real-clock.mjs';
 import { withUiSession } from './ui.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
+import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
 const here=dirname(fileURLToPath(import.meta.url)), plugin=resolve(here,'../..');
 if (process.argv.includes('--help')) {
   console.log('node --no-maglev tests/simulation/browser.mjs --playwright /path/to/playwright-core/index.mjs --browser /path/to/chromium [--paseo <version>] [--report-dir /results]');
@@ -38,10 +39,13 @@ const STEP_MS = 45 * SECOND_MS;
 const COMPACTION_MS = 2 * MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
 const extra = { version, chromium: null, requests: [] };
-// Opens the conversation's popover from its composer pill.
+// Opens the conversation from the sidebar.
 async function openConversation(page) {
   await page.getByText('Auto Compact simulation',{exact:true}).first().click();
 }
+// The plugin's composer pill, by its accessible name: the pill title.
+const pill = page => page.getByRole('button', { name: PILL_TITLE, exact: true });
+const control = (page, name) => page.getByTestId(CONTROL_IDS[name]);
 await runChecks({
   name: 'browser', reportDir, clock, extra, rootPrefix: 'paseo-ui-validation-',
   async setup(scope, { temp }) {
@@ -61,18 +65,23 @@ await runChecks({
     { name: 'Skip updates UI and daemon state', run: ({ fixture, id, page, ui }) => withUiSession(page, async () => {
       await page.goto('http://'+fixture.target,{waitUntil:'domcontentloaded'});
       await openConversation(page);
-      await page.getByText('Compact 55m',{exact:true}).first().click();
-      await page.getByText('Skip this time',{exact:true}).click();
-      await page.getByText('Undo skip',{exact:true}).waitFor();
+      await pill(page).click();
+      // The header counts down to the reservation; the switch is the conversation's own.
+      assert.match(await control(page,'header').innerText(), /^Compact in \d+m$/);
+      const toggle=control(page,'toggle');
+      assert.equal(await toggle.getAttribute('role'),'switch');
+      assert.equal(await toggle.getAttribute('aria-label'),'Auto compact this conversation');
+      await control(page,'skip').click();
+      await control(page,'undoSkip').waitFor();
       assert.equal((await fixture.row(id)).status,'skipped');
     }, ui) },
     { name: 'Undo restores reservation', run: ({ fixture, id, page, ui }) => withUiSession(page, async () => {
-      await page.getByText('Undo skip',{exact:true}).click();
+      await control(page,'undoSkip').click();
       await waitFor(async()=> (await fixture.row(id)).status==='scheduled','UI undo', STEP_MS, fixture.waits);
     }, ui) },
     { name: 'Compact now completes through native session', run: ({ fixture, id, page, ui }) => withUiSession(page, async () => {
-      await page.getByText('Compact now',{exact:true}).click();
-      await page.getByText('Confirm compact',{exact:true}).click();
+      await control(page,'compactNow').click();
+      await control(page,'confirmCompact').click();
       const completed=await waitFor(async()=>{const row=await fixture.row(id); return row.status==='completed' ? row : null;},'UI compact completion',COMPACTION_MS, fixture.waits);
       assert(completed.operationId);
     }, ui) },
@@ -80,7 +89,7 @@ await runChecks({
       await page.reload({waitUntil:'domcontentloaded'});
       await openConversation(page);
       await page.getByText('Context manually compacted',{exact:true}).waitFor();
-      await page.getByText('Compact on',{exact:true}).first().click();
+      await pill(page).click();
       await page.getByText(/^Last compaction:/).waitFor();
       const body=await page.locator('body').innerText();
       assert.doesNotMatch(body, /Request status unconfirmed|compaction failed/i);
