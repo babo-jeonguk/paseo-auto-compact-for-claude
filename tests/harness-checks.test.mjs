@@ -153,3 +153,14 @@ test('a failed run keeps its temporary root and the report names it', async (t) 
   assert.equal(report.root, temp);
   assert.equal(existsSync(temp), true);
 });
+
+test('the JUnit counts are the cases it writes: a failed check and a failed release are two failures', async (t) => {
+  const { junit } = await loop(t, {
+    setup: async root => { root.add('daemon', () => { throw new Error('the daemon did not stop'); }); return {}; },
+    checks: [{ name: 'failing', run: async () => { throw new Error('the row never scheduled'); } }],
+  });
+  const cases = junit.match(/<testcase /g).length, failing = junit.match(/<failure>/g).length;
+  assert.equal(cases, 2);
+  assert.equal(failing, 2);
+  assert.match(junit, new RegExp(`<testsuite [^>]*tests="${cases}" failures="${failing}"`));
+});

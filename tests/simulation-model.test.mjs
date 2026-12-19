@@ -29,7 +29,7 @@ async function sendMessages(url, messages) {
 
 test('synthetic model wraps compaction replies in analysis and summary tags, even past 4000 chars', async (t) => {
   const scope = cleanupScope(t);
-  const model = await startModel({ owner: scope, clock: fakeHarnessClock() });
+  const model = await startModel({ owner: scope, clock: fakeHarnessClock(), ports: unprobed });
 
   const longPrompt = `${'x'.repeat(4200)}\nYour entire response must be plain text: an <analysis> block followed by a <summary> block.\n<summary>detail</summary>`;
   const reply = await sendMessages(model.url, [
@@ -40,7 +40,7 @@ test('synthetic model wraps compaction replies in analysis and summary tags, eve
 
 test('synthetic model keeps ordinary and task-notification replies plain without summary tags', async (t) => {
   const scope = cleanupScope(t);
-  const model = await startModel({ owner: scope, clock: fakeHarnessClock() });
+  const model = await startModel({ owner: scope, clock: fakeHarnessClock(), ports: unprobed });
 
   const ordinary = await sendMessages(model.url, [{ role: 'user', content: 'BASELINE: reply without tools.' }]);
   assert.equal(ordinary, 'SIMULATION_REPLY_1: synthetic summary; no tools or files changed.');
@@ -65,7 +65,7 @@ test('synthetic model keeps ordinary and task-notification replies plain without
 test('the model stamps a request\'s arrival from the clock it is given', async (t) => {
   const scope = cleanupScope(t);
   const clock = fakeHarnessClock(5_000_000);
-  const model = await startModel({ owner: scope, clock });
+  const model = await startModel({ owner: scope, clock, ports: unprobed });
   await clock.tick(250);
   await sendMessages(model.url, [{ role: 'user', content: 'BASELINE: reply without tools.' }]);
   assert.equal(model.requests[0].at, 5_000_250);
@@ -92,18 +92,25 @@ function fakeProcess() {
   return host;
 }
 // Runs `work(run)` as a whole run on fakes, and gives its outcome.
+// These tests check the model, not its port: they give it a port sink that
+// keeps nothing (tests/harness-ports.test.mjs checks the registration).
+const unprobed = { port: () => {} };
+// The nested type the model's 500 answers with, so a check tells a failure of
+// the synthetic model apart from one of the plugin or of Claude.
+const failureType = answer => JSON.parse(answer.text).error?.type;
+
 function underRun(work) {
   return runHarness(root => work(root.run), { clock: fakeHarnessClock(), process: fakeProcess(), signals: [], publish: () => {} });
 }
 
 test('C1: a second hold while one is armed throws', async (t) => {
-  const model = await startModel({ owner: cleanupScope(t), clock: fakeHarnessClock() });
+  const model = await startModel({ owner: cleanupScope(t), clock: fakeHarnessClock(), ports: unprobed });
   model.holdNext();
   assert.throws(() => model.holdNext(), HoldAlreadyArmed);
 });
 
 test('C2, C4: the request that takes the hold waits for its release, then is answered', async (t) => {
-  const model = await startModel({ owner: cleanupScope(t), clock: fakeHarnessClock() });
+  const model = await startModel({ owner: cleanupScope(t), clock: fakeHarnessClock(), ports: unprobed });
   const hold = model.holdNext();
   assert.equal(hold.requestId, null);
   const answer = ask(model.url);
@@ -116,7 +123,7 @@ test('C2, C4: the request that takes the hold waits for its release, then is ans
 });
 
 test('C3: a hold released before any request arrives lets the next request pass at once', async (t) => {
-  const model = await startModel({ owner: cleanupScope(t), clock: fakeHarnessClock() });
+  const model = await startModel({ owner: cleanupScope(t), clock: fakeHarnessClock(), ports: unprobed });
   const hold = model.holdNext();
   hold.release();
   assert.equal((await ask(model.url)).status, 200);
@@ -124,7 +131,7 @@ test('C3: a hold released before any request arrives lets the next request pass 
 });
 
 test('C5, C9: an armed hold is disarmed by close, and close and release again do nothing', async (t) => {
-  const model = await startModel({ owner: cleanupScope(t), clock: fakeHarnessClock() });
+  const model = await startModel({ owner: cleanupScope(t), clock: fakeHarnessClock(), ports: unprobed });
   const hold = model.holdNext();
   await model.close();
   await model.close();
@@ -133,7 +140,7 @@ test('C5, C9: an armed hold is disarmed by close, and close and release again do
 });
 
 test('C6, C-I1: close ends a held request unanswered', async (t) => {
-  const model = await startModel({ owner: cleanupScope(t), clock: fakeHarnessClock() });
+  const model = await startModel({ owner: cleanupScope(t), clock: fakeHarnessClock(), ports: unprobed });
   const hold = model.holdNext();
   const answer = ask(model.url);
   await hold.reached;
@@ -146,7 +153,7 @@ test('C6, C-I1: close ends a held request unanswered', async (t) => {
 test('C7: the owner\'s end ends a held request unanswered, and the run passes', async () => {
   let answer, model;
   const outcome = await underRun(async run => {
-    model = await startModel({ owner: run, clock: run.clock });
+    model = await startModel({ owner: run, clock: run.clock, ports: run });
     const hold = model.holdNext();
     answer = ask(model.url);
     await hold.reached;
@@ -157,7 +164,7 @@ test('C7: the owner\'s end ends a held request unanswered, and the run passes', 
 });
 
 test('two holds in sequence: each request keeps its own id, whichever is released first', async (t) => {
-  const model = await startModel({ owner: cleanupScope(t), clock: fakeHarnessClock() });
+  const model = await startModel({ owner: cleanupScope(t), clock: fakeHarnessClock(), ports: unprobed });
   const first = model.holdNext();
   const one = ask(model.url);
   await first.reached;
@@ -174,24 +181,36 @@ test('two holds in sequence: each request keeps its own id, whichever is release
 test('C11: a body that is not JSON makes no entry and gets a typed 500, and the failure is noted', async () => {
   let answer, model;
   const outcome = await underRun(async run => {
-    model = await startModel({ owner: run, clock: run.clock });
+    model = await startModel({ owner: run, clock: run.clock, ports: run });
     answer = await ask(model.url, '{not json');
   });
   assert.equal(answer.status, 500);
   assert.equal(JSON.parse(answer.text).type, 'error');
+  assert.equal(failureType(answer), 'simulation_model_failure');
   assert.equal(model.count, 0);
   assertSame(outcome.failures.map(({ phase, error }) => ({ phase, error })),
     [{ phase: 'tracked', error: anInstanceOf(ModelRequestFailed, { request: 'r1' }) }]);
 });
 
-test('C8: a fault after the body parsed gets a typed 500, and the failure is noted', async () => {
-  let answer;
+test('C8: a fault after the request has its entry fails that entry by its id, gets a typed 500, and is noted', async () => {
+  let answer, model;
+  const fault = new Error('the hold failed');
   const outcome = await underRun(async run => {
-    const model = await startModel({ owner: run, clock: run.clock });
-    // `tools` that is not a list breaks the request's handling after its parse.
-    answer = await ask(model.url, { messages: [], tools: 'Bash' });
+    // The run as the model's owner, except that the test keeps each held
+    // step's end, so it can end the step with its own fault.
+    const ends = [];
+    const owner = Object.create(run, { hold: { value: end => { ends.push(end); } } });
+    model = await startModel({ owner, clock: run.clock, ports: run });
+    const hold = model.holdNext();
+    const answering = ask(model.url);
+    await hold.reached;
+    assert.equal(model.count, 1, 'the request has its entry');
+    for (const end of ends) end(fault);
+    answer = await answering;
   });
   assert.equal(answer.status, 500);
+  assert.equal(failureType(answer), 'simulation_model_failure');
+  assertSame(model.requests.map(({ id, answered, failed }) => ({ id, answered, failed })), [{ id: 1, answered: false, failed: true }]);
   assertSame(outcome.failures.map(({ phase, error }) => ({ phase, error })),
-    [{ phase: 'tracked', error: anInstanceOf(ModelRequestFailed, { request: 'r1' }) }]);
+    [{ phase: 'tracked', error: anInstanceOf(ModelRequestFailed, { request: 1, cause: fault }) }]);
 });
