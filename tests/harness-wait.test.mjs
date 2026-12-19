@@ -97,3 +97,17 @@ test('an interrupt ends the wait with the interrupt, during an attempt or a paus
   assert.equal(timers.pending, 0);
   assert.deepEqual(notes, []);
 });
+
+test('W0: a wait whose signal has already aborted rejects with its reason, whatever is left of its budget, and starts nothing', async () => {
+  const { timers, options } = setup();
+  const reason = new Interrupted('SIGINT');
+  const controller = new AbortController();
+  controller.abort(reason);
+  let attempts = 0;
+  for (const budget of [0, 1000]) {
+    await assert.rejects(waitFor(async () => { attempts += 1; return true; }, 'row', budget, { ...options, signal: controller.signal }),
+      sameAs(reason));
+  }
+  assert.equal(attempts, 0);
+  assert.equal(timers.pending, 0);
+});
