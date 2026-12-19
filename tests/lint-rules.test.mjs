@@ -995,7 +995,7 @@ test('product and suite timer and deadline arguments are named constants', () =>
       'items.every(hasAtLeast(2000));',
     ]) passes(file, code);
   }
-  for (const file of ['client/a.tsx', 'scripts/a.ts', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
+  for (const file of ['client/a.tsx', 'scripts/a.ts']) {
     for (const code of [
       'setTimeout(fire, 50);',
       'setInterval(tick, 10_000);',
@@ -1017,6 +1017,30 @@ test('product and suite timer and deadline arguments are named constants', () =>
       'items.every(item => item.size > 2000);',
       'items.every(hasAtLeast(2000));',
       'AbortSignal.timeout(REGISTRY_TIMEOUT_MS);',
+    ]) passes(file, code);
+  }
+  // The suites wait only on the harness clock (their real-time rule), so its
+  // timers are where their delays are written.
+  for (const file of ['tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
+    for (const code of [
+      'clock.setTimeout(fire, 50);',
+      'clock.setInterval(tick, 10_000);',
+      'clock.setTimeout(fire, 5 * 30_000);',
+      'clock.setTimeout(fire, options.pollMs ?? 50);',
+      'clock.setTimeout(fire, 2000);',
+      'bounded(work, 5_000);',
+      'await $.clock.every(5_000, save);',
+      'clock.setTimeout(fire, .5);',
+      'clock.every(500, read);',
+    ]) flags(file, code, /CODING_STANDARDS\.md "Named timings"/);
+    for (const code of [
+      'clock.setTimeout(fire, POLL_MS);',
+      'clock.setTimeout(fire, Math.max(0, at - now));',
+      'clock.setTimeout(fire, 0);',
+      'bounded(work, Math.min(INSPECT_TIMEOUT_MS, deadline - now));',
+      'clock.every(HEARTBEAT_MS, save);',
+      'items.every(item => item.size > 2000);',
+      'items.every(hasAtLeast(2000));',
     ]) passes(file, code);
   }
   // The harness waits: waitFor's limit, pause's duration and bounded's `ms`.
@@ -1047,7 +1071,7 @@ test('product code and the suites write durations and token counts through the u
     'shared/observer.ts', 'shared/queue.ts', 'index.server.ts', 'scripts/a.ts', 'scripts/a.mjs', 'tests/unit.mjs',
     'client/a.ts', 'client/a.tsx', 'index.client.tsx', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
     for (const code of [
-      'const TICK_MS = 10_000 / 10 * 1000;',
+      'const tick = 10_000 / 10 * 1000;',
       'const LOOKBACK_MS = 3_600_000;',
       'const at = now - 60_000;',
       'const ms = seconds * 1e3;',
