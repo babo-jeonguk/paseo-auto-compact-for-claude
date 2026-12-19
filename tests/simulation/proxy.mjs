@@ -1,6 +1,7 @@
 import { createServer, request } from 'node:http';
 import { connect } from 'node:net';
 import { failureOf } from '../../shared/wait-all.ts';
+import { listenLoopback } from './scope.mjs';
 
 // How a connection that was cut, or whose other end went away, reports it. The
 // scenarios cut connections and restart the daemon on purpose, so these are an
@@ -13,7 +14,7 @@ const CONNECTION_ENDED = new Set(['ECONNRESET', 'EPIPE', 'ECONNREFUSED', 'ERR_ST
 // daemon is ready) it refuses, as a stopped daemon does. Cutting its sockets
 // leaves the daemon reachable by the fixture's own client, so the state can
 // change while that client is offline.
-export async function connectionProxy(target) {
+export async function connectionProxy(ports, target) {
   let online = true, disconnects = 0;
   const sockets = new Set(), tunnels = new Set();
   // Any other error of a connection is kept, and fails the proxy's close.
@@ -52,7 +53,7 @@ export async function connectionProxy(target) {
     socket.on('error', error => { ended(error); upstream.destroy(); });
     socket.on('close', () => upstream.destroy());
   });
-  await new Promise((done, failed) => { server.once('error', failed); server.listen(0, '127.0.0.1', done); });
+  await listenLoopback(ports, server, 'connection proxy');
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     get disconnects() { return disconnects; },

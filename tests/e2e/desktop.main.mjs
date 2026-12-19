@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { notYetWritten, startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { withUiSession } from '../simulation/ui.mjs';
-import { CommandFailed, hasExited, pidAlive as alive, runCommand, stopTree } from '../simulation/process-tree.mjs';
+import { exitedOnItsOwn, hasExited, pidAlive as alive, runCommand, stopTree } from '../simulation/process-tree.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
 import { TimedOut, bounded } from '../simulation/scope.mjs';
 import { runChecks } from '../simulation/checks.mjs';
@@ -80,8 +80,8 @@ async function endDaemon(pid) {
       await runCommand(harness, 'taskkill', join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/taskkill.exe'),
         ['/PID', String(pid), '/T', '/F'], { timeout: INSPECT_MS });
     } catch (error) {
-      // taskkill exits with a code when the daemon went before it; a taskkill that was cut or could not run is a failure.
-      if (!(error instanceof CommandFailed) || error.cut || typeof error.code !== 'number' || alive(pid)) throw error;
+      // taskkill exits with a code when the daemon went before it; a taskkill that was cut, could not run or also failed on I/O is a failure.
+      if (!(exitedOnItsOwn(error) && !alive(pid))) throw error;
     }
     return;
   }
@@ -238,7 +238,7 @@ function createDesktop(scope) {
             const port = Number((await readFile(devToolsFile, 'utf8')).split('\n')[0]);
             return port > 0 ? port : null;
           }, 'desktop app DevTools port', DEVTOOLS_MS, { ...waits, retry: notYetWritten });
-          scope.run.leaks.push({ port: cdp });
+          scope.run.port(cdp, 'desktop DevTools');
           signal.throwIfAborted();
           // While the app is running, any failure to attach means its DevTools endpoint is not up yet; the
           // wait's limit carries the last one. Once the app has exited, the failure is the answer.
@@ -405,9 +405,9 @@ await runChecks({
     extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: VERSION_MS, signal: scope.signal })).stdout.trim();
     extra.playwright = JSON.parse(await readFile(tools.resolve('playwright-core/package.json'), 'utf8')).version;
     console.log(`Desktop E2E ${process.platform}/${process.arch}; Paseo ${PASEO} app (Electron ${extra.electron}, Node ${extra.electronNode}); Claude ${extra.claude}; ${TO}`);
-    const proxy = await scope.use('refusing proxy', () => refusingProxy(extra.blocked), started => started.close());
-    appProxy = await scope.use('refusing app proxy', () => refusingProxy(extra.appBlocked), started => started.close());
-    model = await startModel({ owner: scope.run, clock });
+    const proxy = await scope.use('refusing proxy', () => refusingProxy(scope.run, extra.blocked), started => started.close());
+    appProxy = await scope.use('refusing app proxy', () => refusingProxy(scope.run, extra.appBlocked), started => started.close());
+    model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     desktop = createDesktop(scope);
     fixture = await startFixture({ scope, root, plugin: null, cliPackage, appVersion: extra.paseo, binary, model, reportDir,

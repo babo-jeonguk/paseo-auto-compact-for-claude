@@ -87,7 +87,7 @@ await runChecks({
     extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: 30_000, signal: scope.signal })).stdout.trim();
     if (expectedClaude !== undefined) requireClaudeVersion(extra.claude, expectedClaude);
     console.log(`Native ${process.platform}/${process.arch}; Node ${process.version}; Paseo ${extra.paseo}; Claude ${extra.claude}`);
-    const model = await startModel({ owner: scope.run, clock });
+    const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     const fixture = await startFixture({ scope, root: temp, plugin, cliPackage, appVersion: extra.paseo,
       binary, model, reportDir, readyTimeoutMs: 240_000 });

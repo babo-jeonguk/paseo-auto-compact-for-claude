@@ -3,11 +3,11 @@
 // Their check loop and report are the simulation's (tests/simulation/checks.mjs).
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { paseoPackages } from '../simulation/paseo-versions.mjs';
 import { runCommand } from '../simulation/process-tree.mjs';
+import { listenLoopback } from '../simulation/scope.mjs';
 import { MINUTE_MS } from '../../shared/units.ts';
 
 export const PLUGIN = 'auto-compact-for-claude';
@@ -45,12 +45,10 @@ export function cliPackagePath(tools, version) {
 // A proxy that refuses every request and lists each one in `blocked`: where
 // Claude traffic other than the model's goes, so a run reaches nothing paid.
 // `env` is what points a process at it; `close()` ends its connections too.
-export async function refusingProxy(blocked) {
+export async function refusingProxy(ports, blocked) {
   const server = createServer((req, res) => { blocked.push(`HTTP ${req.method} ${req.headers.host}`); res.writeHead(502).end(); });
   server.on('connect', (req, socket) => { blocked.push(`CONNECT ${req.url}`); socket.end('HTTP/1.1 502 Blocked\r\n\r\n'); });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const port = server.address().port;
+  const port = await listenLoopback(ports, server, 'refusing proxy');
   const url = `http://127.0.0.1:${port}`;
   return {
     port, url,

@@ -1,13 +1,13 @@
 // What the Android E2E reads from the device: uiautomator's dump of the screen
 // as a tree, and whether a failed adb command was the device refusing.
-import { CommandFailed } from '../simulation/process-tree.mjs';
+import { CommandFailed, exitedOnItsOwn } from '../simulation/process-tree.mjs';
 
-// The device is not answering yet: adb exited with a code and nothing else of
-// it failed (no device, or the device refused), or its own limit cut it. A
-// command the run's signal cut, one whose pipes failed, or one that could not
-// start is not that, and is never retried.
-export const adbRefused = error => error instanceof CommandFailed &&
-  (error.cut === 'timeout' || (error.cut === undefined && error.io === undefined && typeof error.code === 'number'));
+// The device is not answering yet: adb exited with an exit code and nothing
+// else of it failed (no device, or the device refused), or its own limit cut
+// it with no I/O failure beside it. A command the run's signal cut, one whose
+// pipes failed, or one that could not start is not that, and is never retried.
+export const adbRefused = error => exitedOnItsOwn(error) ||
+  (error instanceof CommandFailed && error.cut === 'timeout' && error.io === undefined);
 
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: '\'' };
 const decoded = value => value.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, name) =>

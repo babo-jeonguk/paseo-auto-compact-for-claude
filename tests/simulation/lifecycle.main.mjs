@@ -169,7 +169,7 @@ await runChecks({
   name: `lifecycle ${scenario}`, reportDir, clock, extra, rootPrefix: 'paseo-lifecycle-',
   async setup(scope, { temp }) {
     const marker = join(temp, 'cleanup');
-    const model = await startModel({ owner: scope.run, clock });
+    const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     const fixture = await startFixture({ scope, root: temp, plugin, cliPackage, appVersion: version, binary, model, reportDir, readyTimeoutMs: 180_000,
       daemonEnv: scenario !== 'cleanup' ? {} : { NODE_OPTIONS: `--experimental-loader=${join(here, 'lifecycle-loader.mjs')}`, LIFECYCLE_CLEANUP_MARKER: marker } });

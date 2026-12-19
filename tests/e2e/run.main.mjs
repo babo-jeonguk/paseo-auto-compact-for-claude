@@ -232,8 +232,8 @@ await runChecks({
     extra.claude = (await version('claude --version', binary)).stdout.trim();
     extra.git = (await version('git --version', 'git')).stdout.trim();
     console.log(`E2E ${process.platform}/${process.arch}; Node ${process.version}; Paseo ${extra.paseo}; Claude ${extra.claude}; ${FROM} -> ${TO}`);
-    const proxy = await scope.use('refusing proxy', () => refusingProxy(extra.blocked), started => started.close());
-    const model = await startModel({ owner: scope.run, clock });
+    const proxy = await scope.use('refusing proxy', () => refusingProxy(scope.run, extra.blocked), started => started.close());
+    const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     const fixture = await startFixture({ scope, root: temp, plugin: null, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
       readyTimeoutMs: DAEMON_READY_MS, providerEnv: proxy.env,

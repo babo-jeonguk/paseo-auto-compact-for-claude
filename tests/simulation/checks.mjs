@@ -91,7 +91,8 @@ function junitOf(name, report, outcome) {
     .map(({ phase, name: what, error }) => `${phase}${what ? ` ${what}` : ''}: ${inspect(error, { depth: 6 })}`);
   if (outcome.interrupted) others.unshift(`interrupted by ${outcome.interrupted}`);
   if (others.length > 0) cases.push(`<testcase name="setup or cleanup"><failure>${xml(others.join('\n\n'))}</failure></testcase>`);
-  return `<testsuite name="Auto Compact ${xml(name)} ${process.platform}" tests="${cases.length}" failures="${Number(outcome.result !== 'passed')}">\n${cases.join('\n')}\n</testsuite>\n`;
+  const failures = report.checks.filter(check => check.result === 'failed').length + (others.length > 0 ? 1 : 0);
+  return `<testsuite name="Auto Compact ${xml(name)} ${process.platform}" tests="${cases.length}" failures="${failures}">\n${cases.join('\n')}\n</testsuite>\n`;
 }
 
 // Runs a suite's checks as one run and reports it.

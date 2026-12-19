@@ -49,7 +49,7 @@ const control = (page, name) => page.getByTestId(CONTROL_IDS[name]);
 await runChecks({
   name: 'browser', reportDir, clock, extra, rootPrefix: 'paseo-ui-validation-',
   async setup(scope, { temp }) {
-    const model=await startModel({ owner: scope.run, clock });
+    const model=await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     const fixture=await startFixture({scope,root:temp,plugin,cliPackage:req.resolve(`${alias}/package.json`),appVersion:version,binary:join(req.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`),process.platform === 'win32' ? '../claude.exe' : '../claude'),model,reportDir,webUi:true});
     const id=await fixture.agent('claude', { ownWorkspace: true }); await fixture.turn(id,'UI_READY: reply without tools.');

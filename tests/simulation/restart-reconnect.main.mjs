@@ -247,7 +247,7 @@ async function openBrowser(context, root) {
   const loaded = await import(pathToFileURL(nativeTools.resolve('playwright-core')));
   const { chromium } = loaded.chromium ? loaded : loaded.default;
   // Registered before the browser, so the browser that connects through it closes first.
-  const proxy = await root.use('connection proxy', () => connectionProxy(() => fixture.target), started => started.close());
+  const proxy = await root.use('connection proxy', () => connectionProxy(root.run, () => fixture.target), started => started.close());
   // The run owns the signals, so the browser's own handlers stay off.
   const browser = await root.use('browser', () => chromium.launch({ headless: true, executablePath: resolve(executablePath), args: ['--no-sandbox'],
     handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }), launched => launched.close());
@@ -324,7 +324,7 @@ await runChecks({
     if (run('interrupted') || run('recovery')) assert.equal(process.platform, 'linux',
       'This restart suite distinguishes Linux graceful shutdown and process-group SIGKILL; use --suite browser|hooks on other systems');
     extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: 30_000, signal: scope.signal })).stdout.trim();
-    const model = await startModel({ owner: scope.run, clock });
+    const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     fixture = await startFixture({ scope, root: temp, plugin, cliPackage, appVersion: version, binary, model, reportDir,
       webUi: true, readyTimeoutMs: 240_000,

@@ -54,6 +54,23 @@ export class CommandFailed extends Error {
   }
 }
 
+// Output a command wrote is not known whole: its pipe `stream` ("stdout" or
+// "stderr") closed before it ended.
+export class OutputIncomplete extends Error {
+  name = "OutputIncomplete";
+
+  constructor(what, stream) {
+    super(`Output of ${what} (${stream}) closed before it ended`);
+    this.what = what;
+    this.stream = stream;
+  }
+}
+
+// Whether a command ended on its own: a CommandFailed with its own numeric
+// exit code and no cut or input/output failure beside it.
+export const exitedOnItsOwn = error => error instanceof CommandFailed &&
+  typeof error.code === "number" && error.cut === undefined && error.io === undefined;
+
 // Whether a child has ended, by its exit code or by the signal that ended it.
 export const hasExited = child => child.exitCode !== null || child.signalCode !== null;
 const failed = outcome => outcome.requested instanceof Error || outcome.forced instanceof Error || !outcome.exited;
@@ -246,12 +263,29 @@ export async function runCommand(run, name, command, args, { input, signal, time
   const chunks = { stdout: [], stderr: [] };
   const pipes = [["stdout", child.stdout], ["stderr", child.stderr]].filter(([, pipe]) => pipe);
   for (const [key, pipe] of pipes) pipe.on("data", chunk => { chunks[key].push(Buffer.from(chunk)); });
-  const outputEnded = waitAll(pipes.map(([, pipe]) => new Promise(resolve => { pipe.once("end", resolve); })));
+  const io = [];
+  // The pipes `runCommand` destroys itself: their close says nothing about the output.
+  const destroying = new Set();
+  // Each pipe settles one observation on the first of its end, error or close.
+  // The listeners are attached before the exit is awaited, so an early error has one.
+  const outputEnded = waitAll(pipes.map(([key, pipe]) => new Promise(resolve => {
+    let settled = false;
+    const settle = push => {
+      if (settled) return;
+      settled = true;
+      push?.();
+      resolve();
+    };
+    pipe.once("end", () => settle());
+    pipe.once("error", error => settle(() => io.push(error)));
+    pipe.once("close", () => settle(() => {
+      if (!destroying.has(pipe)) io.push(new OutputIncomplete(name, key));
+    }));
+  })));
   const output = () => Object.fromEntries(["stdout", "stderr"].map(key => {
     const bytes = Buffer.concat(chunks[key]);
     return [key, encoding === "buffer" ? bytes : bytes.toString("utf8")];
   }));
-  const io = [];
   child.stdin?.on("error", error => { io.push(error); });
   child.stdin?.end(input);
 
@@ -275,7 +309,10 @@ export async function runCommand(run, name, command, args, { input, signal, time
     } catch (error) {
       if (error !== unended) throw error;
       io.push(unended);
-      for (const [, pipe] of pipes) pipe.destroy();
+      for (const [, pipe] of pipes) {
+        destroying.add(pipe);
+        pipe.destroy();
+      }
     }
   }
   if (cut === undefined && io.length === 0 && child.exitCode === 0) return output();

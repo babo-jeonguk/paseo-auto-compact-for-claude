@@ -212,7 +212,7 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
     // once, and while the start waits the newest line is the candidate.
     const newLines = async () => {
       for (const port of await readLines()) {
-        run.leaks.push({ port });
+        run.port(port, `daemon start ${number}`);
         const line = { seq: record.lines.length + 1, port };
         record.lines.push(line);
         if (phase === 'launching' || phase === 'waiting') candidate = line;

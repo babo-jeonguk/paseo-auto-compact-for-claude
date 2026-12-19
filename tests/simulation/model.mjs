@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
-import { once } from 'node:events';
 import { finished } from 'node:stream/promises';
 import { EndedHolding, gate } from '../support/gate.ts';
+import { listenLoopback } from './scope.mjs';
 
 // A hold was asked for while another one was still armed.
 export class HoldAlreadyArmed extends Error {
@@ -32,8 +32,9 @@ export class ModelRequestFailed extends Error {
   }
 }
 
-// The typed body of a 500, as the API answers an error.
-const errorBody = message => JSON.stringify({ type: 'error', error: { type: 'api_error', message } });
+// The typed body of a 500: a failure of the synthetic model, named apart
+// from one of the plugin or the provider so a check can attribute it.
+const errorBody = message => JSON.stringify({ type: 'error', error: { type: 'simulation_model_failure', message } });
 
 function userMessageTexts(message) {
   if (!message) return [];
@@ -69,9 +70,10 @@ function isCompactionPrompt(messages) {
 // `release()`. `requestId` is its entry id once taken, and `reached` resolves
 // then (it never rejects). close() and the owner's end end a held request
 // unanswered, and after either no request is answered.
-export async function startModel({ owner, clock } = {}) {
+export async function startModel({ owner, clock, ports } = {}) {
   if (!clock) throw new TypeError("startModel needs the run's clock");
   if (!owner) throw new TypeError('startModel needs the owner of its work');
+  if (!ports) throw new TypeError("startModel needs the run's ports");
   let ttl = '1h', armed = null, nextAgentBatch = false, nextBackgroundShell = false, notificationStep = 0, count = 0, seq = 0;
   // Set by close() and by the owner's end: no request is answered after it.
   let ended = false;
@@ -219,15 +221,15 @@ export async function startModel({ owner, clock } = {}) {
     return closing;
   };
   owner.defer(close);
+  let port;
   try {
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
+    port = await listenLoopback(ports, server, 'synthetic model');
   } catch (error) {
     server.close();
     throw error;
   }
   return {
-    url: `http://127.0.0.1:${server.address().port}`, requests,
+    url: `http://127.0.0.1:${port}`, requests,
     get count() { return count; },
     setTtl(value) { ttl = value; },
     notifyAgentsNext() { nextAgentBatch = true; },

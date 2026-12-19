@@ -84,6 +84,7 @@ async function setup(t) {
   const works = trackedWorks({ note, clock });
   const controller = new AbortController();
   const run = { signal: controller.signal, clock, note, leaks: [], start: works.start, track: works.track,
+    port(port, what) { run.leaks.push({ port, what }); },
     evidence: { daemonStarts: [], daemonStops: [], diagnostics: [], approvals: [] } };
   const releases = [];
   const scope = { run, signal: run.signal, add: (name, release) => { releases.push({ name, release }); } };
@@ -158,7 +159,7 @@ test('S2, S7, S8, S13: the newest line of this start that accepts is the target;
   assert.equal(starting.settled, true, 'ready on the first read once the line accepted');
   assert.equal(starting.value.target, '127.0.0.1:40002');
   assert.equal(starting.value.port, 40002);
-  assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40002 }]);
+  assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40002, what: 'daemon start 1' }]);
   assertSame(f.probed, [40002]);
   assertSame(f.run.evidence.daemonStarts, [{ start: 1, adapter: 'fake', lines: [{ seq: 1, port: 40002 }], accepted: 1,
     adapterReady: false, superseded: [], replacedAfterReady: [], unadopted: [], target: '127.0.0.1:40002' }]);
@@ -203,7 +204,7 @@ test('A refuses, then B is logged and accepts: B is the target, and both ports a
   await f.write(listening(40032));
   await f.step();
   assert.equal(starting.value.target, '127.0.0.1:40032');
-  assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40031 }, { port: 40032 }]);
+  assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40031, what: 'daemon start 1' }, { port: 40032, what: 'daemon start 1' }]);
 });
 
 test('S7: a line split across two writes is read once it is whole', async (t) => {
@@ -331,7 +332,7 @@ test('S15: at the deadline the start fails as not ready with what it saw, and bo
   assert.equal(starting.settled, true);
   assertSame(starting.error, anInstanceOf(DaemonNotReady, { reason: 'deadline',
     lines: [{ seq: 1, port: 40091 }, { seq: 2, port: 40092 }], accepted: 1, adapterReady: false }));
-  assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40091 }, { port: 40092 }]);
+  assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40091, what: 'daemon start 1' }, { port: 40092, what: 'daemon start 1' }]);
   assertSame(f.stops.map(([name]) => name), ['fake daemon']);
 });
 
@@ -379,7 +380,7 @@ test('S17: a failing start runs quit, keeps a stop failure beside its cause, and
   assert.ok(starting.error.errors[0] instanceof DaemonNotReady, 'the cause comes first');
   assert.equal(starting.error.errors[1], stuck);
   assertSame(order, ['quit', 'stop']);
-  assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40101 }], 'a line written while failing is registered');
+  assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40101, what: 'daemon start 1' }], 'a line written while failing is registered');
 });
 
 test('S3, S17: once the start is failing, a spawn by the launch still running rejects and starts nothing', async (t) => {
@@ -421,7 +422,7 @@ test('I1: a stop quits, then stops each process newest first with its mode and t
     ['helper', { mode: { graceful: true }, target: '127.0.0.1:40111' }]]);
   assertSame(f.run.evidence.daemonStops.map(({ process, attempt }) => [process, attempt]), [['fake daemon', 1], ['helper', 1]]);
   assertSame(f.run.evidence.daemonStarts[0].replacedAfterReady, [40112]);
-  assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40111 }, { port: 40112 }]);
+  assertSame(f.run.leaks.filter(target => 'port' in target), [{ port: 40111, what: 'daemon start 1' }, { port: 40112, what: 'daemon start 1' }]);
 });
 
 test('I2: a stop that comes while one is running joins it', async (t) => {

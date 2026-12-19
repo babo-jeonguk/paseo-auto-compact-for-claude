@@ -340,8 +340,8 @@ await runChecks({
     extra.emulatorVersion = (await version('emulator -version', tool('emulator', 'emulator'), ['-version'], androidEnv))
       .stdout.split('\n')[0].trim();
     console.log(`Android E2E on ${process.platform}/${process.arch}; Paseo ${PASEO} app ${apk}; ${extra.emulatorVersion}; Claude ${extra.claude}; ${TO}`);
-    const proxy = await scope.use('refusing proxy', () => refusingProxy(extra.blocked), started => started.close());
-    model = await startModel({ owner: scope.run, clock });
+    const proxy = await scope.use('refusing proxy', () => refusingProxy(scope.run, extra.blocked), started => started.close());
+    model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     fixture = await startFixture({ scope, root: temp, plugin: null, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
       readyTimeoutMs: DAEMON_READY_MS, providerEnv: proxy.env,

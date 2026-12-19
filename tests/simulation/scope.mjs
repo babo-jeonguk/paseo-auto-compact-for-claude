@@ -11,6 +11,7 @@
 // releases, then a drain of the owned work, then the checks and the reports.
 import { renameSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { once } from "node:events";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -252,6 +253,17 @@ export function writeReport(path, text) {
   renameSync(temporary, path);
 }
 
+// Binds `server` on loopback port 0 and registers the port it chose with
+// `ports` before resolving. A bind that fails rejects with its error and
+// registers nothing.
+export async function listenLoopback(ports, server, what) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address();
+  ports.port(port, what);
+  return port;
+}
+
 // One leak target's failure, or null when what it names is gone: a port that
 // refuses, a process group that no longer exists, a child that has exited.
 // The port's probe classifies its answer inside its work, so an answer that
@@ -349,6 +361,7 @@ export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drai
   const run = {
     signal: controller.signal, clock, note, leaks: [],
     evidence: { daemonStarts: [], daemonStops: [], diagnostics: [], approvals: [] },
+    port(port, what) { run.leaks.push({ port, what }); },
     hold(end) {
       if (workEnded) throw new RunEnded();
       holds.push(end);
