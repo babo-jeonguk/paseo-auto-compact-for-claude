@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { CommandFailed, StopFailed, runCommand, spawnTracked, stopPid, stopTree } from './simulation/process-tree.mjs';
+import { CommandFailed, OutputIncomplete, StopFailed, exitedOnItsOwn, runCommand, spawnTracked, stopPid, stopTree } from './simulation/process-tree.mjs';
 import { realClock } from './simulation/real-clock.mjs';
 import { Interrupted, TimedOut } from './simulation/scope.mjs';
 import { drainer } from './support/drained.ts';
@@ -308,9 +308,9 @@ test('a command that times out or is interrupted is stopped, and fails with that
   assertSame(await interrupted, anInstanceOf(CommandFailed, { cut: 'signal', cause: reason }));
 });
 
-test('output a descendant still holds open fails the command at the output limit', async () => {
+test('output a descendant still holds open fails the command at the output limit, and destroying it leaves nothing registered', async () => {
   const drained = drainer();
-  const { run, host, timers } = setup();
+  const { run, host, timers, works } = setup();
   let outcome;
   const running = runCommand(run, 'gradle', 'gradle', ['assemble'], { host, forceMs: 1000 })
     .then(() => assert.fail('output that did not end fails the command'), error => { outcome = { error, at: timers.now() }; });
@@ -318,8 +318,7 @@ test('output a descendant still holds open fails the command at the output limit
   const child = host.children[0];
   child.exitCode = 0;
   child.emit('exit', 0, null);
-  // A pipe closed without reaching its end is not output that ended.
-  child.stdout.destroy();
+  // A descendant holds stdout: it neither ends nor closes.
   child.stderr.end();
   await drained();
   await timers.tick(999);
@@ -330,6 +329,51 @@ test('output a descendant still holds open fails the command at the output limit
   assertSame(outcome, { at: 1000, error: anInstanceOf(CommandFailed, { code: 0, cause: undefined, cut: undefined,
     io: anInstanceOf(TimedOut, { what: 'output of gradle', ms: 1000 }) }) });
   assert(child.stdout.destroyed);
+  await drained();
+  assert.deepEqual(works.open(), [], 'the destroyed pipe settles the output wait');
+});
+
+test('a pipe that closes before its end fails the command at once as incomplete output, and nothing stays registered', async () => {
+  const drained = drainer();
+  const { run, host, timers, works } = setup();
+  const running = runCommand(run, 'adb shell', 'adb', ['shell'], { host, forceMs: 1000 });
+  const rejected = assert.rejects(running, sameAs(anInstanceOf(CommandFailed, { code: 0, cut: undefined,
+    io: anInstanceOf(OutputIncomplete, { what: 'adb shell', stream: 'stdout' }) })));
+  await timers.tick(0);
+  const child = host.children[0];
+  child.exitCode = 0;
+  child.emit('exit', 0, null);
+  child.stdout.destroy();
+  child.stderr.end();
+  await rejected;
+  await drained();
+  assert.deepEqual(works.open(), []);
+  assert.equal(timers.pending, 0);
+});
+
+test('a pipe that fails is the command\'s input or output failure, at once, and nothing stays registered', async () => {
+  const drained = drainer();
+  const { run, host, timers, works } = setup();
+  const broken = coded('EIO');
+  const running = runCommand(run, 'adb shell', 'adb', ['shell'], { host, forceMs: 1000 });
+  const rejected = assert.rejects(running, sameAs(anInstanceOf(CommandFailed, { code: 0, cut: undefined, io: broken })));
+  await timers.tick(0);
+  const child = host.children[0];
+  child.exitCode = 0;
+  child.emit('exit', 0, null);
+  child.stdout.destroy(broken);
+  child.stderr.end();
+  await rejected;
+  await drained();
+  assert.deepEqual(works.open(), []);
+});
+
+test('a command ended on its own only by its own exit code, with no cut and no input or output failure', () => {
+  const failed = fields => new CommandFailed('adb', { signal: null, stdout: '', stderr: '', ...fields });
+  assert.equal(exitedOnItsOwn(failed({ code: 1 })), true);
+  assert.equal(exitedOnItsOwn(failed({ code: 1, io: coded('EPIPE') })), false);
+  assert.equal(exitedOnItsOwn(failed({ code: null, signal: 'SIGKILL', cut: 'timeout' })), false);
+  assert.equal(exitedOnItsOwn(Object.assign(new Error('spawn adb ENOENT'), { code: 'ENOENT' })), false);
 });
 
 test('a shell command takes a fixed string and no arguments', async () => {

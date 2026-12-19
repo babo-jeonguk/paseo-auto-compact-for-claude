@@ -6,8 +6,8 @@ import { TimedOut } from './simulation/scope.mjs';
 import { adbRefused, allNodes, nodeById, pillOf, uiTree } from './e2e/android-ui.mjs';
 import { CONTROL_IDS, PILL_TITLE } from '../client/controls.ts';
 
-// What uiautomator read from the released Paseo 0.21.1 app on an emulator,
-// with the plugin's popover open over a conversation that has a reservation.
+// What uiautomator read from the released Paseo 0.16.2 app on an emulator: a
+// conversation with the plugin's pill, its popover closed.
 const dump = name => readFile(new URL(`fixtures/android/${name}`, import.meta.url), 'utf8');
 
 test('adb counts as refusing only when it answered with an exit code or its own limit cut it', () => {
@@ -25,6 +25,10 @@ test('adb counts as refusing only when it answered with an exit code or its own 
   const brokenPipe = new CommandFailed('adb shell', { code: 1, signal: null, stdout: '', stderr: '',
     io: Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }) });
   assert.equal(adbRefused(brokenPipe), false);
+  // Its own limit cut it, but its pipes failed too: that failure is not hidden by a retry.
+  const cutAndBroken = new CommandFailed('adb shell', { code: null, signal: 'SIGKILL', stdout: '', stderr: '',
+    cause: new TimedOut('adb shell', 1), cut: 'timeout', io: Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }) });
+  assert.equal(adbRefused(cutAndBroken), false);
   // A command that could not start is not the device answering.
   assert.equal(adbRefused(Object.assign(new Error('spawn adb ENOENT'), { code: 'ENOENT' })), false);
 });
