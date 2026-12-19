@@ -310,11 +310,7 @@ test('unit tests start child processes through their cleanup scope', () => {
   ]) passes('server/a.test.ts', code);
 });
 
-test('the unit-test real-time rule leaves process suites and product code alone', () => {
-  for (const file of ['tests/simulation/run.mjs', 'tests/e2e/run.mjs', 'tests/simulation/a.test.mjs']) {
-    passes(file, 'await new Promise(resolve => setTimeout(resolve, POLL_MS));');
-    passes(file, 'await new Promise(resolve => setImmediate(resolve));');
-  }
+test('the unit-test real-time rule leaves product code alone', () => {
   for (const file of ['client/a.tsx', 'scripts/a.ts']) {
     passes(file, 'setTimeout(fire, delay);');
     passes(file, 'setImmediate(fire);');
@@ -1074,6 +1070,84 @@ test('product code and the suites write durations and token counts through the u
     passes(file, 'const at = now - 60_000 + 1000;');
 });
 
+// A whole number of seconds written where a duration goes is a duration in
+// milliseconds whose unit the reader must guess: the value of a *_MS name, an
+// option or parameter named timeout, ms or *Ms, in any spelling. It is
+// written through the units module; other numbers in those files are not.
+test('product code, scripts and the suites write a duration where one goes through the units module', () => {
+  for (const file of ['server/a.ts', 'shared/a.ts', 'index.server.ts', 'scripts/a.ts', 'scripts/a.mjs', 'tests/unit.mjs',
+    'client/a.tsx', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
+    for (const code of [
+      'const STEP_MS = 5_000;',
+      'const STEP_MS = 5000;',
+      'const STEP_MS = 5e3;',
+      'const STEP_MS = 5000.0;',
+      'const GRACEFUL_MS = STOP_MS + 30_000;',
+      'export const READY_MS = 2_000;',
+      'await run(command, { timeout: 30_000 });',
+      'await run(command, { "timeout": 30000 });',
+      'bounded(what, work, { ms: 2000, clock });',
+      'start({ readyTimeoutMs: 180_000 });',
+      'start({ graceMS: 4000 });',
+      'function wait(limitMs = 10_000) {}',
+      'const wait = ({ timeout = 30_000 } = {}) => timeout;',
+      'function stop({ ms = 1_000_000 }) {}',
+    ]) flags(file, code, /CODING_STANDARDS\.md "Named timings"/);
+    for (const code of [
+      'const STEP_MS = 5 * SECOND_MS;',
+      'const RETRY_MS = 250;',
+      'const BACKOFF_MS = 1500;',
+      'const NONE_MS = 0;',
+      'await run(command, { timeout: STEP_MS });',
+      'await run(command, { ms: 500 });',
+      'const head = text.slice(0, 4000);',
+      'const LIMIT = 2_000;',
+      'const tokens = { limit: 200_000 };',
+      'const big = 10_000_000;',
+      "const flag = { timeout: '30' };",
+      'function page(size = 2000) {}',
+    ]) passes(file, code);
+  }
+  passes('shared/units.ts', 'export const SECOND_MS = 1000; export const MINUTE_MS = 60 * SECOND_MS;');
+  // The Mod embeds what it shares with the server and imports nothing
+  // (scripts/build-observer.mjs), so the units module cannot reach it.
+  for (const file of ['server/observer-source.mjs', 'shared/observer.ts', 'shared/queue.ts'])
+    passes(file, 'const HEARTBEAT_MS = 5_000;');
+  for (const file of ['server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts'])
+    for (const code of ['const STEP_MS = 5_000;', 'await run(command, { timeout: 30_000 });', 'function wait(limitMs = 10_000) {}'])
+      passes(file, code);
+});
+
+// The suites read real time only through the harness clock; its one real
+// implementation (tests/simulation/real-clock.mjs) is the boundary. A page
+// callback runs in the browser, where the harness clock does not reach, and
+// writes window.setTimeout.
+test('the suites wait on real time only through the harness clock', () => {
+  const realTime = /the harness clock/;
+  for (const file of ['tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
+    for (const code of [
+      'setTimeout(fire, POLL_MS);',
+      'setInterval(tick, TICK_MS);',
+      'setImmediate(fire);',
+      'globalThis.setTimeout(fire, POLL_MS);',
+      "global['setInterval'](tick, TICK_MS);",
+      'const signal = AbortSignal.timeout(STEP_MS);',
+      'const signal = globalThis.AbortSignal.timeout(STEP_MS);',
+      "import { setTimeout as sleep } from 'node:timers/promises';",
+      "import timers from 'timers';",
+      "const { setTimeout: sleep } = await import('node:timers/promises');",
+    ]) flags(file, code, realTime);
+    for (const code of [
+      'await page.evaluate(ms => window.setTimeout(() => {}, ms), SETTLE_MS);',
+      'clock.setTimeout(fire, POLL_MS);',
+      'await pause(POLL_MS, f.waits);',
+    ]) passes(file, code);
+  }
+  for (const code of ['setTimeout(fire, POLL_MS);', 'const signal = AbortSignal.timeout(STEP_MS);',
+    "import { setTimeout as sleep } from 'node:timers/promises';"])
+    passes('tests/simulation/real-clock.mjs', code);
+});
+
 test('the timing rule leaves unit tests alone', () => {
   for (const file of ['server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts'])
     passes(file, 'bounded(work, 5_000);');
@@ -1200,24 +1274,27 @@ test('each group of files ends with every selector it is meant to have', async (
     ...g.entryStartRules];
   const testSupport = [...g.unitTestRules, ...g.sharedMockTimersRules, ...g.droppedErrorRules, ...g.combinatorRules,
     ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules, ...g.entryStartRules];
-  const server = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules,
+  const server = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules,
     ...g.definiteRules, ...g.realClockRules, ...g.randomRules, ...g.voidRules, ...g.fileSystemRules];
-  const client = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.droppedErrorRules, ...g.plainErrorRules,
+  const client = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.droppedErrorRules, ...g.plainErrorRules,
     ...g.definiteRules, ...g.clientClockRules, ...g.clientRandomRules, ...g.combinatorRules, ...g.voidRules];
-  const script = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
+  const script = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
     ...g.voidRules, ...g.combinatorRules, ...g.scriptClockRules];
-  const suite = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.plainErrorRules, ...g.combinatorRules,
-    ...g.capturedResolverRules, ...g.voidRules, ...g.definiteRules, ...g.droppedErrorRules, ...g.suiteClockRules];
+  const suite = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.plainErrorRules, ...g.combinatorRules,
+    ...g.capturedResolverRules, ...g.voidRules, ...g.definiteRules, ...g.droppedErrorRules, ...g.suiteClockRules,
+    ...g.suiteRealTimeRules];
+  // The Mod's files cannot import the units module, so they write durations as numbers.
+  const mod = server.filter(rule => !g.durationUnitRules.includes(rule));
   const expected = {
     'server/a.ts': [...server, ...g.droppedErrorRules],
     'shared/a.ts': [...server, ...g.droppedErrorRules],
     'server/deadline.ts': [...server, ...g.droppedErrorRules].filter(rule => rule !== g.globalTimer && rule !== g.realClockRules[1]),
     'server/files.ts': [...server, ...g.droppedErrorRules].filter(rule => !g.fileSystemRules.includes(rule)),
-    'shared/units.ts': [...server, ...g.droppedErrorRules].filter(rule => !g.unitLiteralRules.includes(rule)),
-    'server/observer-source.mjs': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
-    'shared/observer.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
-    'shared/queue.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
-    'index.server.ts': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
+    'shared/units.ts': [...server, ...g.droppedErrorRules].filter(rule => !g.unitLiteralRules.includes(rule) && !g.durationUnitRules.includes(rule)),
+    'server/observer-source.mjs': [...mod, ...g.droppedErrorRules, ...g.modLoaderRules],
+    'shared/observer.ts': [...mod, ...g.droppedErrorRules, ...g.modLoaderRules],
+    'shared/queue.ts': [...mod, ...g.droppedErrorRules, ...g.modLoaderRules],
+    'index.server.ts': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
       ...g.droppedErrorRules, ...g.voidRules, ...g.fileSystemRules],
     'client/a.tsx': client,
     'client/nested/a.ts': client,
@@ -1241,7 +1318,7 @@ test('each group of files ends with every selector it is meant to have', async (
     'tests/simulation/a.mjs': suite,
     'tests/e2e/a.mjs': suite,
     'tests/snapshot.mjs': suite,
-    'tests/simulation/real-clock.mjs': suite.filter(rule => !g.suiteClockRules.includes(rule)),
+    'tests/simulation/real-clock.mjs': suite.filter(rule => !g.suiteClockRules.includes(rule) && !g.suiteRealTimeRules.includes(rule)),
   };
   const eslint = new ESLint({ cwd: root });
   for (const [file, rules] of Object.entries(expected)) {
