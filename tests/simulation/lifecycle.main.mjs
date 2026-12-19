@@ -171,7 +171,7 @@ await runChecks({
     const marker = join(temp, 'cleanup');
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    const fixture = await startFixture({ scope, root: temp, packaged, cliPackage, appVersion: version, binary, model, reportDir, readyTimeoutMs: 180_000,
+    const fixture = await startFixture({ scope, root: temp, packaged, cliPackage, appVersion: version, binary, model, reportDir, readyTimeoutMs: 3 * MINUTE_MS,
       daemonEnv: scenario !== 'cleanup' ? {} : { NODE_OPTIONS: `--experimental-loader=${join(here, 'lifecycle-loader.mjs')}`, LIFECYCLE_CLEANUP_MARKER: marker } });
     await fixture.settings({ idleMinutes: 50 });
     return { fixture, model, marker };

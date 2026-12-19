@@ -1,7 +1,18 @@
 import { createServer } from 'node:http';
 import { finished } from 'node:stream/promises';
 import { EndedHolding, gate } from '../support/gate.ts';
+import { SECOND_MS } from '../../shared/units.ts';
 import { listenLoopback } from './scope.mjs';
+
+// How long the synthetic background shell sleeps: it outlives a compaction, so
+// its completion notification is delivered after it.
+const BACKGROUND_SHELL_MS = 20 * SECOND_MS;
+// How long the synthetic background-notification tool call waits before its
+// command ends and notifies the session.
+const BACKGROUND_NOTIFICATION_MS = 1500;
+// How long the synthetic foreground command waits, so the background
+// notification arrives while this call is still running.
+const NOTIFICATION_WAIT_MS = 4 * SECOND_MS;
 
 // A hold was asked for while another one was still armed.
 export class HoldAlreadyArmed extends Error {
@@ -171,7 +182,7 @@ export async function startModel({ owner, clock, ports } = {}) {
             type: 'tool_use', id: `simulation_background_${id}`, name: shellTool.name, input: {},
           } },
           { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({
-            command: 'sleep 20', description: 'Synthetic background shell for compaction',
+            command: `sleep ${BACKGROUND_SHELL_MS / SECOND_MS}`, description: 'Synthetic background shell for compaction',
             run_in_background: true,
           }) } },
           { type: 'content_block_stop', index: 0 });
@@ -179,7 +190,7 @@ export async function startModel({ owner, clock, ports } = {}) {
       }
       if (deliveredNotificationStep) {
         const background = deliveredNotificationStep === 2;
-        const input = { command: `node -e "setTimeout(() => {}, ${background ? 1500 : 4000})"`,
+        const input = { command: `node -e "setTimeout(() => {}, ${background ? BACKGROUND_NOTIFICATION_MS : NOTIFICATION_WAIT_MS})"`,
           description: background ? 'Synthetic background notification' : 'Wait for synthetic notification',
           ...(background ? { run_in_background: true } : {}) };
         events.splice(1, 3,

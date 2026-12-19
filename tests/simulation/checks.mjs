@@ -16,7 +16,7 @@ import { Interrupted, reported, runHarness, writeReport } from './scope.mjs';
 
 const plugin = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 // How long git may take to list the harness's tracked files.
-const GIT_LIST_MS = 30_000;
+const GIT_LIST_MS = 30 * SECOND_MS;
 // The folders whose tracked files are the harness the run tested.
 const HARNESS_FOLDERS = ['tests/simulation', 'tests/e2e', 'tests/support'];
 

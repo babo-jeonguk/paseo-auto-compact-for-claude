@@ -25,7 +25,7 @@ const SHELL_TURN_MS = 90 * SECOND_MS;
 const AUTOMATIC_MS = 100 * SECOND_MS;
 // How far past a reservation's deadline a check waits, so the deadline has
 // surely passed by the plugin's clock too.
-const PAST_DEADLINE_MS = 2000;
+const PAST_DEADLINE_MS = 2 * SECOND_MS;
 // A line of Claude's transcript that does not parse after its turn has ended,
 // when Claude has written every line whole.
 export class TranscriptLineUnreadable extends Error {
@@ -677,7 +677,7 @@ export const scenarios = [
         await f.send(id, 'AGENT_MESSAGE_DURING_COMPACT: reply without tools.', { sourceAgentId: source });
         // No event marks a message that was not delivered, so this keeps the compaction
         // open past the batch window before letting it finish.
-        await new Promise(resolve => setTimeout(resolve, AGENT_MESSAGE_BATCH_WAIT_MS));
+        await pause(AGENT_MESSAGE_BATCH_WAIT_MS, f.waits);
       } finally { held.compact.release(); }
       const evidence = await overlapSettled(f, model, id, held, 'the agent message');
       // Paseo holds a message from another agent until the compaction's turn ends.

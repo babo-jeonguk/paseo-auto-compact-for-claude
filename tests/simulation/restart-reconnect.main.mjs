@@ -54,6 +54,10 @@ const EVALUATE_MS = 15 * SECOND_MS;
 // outcome: Claude's compaction request, its summary turn and the plugin's
 // settle, on a loaded CI runner.
 const COMPACTION_MS = 2 * MINUTE_MS;
+// How long a tool may take to print its version.
+const VERSION_MS = 30 * SECOND_MS;
+// A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
+const DAEMON_READY_MS = 4 * MINUTE_MS;
 // How long a restarted daemon may take to reopen the conversation in a new
 // Claude process and complete one ordinary reply there.
 const RESTART_REPLY_MS = 90 * SECOND_MS;
@@ -323,11 +327,11 @@ await runChecks({
     await scope.use('native slot', () => acquireNativeSlot(clock), (release, { failed }) => (failed ? undefined : release()));
     if (run('interrupted') || run('recovery')) assert.equal(process.platform, 'linux',
       'This restart suite distinguishes Linux graceful shutdown and process-group SIGKILL; use --suite browser|hooks on other systems');
-    extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: 30_000, signal: scope.signal })).stdout.trim();
+    extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: VERSION_MS, signal: scope.signal })).stdout.trim();
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     fixture = await startFixture({ scope, root: temp, packaged, cliPackage, appVersion: version, binary, model, reportDir,
-      webUi: true, readyTimeoutMs: 240_000,
+      webUi: true, readyTimeoutMs: DAEMON_READY_MS,
       daemonEnv: minimalBuiltins ? { NODE_OPTIONS: `--experimental-loader=${pathToFileURL(join(here, 'minimal-builtins-loader.mjs')).href}` } : {},
       recoverySettings: { resumeOnStartup: true, resumePrompt: 'RESTART_RECOVERY: reply without tools.' } });
     await fixture.settings({ idleMinutes: 55 });

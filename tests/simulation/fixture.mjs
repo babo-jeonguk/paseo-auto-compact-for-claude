@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { PLUGIN, pluginLogOfRun } from '../e2e/common.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
-import { SECOND_MS } from '../../shared/units.ts';
+import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { daemonOwner } from './daemon.mjs';
 import { runCommand, stopTree } from './process-tree.mjs';
 import { bounded, waitFor } from './scope.mjs';
@@ -22,7 +22,7 @@ export const notYetWritten = error => error.code === 'ENOENT';
 // written (the plugin's own reader calls that torn): JSON that does not parse
 // yet. A ledger that stays unparsable times the read out with that as its cause.
 export const torn = error => error instanceof SyntaxError;
-const TORN_MS = 5000;
+const TORN_MS = 5 * SECOND_MS;
 // Stage the captured package files (without node_modules or test files) so
 // Paseo compiles the plugin as a real user installation without devDependencies,
 // and the files it installs are byte for byte the ones the report hashed.
@@ -36,20 +36,22 @@ export async function stagePlugin(packaged, target) {
 }
 
 // How long the one connection to a daemon that accepts connections may take.
-const CONNECT_MS = 30_000;
+const CONNECT_MS = 30 * SECOND_MS;
 // How long closing the fixture's client may take before the daemon is stopped anyway.
-const CLIENT_CLOSE_MS = 15_000;
+const CLIENT_CLOSE_MS = 15 * SECOND_MS;
 // A daemon told to end (SIGTERM to its group) exits within this, or is forced.
-const TERM_GRACE_MS = 15_000;
+const TERM_GRACE_MS = 15 * SECOND_MS;
+// The stop `paseo daemon stop --timeout` is asked to wait for, in seconds.
+const STOP_REQUEST_MS = 30 * SECOND_MS;
 // `paseo daemon stop --timeout 30` may take its 30 s and the CLI's own start
 // and exit; the daemon then gets as long again to be seen gone.
-const STOP_COMMAND_MS = 40_000;
-const GRACEFUL_MS = STOP_COMMAND_MS + 30_000;
+const STOP_COMMAND_MS = STOP_REQUEST_MS + 10 * SECOND_MS;
+const GRACEFUL_MS = STOP_COMMAND_MS + STOP_REQUEST_MS;
 // The fixture's own release: the client's close, before the daemons' own
 // release stops the daemon.
-const CLOSE_MS = CLIENT_CLOSE_MS + 15_000;
+const CLOSE_MS = CLIENT_CLOSE_MS + 15 * SECOND_MS;
 // How long one `paseo` CLI call may take.
-const CLI_MS = 300_000;
+const CLI_MS = 5 * MINUTE_MS;
 
 // A client of the fixture's daemon opened without the proxy is still open
 // when the daemon would be replaced: its URL and credential belong to the
@@ -163,7 +165,7 @@ export function accepting(url, WebSocket, signal) {
 // `launcher({ environment, home, logPath })` gives the launch adapter that
 // replaces `paseo daemon run`, e.g. the desktop app that starts its own daemon.
 export async function startFixture({ scope, root, packaged, cliPackage, appVersion, binary, model, reportDir, webUi = false,
-  install, launcher, providerEnv: extraProviderEnv = {}, readyTimeoutMs = 90_000,
+  install, launcher, providerEnv: extraProviderEnv = {}, readyTimeoutMs = 90 * SECOND_MS,
   daemonEnv = {}, recoverySettings = {} }) {
   const run = scope.run;
   const requireTools = createRequire(cliPackage);
@@ -237,7 +239,7 @@ export async function startFixture({ scope, root, packaged, cliPackage, appVersi
     if (process.platform === 'win32' || abrupt) return stopTree(run, 'fixture daemon', tracked);
     if (graceful) {
       return stopTree(run, 'fixture daemon', tracked, { graceMs: GRACEFUL_MS,
-        request: () => runCommand(run, 'paseo daemon stop', process.execPath, [paseoBin, 'daemon', 'stop', '--home', home, '--timeout', '30'],
+        request: () => runCommand(run, 'paseo daemon stop', process.execPath, [paseoBin, 'daemon', 'stop', '--home', home, '--timeout', String(STOP_REQUEST_MS / SECOND_MS)],
           { env: { ...environment, PASEO_LISTEN: target }, timeout: STOP_COMMAND_MS }) });
     }
     return stopTree(run, 'fixture daemon', tracked, { graceMs: TERM_GRACE_MS, request: () => {
@@ -305,7 +307,7 @@ export async function startFixture({ scope, root, packaged, cliPackage, appVersi
   const CONNECT_TIMEOUT_MS = SECOND_MS;
   // How long a turn waits for Claude's own reply through the synthetic model:
   // seconds on a loaded CI runner, so this only bounds a turn that hangs.
-  const REPLY_MS = 45_000;
+  const REPLY_MS = 45 * SECOND_MS;
   const RECONNECT_BASE_MS = 200;
   const RECONNECT_MAX_MS = SECOND_MS;
   const fixture = {

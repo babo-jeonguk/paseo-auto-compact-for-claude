@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspect } from "node:util";
 import { Stopped, pause as pauseFor } from "../../server/deadline.ts";
-import { MINUTE_MS } from "../../shared/units.ts";
+import { MINUTE_MS, SECOND_MS } from "../../shared/units.ts";
 import { failureOf } from "../../shared/wait-all.ts";
 import { EndedHolding } from "../support/gate.ts";
 import { TimedOut, Unsettled, trackedWorks } from "../support/tracked.ts";
@@ -27,17 +27,17 @@ export { TimedOut };
 
 // How long one release may take: a client closes, a browser shuts down, a
 // daemon stops. A release that hangs must not hold the rest.
-const RELEASE_MS = 30_000;
+const RELEASE_MS = 30 * SECOND_MS;
 // How long the run's whole end may take, from its first release to its
 // reports: every stop in a run at its own limit still fits, and a run that
 // cannot end still reports and exits.
-const TEARDOWN_MS = 300_000;
+const TEARDOWN_MS = 5 * MINUTE_MS;
 // How long the leak check waits for a port to answer or refuse.
-const PORT_MS = 5000;
+const PORT_MS = 5 * SECOND_MS;
 // How long the run waits, after its releases, for the work it owns to settle:
 // a model request or an approval still in flight ends within seconds once the
 // daemon and the browser are gone, so this bounds only work that hangs.
-const DRAIN_MS = 30_000;
+const DRAIN_MS = 30 * SECOND_MS;
 // How often, and how far apart, removing the temporary root is tried again: a
 // Windows handle that closes late gets time to go.
 const REMOVE_RETRIES = 12;

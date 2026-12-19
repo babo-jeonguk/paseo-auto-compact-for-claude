@@ -179,7 +179,7 @@ function createDesktop(scope) {
       try {
         // The close runs after the call has answered, so the call does not end with its own page.
         // A window that does not answer is not waited for: the app is then stopped as a process tree.
-        await bounded('window close request', () => window.evaluate(() => { setTimeout(() => window.close(), 0); }), { ...stopping, ms: CONNECTION_CLOSE_MS });
+        await bounded('window close request', () => window.evaluate(() => { window.setTimeout(() => window.close(), 0); }), { ...stopping, ms: CONNECTION_CLOSE_MS });
         await bounded('app quit after its window closed', () => app.exited, { ...stopping, ms: APP_QUIT_MS, deadline: limit });
         graceful = true;
       } catch (error) { if (error !== limit) failures.push(error); }

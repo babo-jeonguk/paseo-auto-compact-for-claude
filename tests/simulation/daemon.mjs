@@ -23,6 +23,7 @@
 // - `quit(ctx)` runs before the processes are stopped.
 import { open, stat } from 'node:fs/promises';
 import { failureOf } from '../../shared/wait-all.ts';
+import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { hasExited, spawnTracked, stopPid } from './process-tree.mjs';
 import { TimedOut, bounded, pause } from './scope.mjs';
 
@@ -30,12 +31,12 @@ import { TimedOut, bounded, pause } from './scope.mjs';
 export const DAEMON_POLL_MS = 150;
 // How long the adapter's readiness may take to end once a start is failing,
 // and how long its quit may take.
-const READY_END_MS = 15_000;
-const QUIT_MS = 30_000;
+const READY_END_MS = 15 * SECOND_MS;
+const QUIT_MS = 30 * SECOND_MS;
 // How long a probe of a port no daemon was adopted for may take at a stop.
-const UNOWNED_PROBE_MS = 5000;
+const UNOWNED_PROBE_MS = 5 * SECOND_MS;
 // The owner's release: every start's stops, each at its own limits.
-const DAEMONS_RELEASE_MS = 300_000;
+const DAEMONS_RELEASE_MS = 5 * MINUTE_MS;
 
 // A start did not become ready: its critical process exited (`exited`) or its
 // deadline passed (`deadline`). `lines` are the listening lines it read, in

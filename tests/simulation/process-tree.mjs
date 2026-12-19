@@ -7,11 +7,12 @@
 // tests drive it.
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from "node:child_process";
 import { failureOf, waitAll } from "../../shared/wait-all.ts";
+import { SECOND_MS } from "../../shared/units.ts";
 import { TimedOut, bounded, pause } from "./scope.mjs";
 
 // How long a forced stop waits for the child to exit after the force signal,
 // and how long a command's output may take to end after the command.
-const FORCE_MS = 15_000;
+const FORCE_MS = 15 * SECOND_MS;
 // How often a stop checks whether a pid the harness did not spawn has gone.
 const PID_POLL_MS = 100;
 

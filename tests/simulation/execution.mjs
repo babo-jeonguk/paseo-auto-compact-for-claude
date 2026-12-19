@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { paseoPackages } from './paseo-versions.mjs';
 import { runCommand } from './process-tree.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
+import { MINUTE_MS } from '../../shared/units.ts';
 
 // Another run holds the machine's native-test slot: `directory` is the lock and
 // `owner` what its owner file says (or that it is still being written).
@@ -104,7 +105,7 @@ export function resolveCli(requireTools, version, { prefer = 'alias' } = {}) {
 }
 
 // How long npm may take to list the package's files; it downloads nothing.
-const PACK_LIST_MS = 120_000;
+const PACK_LIST_MS = 2 * MINUTE_MS;
 
 // The files the plugin's package at `source` ships, as npm lists them without
 // running any lifecycle script: what staging copies and what a report hashes.

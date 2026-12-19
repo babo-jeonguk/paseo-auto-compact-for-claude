@@ -345,6 +345,21 @@ const unitLiteralRules = [{
   selector: "Literal[value=type(number)]:matches([value=1000], [value=60000], [value=3600000])",
   message: unitLiteral,
 }];
+// A whole number of seconds in milliseconds, in any spelling (5_000, 5e3,
+// 5000.0); the values the unit rule rejects already are left to it.
+const wholeSeconds = "Literal[value=type(number)][raw=/^([1-9][0-9_]*0_?0_?0(\\.0*)?|[1-9]e[3-9])$/i]" +
+  ":not([value=1000]):not([value=60000]):not([value=3600000])";
+const inDuration = `:not(:function):matches(${wholeSeconds}, :has(${wholeSeconds}))`;
+const durationKey = "/^(timeout|ms|.*(Ms|MS))$/";
+const durationUnitRules = [{
+  selector: [
+    `VariableDeclarator[id.name=/_MS$/] > ${inDuration}.init`,
+    // bounded's `ms` option is the named-timing rule's already.
+    `Property${writtenAt("key", durationKey)}:not(CallExpression[callee.name='bounded'] > ObjectExpression > Property) > ${inDuration}.value:not(AssignmentPattern)`,
+    `AssignmentPattern[left.name=${durationKey}] > ${inDuration}.right`,
+  ].join(", "),
+  message: unitLiteral,
+}];
 
 // Real time reached in server code: a global timer, a timeout signal (also
 // through the global object), or the timer modules imported, re-exported,
@@ -358,6 +373,17 @@ const serverRealTimeRules = [globalTimer, {
     `:matches(ImportDeclaration, ExportNamedDeclaration, ExportAllDeclaration)[source.value=${timersModule}], ` +
     timersLoad,
   message: serverRealTime,
+}];
+// The suites wait on real time no more than server code does: a global timer or
+// immediate, a timeout signal, or the timer modules imported, re-exported or
+// loaded reach real time rather than the harness clock they are given.
+const suiteRealTimeRules = [{
+  selector: `${globalCall("/^(setTimeout|setInterval)$/")}, ` +
+    `${globalCall("/^setImmediate$/")}, ` +
+    `${abortTimeout}, ` +
+    `:matches(ImportDeclaration, ExportNamedDeclaration, ExportAllDeclaration)[source.value=${timersModule}], ` +
+    timersLoad,
+  message: harnessClock,
 }];
 
 // A plain Error, made with or without `new`, by name or through the global
@@ -608,18 +634,19 @@ const modLoaderRules = [
     `[object.callee.object.callee.type='Identifier'][object.callee.object.callee.name='on']`, message: modLoader },
 ];
 
-const serverSyntax = [...namedTimingRules, ...unitLiteralRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
+const serverSyntax = [...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
   ...definiteRules, ...realClockRules, ...randomRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules,
   ...fileSystemRules];
-const scriptSyntax = [...namedTimingRules, ...unitLiteralRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
+const scriptSyntax = [...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
   ...voidRules, ...combinatorRules, ...doubleAssertionRules, ...parsedAssertionRules, ...scriptClockRules];
 // What the simulation and E2E suites and the snapshot runner end with.
-const suiteSyntax = [...namedTimingRules, ...unitLiteralRules, ...plainErrorRules, ...combinatorRules, ...capturedResolverRules,
-  ...voidRules, ...definiteRules, ...doubleAssertionRules, ...parsedAssertionRules, ...droppedErrorRules, ...suiteClockRules];
+const suiteSyntax = [...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...plainErrorRules, ...combinatorRules, ...capturedResolverRules,
+  ...voidRules, ...definiteRules, ...doubleAssertionRules, ...parsedAssertionRules, ...droppedErrorRules, ...suiteClockRules,
+  ...suiteRealTimeRules];
 // What the client ends with; the client's one real clock takes this list less
 // its clock rule, and its operation-ID module takes this list less its random
 // rule.
-const clientSyntax = [...namedTimingRules, ...unitLiteralRules, ...droppedErrorRules, ...plainErrorRules,
+const clientSyntax = [...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...droppedErrorRules, ...plainErrorRules,
   ...definiteRules, ...clientClockRules, ...clientRandomRules, ...combinatorRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules];
 const without = (rules, ...boundaries) => rules.filter(rule => !boundaries.includes(rule));
 // TanStack Query's recommended rules, each taken from its own config as an
@@ -724,7 +751,7 @@ export const projectRules = [
     // waits on time only through them, and it combines server work and throws
     // as server code does.
     files: ["index.server.ts"],
-    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...unitLiteralRules, ...serverRealTimeRules,
+    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...serverRealTimeRules,
       ...combinatorRules,
       ...plainErrorRules, ...definiteRules, ...droppedErrorRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules,
       ...fileSystemRules] },
@@ -735,10 +762,12 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...serverSyntax, ...droppedErrorRules] },
   },
   {
-    // The observer and what it embeds run inside Claude's Mod sandbox.
+    // The observer and what it embeds run inside Claude's Mod sandbox. The Mod
+    // embeds what it shares with the server and imports nothing
+    // (scripts/build-observer.mjs), so the units module cannot reach it.
     files: mod,
     rules: { "no-restricted-globals": ["error", ...modGlobalRules],
-      "no-restricted-syntax": ["error", ...serverSyntax, ...droppedErrorRules, ...modLoaderRules] },
+      "no-restricted-syntax": ["error", ...without(serverSyntax, durationUnitRules[0]), ...droppedErrorRules, ...modLoaderRules] },
   },
   {
     // A value asserted present hides the case where it is not. The unit tests'
@@ -751,7 +780,7 @@ export const projectRules = [
     // The units module names the numbers every duration and token count is
     // written through (CODING_STANDARDS.md "Named timings").
     files: ["shared/units.ts"],
-    rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], unitLiteralRules[0])] },
+    rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], unitLiteralRules[0], durationUnitRules[0])] },
   },
   {
     // systemTimers, the one real implementation of the injected Timers
@@ -773,17 +802,17 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...suiteSyntax] },
   },
   {
-    // realClock, the harness clock's one real implementation
-    // (CODING_STANDARDS.md "Tests").
+    // realClock, the harness clock's one real implementation and the one real
+    // implementation of its timers too (CODING_STANDARDS.md "Tests").
     files: ["tests/simulation/real-clock.mjs"],
-    rules: { "no-restricted-syntax": ["error", ...without(suiteSyntax, ...suiteClockRules)] },
+    rules: { "no-restricted-syntax": ["error", ...without(suiteSyntax, ...suiteClockRules, ...suiteRealTimeRules)] },
   },
 ];
 
 // Each group's selectors, for the test that pins what every group of files
 // ends with.
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
-  sharedMockTimersRules, namedTimingRules, unitLiteralRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
+  sharedMockTimersRules, namedTimingRules, unitLiteralRules, durationUnitRules, serverRealTimeRules, suiteRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
   realClockRules, randomRules, clientClockRules, clientRandomRules, suiteClockRules, scriptClockRules, globalTimer, delayedTimeout, droppedErrorRules,
   capturedResolverRules, capturedResolver, voidRules, doubleAssertionRules, parsedAssertionRules,
   entryStartRules, fileSystemRules, modGlobalRules, modLoaderRules };
