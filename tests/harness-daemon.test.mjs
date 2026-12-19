@@ -13,12 +13,13 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { DAEMON_POLL_MS, DaemonNotReady, DaemonUnowned, daemonOwner, listeningPort, logFiles } from './simulation/daemon.mjs';
 import { waitAll } from '../shared/wait-all.ts';
-import { Interrupted } from './simulation/scope.mjs';
+import { Interrupted, TimedOut } from './simulation/scope.mjs';
 import { drainer } from './support/drained.ts';
 import { held } from './support/gate.ts';
 import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 import { fakeHarnessClock } from './support/timers.ts';
+import { MINUTE_MS } from '../shared/units.ts';
 import { trackedWorks } from './support/tracked.ts';
 
 function fakeChild(pid) {
@@ -59,11 +60,16 @@ function fakeHost(run) {
 // files seam as the real file system would serve it.
 function memoryFiles() {
   const contents = new Map();
-  return {
+  const files = {
+    // A size the test holds back, to stall the read of where a log starts.
+    stalled: null,
     append(path, text) { contents.set(path, Buffer.concat([contents.get(path) ?? Buffer.alloc(0), Buffer.from(text)])); },
-    size: async path => contents.get(path)?.length ?? 0,
+    // Empties the file, as a launch that opens its log for writing does.
+    truncate(path) { contents.set(path, Buffer.alloc(0)); },
+    size: async path => (files.stalled ? files.stalled : contents.get(path)?.length ?? 0),
     read: async (path, from) => (contents.get(path) ?? Buffer.alloc(0)).subarray(from),
   };
+  return files;
 }
 // A promise's outcome as it settles, for a test that moves time between.
 function watch(promise) {
@@ -108,8 +114,9 @@ async function setup(t) {
     tracked.child.finish(0);
     return { exited: true };
   };
-  // An adapter that spawns one critical fake daemon, as the spawned adapter does.
-  const adapter = (extra = {}) => ({ name: 'fake', log,
+  // An adapter that spawns one critical fake daemon, as the spawned adapter does;
+  // its log is shared, so its new lines start where the log ends before launch.
+  const adapter = (extra = {}) => ({ name: 'fake', log, logOrigin: () => files.size(log),
     launch: ctx => ctx.spawn('fake daemon', 'paseo', ['daemon', 'run'], { host }, { critical: true, stop: ending('fake daemon') }),
     ...extra });
   return {
@@ -531,4 +538,100 @@ test('the default files seam reads the real log: a missing log is empty, and a r
   await writeFile(path, 'before\nafter\n');
   assert.equal(await logFiles.size(path), 13);
   assert.equal((await logFiles.read(path, 7)).toString('utf8'), 'after\n');
+});
+
+test('S2: a start reads from where its adapter says its new lines start, so a log reused from an earlier run and emptied by the launch is read whole', async (t) => {
+  const f = await setup(t);
+  f.files.append(f.log, `${'{"msg":"an earlier run"}\n'.repeat(200)}${listening(40201)}`);
+  f.answers.set(40202, 'accept');
+  const starting = watch(f.owner.start(f.adapter({
+    logOrigin: () => 0,
+    launch: async ctx => {
+      f.files.truncate(f.log);
+      await f.adapter().launch(ctx);
+      await f.write(listening(40202));
+    },
+  }), { readyMs: 10_000 }));
+  await f.drained();
+  await f.step();
+  assert.equal(starting.value?.target, '127.0.0.1:40202');
+});
+
+test('S2: reading where the log starts is inside the start\'s deadline', async (t) => {
+  const f = await setup(t);
+  const stalled = held(f.cleanup);
+  f.files.stalled = stalled.promise;
+  const starting = watch(f.owner.start(f.adapter(), { readyMs: 1000 }));
+  await f.drained();
+  await f.step(Math.ceil(1000 / DAEMON_POLL_MS) + 1);
+  assertSame(starting.error, anInstanceOf(DaemonNotReady, { reason: 'deadline' }));
+  stalled.resolve(0);
+});
+
+test('S5a, S14: the critical process exiting while the launch is still running fails the start as exited, before its deadline', async (t) => {
+  const f = await setup(t);
+  const launching = held(f.cleanup);
+  const starting = watch(f.owner.start(f.adapter({ launch: async ctx => {
+    await f.adapter().launch(ctx);
+    await launching.promise;
+  } }), { readyMs: 10_000 }));
+  await f.drained();
+  f.host.children[0].finish(1);
+  await f.step(2);
+  assertSame(starting.error, anInstanceOf(DaemonNotReady, { reason: 'exited' }));
+  launching.resolve();
+});
+
+test('S12, S14: a critical exit during the last probe is not ready: the start fails as exited', async (t) => {
+  const f = await setup(t);
+  // The probe accepts, but the daemon exits while it answers.
+  const probe = async () => { f.host.children[0].finish(1); return true; };
+  const starting = watch(f.ownerProbing(probe).start(f.adapter({ launch: async ctx => {
+    await f.adapter().launch(ctx);
+    await f.write(listening(40211));
+  } }), { readyMs: 10_000 }));
+  await f.drained();
+  await f.step();
+  assertSame(starting.error, anInstanceOf(DaemonNotReady, { reason: 'exited' }));
+});
+
+test('S12, W7: a readiness that fails after the failing start stopped waiting for it is noted to the owner, once', async (t) => {
+  const f = await setup(t);
+  const appReady = held(f.cleanup);
+  const late = new Error('the app window never opened');
+  const starting = watch(f.owner.start(f.adapter({ ready: () => appReady.promise }), { readyMs: 10_000 }));
+  await f.drained();
+  f.host.children[0].finish(1);
+  await f.step();
+  // The failing start gives the readiness its own limit, then goes on without it.
+  await f.clock.tick(MINUTE_MS);
+  await f.drained();
+  // The readiness that outlived its limit is the start's failure beside the exit.
+  assertSame(starting.error, anInstanceOf(AggregateError, { errors: [anInstanceOf(DaemonNotReady, { reason: 'exited' }),
+    anInstanceOf(TimedOut, { what: 'readiness of fake' })] }));
+  assertSame(f.notes, []);
+  appReady.reject(late);
+  await f.drained();
+  assertSame(f.notes.map(({ error }) => error), [late]);
+});
+
+test('I6, S7: a daemon adopted by the release\'s own last read is stopped at once, and its stop is evidence', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40221, 'accept').set(40222, 'accept');
+  const gone = { kill: () => { throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' }); } };
+  const starting = f.owner.start(f.adapter({
+    launch: async ctx => { await f.adapter().launch(ctx); await f.write(listening(40221)); },
+    bound: async (port, ctx) => {
+      ctx.adoptPid(`app daemon ${port}`, port, { owned: async () => true, host: gone });
+      return true;
+    },
+  }), { readyMs: 10_000 });
+  await f.drained();
+  await f.step();
+  await starting;
+  // The app starts another daemon while the release stops the first.
+  await f.write(listening(40222));
+  await f.releases[0].release();
+  assertSame(f.run.evidence.daemonStops.map(({ process }) => process).sort(),
+    ['app daemon 40221', 'app daemon 40222', 'fake daemon']);
 });
