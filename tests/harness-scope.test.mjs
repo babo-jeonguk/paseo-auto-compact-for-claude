@@ -549,6 +549,20 @@ test('the run\'s evidence is filled as things happen and published, also when th
   assertSame(outcome.evidence, { daemonStarts: [], daemonStops: [{ start: 1, outcome: 'ok' }], diagnostics: [], approvals: [] });
 });
 
+test('evidence that comes after the reports were written goes to stderr and leaves the exit code alone', async () => {
+  let approvals;
+  const { done, host, published } = start(async scope => { approvals = scope.run.evidence.approvals; });
+  const outcome = await done;
+  assert.deepEqual(host.exits, [0]);
+  const late = new Error('approval failed after the page went away');
+  approvals.push({ gone: true, error: late });
+  assertSame(published[0].evidence.approvals, []);
+  assert.equal(host.errors.length, 1);
+  assert.match(host.errors[0], /approval failed after the page went away/);
+  assert.equal(host.exitCode, undefined);
+  assert.equal(outcome.result, 'passed');
+});
+
 test('the temporary root goes after a run with no failure, and stays, named in the outcome, after a failure', async (t) => {
   const scope = cleanupScope(t);
   let passedRoot;

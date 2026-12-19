@@ -130,10 +130,10 @@ test('withUiSession stays passive on Playwright drivers without addLocatorHandle
 
   const value = await withUiSession(page, async (p) => {
     assert.equal(p, page);
-    await assert.rejects(() => withUiSession(page, async () => 'nested', { owner: cleanupScope(t) }),
+    await assert.rejects(() => withUiSession(page, async () => 'nested', { owner: cleanupScope(t), evidence: [] }),
       sameAs(anInstanceOf(UiSessionActiveError, { code: 'ui_session_already_active' })));
     return 'ok';
-  }, { owner: cleanupScope(t) });
+  }, { owner: cleanupScope(t), evidence: [] });
   assert.equal(value, 'ok');
   assert.equal(pageListeners('close'), 0);
   assert.equal(pageListeners('crash'), 0);
@@ -155,10 +155,10 @@ test('withUiSession registers and removes the allow handler, and keeps session o
     modern.triggerApproval();
     await drained();
     return 'first-done';
-  }, { owner: cleanupScope(t) });
+  }, { owner: cleanupScope(t), evidence: [] });
   await removeHold.reached;
   // While removeLocatorHandler is still in flight, a second session on the same page is rejected.
-  await assert.rejects(() => withUiSession(modern.page, async () => 'overlap', { owner: cleanupScope(t) }),
+  await assert.rejects(() => withUiSession(modern.page, async () => 'overlap', { owner: cleanupScope(t), evidence: [] }),
     sameAs(anInstanceOf(UiSessionActiveError, { code: 'ui_session_already_active' })));
   removeHold.release();
   assert.equal(await firstSession, 'first-done');
@@ -170,7 +170,7 @@ test('withUiSession registers and removes the allow handler, and keeps session o
   assert.equal(modern.browserListeners('disconnected'), 0);
 
   // After removal completes, a new session on the same page is allowed.
-  assert.equal(await withUiSession(modern.page, async () => 'second-done', { owner: cleanupScope(t) }), 'second-done');
+  assert.equal(await withUiSession(modern.page, async () => 'second-done', { owner: cleanupScope(t), evidence: [] }), 'second-done');
 });
 
 test('withUiSession on Playwright 1.42-1.43 reuses one slot, waits for fade-out before retry, and uses per-session crash listeners', async (t) => {
@@ -220,7 +220,7 @@ test('withUiSession on Playwright 1.42-1.43 reuses one slot, waits for fade-out 
     assert.equal(actionDone, false);
     fadeOut.resolve();
     assert.equal(await action, 'action-completed');
-  }, { owner: cleanupScope(t) });
+  }, { owner: cleanupScope(t), evidence: [] });
   assert.equal(legacy.clickCount(), 1);
 
   // Triggering between sessions on 1.42-1.43 stays a no-op.
@@ -239,7 +239,7 @@ test('withUiSession on Playwright 1.42-1.43 reuses one slot, waits for fade-out 
     // Keep the session active until the handler catches and classifies the crash.
     await drained();
     throw crashError;
-  }, { owner: cleanupScope(t) }), error => error === crashError);
+  }, { owner: cleanupScope(t), evidence: [] }), error => error === crashError);
   assert.equal(registrations, 1);
   assert.equal(legacy.clickCount(), 2);
   assert.equal(legacy.pageListeners('close'), 0);
@@ -260,7 +260,7 @@ test('withUiSession fails with PluginApprovalError even if foreground succeeds, 
     // Even if the page closes later before exit, an already-recorded approval error stays fatal.
     live.emitClose();
     return 'foreground-ok';
-  }, { owner: cleanupScope(t) }), sameAs(anInstanceOf(PluginApprovalError, { code: 'plugin_approval_failed', cause: clickError })));
+  }, { owner: cleanupScope(t), evidence: [] }), sameAs(anInstanceOf(PluginApprovalError, { code: 'plugin_approval_failed', cause: clickError })));
 
   const foregroundTimeout = new Error('foreground timed out');
   const both = fakePlaywrightPage({
@@ -270,7 +270,7 @@ test('withUiSession fails with PluginApprovalError even if foreground succeeds, 
     both.triggerApproval();
     await drained();
     throw foregroundTimeout;
-  }, { owner: cleanupScope(t) }), sameAs(anInstanceOf(PluginApprovalError, {
+  }, { owner: cleanupScope(t), evidence: [] }), sameAs(anInstanceOf(PluginApprovalError, {
     code: 'plugin_approval_failed',
     cause: clickError,
     foregroundError: foregroundTimeout,
@@ -309,6 +309,7 @@ test('D4: an approval that fails once the page or browser is gone is evidence, a
 test('D3, D6: an approval that fails after the session ended, with the page live, is noted to the owner; the listeners stay until it settles', async (t) => {
   const { owner, notes } = recordingOwner();
   const drained = drainer();
+  const approvals = [];
   const orphanedClick = held(cleanupScope(t));
   const driver = fakePlaywrightPage({
     onAllowClick: async () => { await orphanedClick.promise; },
@@ -318,7 +319,7 @@ test('D3, D6: an approval that fails after the session ended, with the page live
     driver.triggerApproval();
     await driver.until(() => driver.clickCount() >= 1);
     throw foregroundError;
-  }, { owner }), error => error === foregroundError);
+  }, { owner, evidence: approvals }), error => error === foregroundError);
   assert.equal(driver.pageListeners('crash'), 1, 'still watching while an approval is in flight');
   const late = new Error('late orphaned click failure');
   orphanedClick.reject(late);
@@ -327,7 +328,8 @@ test('D3, D6: an approval that fails after the session ended, with the page live
     [{ phase: 'tracked', name: 'plugin approval', error: anInstanceOf(PluginApprovalError, { cause: late }) }]);
   assert.equal(driver.pageListeners('crash'), 0);
   // It does not poison the next session.
-  assert.equal(await withUiSession(driver.page, async () => 'next-session-ok', { owner }), 'next-session-ok');
+  assert.equal(await withUiSession(driver.page, async () => 'next-session-ok', { owner, evidence: approvals }), 'next-session-ok');
+  assertSame(approvals, []);
 });
 
 test('D7: a crash after the session ended, with an approval in flight, makes its failure evidence', async (t) => {
@@ -358,13 +360,13 @@ test('D13: several approvals that fail while the session is active all join its 
     await drained();
     driver.triggerApproval();
     await drained();
-  }, { owner: cleanupScope(t) }), sameAs(anInstanceOf(PluginApprovalError, { cause: anInstanceOf(AggregateError, { errors: [first, second] }) })));
+  }, { owner: cleanupScope(t), evidence: [] }), sameAs(anInstanceOf(PluginApprovalError, { cause: anInstanceOf(AggregateError, { errors: [first, second] }) })));
 });
 
 test('D10: once the session ended, its handler admits no approval, even when its removal failed', async (t) => {
   const removeError = new Error('removeLocatorHandler failed');
   const driver = fakePlaywrightPage({ onRemove: async () => { throw removeError; } });
-  await assert.rejects(() => withUiSession(driver.page, async () => 'ok', { owner: cleanupScope(t) }), error => error === removeError);
+  await assert.rejects(() => withUiSession(driver.page, async () => 'ok', { owner: cleanupScope(t), evidence: [] }), error => error === removeError);
   driver.triggerApproval();
   await driver.until(() => driver.settledCount() >= 1);
   assert.equal(driver.clickCount(), 0);
@@ -375,13 +377,20 @@ test('withUiSession takes no session without the owner of its approvals', async 
   await assert.rejects(() => withUiSession(page, async () => 'unreachable'), TypeError);
 });
 
+test('withUiSession takes no session without a list for evidence of approvals that fail after it', async (t) => {
+  const { page } = fakePlaywrightPage();
+  let ran = false;
+  await assert.rejects(() => withUiSession(page, async () => { ran = true; }, { owner: cleanupScope(t) }), TypeError);
+  assert.equal(ran, false);
+});
+
 test('withUiSession releases listeners and session lock when handler registration or cleanup fails', async (t) => {
   const drained = drainer();
   const registerError = new Error('protocol rejected registration');
   const regDriver = fakePlaywrightPage({
     onRegister: async () => { throw registerError; },
   });
-  await assert.rejects(() => withUiSession(regDriver.page, async () => 'unreachable', { owner: cleanupScope(t) }), error => error === registerError);
+  await assert.rejects(() => withUiSession(regDriver.page, async () => 'unreachable', { owner: cleanupScope(t), evidence: [] }), error => error === registerError);
   assert.equal(regDriver.pageListeners('close'), 0);
   assert.equal(regDriver.pageListeners('crash'), 0);
   assert.equal(regDriver.browserListeners('disconnected'), 0);
@@ -389,13 +398,13 @@ test('withUiSession releases listeners and session lock when handler registratio
 
   const removeError = new Error('removeLocatorHandler failed');
   const liveCleanup = fakePlaywrightPage({ onRemove: async () => { throw removeError; } });
-  await assert.rejects(() => withUiSession(liveCleanup.page, async () => 'ok', { owner: cleanupScope(t) }), error => error === removeError);
+  await assert.rejects(() => withUiSession(liveCleanup.page, async () => 'ok', { owner: cleanupScope(t), evidence: [] }), error => error === removeError);
   assert.equal(liveCleanup.pageListeners('close'), 0);
 
   const foregroundError = new Error('foreground failed');
   const maskedByFg = fakePlaywrightPage({ onRemove: async () => { throw removeError; } });
-  await assert.rejects(() => withUiSession(maskedByFg.page, async () => { throw foregroundError; }, { owner: cleanupScope(t) }),
-    error => error === foregroundError);
+  await assert.rejects(() => withUiSession(maskedByFg.page, async () => { throw foregroundError; }, { owner: cleanupScope(t), evidence: [] }),
+    sameAs(anInstanceOf(AggregateError, { errors: [foregroundError, removeError] })));
 
   const clickError = new Error('allow failed');
   const maskedByApproval = fakePlaywrightPage({
@@ -405,12 +414,30 @@ test('withUiSession releases listeners and session lock when handler registratio
   await assert.rejects(() => withUiSession(maskedByApproval.page, async () => {
     maskedByApproval.triggerApproval();
     await drained();
-  }, { owner: cleanupScope(t) }), sameAs(anInstanceOf(PluginApprovalError, { code: 'plugin_approval_failed', cause: clickError })));
+  }, { owner: cleanupScope(t), evidence: [] }), sameAs(anInstanceOf(AggregateError, { errors: [
+    anInstanceOf(PluginApprovalError, { code: 'plugin_approval_failed', cause: clickError }),
+    removeError,
+  ] })));
+
+  const approvalAndForeground = fakePlaywrightPage({
+    onAllowClick: async () => { throw clickError; },
+    onRemove: async () => { throw removeError; },
+  });
+  await assert.rejects(() => withUiSession(approvalAndForeground.page, async () => {
+    approvalAndForeground.triggerApproval();
+    await drained();
+    throw foregroundError;
+  }, { owner: cleanupScope(t), evidence: [] }), sameAs(anInstanceOf(AggregateError, { errors: [
+    anInstanceOf(PluginApprovalError, { code: 'plugin_approval_failed', cause: clickError, foregroundError }),
+    removeError,
+  ] })));
 
   const closedCleanup = fakePlaywrightPage({ onRemove: async () => { throw removeError; } });
+  const closedEvidence = [];
   const closedResult = await withUiSession(closedCleanup.page, async () => {
     closedCleanup.emitClose();
     return 'closed-cleanly';
-  }, { owner: cleanupScope(t) });
+  }, { owner: cleanupScope(t), evidence: closedEvidence });
   assert.equal(closedResult, 'closed-cleanly');
+  assertSame(closedEvidence, [{ gone: true, error: removeError }]);
 });

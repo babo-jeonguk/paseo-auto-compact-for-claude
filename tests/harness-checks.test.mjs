@@ -2,6 +2,7 @@
 // then each check in order in its own scope, the run's end, and one report
 // (JSON and JUnit) and one closing screen line for whatever happened.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -31,7 +32,7 @@ async function loop(t, options) {
   const host = fakeProcess();
   const lines = [];
   const outcome = await runChecks({ name: 'simulation', reportDir, clock, process: host, signals: [],
-    screen: line => { lines.push(line); }, inventory: async () => ({ package: { 'index.server.ts': 'aa' }, harness: { 'tests/simulation/checks.mjs': 'bb' } }),
+    screen: line => { lines.push(line); }, inventory: async () => ({ package: packaged, harness: { 'tests/simulation/checks.mjs': 'bb' } }),
     rootPrefix: 'compact-checks-root-', ...options });
   const report = JSON.parse(await readFile(join(reportDir, 'report.json'), 'utf8'));
   // A failed run keeps its temporary root for inspection; the test removes it.
@@ -39,12 +40,16 @@ async function loop(t, options) {
   const junit = await readFile(join(reportDir, 'junit.xml'), 'utf8');
   return { outcome, report, junit, lines, host, reportDir };
 }
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+// The package as the fake inventory captured it: what is staged and what is hashed.
+const packaged = [{ path: 'index.server.ts', bytes: Buffer.from('export default {};\n') }];
 const results = report => report.checks.map(({ name, result }) => [name, result]);
 
 test('each check runs in order in its own scope, its detail and evidence are kept, and the report names every check', async (t) => {
   const released = [];
+  let given;
   const { report, junit, lines, host } = await loop(t, {
-    setup: async root => ({ fixture: 'up', root }),
+    setup: async (root, options) => { given = options; return { fixture: 'up', root }; },
     checks: [
       { name: 'first', run: async (context, { scope, evidence }) => {
         assert.equal(context.fixture, 'up');
@@ -61,7 +66,9 @@ test('each check runs in order in its own scope, its detail and evidence are kep
   assertSame(report.checks[0].evidence, { partial: true });
   assert.equal(report.result, 'passed');
   assert.equal(report.startedAt, '2027-01-15T08:00:00.000Z');
-  assertSame(report.sources, { package: { 'index.server.ts': 'aa' }, harness: { 'tests/simulation/checks.mjs': 'bb' } });
+  // The report hashes the bytes setup is given to stage: one inventory for both.
+  assertSame(report.sources, { package: { 'index.server.ts': sha256(packaged[0].bytes) }, harness: { 'tests/simulation/checks.mjs': 'bb' } });
+  assert.equal(given.packaged, packaged);
   assert.equal(report.platform, process.platform);
   assert.equal('root' in report, false, 'a passing run removes its temporary root');
   assert.match(junit, /<testcase name="first"/);
