@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspect } from "node:util";
 import { Stopped, pause as pauseFor } from "../../server/deadline.ts";
+import { MINUTE_MS } from "../../shared/units.ts";
 import { failureOf } from "../../shared/wait-all.ts";
 import { EndedHolding } from "../support/gate.ts";
 import { TimedOut, Unsettled, trackedWorks } from "../support/tracked.ts";
@@ -40,6 +41,10 @@ const DRAIN_MS = 30_000;
 // Windows handle that closes late gets time to go.
 const REMOVE_RETRIES = 12;
 const REMOVE_RETRY_DELAY_MS = 400;
+// How long removing the temporary root may take, its retries included.
+const REMOVE_MS = MINUTE_MS;
+// Removes a run's temporary root, retrying a Windows handle that closes late.
+const removeTree = path => rm(path, { recursive: true, force: true, maxRetries: REMOVE_RETRIES, retryDelay: REMOVE_RETRY_DELAY_MS });
 // The pause between two attempts of a polling wait.
 const POLL_MS = 150;
 
@@ -145,6 +150,7 @@ export async function pause(ms, { signal, clock } = {}) {
 export async function waitFor(fn, label, timeout, { retry, signal, clock, owner } = {}) {
   if (!clock) throw missingClock(`wait "${label}"`);
   if (!owner) throw missingOwner(`wait "${label}"`);
+  signal?.throwIfAborted();
   const until = clock.now() + timeout;
   let lastRetried;
   for (;;) {
@@ -232,7 +238,8 @@ class Scope {
 // causes, grouped errors and fields, and `error` as the first of them (or the
 // interrupt), for a reader who wants one line.
 export function reported(outcome) {
-  const failures = outcome.failures.map(({ phase, name, error }) => ({ phase, ...(name ? { name } : {}), error: inspect(error, { depth: 6 }) }));
+  const failures = outcome.failures.map(({ phase, id, name, error }) => ({ phase, ...(id ? { id } : {}), ...(name ? { name } : {}),
+    error: inspect(error, { depth: 6 }) }));
   const error = failures[0]?.error ?? (outcome.interrupted ? `Interrupted by ${outcome.interrupted}` : undefined);
   return { result: outcome.result, interrupted: outcome.interrupted, failures, ...(error === undefined ? {} : { error }) };
 }
@@ -297,17 +304,17 @@ function portRefuses(port) {
 // - The end: every step still held is settled with the run's one
 //   RunEndedHolding, then the releases run, then the run takes no new work
 //   without noting it (TrackedAfterRelease) and waits up to `drainMs` for
-//   what it owns to settle, then the post-release checks, the leak check and
-//   retention run. Retention (the runner's, then removing the temporary
-//   root) runs only after a run with no failure, no interrupt and no work
-//   still open.
+//   what it owns to settle, then every registered leak target is probed. The
+//   temporary root is removed, as one work the run owns (`removal of
+//   <root>`), only after a run with no failure, no interrupt and no work
+//   still open; `remove` is the host's (a fake in a test).
 // - A failure of any step is kept and the next step still runs; the outcome is
 //   `failed` when there is any failure or an interrupt, and the exit code
 //   follows it. A work still open when the reports are written is named once,
 //   in one Unsettled, and fails the run.
 // - The first SIGINT or SIGTERM aborts the run's signal with `Interrupted`.
 //   Whatever is waiting on it rejects and the run ends as on any failure,
-//   without the post-release checks and retention; no step after the work
+//   keeping the root; no step after the work
 //   takes the signal, so the end goes on. A second signal, or one after the
 //   reports are written, exits at once with 130.
 // - `publish` is synchronous and runs once, so a report is never half
@@ -319,8 +326,8 @@ function portRefuses(port) {
 // - The run exits by itself once published, so work left running cannot hold
 //   the process open.
 // - `clock` is required: the run and every wait in it read time from it.
-export async function runHarness(work, { publish, postRelease, leakCheck, retention, teardownMs = TEARDOWN_MS,
-  drainMs = DRAIN_MS, clock, process: proc = process, signals = ["SIGINT", "SIGTERM"] }) {
+export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drainMs = DRAIN_MS, clock,
+  process: proc = process, signals = ["SIGINT", "SIGTERM"], remove = removeTree }) {
   if (!clock) throw missingClock("the run");
   const controller = new AbortController();
   const failures = [];
@@ -405,19 +412,15 @@ export async function runHarness(work, { publish, postRelease, leakCheck, retent
   works.close();
   // What is still open after the drain stays open: it is named at publication.
   await step("tracked", () => works.drain(drainMs));
-  if (postRelease && interrupted === null) await step("post-release", () => postRelease(run));
-  await step("leak", async () => {
-    if (leakCheck) await leakCheck(run);
-    for (const target of run.leaks) {
-      const leak = await leakOf(run, proc, target);
-      if (leak) failures.push({ phase: "leak", error: leak });
-    }
-  });
+  for (const target of run.leaks) {
+    const leak = await leakOf(run, proc, target);
+    if (leak) failures.push({ phase: "leak", error: leak });
+  }
   // A work still running may still need the root.
-  if (interrupted === null && failures.length === 0 && works.open().length === 0) {
-    if (retention) await step("retention", () => retention(run));
-    if (root !== null && failures.length === 0) await step("retention", async () => {
-      await rm(root, { recursive: true, force: true, maxRetries: REMOVE_RETRIES, retryDelay: REMOVE_RETRY_DELAY_MS });
+  if (root !== null && interrupted === null && failures.length === 0 && works.open().length === 0) {
+    const removing = root;
+    await step("removal", async () => {
+      await bounded(`removal of ${removing}`, () => remove(removing), { ms: REMOVE_MS, clock, owner: run });
       root = null;
     });
   }
