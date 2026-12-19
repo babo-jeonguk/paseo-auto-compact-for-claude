@@ -48,15 +48,23 @@ async function hashes(paths) {
   return Object.fromEntries(entries);
 }
 
-// What the run tested: every file the plugin's package ships, as npm lists
-// it, and every tracked file of the harness, each with its sha256. `temp` is
-// the run's temporary root, which holds npm's cache for the listing.
+// What the run tested: the package's files as npm lists them, each captured
+// once as `{ path, bytes }` (a listed file that is missing fails the
+// inventory; npm just listed it), and every tracked file of the harness with
+// its sha256 (null when deleted). `temp` is the run's temporary root, which
+// holds npm's cache for the listing.
 export async function testedSources(run, temp) {
   const listed = await runCommand(run, 'git ls-files', 'git', ['ls-files', '-z', ...HARNESS_FOLDERS],
     { cwd: plugin, signal: run.signal, timeout: GIT_LIST_MS });
   const shipped = await packageFiles(run, plugin, { cache: join(temp, 'npm-cache'), signal: run.signal });
-  return { package: await hashes(shipped), harness: await hashes(listed.stdout.split('\0').filter(Boolean)) };
+  const packaged = [];
+  for (const path of shipped) packaged.push({ path, bytes: await readFile(join(plugin, path)) });
+  return { package: packaged, harness: await hashes(listed.stdout.split('\0').filter(Boolean)) };
 }
+
+// sha256 of each captured package file's bytes, by its path under the plugin.
+const packageHashes = packaged => Object.fromEntries(packaged.map(({ path, bytes }) =>
+  [path, createHash('sha256').update(bytes).digest('hex')]));
 
 // One line for a failure, without its stack: its name and the first line of
 // its message.
@@ -97,10 +105,12 @@ function junitOf(name, report, outcome) {
 
 // Runs a suite's checks as one run and reports it.
 //
-// - `setup(root, { temp })` acquires what the run needs into the run's root
-//   scope and gives the context every check gets; `temp` is the run's
-//   temporary root. A setup that fails runs no check: what it registered is
-//   released, and its failure is the run's `setup` failure.
+// - `setup(root, { temp, packaged })` acquires what the run needs into the
+//   run's root scope and gives the context every check gets; `temp` is the
+//   run's temporary root and `packaged` the captured package files
+//   (`[{ path, bytes }]`) the report hashed and setup stages. A setup that
+//   fails runs no check: what it registered is released, and its failure is
+//   the run's `setup` failure.
 // - `checks` run in order, each `run(context, { scope, root, evidence })` in
 //   its own child scope (`scope`), released when it ends. `root` is for what
 //   a check acquires that later checks use; `evidence(value)` keeps what the
@@ -118,8 +128,9 @@ function junitOf(name, report, outcome) {
 // - The report is `report.json` and `junit.xml` in `reportDir`. The screen
 //   shows RUN, PASS, SKIP and FAIL per check, with no stack, and one closing
 //   line, followed on a failure by the next step.
-// - `inventory(run, temp)` gives the tested sources (testedSources);
-//   `process`, `signals` and `screen` are the host's (fakes in a test).
+// - `inventory(run, temp)` gives the tested sources (testedSources): the
+//   captured package files, whose bytes the report hashes, and the harness
+//   hashes; `process`, `signals` and `screen` are the host's (fakes in a test).
 export async function runChecks({ name, reportDir, clock, setup, checks, diagnose, required = new Set(), extra = {},
   rootPrefix, inventory = testedSources, process: proc = process, signals, screen = line => { proc.stdout.write(`${line}\n`); } }) {
   await mkdir(reportDir, { recursive: true });
@@ -130,8 +141,9 @@ export async function runChecks({ name, reportDir, clock, setup, checks, diagnos
     let context;
     try {
       const temp = await run.tempRoot(rootPrefix);
-      report.sources = await inventory(run, temp);
-      context = await setup(root, { temp });
+      const { package: packaged, harness } = await inventory(run, temp);
+      report.sources = { package: packageHashes(packaged), harness };
+      context = await setup(root, { temp, packaged });
     } catch (error) {
       screen(`FAIL setup: ${headline(error)}`);
       run.note({ phase: 'setup', error });

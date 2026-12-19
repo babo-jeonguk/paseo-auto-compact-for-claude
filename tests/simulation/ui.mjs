@@ -39,10 +39,13 @@ const sessions = new WeakMap();
 // is active joins the session's outcome; one that fails after the session
 // ended, with the page live, rejects its tracked work, so the owner notes it;
 // one that fails once the page or browser is gone is `evidence`
-// (`{ gone: true, error }`) and settles. The close, crash and disconnect
-// listeners stay attached until the last approval of the session settles.
-export async function withUiSession(page, fn, { owner, evidence = [] } = {}) {
+// (`{ gone: true, error }`) and settles; a removal failure once the page is
+// gone is evidence too. Both `owner` and `evidence` (a list) are required.
+// The close, crash and disconnect listeners stay attached until the last
+// approval of the session settles.
+export async function withUiSession(page, fn, { owner, evidence } = {}) {
   if (!owner) throw new TypeError('withUiSession needs the owner of its approvals');
+  if (!Array.isArray(evidence)) throw new TypeError('withUiSession needs the list for evidence of approvals that fail after the session');
   const existing = sessions.get(page);
   if (existing?.active) throw new UiSessionActiveError();
 
@@ -161,7 +164,8 @@ export async function withUiSession(page, fn, { owner, evidence = [] } = {}) {
         try {
           await page.removeLocatorHandler(allow);
         } catch (error) {
-          if (!isGone()) cleanupError = error;
+          if (isGone()) evidence.push({ gone: true, error });
+          else cleanupError = error;
         }
       }
     } finally {
@@ -171,10 +175,15 @@ export async function withUiSession(page, fn, { owner, evidence = [] } = {}) {
     }
   }
 
+  // Approvals first (the foreground failure rides along in them), then the
+  // foreground failure alone when no approval failed, then the removal failure.
+  const failures = [];
   if (approvalFailures.length > 0) {
-    throw new PluginApprovalError(failureOf(approvalFailures), foregroundFailed ? foregroundError : undefined);
+    failures.push(new PluginApprovalError(failureOf(approvalFailures), foregroundFailed ? foregroundError : undefined));
+  } else if (foregroundFailed) {
+    failures.push(foregroundError);
   }
-  if (foregroundFailed) throw foregroundError;
-  if (cleanupError !== null) throw cleanupError;
+  if (cleanupError !== null) failures.push(cleanupError);
+  if (failures.length > 0) throw failureOf(failures);
   return result;
 }

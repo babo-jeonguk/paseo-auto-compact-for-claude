@@ -235,7 +235,7 @@ await runChecks({
     const proxy = await scope.use('refusing proxy', () => refusingProxy(scope.run, extra.blocked), started => started.close());
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    const fixture = await startFixture({ scope, root: temp, plugin: null, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
+    const fixture = await startFixture({ scope, root: temp, packaged: null, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
       readyTimeoutMs: DAEMON_READY_MS, providerEnv: proxy.env,
       install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', FROM, '--json'); } });
     return { fixture, model, expectedReports: [] };

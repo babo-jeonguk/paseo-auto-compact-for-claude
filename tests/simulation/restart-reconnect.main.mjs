@@ -319,14 +319,14 @@ if (run('browser')) checks.push({ name: 'disconnect removes stale countdown; rec
 
 await runChecks({
   name: 'restart-reconnect', reportDir, clock, extra, rootPrefix: 'paseo-restart-reconnect-',
-  async setup(scope, { temp }) {
+  async setup(scope, { temp, packaged }) {
     await scope.use('native slot', () => acquireNativeSlot(clock), (release, { failed }) => (failed ? undefined : release()));
     if (run('interrupted') || run('recovery')) assert.equal(process.platform, 'linux',
       'This restart suite distinguishes Linux graceful shutdown and process-group SIGKILL; use --suite browser|hooks on other systems');
     extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: 30_000, signal: scope.signal })).stdout.trim();
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    fixture = await startFixture({ scope, root: temp, plugin, cliPackage, appVersion: version, binary, model, reportDir,
+    fixture = await startFixture({ scope, root: temp, packaged, cliPackage, appVersion: version, binary, model, reportDir,
       webUi: true, readyTimeoutMs: 240_000,
       daemonEnv: minimalBuiltins ? { NODE_OPTIONS: `--experimental-loader=${pathToFileURL(join(here, 'minimal-builtins-loader.mjs')).href}` } : {},
       recoverySettings: { resumeOnStartup: true, resumePrompt: 'RESTART_RECOVERY: reply without tools.' } });

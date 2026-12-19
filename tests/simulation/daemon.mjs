@@ -6,8 +6,9 @@
 // stop of it succeeds, and every stop attempt is one evidence entry.
 //
 // What a start launches varies (the seam): an adapter
-// `{ name, log, launch(ctx), ready?(signal), bound?(port, ctx), quit?(ctx) }`.
+// `{ name, log, logOrigin(), launch(ctx), ready?(signal), bound?(port, ctx), quit?(ctx) }`.
 // - `log` is the file the start's daemon logs to.
+// - `logOrigin()` is the byte offset where this start's lines begin.
 // - `launch(ctx)` starts the processes through `ctx.spawn(name, command, args,
 //   options, { critical, stop })`, which owns a process before it returns:
 //   `critical` says its exit fails a start still waiting, and `stop(tracked,
@@ -23,7 +24,7 @@
 import { open, stat } from 'node:fs/promises';
 import { failureOf } from '../../shared/wait-all.ts';
 import { hasExited, spawnTracked, stopPid } from './process-tree.mjs';
-import { bounded, pause } from './scope.mjs';
+import { TimedOut, bounded, pause } from './scope.mjs';
 
 // How often a waiting start reads its log and probes the newest port.
 export const DAEMON_POLL_MS = 150;
@@ -172,14 +173,18 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
   }
 
   async function start(adapter, { readyMs }) {
+    if (typeof adapter.logOrigin !== 'function')
+      throw new TypeError(`start of ${adapter.name} needs its adapter's logOrigin`);
     run.signal.throwIfAborted();
     const number = ++count;
     const record = { start: number, adapter: adapter.name, lines: [], accepted: null, adapterReady: false,
       superseded: [], replacedAfterReady: [], unadopted: [] };
     run.evidence.daemonStarts.push(record);
     const owned = [];
-    // The start's own signal: aborted when it fails, whatever the cause.
+    // The start's own signal: aborted when it fails, whatever the cause; and
+    // the signal of its critical processes ending, which aborts it at once.
     const controller = new AbortController();
+    const exits = new AbortController();
     let phase = 'launching';
     let candidate = null;
     // Lines `bound` has yet to adopt the daemon of.
@@ -194,7 +199,16 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
         // in the same step it starts in.
         const spawning = spawnTracked(run, name, command, args, options);
         const entry = { name, critical, tracked: null, attempts: 0, stopped: false, stop: how => stop(entry.tracked, how) };
-        entry.spawned = spawning.then(tracked => { entry.tracked = tracked; return true; }, error => {
+        entry.spawned = spawning.then(tracked => {
+          entry.tracked = tracked;
+          if (critical) {
+            tracked.exited.then(() => {
+              if (phase === 'launching' || phase === 'waiting')
+                exits.abort(new DaemonNotReady('exited').seen(record));
+            });
+          }
+          return true;
+        }, error => {
           owned.splice(owned.indexOf(entry), 1);
           run.evidence.daemonStops.push({ start: number, process: name, spawned: false, error });
           return false;
@@ -207,10 +221,14 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
           stop: () => stopPid(run, name, pid, options) });
       },
     };
-    const readLines = logReader(files, adapter.log, await files.size(adapter.log));
+    // Where this start's lines begin, read inside the start's deadline and
+    // before its launch empties a reused log.
+    let readLines = null;
     // Reads the lines written since the last read: each port is registered at
-    // once, and while the start waits the newest line is the candidate.
+    // once, and while the start waits the newest line is the candidate. A start
+    // that failed before its origin was read has no lines to read.
     const newLines = async () => {
+      if (!readLines) return;
       for (const port of await readLines()) {
         run.port(port, `daemon start ${number}`);
         const line = { seq: record.lines.length + 1, port };
@@ -229,17 +247,23 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
     const adopted = line => !adapter.bound || !unadopted.includes(line);
     const criticalExited = () => owned.some(entry => entry.critical && entry.tracked && hasExited(entry.tracked.child));
 
-    let readiness = null, readyError = null;
+    let readiness = null, readyOutcome = null, readinessWait = null;
     const waiting = async signal => {
       signal.addEventListener('abort', () => { controller.abort(signal.reason); }, { once: true });
+      readLines = logReader(files, adapter.log, await adapter.logOrigin());
+      controller.signal.throwIfAborted();
       await adapter.launch(ctx);
       controller.signal.throwIfAborted();
       phase = 'waiting';
       if (adapter.ready) {
-        readiness = adapter.ready(controller.signal).then(() => { record.adapterReady = true; }, error => { readyError = error; });
+        readinessWait = new AbortController();
+        const started = run.start(`readiness of ${adapter.name}`, () => adapter.ready(controller.signal));
+        readiness = started.wait({ ms: Infinity, clock, signal: readinessWait.signal }).then(
+          () => { record.adapterReady = true; readyOutcome = { ok: true }; return { ok: true }; },
+          error => { readyOutcome = { ok: false, error }; return { ok: false, error }; });
       }
       for (;;) {
-        if (readyError) throw readyError;
+        if (readyOutcome && !readyOutcome.ok) throw readyOutcome.error;
         if (criticalExited()) throw new DaemonNotReady('exited').seen(record);
         await newLines();
         await offer();
@@ -253,14 +277,17 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
         if (candidate && record.accepted === candidate.seq && adopted(candidate) && (!adapter.ready || record.adapterReady)) {
           const chosen = candidate;
           await newLines();
-          if (candidate === chosen) return chosen;
+          if (criticalExited()) throw new DaemonNotReady('exited').seen(record);
+          if (readyOutcome && !readyOutcome.ok) throw readyOutcome.error;
+          if (candidate === chosen && record.accepted === chosen.seq && adopted(chosen)) return chosen;
         }
         await pause(DAEMON_POLL_MS, { signal: controller.signal, clock });
       }
     };
 
-    // Quits, stops what is still owned and reads the log one last time; the
-    // failures of each, none instead of another.
+    // Quits, stops what is still owned and reads the log one last time, then
+    // stops what that last read adopted; the failures of each, none instead of
+    // another.
     const wind = async (mode, target) => {
       const failures = [];
       if (adapter.quit && !quitDone) {
@@ -272,31 +299,34 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
         }
       }
       failures.push(...await stopOwned(number, owned, mode, target));
+      const beforeRead = owned.length;
       try {
         await newLines();
         await offer();
       } catch (error) {
         failures.push(error);
       }
+      failures.push(...await stopOwned(number, owned.slice(beforeRead), mode, target));
       return failures;
     };
 
     const deadline = new DaemonNotReady('deadline');
+    const startSignal = AbortSignal.any([run.signal, exits.signal]);
     let chosen;
     try {
-      chosen = await bounded(`start ${number} of ${adapter.name}`, waiting, { ms: readyMs, signal: run.signal, clock, owner: run, deadline });
+      chosen = await bounded(`start ${number} of ${adapter.name}`, waiting, { ms: readyMs, signal: startSignal, clock, owner: run, deadline });
     } catch (cause) {
       phase = 'failing';
       if (cause === deadline) deadline.seen(record);
       controller.abort(cause);
       const failures = [];
       if (readiness) {
-        try {
-          await bounded(`readiness of ${adapter.name}`, () => readiness, { ms: READY_END_MS, clock, owner: run });
-        } catch (error) {
-          failures.push(error);
-        }
-        if (readyError && readyError !== cause && readyError !== controller.signal.reason) failures.push(readyError);
+        const timer = clock.setTimeout(() => {
+          readinessWait.abort(new TimedOut(`readiness of ${adapter.name}`, READY_END_MS));
+        }, READY_END_MS);
+        const outcome = await readiness;
+        clock.clearTimeout(timer);
+        if (!outcome.ok && outcome.error !== cause && outcome.error !== controller.signal.reason) failures.push(outcome.error);
       }
       failures.push(...await wind({}, null));
       record.error = cause;

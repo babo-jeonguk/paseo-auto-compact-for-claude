@@ -624,7 +624,7 @@ export const scenarios = [
       const proxy = await scope.use('connection proxy', () => connectionProxy(scope.run, () => f.target), started => started.close());
       // A client that reconnects on its own after its connection drops, as an app does.
       const app = await scope.use('app client', () => f.connect({ via: proxy.url }), client => client.close());
-      const subscription = await f.subscribe({ agentId: id }, app);
+      const subscription = await scope.use('subscription', () => f.subscribe({ agentId: id }, app), opened => opened.close());
       await waitFor(() => subscription.events.length, 'the subscription is live', STEP_MS, f.waits);
       const compact = model.holdNext();
       const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target });
@@ -643,7 +643,6 @@ export const scenarios = [
       assert.equal(current.latestOperation?.id, accepted.operationId);
       assert.equal(current.latestOperation?.state, 'succeeded');
       assert.notEqual(current.status, 'running');
-      await subscription.close();
       return { disconnects: proxy.disconnects, afterReconnect: subscription.events.slice(missed) };
     },
   },

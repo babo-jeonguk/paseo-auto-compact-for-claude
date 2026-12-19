@@ -47,7 +47,7 @@ const logCheck = {
 await runChecks({
   name: 'simulation', reportDir, clock, extra, rootPrefix: 'Auto Compact simulation 한글 ',
   required: requiredCapabilities.get(paseoRequested) ?? new Set(),
-  async setup(scope, { temp }) {
+  async setup(scope, { temp, packaged }) {
     const accepted = new Set(['--paseo', '--expect-platform', '--expect-claude', '--claude', '--tools', '--report-dir']);
     for (let i = 2; i < process.argv.length; i += 2) {
       assert(accepted.has(process.argv[i]), `Unknown simulation option: ${process.argv[i]}`);
@@ -89,7 +89,7 @@ await runChecks({
     console.log(`Native ${process.platform}/${process.arch}; Node ${process.version}; Paseo ${extra.paseo}; Claude ${extra.claude}`);
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    const fixture = await startFixture({ scope, root: temp, plugin, cliPackage, appVersion: extra.paseo,
+    const fixture = await startFixture({ scope, root: temp, packaged, cliPackage, appVersion: extra.paseo,
       binary, model, reportDir, readyTimeoutMs: 240_000 });
     return { fixture, model, expectedReports: [] };
   },

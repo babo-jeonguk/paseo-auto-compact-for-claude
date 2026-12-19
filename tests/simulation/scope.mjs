@@ -118,6 +118,30 @@ export class Leaked extends Error {
 // Text for stderr for a failure of any value.
 const textOf = error => (error instanceof Error ? error.stack ?? `${error.name}: ${error.message}` : String(error));
 
+// One list of what the run saw. An entry before the reports are published
+// joins it; a late entry cannot reach them, so it goes to stderr with the
+// list's name as one line and leaves the exit code alone.
+class EvidenceList extends Array {
+  static get [Symbol.species]() { return Array; }
+
+  #name;
+  #isPublished;
+  #proc;
+
+  constructor(name, { isPublished, proc }) {
+    super();
+    this.#name = name;
+    this.#isPublished = isPublished;
+    this.#proc = proc;
+  }
+
+  push(...entries) {
+    if (!this.#isPublished()) return super.push(...entries);
+    for (const entry of entries) this.#proc.stderr.write(`${this.#name}: ${inspect(entry, { depth: 6 })}\n`);
+    return 0;
+  }
+}
+
 // Waits for `work(signal)` up to `ms`, or until `signal` aborts, and registers
 // the work with `owner` from its start to its end (W0-W7 of tracked.ts). At
 // either end the wait rejects (with `deadline`, or with the abort's reason)
@@ -312,7 +336,8 @@ function portRefuses(port) {
 //   registers a release on the root scope, `run.start` and `run.track`
 //   register work (every wait registers its work through `run.start`), and
 //   `run.tempRoot(prefix)` makes the run's temporary root. `run.evidence` is
-//   what the reports are written from, filled as things happen.
+//   what the reports are written from, filled as things happen; after `publish`
+//   an entry goes to stderr with its list, never to the outcome or exit code.
 // - The end: every step still held is settled with the run's one
 //   RunEndedHolding, then the releases run, then the run takes no new work
 //   without noting it (TrackedAfterRelease) and waits up to `drainMs` for
@@ -346,6 +371,7 @@ export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drai
   let interrupted = null;
   let outcome = null;
   let workEnded = false;
+  let published = false;
   // The temporary root while it exists.
   let root = null;
   const note = failure => {
@@ -358,9 +384,11 @@ export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drai
   };
   const works = trackedWorks({ note, clock });
   const holds = [];
+  const evidenceList = name => new EvidenceList(name, { isPublished: () => published, proc });
   const run = {
     signal: controller.signal, clock, note, leaks: [],
-    evidence: { daemonStarts: [], daemonStops: [], diagnostics: [], approvals: [] },
+    evidence: { daemonStarts: evidenceList("daemonStarts"), daemonStops: evidenceList("daemonStops"),
+      diagnostics: evidenceList("diagnostics"), approvals: evidenceList("approvals") },
     port(port, what) { run.leaks.push({ port, what }); },
     hold(end) {
       if (workEnded) throw new RunEnded();
@@ -394,6 +422,7 @@ export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drai
     outcome = { result: interrupted !== null || failures.length > 0 ? "failed" : "passed", interrupted, failures: failures.slice(),
       evidence: run.evidence, ...(root === null ? {} : { root }) };
     if (outcome.result === "failed") proc.exitCode = 1;
+    published = true;
     try {
       const written = publish(outcome);
       if (written !== undefined) throw new TypeError("publish must write its reports synchronously and return nothing");

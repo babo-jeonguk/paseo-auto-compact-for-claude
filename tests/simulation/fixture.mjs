@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile, copyFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { openSync, closeSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, dirname, delimiter } from 'node:path';
@@ -9,7 +9,6 @@ import { PLUGIN, pluginLogOfRun } from '../e2e/common.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
 import { SECOND_MS } from '../../shared/units.ts';
 import { daemonOwner } from './daemon.mjs';
-import { packageFiles } from './execution.mjs';
 import { runCommand, stopTree } from './process-tree.mjs';
 import { bounded, waitFor } from './scope.mjs';
 
@@ -24,14 +23,14 @@ export const notYetWritten = error => error.code === 'ENOENT';
 // yet. A ledger that stays unparsable times the read out with that as its cause.
 export const torn = error => error instanceof SyntaxError;
 const TORN_MS = 5000;
-// Stage only the shipped package files (without node_modules or test files) so
-// Paseo compiles the plugin as a real user installation without devDependencies.
-export async function stagePlugin(run, source, target) {
-  const files = await packageFiles(run, source, { cache: join(dirname(target), 'npm-cache'), signal: run.signal });
-  for (const path of files) {
+// Stage the captured package files (without node_modules or test files) so
+// Paseo compiles the plugin as a real user installation without devDependencies,
+// and the files it installs are byte for byte the ones the report hashed.
+export async function stagePlugin(packaged, target) {
+  for (const { path, bytes } of packaged) {
     const destination = join(target, path);
     await mkdir(dirname(destination), { recursive: true });
-    await copyFile(join(source, path), destination);
+    await writeFile(destination, bytes);
   }
   return target;
 }
@@ -160,9 +159,10 @@ export function accepting(url, WebSocket, signal) {
 // running, across restarts, and every call reads that instance's endpoint when
 // it is made. The daemon listens on port 0, so no port is shared or guessed.
 // `install` replaces the default checkout install, e.g. with a GitHub install through the CLI.
+// `packaged` is the captured package files (`[{ path, bytes }]`) the run's report hashed.
 // `launcher({ environment, home, logPath })` gives the launch adapter that
 // replaces `paseo daemon run`, e.g. the desktop app that starts its own daemon.
-export async function startFixture({ scope, root, plugin, cliPackage, appVersion, binary, model, reportDir, webUi = false,
+export async function startFixture({ scope, root, packaged, cliPackage, appVersion, binary, model, reportDir, webUi = false,
   install, launcher, providerEnv: extraProviderEnv = {}, readyTimeoutMs = 90_000,
   daemonEnv = {}, recoverySettings = {} }) {
   const run = scope.run;
@@ -214,9 +214,11 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
     return daemon.target;
   };
   const daemons = daemonOwner(scope, { probe: (port, signal) => accepting(`ws://127.0.0.1:${port}/ws`, WebSocket, signal) });
-  // A client of the daemon at `target`: its URL and its credential lookup belong to that one daemon.
+  // A client of the daemon `target()` names at each lookup: a client through
+  // the proxy reaches whichever daemon is ready then, while a direct client's
+  // target stays the one it was made for.
   const newClient = (target, options) => new DaemonClient({ clientType: 'cli', appVersion,
-    localCredential: async () => readLocalCredentialForTarget(home, target) ?? undefined,
+    localCredential: async () => readLocalCredentialForTarget(home, target()) ?? undefined,
     webSocketFactory: (url, socketOptions) => new WebSocket(url, socketOptions?.protocols, { headers: socketOptions?.headers }),
     ...options });
   // A runner is sequential, so a start or stop that overlaps another is the caller's mistake.
@@ -246,6 +248,9 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
   // log of its own for each start, which is where it logs the port it bound.
   const spawned = logPath => ({
     name: 'paseo daemon run', log: logPath,
+    // Its launch opens the log for writing, which empties it, so a log reused
+    // from an earlier run is read from its start.
+    logOrigin: () => 0,
     async launch(ctx) {
       const log = openSync(logPath, 'w');
       try {
@@ -261,7 +266,8 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
     const logPath = join(reportDir, `daemon-${++generation}.log`);
     const adapter = launcher ? launcher({ environment, home, logPath }) : spawned(logPath);
     daemon = await daemons.start(adapter, { readyMs: readyTimeoutMs });
-    client = await connected(newClient(daemon.target, { url: `ws://${daemon.target}/ws`, clientId: 'auto-compact-simulation',
+    const target = daemon.target;
+    client = await connected(newClient(() => target, { url: `ws://${target}/ws`, clientId: 'auto-compact-simulation',
       connectTimeoutMs: CONNECT_MS, reconnect: { enabled: false } }));
   }
   // Connects a new client, and closes it again when it could not connect.
@@ -319,15 +325,16 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
     // is open. The caller closes it.
     async connect({ via } = {}) {
       const target = currentTarget();
-      const opened = await connected(newClient(target, { url: via ? `${via.replace(/^http/, 'ws')}/ws` : `ws://${target}/ws`,
+      const lookup = via ? () => currentTarget() : () => target;
+      const opened = await connected(newClient(lookup, { url: via ? `${via.replace(/^http/, 'ws')}/ws` : `ws://${target}/ws`,
         clientId: `auto-compact-simulation-${randomUUID()}`, connectTimeoutMs: CONNECT_TIMEOUT_MS,
         reconnect: { enabled: true, baseDelayMs: RECONNECT_BASE_MS, maxDelayMs: RECONNECT_MAX_MS } }));
       if (via) return opened;
       direct.add(opened);
       const close = opened.close.bind(opened);
       opened.close = async () => {
+        await close();
         direct.delete(opened);
-        return close();
       };
       return opened;
     },
@@ -441,7 +448,7 @@ export async function startFixture({ scope, root, plugin, cliPackage, appVersion
     await exclusive(start);
     if (install) await install(fixture);
     else {
-      const staged = await stagePlugin(scope.run, plugin, join(root, 'plugin'));
+      const staged = await stagePlugin(packaged, join(root, 'plugin'));
       assert.equal((await client.installDirectoryPlugin(staged)).status, 'running');
     }
     workspace = (await client.createWorkspace({ source: { kind: 'directory', path: root }, title: 'Auto Compact simulation' })).workspace;

@@ -9,6 +9,7 @@ import { closeSync, openSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { notYetWritten, startFixture, waitFor } from '../simulation/fixture.mjs';
+import { logFiles } from '../simulation/daemon.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { withUiSession } from '../simulation/ui.mjs';
 import { exitedOnItsOwn, hasExited, pidAlive as alive, runCommand, stopTree } from '../simulation/process-tree.mjs';
@@ -203,8 +204,12 @@ function createDesktop(scope) {
     // The launch adapter of one app start (daemon.mjs).
     launcher: ({ environment, logPath }) => {
       const launch = { app: null, graceful: false };
+      const daemonLog = join(environment.PASEO_HOME, 'daemon.log');
       return {
-        name: 'desktop app', log: join(environment.PASEO_HOME, 'daemon.log'),
+        name: 'desktop app', log: daemonLog,
+        // The app keeps one daemon log across its launches, so this launch's
+        // lines start where the log ends before it.
+        logOrigin: () => logFiles.size(daemonLog),
         async launch(ctx) {
           current = launch;
           // The app reads PATH from an interactive login shell. Ubuntu's update-motd.sh then runs an
@@ -410,7 +415,7 @@ await runChecks({
     model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     desktop = createDesktop(scope);
-    fixture = await startFixture({ scope, root, plugin: null, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
+    fixture = await startFixture({ scope, root, packaged: null, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
       readyTimeoutMs: APP_STARTUP_TIMEOUT_MS, launcher: desktop.launcher, providerEnv: proxy.env,
       install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', TO, '--json'); } });
     return {};
