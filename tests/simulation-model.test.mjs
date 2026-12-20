@@ -13,15 +13,25 @@ import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 import { fakeHarnessClock } from './support/timers.ts';
 
-async function sendMessages(url, messages) {
-  const response = await fetch(`${url}/v1/messages`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'claude-sonnet-4-6[1m]', messages }),
-  });
-  assert.equal(response.status, 200);
-  const sse = await response.text();
-  const texts = sse
+// A request to the model that resolves with its status and text, or with the
+// failure of a connection the model ended unanswered. The whole request, its
+// answer read included, is the test's: when the test ends (its timeout aborts
+// `signal`) the request rejects with that end, never as an unanswered one, so
+// a row waiting on it fails and the driver still ends the owner.
+const ask = (url, signal, body = { model: 'claude-sonnet-4-6[1m]', messages: [{ role: 'user', content: 'BASELINE' }] }) =>
+  fetch(`${url}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, signal,
+    body: typeof body === 'string' ? body : JSON.stringify(body) })
+    .then(async response => ({ status: response.status, text: await response.text() }), error => {
+      if (signal.aborted) throw signal.reason;
+      return { error };
+    });
+
+// A request through ask whose answer must be a 200: the text of its streamed
+// reply.
+async function sendMessages(url, signal, messages) {
+  const answer = await ask(url, signal, { model: 'claude-sonnet-4-6[1m]', messages });
+  assert.equal(answer.status, 200, `the model answered ${inspect(answer)}`);
+  const texts = answer.text
     .split('\n')
     .filter(line => line.startsWith('data: '))
     .map(line => JSON.parse(line.slice(6)))
@@ -35,7 +45,7 @@ test('synthetic model wraps compaction replies in analysis and summary tags, eve
   const model = await startModel({ owner: scope, clock: fakeHarnessClock(), ports: unprobed });
 
   const longPrompt = `${'x'.repeat(4200)}\nYour entire response must be plain text: an <analysis> block followed by a <summary> block.\n<summary>detail</summary>`;
-  const reply = await sendMessages(model.url, [
+  const reply = await sendMessages(model.url, t.signal, [
     { role: 'user', content: [{ type: 'text', text: longPrompt }, { type: 'text', text: '<system-reminder>trailing</system-reminder>' }] },
   ]);
   assert.match(reply, /<analysis>[\s\S]+<\/analysis>\n<summary>SIMULATION_REPLY_1: synthetic summary; no tools or files changed\.<\/summary>/);
@@ -45,10 +55,10 @@ test('synthetic model keeps ordinary and task-notification replies plain without
   const scope = cleanupScope(t);
   const model = await startModel({ owner: scope, clock: fakeHarnessClock(), ports: unprobed });
 
-  const ordinary = await sendMessages(model.url, [{ role: 'user', content: 'BASELINE: reply without tools.' }]);
+  const ordinary = await sendMessages(model.url, t.signal, [{ role: 'user', content: 'BASELINE: reply without tools.' }]);
   assert.equal(ordinary, 'SIMULATION_REPLY_1: synthetic summary; no tools or files changed.');
 
-  const notification = await sendMessages(model.url, [
+  const notification = await sendMessages(model.url, t.signal, [
     {
       role: 'user',
       content: [
@@ -58,10 +68,10 @@ test('synthetic model keeps ordinary and task-notification replies plain without
   ]);
   assert.equal(notification, 'SIMULATION_REPLY_2: synthetic summary; no tools or files changed.');
 
-  const reversedTags = await sendMessages(model.url, [{ role: 'user', content: 'literal </summary> before <summary>' }]);
+  const reversedTags = await sendMessages(model.url, t.signal, [{ role: 'user', content: 'literal </summary> before <summary>' }]);
   assert.equal(reversedTags, 'SIMULATION_REPLY_3: synthetic summary; no tools or files changed.');
 
-  const empty = await sendMessages(model.url, []);
+  const empty = await sendMessages(model.url, t.signal, []);
   assert.equal(empty, 'SIMULATION_REPLY_4: synthetic summary; no tools or files changed.');
 });
 
@@ -70,7 +80,7 @@ test('the model stamps a request\'s arrival from the clock it is given', async (
   const clock = fakeHarnessClock(5_000_000);
   const model = await startModel({ owner: scope, clock, ports: unprobed });
   await clock.tick(250);
-  await sendMessages(model.url, [{ role: 'user', content: 'BASELINE: reply without tools.' }]);
+  await sendMessages(model.url, t.signal, [{ role: 'user', content: 'BASELINE: reply without tools.' }]);
   assert.equal(model.requests[0].at, 5_000_250);
 });
 
@@ -86,18 +96,6 @@ for (const missing of ['owner', 'clock', 'ports']) {
   });
 }
 
-// A request to the model that resolves with its status and text, or with the
-// failure of a connection the model ended unanswered. The whole request, its
-// answer read included, is the test's: when the test ends (its timeout aborts
-// `signal`) the request rejects with that end, never as an unanswered one, so
-// a row waiting on it fails and the driver still ends the owner.
-const ask = (url, signal, body = { model: 'claude-sonnet-4-6[1m]', messages: [{ role: 'user', content: 'BASELINE' }] }) =>
-  fetch(`${url}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, signal,
-    body: typeof body === 'string' ? body : JSON.stringify(body) })
-    .then(async response => ({ status: response.status, text: await response.text() }), error => {
-      if (signal.aborted) throw signal.reason;
-      return { error };
-    });
 
 // Waits until the request `answer` takes `hold`, on the state each of them
 // leaves. A request that settles first fails the row with what it got, rather

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import { test } from 'node:test';
-import { CommandFailed, OutputIncomplete, StopFailed, exitedOnItsOwn, runCommand, spawnTracked, stopPid, stopTree } from './simulation/process-tree.mjs';
+import { CommandFailed, InputIncomplete, OutputIncomplete, StopFailed, exitedOnItsOwn, runCommand, spawnTracked, stopPid, stopTree } from './simulation/process-tree.mjs';
 import { realClock } from './simulation/real-clock.mjs';
 import { Interrupted, TimedOut } from './simulation/scope.mjs';
 import { drainer } from './support/drained.ts';
@@ -304,6 +304,36 @@ test('a command\'s input is part of its lifetime: a write that fails after the e
   written(broken);
   await running;
   assertSame(outcome, { error: anInstanceOf(CommandFailed, { code: 0, cause: undefined, cut: undefined, io: broken }) });
+});
+
+test('a command\'s input that closes before it was written whole fails the command as incomplete input, even when it exits 0', async () => {
+  const { run, host, timers } = setup();
+  const spawn = host.spawn;
+  host.spawn = (...args) => {
+    const child = spawn(...args);
+    // The child's end of stdin goes away while the input is still being written, with no error.
+    child.stdin = new Writable({ write: () => { queueMicrotask(() => child.stdin.destroy()); } });
+    return child;
+  };
+  const running = runCommand(run, 'avdmanager', 'avdmanager', ['create', 'avd'], { input: 'no\n', timeout: 60_000, host });
+  await timers.tick(0);
+  host.children[0].finish(0);
+  await assert.rejects(running, sameAs(anInstanceOf(CommandFailed, { code: 0, cut: undefined, io: anInstanceOf(InputIncomplete, { what: 'avdmanager' }) })));
+});
+
+test('a command given no input does not fail when its stdin closes unwritten', async () => {
+  const { run, host, timers } = setup();
+  const spawn = host.spawn;
+  host.spawn = (...args) => {
+    const child = spawn(...args);
+    child.stdin = new Writable({ final: () => { queueMicrotask(() => child.stdin.destroy()); } });
+    return child;
+  };
+  const running = runCommand(run, 'adb', 'adb', ['devices'], { timeout: 60_000, host });
+  await timers.tick(0);
+  host.children[0].stdout.write('List of devices attached\n');
+  host.children[0].finish(0);
+  assert.deepEqual(await running, { stdout: 'List of devices attached\n', stderr: '' });
 });
 
 test('a command that times out or is interrupted is stopped, and fails with that reason as its cause', async () => {

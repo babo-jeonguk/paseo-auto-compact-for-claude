@@ -930,8 +930,10 @@ test('unit tests read no real clock', () => {
       'const at = Date.parse(text);',
     ]) passes(file, code);
   }
-  // The entry point wires the real clock in.
-  for (const code of realClock) passes('index.server.ts', code);
+  // The entry point wires the wall clock in; the elapsed clock is the server
+  // timers file's alone.
+  for (const code of realClock.filter(code => !code.includes('performance'))) passes('index.server.ts', code);
+  for (const code of realClock.filter(code => code.includes('performance'))) flags('index.server.ts', code, /elapsed|real clock|deadline/i);
 });
 
 // The suites and the snapshot runner read real time through the harness clock
@@ -1377,7 +1379,7 @@ test('each group of files ends with every selector it is meant to have', async (
     'server/observer-source.mjs': [...mod, ...g.droppedErrorRules, ...g.modLoaderRules],
     'shared/observer.ts': [...mod, ...g.droppedErrorRules, ...g.modLoaderRules],
     'shared/queue.ts': [...mod, ...g.droppedErrorRules, ...g.modLoaderRules],
-    'index.server.ts': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
+    'index.server.ts': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.serverRealTimeRules, g.realClockRules[1], ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
       ...g.droppedErrorRules, ...g.voidRules, ...g.fileSystemRules],
     'client/a.tsx': client,
     'client/nested/a.ts': client,
