@@ -374,6 +374,8 @@ const durationUnitRules = [{
     `Property${writtenAt("key", durationKey)}:not(CallExpression[callee.name='bounded'] > ` +
       `ObjectExpression:nth-child(3) > Property${writtenAt("key", "'ms'")}) > ${inDuration}.value:not(AssignmentPattern)`,
     `AssignmentPattern[left.name=${durationKey}] > ${inDuration}.right`,
+    // A default under a written duration key, whatever local name it binds.
+    `Property${writtenAt("key", durationKey)} > AssignmentPattern.value > ${inDuration}.right`,
   ].join(", "),
   message: unitLiteral,
 }];
