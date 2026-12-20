@@ -83,7 +83,14 @@ function nextStep(outcome) {
   return 'Next: read the report for the failure and the evidence';
 }
 
-const xml = value => String(value).replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[c]));
+// XML 1.0 has no form, not even a character reference, for a C0 control other
+// than tab, newline and return (terminal colours in a tool's output), a lone
+// surrogate, or U+FFFE and U+FFFF: such a character is written as its \u
+// escape. The JSON report keeps the text as it was.
+const notXmlChar = /[^\t\n\r\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu;
+const xml = value => String(value)
+  .replace(notXmlChar, c => `\\u${c.codePointAt(0).toString(16).padStart(4, '0')}`)
+  .replace(/[<>&"']/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[c]));
 // Errors anywhere in a report become text that carries their causes and fields.
 const errorsAsText = (key, value) => (value instanceof Error ? inspect(value, { depth: 6 }) : value);
 
