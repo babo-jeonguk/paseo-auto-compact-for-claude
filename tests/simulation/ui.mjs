@@ -1,4 +1,5 @@
 import { failureOf } from '../../shared/wait-all.ts';
+import { MissingDependency } from './scope.mjs';
 
 export class PluginApprovalError extends Error {
   constructor(cause, foregroundError) {
@@ -44,8 +45,8 @@ const sessions = new WeakMap();
 // The close, crash and disconnect listeners stay attached until the last
 // approval of the session settles.
 export async function withUiSession(page, fn, { owner, evidence } = {}) {
-  if (!owner) throw new TypeError('withUiSession needs the owner of its approvals');
-  if (!Array.isArray(evidence)) throw new TypeError('withUiSession needs the list for evidence of approvals that fail after the session');
+  if (!owner) throw new MissingDependency('withUiSession', 'owner', 'the owner of its approvals');
+  if (!Array.isArray(evidence)) throw new MissingDependency('withUiSession', 'evidence', 'the list for evidence of approvals that fail after the session');
   const existing = sessions.get(page);
   if (existing?.active) throw new UiSessionActiveError();
 

@@ -246,19 +246,26 @@ export async function stopPid(run, name, pid, { owned, request = null, graceMs =
 }
 
 // Runs a command to its end and resolves its output, or rejects CommandFailed.
-// A `timeout` or an abort of `signal` cuts it: its tree is stopped, and a stop
-// that fails is noted to the run at once (phase "stop"), so no retry of the
-// command and no caller that handles its failure can hide it. Without either
-// it runs as long as it needs. Its output must end (each pipe read to its end)
-// within `forceMs` of the command ending, so output a descendant holds open
-// fails it instead of holding it. With `encoding: "buffer"` its output is kept
-// as Buffers (an image); otherwise as UTF-8 text.
+// A command is its process and both its pipes: one deadline (`timeout`) and
+// one caller `signal` cover its spawn, exit and output. An exit with a pipe
+// still open is not success. A cut at either limit stops its tree and gives
+// `forceMs` only as the grace for that cleanup (stopping what is still owned,
+// then waiting for the output to end and destroying its pipes if it does
+// not); a stop that fails is noted to the run at once (phase "stop"), so no
+// retry of the command and no caller that handles its failure can hide it.
+// Without either limit it runs as long as it needs, its output wait still
+// registered with the run as `output of <name>` while open so a run that ends
+// with it open names it. Partial output is kept; independent I/O and stop
+// failures are kept once, and pipes the cleanup destroys add no
+// OutputIncomplete. With `encoding: "buffer"` its output is kept as Buffers
+// (an image); otherwise as UTF-8 text.
 export async function runCommand(run, name, command, args, { input, signal, timeout = Infinity, shell = false, env, cwd,
   encoding = "utf8", host = nodeHost, forceMs = FORCE_MS } = {}) {
   // A shell command is one fixed string the host resolves (Windows npm.cmd);
   // arguments to it could be spliced into the shell line.
   if (shell && args.length > 0) throw new TypeError(`A shell command takes a fixed string and no arguments: ${command}`);
   signal?.throwIfAborted();
+  const startedAt = run.clock.now();
   const tracked = await spawnTracked(run, name, command, args, { host, shell, env, cwd, windowsHide: true });
   const child = tracked.child;
   const chunks = { stdout: [], stderr: [] };
@@ -290,23 +297,30 @@ export async function runCommand(run, name, command, args, { input, signal, time
   child.stdin?.on("error", error => { io.push(error); });
   child.stdin?.end(input);
 
+  // The output wait is one tracked work of the run, open from its start to
+  // its end, so a run that ends while it is open names it.
+  const outputWork = run.start(`output of ${name}`, () => outputEnded);
   const limit = new TimedOut(name, timeout);
+  const deadlineAt = timeout === Infinity ? Infinity : startedAt + timeout;
+  const remaining = () => (deadlineAt === Infinity ? Infinity : Math.max(0, deadlineAt - run.clock.now()));
   let cause, cut;
   try {
-    await tracked.exit.join({ ms: timeout, clock: run.clock, signal, deadline: limit });
+    await tracked.exit.join({ ms: remaining(), clock: run.clock, signal, deadline: limit });
+    await outputWork.join({ ms: remaining(), clock: run.clock, signal, deadline: limit });
   } catch (error) {
     cause = error;
     cut = error === limit ? "timeout" : "signal";
+    // On a cut, stop what is still owned, then give the output `forceMs` to
+    // end; the pipes the cleanup destroys are no second failure.
+    for (const [, pipe] of pipes) destroying.add(pipe);
     try {
       await stopTree(run, name, tracked, { graceMs: 0, forceMs, host });
     } catch (stopError) {
       run.note({ phase: "stop", name, error: stopError });
     }
-  }
-  if (hasExited(child)) {
     const unended = new TimedOut(`output of ${name}`, forceMs);
     try {
-      await bounded(`output of ${name}`, () => outputEnded, { ms: forceMs, clock: run.clock, owner: run, deadline: unended });
+      await outputWork.join({ ms: forceMs, clock: run.clock, deadline: unended });
     } catch (error) {
       if (error !== unended) throw error;
       io.push(unended);

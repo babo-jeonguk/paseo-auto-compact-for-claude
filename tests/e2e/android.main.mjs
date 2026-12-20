@@ -139,6 +139,13 @@ async function bootEmulator(root, signal) {
     assert(!hasExited(emulator.child), 'emulator exited; see emulator.log');
     return (await shell(attempt.signal, 'getprop', 'sys.boot_completed')).trim() === '1';
   }, 'emulator boot', EMULATOR_BOOT_MS, { ...fixture.waits, signal, retry: adbRefused });
+  // The boot wait proved this run's own emulator answers on its serial (the
+  // spawned emulator has not exited and sys.boot_completed is 1); a requested
+  // --port alone names no process of this run, so its console port P and adb
+  // port P+1 are registered for the leak check only now.
+  const port = Number(arg('--port'));
+  harness.port(port, 'emulator console');
+  harness.port(port + 1, 'emulator adb');
   extra.android = (await shell(signal, 'getprop', 'ro.build.version.release')).trim();
   extra.androidSdk = Number((await shell(signal, 'getprop', 'ro.build.version.sdk')).trim());
 }

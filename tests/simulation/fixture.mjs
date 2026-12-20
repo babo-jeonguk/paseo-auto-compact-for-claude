@@ -128,6 +128,8 @@ const NOT_LISTENING_YET = new Set(['ECONNREFUSED', 'ECONNRESET']);
 // pinned Paseo does until it accepts connections. Any other answer is for the
 // one real connect to judge, and any other failure is the probe's own.
 export function accepting(url, WebSocket, signal) {
+  // A probe asked after its signal aborted answers at once and opens no socket.
+  if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(url);
     let settled = false;
@@ -328,17 +330,21 @@ export async function startFixture({ scope, root, packaged, cliPackage, appVersi
     async connect({ via } = {}) {
       const target = currentTarget();
       const lookup = via ? () => currentTarget() : () => target;
-      const opened = await connected(newClient(lookup, { url: via ? `${via.replace(/^http/, 'ws')}/ws` : `ws://${target}/ws`,
+      const candidate = newClient(lookup, { url: via ? `${via.replace(/^http/, 'ws')}/ws` : `ws://${target}/ws`,
         clientId: `auto-compact-simulation-${randomUUID()}`, connectTimeoutMs: CONNECT_TIMEOUT_MS,
-        reconnect: { enabled: true, baseDelayMs: RECONNECT_BASE_MS, maxDelayMs: RECONNECT_MAX_MS } }));
-      if (via) return opened;
-      direct.add(opened);
-      const close = opened.close.bind(opened);
-      opened.close = async () => {
+        reconnect: { enabled: true, baseDelayMs: RECONNECT_BASE_MS, maxDelayMs: RECONNECT_MAX_MS } });
+      // A client through `via` is not one of this daemon's direct clients.
+      if (via) return connected(candidate);
+      // A direct client is counted before it connects, so a restart cannot pass
+      // while one is still opening. A failed connect removes it only once its
+      // close succeeds; one whose close fails stays counted.
+      direct.add(candidate);
+      const close = candidate.close.bind(candidate);
+      candidate.close = async () => {
         await close();
-        direct.delete(opened);
+        direct.delete(candidate);
       };
-      return opened;
+      return connected(candidate);
     },
     // The plugin's state-changed subscription on `on` (this fixture's client by
     // default), as a screen subscribes: every event it receives, in order.

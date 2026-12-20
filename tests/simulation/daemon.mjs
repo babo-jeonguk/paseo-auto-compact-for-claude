@@ -5,6 +5,10 @@
 // read accepts. Every process a start launches is owned from its spawn until a
 // stop of it succeeds, and every stop attempt is one evidence entry.
 //
+// Each start has one scanner: its log cursor, line sequence, candidate and
+// unadopted lines belong to it, and every read and offer of the start's log
+// runs through its serial queue, so no two operations touch them at once.
+//
 // What a start launches varies (the seam): an adapter
 // `{ name, log, logOrigin(), launch(ctx), ready?(signal), bound?(port, ctx), quit?(ctx) }`.
 // - `log` is the file the start's daemon logs to.
@@ -14,6 +18,13 @@
 //   `critical` says its exit fails a start still waiting, and `stop(tracked,
 //   { mode, target })` is how it is stopped. `ctx.adoptPid(name, pid, options)`
 //   owns a process the harness did not spawn, stopped through stopPid.
+//   `launch` and every `bound` offered while the start launches and waits get
+//   `ctx.signal`, the start's one foreground signal, aborted with the start's
+//   cause; the terminal callbacks — `quit(ctx)`, a `bound` offered by a stop,
+//   the failing drain or the release — get a `ctx` whose `signal` is
+//   `undefined` and run on their own limits. Both contexts reach the same
+//   `spawn` and `adoptPid`; a foreground spawn also refuses once the start is
+//   cut.
 // - `ready(signal)` is the adapter's own readiness, run alongside the log
 //   reading until the start's one deadline; it checks `signal` before each
 //   action, so nothing it does starts once the start is failing.
@@ -22,6 +33,7 @@
 //   once the newest line's daemon is adopted.
 // - `quit(ctx)` runs before the processes are stopped.
 import { open, stat } from 'node:fs/promises';
+import { createQueue } from '../../shared/queue.ts';
 import { failureOf } from '../../shared/wait-all.ts';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { hasExited, spawnTracked, stopPid } from './process-tree.mjs';
@@ -29,6 +41,10 @@ import { TimedOut, bounded, pause } from './scope.mjs';
 
 // How often a waiting start reads its log and probes the newest port.
 export const DAEMON_POLL_MS = 150;
+// How long a failed start waits for the terminal drain queued behind a scan
+// that is still open: one `bound` call on a slow app can take that long before
+// it answers, and the drain cannot touch the log until that scan lets go.
+export const DRAIN_SCAN_MS = 10 * SECOND_MS;
 // How long the adapter's readiness may take to end once a start is failing,
 // and how long its quit may take.
 const READY_END_MS = 15 * SECOND_MS;
@@ -188,47 +204,102 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
     const exits = new AbortController();
     let phase = 'launching';
     let candidate = null;
-    // Lines `bound` has yet to adopt the daemon of.
-    const unadopted = [];
+    // Lines `bound` has yet to adopt the daemon of, keyed by their sequence.
+    const unadopted = new Map();
     let quitDone = false;
-
-    const ctx = {
-      spawn(name, command, args, options, { critical = false, stop }) {
-        if (run.signal.aborted) return Promise.reject(run.signal.reason);
-        if (controller.signal.aborted) return Promise.reject(controller.signal.reason);
-        // spawnTracked spawns before it first awaits, so the process is owned
-        // in the same step it starts in.
-        const spawning = spawnTracked(run, name, command, args, options);
-        const entry = { name, critical, tracked: null, attempts: 0, stopped: false, stop: how => stop(entry.tracked, how) };
-        entry.spawned = spawning.then(tracked => {
-          entry.tracked = tracked;
-          if (critical) {
-            tracked.exited.then(() => {
-              if (phase === 'launching' || phase === 'waiting')
-                exits.abort(new DaemonNotReady('exited').seen(record));
-            });
-          }
-          return true;
-        }, error => {
-          owned.splice(owned.indexOf(entry), 1);
-          run.evidence.daemonStops.push({ start: number, process: name, spawned: false, error });
-          return false;
-        });
-        owned.push(entry);
-        return spawning;
-      },
-      adoptPid(name, pid, options) {
-        owned.push({ name, critical: false, tracked: { pid }, attempts: 0, stopped: false, spawned: Promise.resolve(true),
-          stop: () => stopPid(run, name, pid, options) });
-      },
-    };
+    let released = false;
+    // The stop a wind is running now, so an adoption during it takes that
+    // wind's mode and target.
+    let windContext = null;
     // Where this start's lines begin, read inside the start's deadline and
     // before its launch empties a reused log.
     let readLines = null;
+
+    const pollName = `poll scan of start ${number} of ${adapter.name}`;
+    const rereadName = `reread of start ${number} of ${adapter.name}`;
+    const readyName = `ready recheck of start ${number} of ${adapter.name}`;
+    const drainName = `drain of start ${number} of ${adapter.name}`;
+
+    const lateAdoption = () => phase === 'failing' || phase === 'stopping' || released;
+
+    // Stops one entry as its own attempt and rejects with its failures.
+    async function stopEntry(entry, mode, target) {
+      const failures = await stopOwned(number, [entry], mode, target);
+      if (failures.length > 0) throw failureOf(failures);
+    }
+
+    // An adoption that lands while the start is failing or stopping, or after
+    // its release, owns its process: it gets its own tracked stop at once, and
+    // a wind in progress joins it (K5).
+    function ownStop(entry) {
+      if (entry.stopWork) return;
+      const { mode, target } = windContext ?? { mode: {}, target: null };
+      entry.stopWork = run.start(`stop of ${entry.name}`, () => stopEntry(entry, mode, target));
+    }
+
+    const spawnProcess = (name, command, args, options, { critical = false, stop }) => {
+      if (run.signal.aborted) return Promise.reject(run.signal.reason);
+      // spawnTracked spawns before it first awaits, so the process is owned
+      // in the same step it starts in.
+      const spawning = spawnTracked(run, name, command, args, options);
+      const entry = { name, critical, tracked: null, attempts: 0, stopped: false, stopWork: null,
+        stop: how => stop(entry.tracked, how) };
+      entry.spawned = spawning.then(tracked => {
+        entry.tracked = tracked;
+        if (critical) {
+          tracked.exited.then(() => {
+            if (phase === 'launching' || phase === 'waiting')
+              exits.abort(new DaemonNotReady('exited').seen(record));
+          });
+        }
+        return true;
+      }, error => {
+        owned.splice(owned.indexOf(entry), 1);
+        run.evidence.daemonStops.push({ start: number, process: name, spawned: false, error });
+        return false;
+      });
+      owned.push(entry);
+      if (lateAdoption()) ownStop(entry);
+      return spawning;
+    };
+    // A foreground spawn is cut with the start's own signal; the terminal
+    // context has no foreground signal, so only the run's interrupt cuts it.
+    const spawnOn = foreground => (name, command, args, options, stops) => {
+      if (run.signal.aborted) return Promise.reject(run.signal.reason);
+      if (foreground && controller.signal.aborted) return Promise.reject(controller.signal.reason);
+      return spawnProcess(name, command, args, options, stops);
+    };
+    const adoptProcess = (name, pid, options) => {
+      const entry = { name, critical: false, tracked: { pid }, attempts: 0, stopped: false, stopWork: null,
+        spawned: Promise.resolve(true), stop: () => stopPid(run, name, pid, options) };
+      owned.push(entry);
+      if (lateAdoption()) ownStop(entry);
+    };
+    // The foreground context reaches the adapter while the start launches and
+    // waits: its signal aborts with the start's cause.
+    const foregroundCtx = { signal: controller.signal, spawn: spawnOn(true), adoptPid: adoptProcess };
+    // The terminal callbacks get no foreground signal: their own limits bound
+    // them, not a start that has already ended.
+    const terminalCtx = { signal: undefined, spawn: spawnOn(false), adoptPid: adoptProcess };
+
+    // The start's one scanner: its exclusive queue keeps every read and offer
+    // of the log from touching the cursor, sequence or unadopted lines at the
+    // same time (A-I6). `openOperation` names the one running, for the terminal
+    // drain's limit.
+    const scans = createQueue();
+    let openOperation = null;
+    const exclusive = (name, work) => scans.run(async () => {
+      openOperation = name;
+      try {
+        return await work();
+      } finally {
+        openOperation = null;
+      }
+    });
     // Reads the lines written since the last read: each port is registered at
-    // once, and while the start waits the newest line is the candidate. A start
-    // that failed before its origin was read has no lines to read.
-    const newLines = async () => {
+    // once, and while the start waits the newest line is the candidate. A
+    // start that failed before its origin was read has no lines to read.
+    const readNewLines = async () => {
       if (!readLines) return;
       for (const port of await readLines()) {
         run.port(port, `daemon start ${number}`);
@@ -236,26 +307,104 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
         record.lines.push(line);
         if (phase === 'launching' || phase === 'waiting') candidate = line;
         else if (phase === 'ready' || phase === 'stopping') record.replacedAfterReady.push(port);
-        if (adapter.bound) unadopted.push(line);
+        if (adapter.bound) unadopted.set(line.seq, line);
       }
     };
-    // Offers each line whose daemon is not adopted yet to `bound`, once a poll.
-    const offer = async () => {
-      for (const line of unadopted.slice()) {
-        if (await adapter.bound(line.port, ctx)) unadopted.splice(unadopted.indexOf(line), 1);
+    // Offers each unadopted line once, in sequence order; a line stays
+    // unadopted until `bound` says it adopted it.
+    const offerUnadopted = async ctx => {
+      if (!adapter.bound) return;
+      for (const line of [...unadopted.values()].sort((a, b) => a.seq - b.seq)) {
+        if (await adapter.bound(line.port, ctx)) unadopted.delete(line.seq);
       }
     };
-    const adopted = line => !adapter.bound || !unadopted.includes(line);
+    // A scan reads new complete lines, then offers each unadopted line once.
+    const scan = (name, ctx) => exclusive(name, async () => {
+      await readNewLines();
+      await offerUnadopted(ctx);
+    });
+    // The reread after a probe and the ready recheck read under the same
+    // scanner without offering again: offers belong to a scan, and these reads
+    // only confirm or invalidate the candidate (S13).
+    const reread = name => exclusive(name, readNewLines);
+    const adopted = line => !adapter.bound || !unadopted.has(line.seq);
     const criticalExited = () => owned.some(entry => entry.critical && entry.tracked && hasExited(entry.tracked.child));
 
+    // Records and probes every line no daemon was adopted for, at a start's
+    // end: refusing is fine, accepting is a daemon this start does not own,
+    // and a probe failure is its own. An unidentified process is never stopped.
+    const probeUnadopted = async () => {
+      const failures = [];
+      const lines = [...unadopted.values()].sort((a, b) => a.seq - b.seq);
+      unadopted.clear();
+      for (const line of lines) {
+        record.unadopted.push(line.port);
+        try {
+          if (await bounded(`probe of port ${line.port}`, signal => probe(line.port, signal),
+            { ms: UNOWNED_PROBE_MS, clock, owner: run }))
+            failures.push(new DaemonUnowned(line.port));
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      return failures;
+    };
+    // The unadopted-line drain shared by a failed start's end and a stop:
+    // scan once, offering each unadopted line once, then record and probe what
+    // is still unadopted.
+    const drainLines = async (name, ctx) => {
+      const failures = [];
+      try {
+        await scan(name, ctx);
+      } catch (error) {
+        failures.push(error);
+      }
+      failures.push(...await probeUnadopted());
+      return failures;
+    };
+    // Quits through the terminal context, once: its failure is its own.
+    const quitOnce = async () => {
+      if (!adapter.quit || quitDone) return [];
+      try {
+        await bounded(`quit of ${adapter.name}`, () => adapter.quit(terminalCtx), { ms: QUIT_MS, clock, owner: run });
+        quitDone = true;
+        return [];
+      } catch (error) {
+        return [error];
+      }
+    };
+    // Quits, stops what is known, drains the log once more through the
+    // scanner and joins any stop a late adoption started during that scan.
+    // Each failure is kept, none instead of another.
+    const wind = async (mode, target) => {
+      const failures = [];
+      windContext = { mode, target };
+      try {
+        failures.push(...await quitOnce());
+        failures.push(...await stopOwned(number, owned, mode, target));
+        failures.push(...await drainLines(drainName, terminalCtx));
+        for (const entry of owned.slice()) {
+          if (entry.stopWork) await entry.stopWork.join({ ms: Infinity, clock });
+        }
+      } finally {
+        windContext = null;
+      }
+      return failures;
+    };
+
     let readiness = null, readyOutcome = null, readinessWait = null;
+    const assertWaiting = () => {
+      if (phase !== 'waiting') throw controller.signal.reason;
+      controller.signal.throwIfAborted();
+    };
     const waiting = async signal => {
       signal.addEventListener('abort', () => { controller.abort(signal.reason); }, { once: true });
       readLines = logReader(files, adapter.log, await adapter.logOrigin());
       controller.signal.throwIfAborted();
-      await adapter.launch(ctx);
+      await adapter.launch(foregroundCtx);
       controller.signal.throwIfAborted();
       phase = 'waiting';
+      assertWaiting();
       if (adapter.ready) {
         readinessWait = new AbortController();
         const started = run.start(`readiness of ${adapter.name}`, () => adapter.ready(controller.signal));
@@ -264,51 +413,35 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
           error => { readyOutcome = { ok: false, error }; return { ok: false, error }; });
       }
       for (;;) {
+        assertWaiting();
         if (readyOutcome && !readyOutcome.ok) throw readyOutcome.error;
         if (criticalExited()) throw new DaemonNotReady('exited').seen(record);
-        await newLines();
-        await offer();
+        await scan(pollName, foregroundCtx);
+        assertWaiting();
         if (candidate && record.accepted !== candidate.seq) {
           const tested = candidate;
           const answer = await probe(tested.port, controller.signal);
-          await newLines();
-          if (candidate !== tested) record.superseded.push(tested.seq);
+          assertWaiting();
+          await reread(rereadName);
+          assertWaiting();
+          if (candidate?.seq !== tested.seq) record.superseded.push(tested.seq);
           else if (answer) record.accepted = tested.seq;
         }
         if (candidate && record.accepted === candidate.seq && adopted(candidate) && (!adapter.ready || record.adapterReady)) {
           const chosen = candidate;
-          await newLines();
+          await reread(readyName);
+          // No await between these checks and the return: a failure that
+          // landed while the reread ran is not committed over.
+          if (phase !== 'waiting') throw controller.signal.reason;
+          controller.signal.throwIfAborted();
           if (criticalExited()) throw new DaemonNotReady('exited').seen(record);
           if (readyOutcome && !readyOutcome.ok) throw readyOutcome.error;
-          if (candidate === chosen && record.accepted === chosen.seq && adopted(chosen)) return chosen;
+          if (candidate?.seq === chosen.seq && record.accepted === chosen.seq && adopted(chosen)
+            && (!adapter.ready || record.adapterReady))
+            return chosen;
         }
         await pause(DAEMON_POLL_MS, { signal: controller.signal, clock });
       }
-    };
-
-    // Quits, stops what is still owned and reads the log one last time, then
-    // stops what that last read adopted; the failures of each, none instead of
-    // another.
-    const wind = async (mode, target) => {
-      const failures = [];
-      if (adapter.quit && !quitDone) {
-        try {
-          await bounded(`quit of ${adapter.name}`, () => adapter.quit(ctx), { ms: QUIT_MS, clock, owner: run });
-          quitDone = true;
-        } catch (error) {
-          failures.push(error);
-        }
-      }
-      failures.push(...await stopOwned(number, owned, mode, target));
-      const beforeRead = owned.length;
-      try {
-        await newLines();
-        await offer();
-      } catch (error) {
-        failures.push(error);
-      }
-      failures.push(...await stopOwned(number, owned.slice(beforeRead), mode, target));
-      return failures;
     };
 
     const deadline = new DaemonNotReady('deadline');
@@ -317,10 +450,14 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
     try {
       chosen = await bounded(`start ${number} of ${adapter.name}`, waiting, { ms: readyMs, signal: startSignal, clock, owner: run, deadline });
     } catch (cause) {
+      // The foreground is revoked first: nothing can commit to ready after
+      // this, and the foreground signal aborts with the cause.
       phase = 'failing';
       if (cause === deadline) deadline.seen(record);
       controller.abort(cause);
       const failures = [];
+      failures.push(...await quitOnce());
+      failures.push(...await stopOwned(number, owned, {}, null));
       if (readiness) {
         const timer = clock.setTimeout(() => {
           readinessWait.abort(new TimedOut(`readiness of ${adapter.name}`, READY_END_MS));
@@ -329,9 +466,28 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
         clock.clearTimeout(timer);
         if (!outcome.ok && outcome.error !== cause && outcome.error !== controller.signal.reason) failures.push(outcome.error);
       }
-      failures.push(...await wind({}, null));
+      // The terminal drain waits behind any scan still open, as one named
+      // tracked work; on its limit the open scan is named and evidence kept.
+      const drainLimit = new TimedOut(openOperation ?? drainName, DRAIN_SCAN_MS);
+      const drainWork = run.start(drainName, async signal => {
+        const drainFailures = await drainLines(drainName, terminalCtx);
+        if (drainFailures.length === 0) return [];
+        if (signal.aborted) throw failureOf(drainFailures);
+        return drainFailures;
+      });
+      try {
+        failures.push(...await drainWork.wait({ ms: DRAIN_SCAN_MS, clock, deadline: drainLimit }));
+      } catch (error) {
+        failures.push(error === drainLimit ? drainLimit : error);
+      }
       record.error = cause;
       releases.push(async () => {
+        released = true;
+        // A late adoption's own stop ends first, so no process gets two stop
+        // attempts at once; one that failed leaves its entry for this attempt.
+        for (const entry of owned.slice()) {
+          if (entry.stopWork) await entry.stopWork.join({ ms: Infinity, clock });
+        }
         const left = await stopOwned(number, owned, {}, null);
         if (left.length > 0) throw failureOf(left);
       });
@@ -344,16 +500,6 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
     const stopInstance = async mode => {
       phase = 'stopping';
       const failures = await wind(mode, target);
-      for (const line of unadopted) {
-        record.unadopted.push(line.port);
-        try {
-          if (await bounded(`probe of port ${line.port}`, signal => probe(line.port, signal), { ms: UNOWNED_PROBE_MS, clock, owner: run }))
-            failures.push(new DaemonUnowned(line.port));
-        } catch (error) {
-          failures.push(error);
-        }
-      }
-      unadopted.length = 0;
       if (failures.length > 0) throw failureOf(failures);
     };
     const instance = {
@@ -365,7 +511,22 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
         return stopping;
       },
     };
-    releases.push(() => (owned.some(entry => !entry.stopped) || stopping ? instance.stop() : undefined));
+    releases.push(async () => {
+      released = true;
+      if (!owned.some(entry => !entry.stopped) && !stopping) return;
+      let joined;
+      try {
+        await instance.stop();
+      } catch (error) {
+        joined = error;
+      }
+      if (joined === undefined) return;
+      // A stop the release joined failed: one separately tracked attempt on
+      // what is still owned keeps the joined failure beside it (I5, I6).
+      const retry = await stopOwned(number, owned, {}, null);
+      if (retry.length > 0) throw failureOf([joined, ...retry]);
+      throw joined;
+    });
     return instance;
   }
 

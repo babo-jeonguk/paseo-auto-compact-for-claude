@@ -49,12 +49,24 @@ const removeTree = path => rm(path, { recursive: true, force: true, maxRetries: 
 // The pause between two attempts of a polling wait.
 const POLL_MS = 150;
 
+// What a wait and the run need from an owner, clock or port registry: a
+// component started without a required dependency fails with MissingDependency
+// naming the dependency, so a test tells which check fired.
+export class MissingDependency extends TypeError {
+  name = 'MissingDependency';
+
+  constructor(what, dependency, description) {
+    super(`${what} needs ${description}`);
+    this.dependency = dependency;
+  }
+}
+
 // Every wait and the run read time only from the clock they are given (the
 // harness clock, tests/simulation/real-clock.mjs in a runner, a fake in a
 // test), and a wait registers its work with the owner it is given. One started
 // without either fails at once and starts nothing.
-const missingClock = what => new TypeError(`${what} needs the run's clock`);
-const missingOwner = what => new TypeError(`${what} needs the owner of its work`);
+const missingClock = what => new MissingDependency(what, 'clock', "the run's clock");
+const missingOwner = what => new MissingDependency(what, 'owner', 'the owner of its work');
 
 // A polling wait did not see its condition before its deadline.
 export class WaitTimedOut extends TimedOut {
@@ -352,8 +364,10 @@ function portRefuses(port) {
 // - The first SIGINT or SIGTERM aborts the run's signal with `Interrupted`.
 //   Whatever is waiting on it rejects and the run ends as on any failure,
 //   keeping the root; no step after the work
-//   takes the signal, so the end goes on. A second signal, or one after the
-//   reports are written, exits at once with 130.
+//   takes the signal, so the end goes on. Once a clean end has committed to
+//   removing its root, a signal is late: it is written to stderr once and the
+//   removal goes on. A second signal, or one after the reports are written,
+//   exits at once with 130.
 // - `publish` is synchronous and runs once, so a report is never half
 //   written, rewritten or overtaken. A failure noted after it goes to stderr
 //   with a failing exit code.
@@ -374,6 +388,10 @@ export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drai
   let published = false;
   // The temporary root while it exists.
   let root = null;
+  // Set in the same step the run commits to removing its root, before its
+  // removal is awaited: a signal from then on is late and does not abort it.
+  let removing = false;
+  let lateSignal = null;
   const note = failure => {
     if (outcome === null) {
       failures.push(failure);
@@ -406,8 +424,13 @@ export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drai
   const rootScope = new Scope(run);
   for (const name of signals) {
     proc.on(name, () => {
-      if (interrupted !== null || outcome !== null) {
+      if (interrupted !== null || outcome !== null || lateSignal !== null) {
         proc.exit(130);
+        return;
+      }
+      if (removing) {
+        lateSignal = name;
+        proc.stderr.write(`${name} is late: it came after the run committed to removing its root; the removal goes on\n`);
         return;
       }
       interrupted = name;
@@ -460,9 +483,12 @@ export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drai
   }
   // A work still running may still need the root.
   if (root !== null && interrupted === null && failures.length === 0 && works.open().length === 0) {
-    const removing = root;
+    const removingRoot = root;
+    // The decision and the commit are one synchronous step: a signal after it
+    // is late and the removal goes on.
+    removing = true;
     await step("removal", async () => {
-      await bounded(`removal of ${removing}`, () => remove(removing), { ms: REMOVE_MS, clock, owner: run });
+      await bounded(`removal of ${removingRoot}`, () => remove(removingRoot), { ms: REMOVE_MS, clock, owner: run });
       root = null;
     });
   }

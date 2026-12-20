@@ -420,6 +420,7 @@ test('output the cut does not release is let go after the cleanup grace: the hel
 });
 
 test('on Windows a cut after the child exited cannot reach its tree: no taskkill on the exited pid, and the held output fails after the grace', async () => {
+  const drained = drainer();
   const calls = [];
   const { run, host, timers } = setup({ platform: 'win32', spawnSync: (command, args) => { calls.push([command, ...args]); return { status: 0 }; } });
   let outcome;
@@ -428,8 +429,12 @@ test('on Windows a cut after the child exited cannot reach its tree: no taskkill
   await timers.tick(0);
   await timers.tick(400);
   exitHolding(host.children[0]);
+  await drained();
   await timers.tick(600);
+  await drained();
   await timers.tick(1000);
+  await drained();
+  assert.notEqual(outcome, undefined, 'the command fails at the end of its cleanup grace');
   await running;
   assert.deepEqual(calls, [], 'an exited child\'s pid no longer names its tree');
   assertSame(outcome, { at: 2000, error: anInstanceOf(CommandFailed, { code: 0, cut: 'timeout',

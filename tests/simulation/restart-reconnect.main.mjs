@@ -279,15 +279,18 @@ if (run('browser')) checks.push({ name: 'disconnect removes stale countdown; rec
     context.browser = await openBrowser(context, root);
     const { proxy, page, panel, id, baseline } = context.browser;
     return withUiSession(page, async () => {
-    assert.match(await panel.innerText(), /Compact in \d+[ms]/);
+    // Status is the header text; the panel's whole text also carries the
+    // summary and diagnostics, which are not the status under test here.
+    const header = panel.getByTestId(CONTROL_IDS.header);
+    assert.match(await header.innerText(), /Compact in \d+[ms]/);
     proxy.offline();
     await fixture.rpc('skip', { agentId: id, revision: baseline.revision });
-    await waitFor(async () => !/Compact in \d+[ms]/.test(await panel.innerText()), 'stale countdown is removed', STALE_COUNTDOWN_MS, fixture.waits);
+    await waitFor(async () => !/Compact in \d+[ms]/.test(await header.innerText()), 'stale countdown is removed', STALE_COUNTDOWN_MS, fixture.waits);
     assert.equal(await panel.getByTestId(CONTROL_IDS.compactNow).isDisabled(), true);
     const offline = await panel.innerText(); await page.screenshot({ path: join(reportDir, 'offline.png') });
     proxy.online();
     await panel.getByTestId(CONTROL_IDS.undoSkip).waitFor({ timeout: UI_MS });
-    assert.doesNotMatch(await panel.innerText(), /Compact in \d+[ms]/);
+    assert.doesNotMatch(await header.innerText(), /Compact in \d+[ms]/);
     assert.equal((await fixture.row(id)).status, 'skipped');
     assert.equal(await bounded('read the document mark', () => page.evaluate(() => window.__reconnectTestIdentity), { ...fixture.waits, ms: EVALUATE_MS }), 'same-document');
     await page.screenshot({ path: join(reportDir, 'schedule-reconnected.png') });
@@ -309,10 +312,9 @@ if (run('browser')) checks.push({ name: 'disconnect removes stale countdown; rec
     assert(running?.id); proxy.offline(); gate.release();
     await waitFor(async () => (await operation(running.id))?.state === 'succeeded', 'disconnected compact completes', COMPACTION_MS, fixture.waits);
     proxy.online();
-    await waitFor(async () => {
-      const text = await panel.innerText();
-      return /Last compaction: Conversation compacted/.test(text) && !/Compacting…|Compaction requested/.test(text) ? text : null;
-    }, 'screen replaces progress with completed result', STEP_MS, fixture.waits);
+    await panel.getByText(/^Last compaction: Conversation compacted$/).waitFor({ timeout: STEP_MS });
+    await waitFor(async () => !/Compacting…|Compaction requested/.test(await panel.getByTestId(CONTROL_IDS.header).innerText()),
+      'header no longer shows compaction progress', STEP_MS, fixture.waits);
     assert.equal(await bounded('read the document mark', () => page.evaluate(() => window.__reconnectTestIdentity), { ...fixture.waits, ms: EVALUATE_MS }), 'same-document');
     const commands = compactCommands(await fixture.timeline(id)); assert.equal(commands.length, 1);
     assert.equal(commands[0].item.clientMessageId, running.id);

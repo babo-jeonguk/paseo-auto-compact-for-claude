@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { finished } from 'node:stream/promises';
 import { EndedHolding, gate } from '../support/gate.ts';
 import { SECOND_MS } from '../../shared/units.ts';
-import { listenLoopback } from './scope.mjs';
+import { MissingDependency, listenLoopback } from './scope.mjs';
 
 // How long the synthetic background shell sleeps: it outlives a compaction, so
 // its completion notification is delivered after it.
@@ -82,9 +82,9 @@ function isCompactionPrompt(messages) {
 // then (it never rejects). close() and the owner's end end a held request
 // unanswered, and after either no request is answered.
 export async function startModel({ owner, clock, ports } = {}) {
-  if (!clock) throw new TypeError("startModel needs the run's clock");
-  if (!owner) throw new TypeError('startModel needs the owner of its work');
-  if (!ports) throw new TypeError("startModel needs the run's ports");
+  if (!clock) throw new MissingDependency('startModel', 'clock', "the run's clock");
+  if (!owner) throw new MissingDependency('startModel', 'owner', 'the owner of its work');
+  if (!ports) throw new MissingDependency('startModel', 'ports', "the run's ports");
   let ttl = '1h', armed = null, nextAgentBatch = false, nextBackgroundShell = false, notificationStep = 0, count = 0, seq = 0;
   // Set by close() and by the owner's end: no request is answered after it.
   let ended = false;

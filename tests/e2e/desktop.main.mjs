@@ -90,20 +90,20 @@ async function endDaemon(pid) {
     try { process.kill(target, 'SIGTERM'); return; } catch (error) { if (error.code !== 'ESRCH') throw error; }
   }
 }
-async function executableOf(pid) {
+async function executableOf(pid, signal) {
   if (!isWin) return readlink(`/proc/${pid}/exe`);
   const { stdout } = await runCommand(harness, 'process path', 'powershell.exe', ['-NoProfile', '-Command',
-    `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").ExecutablePath`], { timeout: INSPECT_MS });
+    `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").ExecutablePath`], { timeout: INSPECT_MS, signal });
   return stdout.trim();
 }
 // Whether a file belongs to the app under test.
 const underApp = path => path.startsWith(appDir + sep);
 // Whether `pid` is still the app's own daemon: alive, and running from the app's directory.
 // A pid that has gone, or that another program has since taken, is not, and is left alone.
-async function ownDaemon(pid) {
+async function ownDaemon(pid, signal) {
   // Windows answers with no path for a pid that has gone; there a query that fails could not run.
-  if (isWin) return underApp(await executableOf(pid));
-  try { return underApp(await executableOf(pid)); } catch (error) {
+  if (isWin) return underApp(await executableOf(pid, signal));
+  try { return underApp(await executableOf(pid, signal)); } catch (error) {
     // The pid went before the question reached it.
     if (error.code === 'ENOENT' || error.code === 'ESRCH') return false;
     throw error;
@@ -266,7 +266,7 @@ function createDesktop(scope) {
             if (notYetWritten(error) || error instanceof SyntaxError) return false;
             throw error;
           }
-          if (instance.listen !== `127.0.0.1:${port}` || !await ownDaemon(instance.pid)) return false;
+          if (instance.listen !== `127.0.0.1:${port}` || !await ownDaemon(instance.pid, ctx.signal)) return false;
           // Asked and forced only while the pid is still the app's own daemon, not a process that took its number.
           ctx.adoptPid('desktop daemon', instance.pid, { graceMs: DAEMON_GRACE_MS,
             owned: () => ownDaemon(instance.pid), request: () => endDaemon(instance.pid) });
@@ -294,10 +294,10 @@ const pluginStderr = () => stderrOf(join(fixture.home, 'daemon.log'));
 
 // ---- checks -------------------------------------------------------------------------------------
 const state = {};
-check('the desktop app starts its own daemon on its Electron runtime in an isolated home', async () => {
+check('the desktop app starts its own daemon on its Electron runtime in an isolated home', async (context, { scope }) => {
   const instance = await daemonInstance();
   assert.equal(instance.desktopManaged, true, JSON.stringify(instance));
-  extra.daemonExecutable = await executableOf(instance.pid);
+  extra.daemonExecutable = await executableOf(instance.pid, scope.signal);
   assert.match(extra.daemonExecutable, isWin ? /Paseo\.exe$/i : /Paseo\.bin$/, 'daemon must run on the app runtime');
   assert(underApp(extra.daemonExecutable), `daemon runs from ${extra.daemonExecutable}`);
   const status = JSON.parse(await fixture.paseo('daemon', 'status', '--json'));
