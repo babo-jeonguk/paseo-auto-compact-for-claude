@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
+import { inspect } from 'node:util';
 import { HoldAlreadyArmed, ModelRequestFailed, startModel } from './simulation/model.mjs';
 import { MissingDependency, runHarness } from './simulation/scope.mjs';
 import { failureOf } from '../shared/wait-all.ts';
@@ -91,6 +92,25 @@ const ask = (url, body = { model: 'claude-sonnet-4-6[1m]', messages: [{ role: 'u
     body: typeof body === 'string' ? body : JSON.stringify(body) })
     .then(async response => ({ status: response.status, text: await response.text() }), error => ({ error }));
 
+// Waits until the request `answer` takes `hold`. A request that settles first
+// fails the row with what it got, rather than waiting for a hold it will never
+// take; a test that ends first (its timeout aborts `signal`) fails it too. The
+// body then throws, so the driver still ends the owner and closes the model.
+async function heldBy(hold, answer, signal) {
+  let leave;
+  const ended = new Promise((resolve, reject) => {
+    leave = () => { reject(signal.reason); };
+    if (signal.aborted) leave();
+    else signal.addEventListener('abort', leave, { once: true });
+  });
+  const early = answer.then(outcome => assert.fail(`the request settled before it took the hold: ${inspect(outcome)}`));
+  try {
+    await Promise.race([hold.reached, early, ended]);
+  } finally {
+    signal.removeEventListener('abort', leave);
+  }
+}
+
 // A process stand-in for a run made in a test: nothing it records ends the test.
 function fakeProcess() {
   const host = new EventEmitter();
@@ -120,12 +140,12 @@ function underRun(work) {
 // the owner's failures beside it. Under a run, `phases` says how each failure
 // reached it.
 const owners = {
-  'a cleanup scope': async body => {
+  'a cleanup scope': async (body, signal) => {
     const ends = [];
     const owner = cleanupScope({ after: end => { ends.push(end); }, diagnostic: () => {} });
     let value, broken = null;
     try {
-      value = await body(owner, on => startModel({ owner: on, clock: fakeHarnessClock(), ports: unprobed }));
+      value = await body(owner, on => startModel({ owner: on, clock: fakeHarnessClock(), ports: unprobed }), signal);
     } catch (error) {
       broken = error;
     }
@@ -136,17 +156,18 @@ const owners = {
     if (broken !== null) throw failureOf([broken, ...failures]);
     return { value, returned: true, failures };
   },
-  'the run': async body => {
+  'the run': async (body, signal) => {
     let value, returned = false;
     const outcome = await underRun(async run => {
-      value = await body(run, on => startModel({ owner: on, clock: run.clock, ports: run }));
+      value = await body(run, on => startModel({ owner: on, clock: run.clock, ports: run }), signal);
       returned = true;
     });
     return { value, returned, failures: outcome.failures.map(({ error }) => error), phases: outcome.failures.map(({ phase }) => phase) };
   },
 };
 
-// Table C, one row set for both owners: `body(owner, start)` drives the model
+// Table C, one row set for both owners: `body(owner, start, signal)` drives the model
+// (`signal` is the test's, for heldBy)
 // and may give a value for `afterEnd(value)`, checked once the owner has ended; `failures` is
 // what the owner must report.
 const rows = [
@@ -155,12 +176,12 @@ const rows = [
     model.holdNext();
     assert.throws(() => model.holdNext(), HoldAlreadyArmed);
   } },
-  { name: 'C2, C4: the request that takes the hold waits for its release, then is answered', failures: [], async body(owner, start) {
+  { name: 'C2, C4: the request that takes the hold waits for its release, then is answered', failures: [], async body(owner, start, signal) {
     const model = await start(owner);
     const hold = model.holdNext();
     assert.equal(hold.requestId, null);
     const answer = ask(model.url);
-    await hold.reached;
+    await heldBy(hold, answer, signal);
     assert.equal(hold.requestId, 1);
     assert.equal(model.requests[0].answered, false);
     hold.release();
@@ -182,34 +203,34 @@ const rows = [
     hold.release();
     assert.equal(hold.requestId, null);
   } },
-  { name: 'C6, C-I1: close ends a held request unanswered', failures: [], async body(owner, start) {
+  { name: 'C6, C-I1: close ends a held request unanswered', failures: [], async body(owner, start, signal) {
     const model = await start(owner);
     const hold = model.holdNext();
     const answer = ask(model.url);
-    await hold.reached;
+    await heldBy(hold, answer, signal);
     await model.close();
     assert.ok((await answer).error, 'the connection ended without an answer');
     hold.release();
     assertSame(model.requests.map(({ answered, cancelled }) => ({ answered, cancelled })), [{ answered: false, cancelled: true }]);
   } },
-  { name: 'C7: the owner\'s end ends a held request unanswered', failures: [], async body(owner, start) {
+  { name: 'C7: the owner\'s end ends a held request unanswered', failures: [], async body(owner, start, signal) {
     const model = await start(owner);
     const hold = model.holdNext();
     const answer = ask(model.url);
-    await hold.reached;
+    await heldBy(hold, answer, signal);
     return { model, answer };
   }, async afterEnd({ model, answer }) {
     assert.ok((await answer).error, 'the connection ended without an answer');
     assert.equal(model.requests[0].answered, false);
   } },
-  { name: 'two holds in sequence: each request keeps its own id, whichever is released first', failures: [], async body(owner, start) {
+  { name: 'two holds in sequence: each request keeps its own id, whichever is released first', failures: [], async body(owner, start, signal) {
     const model = await start(owner);
     const first = model.holdNext();
     const one = ask(model.url);
-    await first.reached;
+    await heldBy(first, one, signal);
     const second = model.holdNext();
     const two = ask(model.url);
-    await second.reached;
+    await heldBy(second, two, signal);
     assertSame([first.requestId, second.requestId], [1, 2]);
     second.release();
     assert.match((await two).text, /SIMULATION_REPLY_2/);
@@ -228,7 +249,7 @@ const rows = [
   (() => {
     const fault = new Error('the held step failed');
     return { name: 'C8: a fault in the held step, on a live model, fails that entry by its id with a typed 500; the next request is answered',
-      failures: [anInstanceOf(ModelRequestFailed, { request: 1, cause: fault })], async body(owner, start) {
+      failures: [anInstanceOf(ModelRequestFailed, { request: 1, cause: fault })], async body(owner, start, signal) {
         // The owner as it is, except that the one hold holdNext() registers is
         // kept by the test, so it can fail that step while the model is live.
         let keep = false;
@@ -239,7 +260,7 @@ const rows = [
         const hold = model.holdNext();
         keep = false;
         const answering = ask(model.url);
-        await hold.reached;
+        await heldBy(hold, answering, signal);
         assert.equal(hold.requestId, 1);
         assert.equal(stepEnds.length, 1, 'only the step\'s hold is kept');
         stepEnds[0](fault);
@@ -254,8 +275,8 @@ const rows = [
 
 for (const [ownerName, drive] of Object.entries(owners)) {
   for (const row of rows) {
-    test(`${row.name}, under ${ownerName}`, async () => {
-      const { value, returned, failures, phases } = await drive(row.body);
+    test(`${row.name}, under ${ownerName}`, async (t) => {
+      const { value, returned, failures, phases } = await drive(row.body, t.signal);
       // The checks after the end run only on what the body returned, and each
       // failure is kept beside the owner's report rather than instead of it.
       const checks = [];

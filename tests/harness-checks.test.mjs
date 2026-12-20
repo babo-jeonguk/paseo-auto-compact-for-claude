@@ -171,3 +171,23 @@ test('the JUnit counts are the cases it writes: a failed check and a failed rele
   assert.equal(failing, 2);
   assert.match(junit, new RegExp(`<testsuite [^>]*tests="${cases}" failures="${failing}"`));
 });
+
+// XML 1.0 has no form, not even a character reference, for a C0 control other
+// than tab, newline and return, for a lone surrogate, or for U+FFFE and U+FFFF.
+const notXmlChar = /[^\t\n\r\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u;
+
+test('text a runner did not write, such as terminal colours in an error, reaches the JUnit as XML characters and the JSON report as it was', async (t) => {
+  const coloured = '\u001b[31mthe row never scheduled\u001b[0m';
+  const { report, junit } = await loop(t, {
+    setup: async root => { root.add('daemon', () => { throw new Error('the daemon said \u0007'); }); return {}; },
+    checks: [
+      { name: 'skipping \u0001', run: async () => ({ skipped: 'no host \u0008\uFFFF' }) },
+      { name: 'failing', run: async () => { throw new Error(coloured); } },
+    ],
+  });
+  assert.doesNotMatch(junit, notXmlChar);
+  assert.match(junit, /<testcase name="skipping \\u0001"[^>]*><skipped message="no host \\u0008\\uffff"\/>/);
+  assert.match(junit, /\\u001b\[31mthe row never scheduled\\u001b\[0m/);
+  assert.match(junit, /the daemon said \\u0007/);
+  assert.ok(report.checks[1].error.includes(coloured), 'the JSON report keeps the original text');
+});

@@ -468,8 +468,8 @@ test('on Windows a cut\'s force and its wait for the exit share the one cleanup 
   assert.equal(outcome, undefined);
   await timers.tick(1);
   await drained();
-  assert.notEqual(outcome, undefined, 'the stop gives up at the end of the one grace');
-  assert.equal(outcome.at, 2000);
+  // The stop gives up at the end of the one grace, and the command fails for its cut.
+  assertSame(outcome, { at: 2000, error: anInstanceOf(CommandFailed, { cut: 'timeout' }) });
   assertSame(notes, [{ phase: 'stop', name: 'adb', error: anInstanceOf(StopFailed, { what: 'adb' }) }]);
   await running;
 });
