@@ -345,44 +345,58 @@ const unitLiteralRules = [{
   selector: "Literal[value=type(number)]:matches([value=1000], [value=60000], [value=3600000])",
   message: unitLiteral,
 }];
-// A whole number of seconds in milliseconds, in any spelling (5_000, 5e3,
-// 5000.0); the values the unit rule rejects already are left to it.
-const wholeSeconds = "Literal[value=type(number)][raw=/^([1-9][0-9_]*0_?0_?0(\\.0*)?|[1-9]e[3-9])$/i]" +
-  ":not([value=1000]):not([value=60000]):not([value=3600000])";
+// A count of a named duration is a count, not a duration: a whole-seconds
+// literal directly multiplied by an identifier or member property named *_MS,
+// in either order. A whole-seconds literal anywhere else in the value still
+// makes the value a raw duration.
+const namedDuration = ":matches(Identifier[name=/_MS$/], MemberExpression[property.name=/_MS$/])";
+const countDuration = `BinaryExpression[operator='*']:has(> ${namedDuration}) > Literal`;
+// A whole number of seconds in milliseconds, in decimal spellings (5_000, 5e3,
+// 15e3, 50e2, 1e4, 5000.0); hexadecimal, octal, binary and fractional mantissas
+// with exponents (1.5e4) are left to review: no code has them. The values the
+// unit rule rejects already are left to it.
+const wholeSeconds = "Literal[value=type(number)][raw=/^(?:" +
+  "[1-9](?:_?[0-9])*(?:_?0){3}(?:\\.0*)?(?:e\\+?0+)?|" +
+  "[1-9](?:_?[0-9])*(?:_?0){2}(?:\\.0*)?e\\+?0*1|" +
+  "[1-9](?:_?[0-9])*_?0(?:\\.0*)?e\\+?0*2|" +
+  "[1-9](?:_?[0-9])*(?:\\.0*)?e\\+?(?:0*[3-9]|[1-9][0-9]+)" +
+  ")$/i]" +
+  `:not(${countDuration}):not([value=1000]):not([value=60000]):not([value=3600000])`;
 const inDuration = `:not(:function):matches(${wholeSeconds}, :has(${wholeSeconds}))`;
 const durationKey = "/^(timeout|ms|.*(Ms|MS))$/";
 const durationUnitRules = [{
   selector: [
     `VariableDeclarator[id.name=/_MS$/] > ${inDuration}.init`,
-    // bounded's `ms` option is the named-timing rule's already.
-    `Property${writtenAt("key", durationKey)}:not(CallExpression[callee.name='bounded'] > ObjectExpression > Property) > ${inDuration}.value:not(AssignmentPattern)`,
+    // Only bounded's own `ms` option is the named-timing rule's already.
+    `Property${writtenAt("key", durationKey)}:not(CallExpression[callee.name='bounded'] > ` +
+      `ObjectExpression:nth-child(3) > Property${writtenAt("key", "'ms'")}) > ${inDuration}.value:not(AssignmentPattern)`,
     `AssignmentPattern[left.name=${durationKey}] > ${inDuration}.right`,
   ].join(", "),
   message: unitLiteral,
 }];
 
-// Real time reached in server code: a global timer, a timeout signal (also
-// through the global object), or the timer modules imported, re-exported,
-// required or loaded as a built-in by a written name. The global setTimeout and
-// setInterval are their own rule: the one real implementation of Timers is the
-// boundary for them.
-const globalTimer = { selector: globalCall("/^(setTimeout|setInterval)$/"), message: serverRealTime };
+// Real time reached in server code and the suites: a global timer or
+// immediate, a timeout signal, or the timer modules imported, re-exported or
+// loaded as a built-in by a written name. The two groups share the inventory,
+// each with its own boundary's message. The global setTimeout and setInterval
+// are their own rule: the one real implementation of Timers is the boundary
+// for them.
+const realTimeReached = [
+  globalCall("/^(setTimeout|setInterval)$/"),
+  globalCall("/^setImmediate$/"),
+  abortTimeout,
+  `:matches(ImportDeclaration, ExportNamedDeclaration, ExportAllDeclaration)[source.value=${timersModule}]`,
+  timersLoad,
+];
+const globalTimer = { selector: realTimeReached[0], message: serverRealTime };
 const serverRealTimeRules = [globalTimer, {
-  selector: `${globalCall("/^setImmediate$/")}, ` +
-    `${abortTimeout}, ` +
-    `:matches(ImportDeclaration, ExportNamedDeclaration, ExportAllDeclaration)[source.value=${timersModule}], ` +
-    timersLoad,
+  selector: realTimeReached.slice(1).join(", "),
   message: serverRealTime,
 }];
-// The suites wait on real time no more than server code does: a global timer or
-// immediate, a timeout signal, or the timer modules imported, re-exported or
-// loaded reach real time rather than the harness clock they are given.
+// The suites wait on real time no more than server code does: the same ways of
+// reaching it reach real time rather than the harness clock they are given.
 const suiteRealTimeRules = [{
-  selector: `${globalCall("/^(setTimeout|setInterval)$/")}, ` +
-    `${globalCall("/^setImmediate$/")}, ` +
-    `${abortTimeout}, ` +
-    `:matches(ImportDeclaration, ExportNamedDeclaration, ExportAllDeclaration)[source.value=${timersModule}], ` +
-    timersLoad,
+  selector: realTimeReached.join(", "),
   message: harnessClock,
 }];
 
