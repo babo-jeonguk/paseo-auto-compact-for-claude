@@ -105,6 +105,12 @@ async function overlapSettled(f, model, id, held, label) {
 // Paseo batches agent messages per recipient for two seconds. Waiting 750 ms
 // longer shows whether this host delivers one while the compaction runs.
 const AGENT_MESSAGE_BATCH_WAIT_MS = 2 * SECOND_MS + 750;
+// The request an interrupted earlier instance left behind, dated from when the
+// scenario writes it: prepared ten minutes before and expired five minutes
+// before, so the plugin finds it well past its expiry rather than about to
+// expire.
+const LEFT_PREPARED_AGO_MS = 10 * MINUTE_MS;
+const LEFT_EXPIRED_AGO_MS = 5 * MINUTE_MS;
 const replied = (f, id, request, label) => waitFor(async () => (await f.timeline(id)).some(row =>
   row.item.type === 'assistant_message' && row.item.text.includes(`SIMULATION_REPLY_${request.requestId}`)), label, STEP_MS, f.waits);
 
@@ -240,7 +246,8 @@ export const scenarios = [
     async run({ fixture: f, id, baseline }) {
       await f.settings({ idleMinutes: 50 });
       const row = await scheduled(f, id);
-      assert.equal(baseline.dueAt - row.dueAt, 300_000);
+      // The default delay is 55 minutes; 50 moves the due time 5 minutes earlier.
+      assert.equal(baseline.dueAt - row.dueAt, (55 - 50) * MINUTE_MS);
       await f.settings({ threshold: 600_000 });
       const manualId = await f.agent();
       await f.turn(manualId, 'MANUAL_BELOW_THRESHOLD: reply without tools.');
@@ -742,7 +749,7 @@ export const scenarios = [
       assert.equal(fiftyFive.cache.ttlMinutes, 60); assert.equal(fiftyFive.cache.source, 'default');
       await f.settings({ idleMinutes: 50 });
       const fifty = await scheduled(f, context.fallbackId, 'default');
-      assert.equal(fiftyFive.dueAt - fifty.dueAt, 300_000);
+      assert.equal(fiftyFive.dueAt - fifty.dueAt, (55 - 50) * MINUTE_MS);
     },
   },
   {
@@ -809,8 +816,8 @@ export const scenarios = [
       const leave = async () => {
         const ledger = await f.ledger(id);
         const request = { id: randomUUID(), preparation: randomUUID(), launchId, generation: ledger.generation,
-          sessionId: ledger.sessionId, revision: ledger.revision, preparedAt: f.clock.wallNow() - 600_000,
-          expiresAt: f.clock.wallNow() - 300_000, requireCache: false, cacheDeadline: null, clockEpoch: ledger.clockEpoch,
+          sessionId: ledger.sessionId, revision: ledger.revision, preparedAt: f.clock.wallNow() - LEFT_PREPARED_AGO_MS,
+          expiresAt: f.clock.wallNow() - LEFT_EXPIRED_AGO_MS, requireCache: false, cacheDeadline: null, clockEpoch: ledger.clockEpoch,
           status: 'prepared' };
         await writeFile(requestPath, JSON.stringify(request));
         return request;

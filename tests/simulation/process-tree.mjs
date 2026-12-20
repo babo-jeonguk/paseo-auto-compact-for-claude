@@ -161,16 +161,18 @@ function forceWindows(host, child, forceMs) {
 // Stops a child the harness started and resolves its outcome, or rejects with
 // StopFailed. The request and the wait for the exit share `graceMs`; force
 // then runs whatever came before (on POSIX also after a graceful exit, since
-// the group can outlive the child), and the exit is awaited up to `forceMs`.
+// the group can outlive the child), and the force and the wait for the exit
+// share `forceMs`: a taskkill that takes part of it leaves the rest to the wait.
 export async function stopTree(run, name, tracked, { request = null, graceMs = 0, forceMs = FORCE_MS, host = nodeHost } = {}) {
   const child = tracked.child;
   const graceEnds = run.clock.now() + graceMs;
   const outcome = { requested: await ask(run, name, request, graceMs), graceful: false, forced: "skipped", exited: false };
   const graceLeft = graceEnds - run.clock.now();
   outcome.graceful = hasExited(child) || (graceLeft > 0 && await exitedWithin(run, tracked, graceLeft));
+  const forceEnds = run.clock.now() + forceMs;
   if (host.platform !== "win32") outcome.forced = forceGroup(host, tracked.pid);
   else if (!outcome.graceful) outcome.forced = forceWindows(host, child, forceMs);
-  outcome.exited = outcome.graceful || await exitedWithin(run, tracked, forceMs);
+  outcome.exited = outcome.graceful || await exitedWithin(run, tracked, Math.max(0, forceEnds - run.clock.now()));
   if (!outcome.exited) {
     // The child is let go: its pipes are destroyed and its handle unref'd, so
     // the run's process can still exit.

@@ -171,9 +171,10 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
 
   // Stops each process of `owned` not yet stopped, newest first; each attempt
   // is one evidence entry, and a process whose stop failed stays owned.
-  async function stopOwned(start, owned, mode, target, { retryOwn = false } = {}) {
+  async function stopOwned(start, owned, mode, target, { retryOwn = false, ownOnly = false } = {}) {
     const failures = [];
     for (const entry of owned.slice().reverse()) {
+      if (ownOnly && !entry.stopWork) continue;
       // A process with a stop of its own (a late adoption, K5) has that one
       // stop: it is joined, never run beside it, and its failure reaches the
       // owner through that stop. Only the owner's release tries it again.
@@ -537,7 +538,9 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
       if (!owned.some(entry => !entry.stopped) && !stopping) return;
       // Whether the release joins a stop already running: only then may it
       // try again what that stop left owned (I5, I6). A stop it starts itself
-      // is its one attempt.
+      // is its one attempt. A late adoption whose own stop failed was never
+      // tried by the release, so it always gets the release's one attempt
+      // (I6, K5).
       const joining = stopping !== null;
       let failed = null;
       try {
@@ -545,14 +548,12 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
       } catch (error) {
         failed = { error };
       }
-      if (failed === null) return;
-      if (!joining) throw failed.error;
-      // One separately tracked attempt on what is still owned keeps the joined
-      // failure beside its own.
+      const retryAll = failed !== null && joining;
+      // One separately tracked attempt keeps the stop's failure beside its own.
       const retry = await run.start(`release retry of start ${number} of ${adapter.name}`,
-        () => stopOwned(number, owned, {}, null, { retryOwn: true })).wait({ ms: Infinity, clock });
-      if (retry.length > 0) throw failureOf([failed.error, ...retry]);
-      throw failed.error;
+        () => stopOwned(number, owned, {}, null, { retryOwn: true, ownOnly: !retryAll })).wait({ ms: Infinity, clock });
+      const failures = [...(failed === null ? [] : [failed.error]), ...retry];
+      if (failures.length > 0) throw failureOf(failures);
     });
     return instance;
   }
