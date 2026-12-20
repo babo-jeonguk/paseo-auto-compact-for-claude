@@ -349,17 +349,20 @@ const unitLiteralRules = [{
 // literal directly multiplied by an identifier or member property named *_MS,
 // in either order. A whole-seconds literal anywhere else in the value still
 // makes the value a raw duration.
-const namedDuration = ":matches(Identifier[name=/_MS$/], MemberExpression[property.name=/_MS$/])";
+const namedDuration = `:matches(Identifier[name=/_MS$/], MemberExpression${writtenAt("property", "/_MS$/")})`;
 const countDuration = `BinaryExpression[operator='*']:has(> ${namedDuration}) > Literal`;
-// A whole number of seconds in milliseconds, in decimal spellings (5_000, 5e3,
-// 15e3, 50e2, 1e4, 5000.0); hexadecimal, octal, binary and fractional mantissas
-// with exponents (1.5e4) are left to review: no code has them. The values the
-// unit rule rejects already are left to it.
+// A whole number of seconds in milliseconds, in decimal spellings: digits
+// with separators, a fraction of zeros (5000.0, 5_000.0_0) and a non-negative
+// integer exponent (5e3, 15e3, 50e2, 1e4, 1e010). Hexadecimal, octal and
+// binary, negative exponents (50_000e-1), separators inside an exponent and
+// fractional mantissas with exponents (1.5e4) are left to review: no code has
+// them. The values the unit rule rejects already are left to it.
+const zeroFraction = "(?:\\.(?:0(?:_?0)*)?)?";
 const wholeSeconds = "Literal[value=type(number)][raw=/^(?:" +
-  "[1-9](?:_?[0-9])*(?:_?0){3}(?:\\.0*)?(?:e\\+?0+)?|" +
-  "[1-9](?:_?[0-9])*(?:_?0){2}(?:\\.0*)?e\\+?0*1|" +
-  "[1-9](?:_?[0-9])*_?0(?:\\.0*)?e\\+?0*2|" +
-  "[1-9](?:_?[0-9])*(?:\\.0*)?e\\+?(?:0*[3-9]|[1-9][0-9]+)" +
+  `[1-9](?:_?[0-9])*(?:_?0){3}${zeroFraction}(?:e\\+?0+)?|` +
+  `[1-9](?:_?[0-9])*(?:_?0){2}${zeroFraction}e\\+?0*1|` +
+  `[1-9](?:_?[0-9])*_?0${zeroFraction}e\\+?0*2|` +
+  `[1-9](?:_?[0-9])*${zeroFraction}e\\+?0*(?:[3-9]|[1-9][0-9]+)` +
   ")$/i]" +
   `:not(${countDuration}):not([value=1000]):not([value=60000]):not([value=3600000])`;
 const inDuration = `:not(:function):matches(${wholeSeconds}, :has(${wholeSeconds}))`;
