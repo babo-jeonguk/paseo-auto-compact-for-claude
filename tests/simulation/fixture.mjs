@@ -52,6 +52,10 @@ const GRACEFUL_MS = STOP_COMMAND_MS + STOP_REQUEST_MS;
 const CLOSE_MS = CLIENT_CLOSE_MS + 15 * SECOND_MS;
 // How long one `paseo` CLI call may take.
 const CLI_MS = 5 * MINUTE_MS;
+// How long a daemon start may take to listen and accept when its runner names
+// no limit: a fresh daemon on a warm host starts in seconds, and a loaded CI
+// runner is given the rest. Runners on slower paths pass their own.
+const DAEMON_READY_MS = 90 * SECOND_MS;
 
 // A client of the fixture's daemon opened without the proxy is still open
 // when the daemon would be replaced: its URL and credential belong to the
@@ -167,7 +171,7 @@ export function accepting(url, WebSocket, signal) {
 // `launcher({ environment, home, logPath })` gives the launch adapter that
 // replaces `paseo daemon run`, e.g. the desktop app that starts its own daemon.
 export async function startFixture({ scope, root, packaged, cliPackage, appVersion, binary, model, reportDir, webUi = false,
-  install, launcher, providerEnv: extraProviderEnv = {}, readyTimeoutMs = 90 * SECOND_MS,
+  install, launcher, providerEnv: extraProviderEnv = {}, readyTimeoutMs = DAEMON_READY_MS,
   daemonEnv = {}, recoverySettings = {} }) {
   const run = scope.run;
   const requireTools = createRequire(cliPackage);

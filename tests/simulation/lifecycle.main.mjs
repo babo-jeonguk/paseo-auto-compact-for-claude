@@ -44,6 +44,10 @@ const COMPACTION_MS = 2 * MINUTE_MS;
 // How long a one-minute reservation may take to come due and be acted on by
 // the periodic pass: its minute, the pass's period, and the action itself.
 const AUTOMATIC_MS = 100 * SECOND_MS;
+// How long the daemon start may take: the cleanup scenario starts the daemon
+// through an experimental module loader (lifecycle-loader.mjs), which slows a
+// fresh start on a loaded CI runner; every scenario takes the same limit.
+const DAEMON_READY_MS = 3 * MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
 const extra = { version, scenario, requests: [] };
 const scheduled = (fixture, id) => waitFor(async () => { const row = await fixture.row(id); return row.status === 'scheduled' && row.dueAt ? row : null; }, 'scheduled', STEP_MS, fixture.waits);
@@ -171,7 +175,7 @@ await runChecks({
     const marker = join(temp, 'cleanup');
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    const fixture = await startFixture({ scope, root: temp, packaged, cliPackage, appVersion: version, binary, model, reportDir, readyTimeoutMs: 3 * MINUTE_MS,
+    const fixture = await startFixture({ scope, root: temp, packaged, cliPackage, appVersion: version, binary, model, reportDir, readyTimeoutMs: DAEMON_READY_MS,
       daemonEnv: scenario !== 'cleanup' ? {} : { NODE_OPTIONS: `--experimental-loader=${join(here, 'lifecycle-loader.mjs')}`, LIFECYCLE_CLEANUP_MARKER: marker } });
     await fixture.settings({ idleMinutes: 50 });
     return { fixture, model, marker };

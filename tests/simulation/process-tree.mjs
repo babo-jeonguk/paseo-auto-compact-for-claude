@@ -249,9 +249,11 @@ export async function stopPid(run, name, pid, { owned, request = null, graceMs =
 // A command is its process and both its pipes: one deadline (`timeout`) and
 // one caller `signal` cover its spawn, exit and output. An exit with a pipe
 // still open is not success. A cut at either limit stops its tree and gives
-// `forceMs` only as the grace for that cleanup (stopping what is still owned,
-// then waiting for the output to end and destroying its pipes if it does
-// not); a stop that fails is noted to the run at once (phase "stop"), so no
+// `forceMs` only as the one grace for that cleanup (stopping what is still
+// owned, then waiting for the output to end in what is left of it and
+// destroying its pipes if it does not; on Windows a child that already exited
+// no longer names its tree, so no stop is claimed and the held output is the
+// failure); a stop that fails is noted to the run at once (phase "stop"), so no
 // retry of the command and no caller that handles its failure can hide it.
 // Without either limit it runs as long as it needs, its output wait still
 // registered with the run as `output of <name>` while open so a run that ends
@@ -310,8 +312,11 @@ export async function runCommand(run, name, command, args, { input, signal, time
   } catch (error) {
     cause = error;
     cut = error === limit ? "timeout" : "signal";
-    // On a cut, stop what is still owned, then give the output `forceMs` to
-    // end; the pipes the cleanup destroys are no second failure.
+    // On a cut, stop what is still owned, then wait for the output in what is
+    // left of the same `forceMs`: the cleanup has one grace, whatever the
+    // stop's own waits took of it. The pipes the cleanup destroys are no
+    // second failure.
+    const cleanupEnds = run.clock.now() + forceMs;
     for (const [, pipe] of pipes) destroying.add(pipe);
     try {
       await stopTree(run, name, tracked, { graceMs: 0, forceMs, host });
@@ -320,7 +325,7 @@ export async function runCommand(run, name, command, args, { input, signal, time
     }
     const unended = new TimedOut(`output of ${name}`, forceMs);
     try {
-      await outputWork.join({ ms: forceMs, clock: run.clock, deadline: unended });
+      await outputWork.join({ ms: Math.max(0, cleanupEnds - run.clock.now()), clock: run.clock, deadline: unended });
     } catch (error) {
       if (error !== unended) throw error;
       io.push(unended);

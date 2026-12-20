@@ -171,22 +171,37 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
 
   // Stops each process of `owned` not yet stopped, newest first; each attempt
   // is one evidence entry, and a process whose stop failed stays owned.
-  async function stopOwned(start, owned, mode, target) {
+  async function stopOwned(start, owned, mode, target, { retryOwn = false } = {}) {
     const failures = [];
     for (const entry of owned.slice().reverse()) {
-      if (entry.stopped || !await entry.spawned) continue;
-      entry.attempts += 1;
-      const attempt = { start, process: entry.name, attempt: entry.attempts, mode };
-      try {
-        const outcome = await entry.stop({ mode, target });
-        run.evidence.daemonStops.push({ ...attempt, outcome });
-        entry.stopped = true;
-      } catch (error) {
-        run.evidence.daemonStops.push({ ...attempt, error });
-        failures.push(error);
+      // A process with a stop of its own (a late adoption, K5) has that one
+      // stop: it is joined, never run beside it, and its failure reaches the
+      // owner through that stop. Only the owner's release tries it again.
+      if (entry.stopWork) {
+        await entry.stopWork.join({ ms: Infinity, clock });
+        if (!retryOwn) continue;
       }
+      if (entry.stopped || !await entry.spawned) continue;
+      const error = await attemptStop(start, entry, mode, target);
+      if (error !== null) failures.push(error);
     }
     return failures;
+  }
+
+  // One stop attempt of one entry, as one evidence entry: its failure, or null.
+  // A process whose stop failed stays owned.
+  async function attemptStop(start, entry, mode, target) {
+    entry.attempts += 1;
+    const attempt = { start, process: entry.name, attempt: entry.attempts, mode };
+    try {
+      const outcome = await entry.stop({ mode, target });
+      run.evidence.daemonStops.push({ ...attempt, outcome });
+      entry.stopped = true;
+      return null;
+    } catch (error) {
+      run.evidence.daemonStops.push({ ...attempt, error });
+      return error;
+    }
   }
 
   async function start(adapter, { readyMs }) {
@@ -224,8 +239,9 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
 
     // Stops one entry as its own attempt and rejects with its failures.
     async function stopEntry(entry, mode, target) {
-      const failures = await stopOwned(number, [entry], mode, target);
-      if (failures.length > 0) throw failureOf(failures);
+      if (!await entry.spawned) return;
+      const error = await attemptStop(number, entry, mode, target);
+      if (error !== null) throw error;
     }
 
     // An adoption that lands while the start is failing or stopping, or after
@@ -312,11 +328,19 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
     };
     // Offers each unadopted line once, in sequence order; a line stays
     // unadopted until `bound` says it adopted it.
+    // A `bound` that fails for one line is that line's failure: the later
+    // lines are still offered, and every failure is kept (K1, A-I7).
     const offerUnadopted = async ctx => {
       if (!adapter.bound) return;
+      const failures = [];
       for (const line of [...unadopted.values()].sort((a, b) => a.seq - b.seq)) {
-        if (await adapter.bound(line.port, ctx)) unadopted.delete(line.seq);
+        try {
+          if (await adapter.bound(line.port, ctx)) unadopted.delete(line.seq);
+        } catch (error) {
+          failures.push(error);
+        }
       }
+      if (failures.length > 0) throw failureOf(failures);
     };
     // A scan reads new complete lines, then offers each unadopted line once.
     const scan = (name, ctx) => exclusive(name, async () => {
@@ -483,12 +507,9 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
       record.error = cause;
       releases.push(async () => {
         released = true;
-        // A late adoption's own stop ends first, so no process gets two stop
-        // attempts at once; one that failed leaves its entry for this attempt.
-        for (const entry of owned.slice()) {
-          if (entry.stopWork) await entry.stopWork.join({ ms: Infinity, clock });
-        }
-        const left = await stopOwned(number, owned, {}, null);
+        // A late adoption's own stop is joined first, so no process gets two
+        // stop attempts at once; one that failed is tried again here (I6).
+        const left = await stopOwned(number, owned, {}, null, { retryOwn: true });
         if (left.length > 0) throw failureOf(left);
       });
       throw failures.length > 0 ? failureOf([cause, ...failures]) : cause;
@@ -514,18 +535,24 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
     releases.push(async () => {
       released = true;
       if (!owned.some(entry => !entry.stopped) && !stopping) return;
-      let joined;
+      // Whether the release joins a stop already running: only then may it
+      // try again what that stop left owned (I5, I6). A stop it starts itself
+      // is its one attempt.
+      const joining = stopping !== null;
+      let failed = null;
       try {
         await instance.stop();
       } catch (error) {
-        joined = error;
+        failed = { error };
       }
-      if (joined === undefined) return;
-      // A stop the release joined failed: one separately tracked attempt on
-      // what is still owned keeps the joined failure beside it (I5, I6).
-      const retry = await stopOwned(number, owned, {}, null);
-      if (retry.length > 0) throw failureOf([joined, ...retry]);
-      throw joined;
+      if (failed === null) return;
+      if (!joining) throw failed.error;
+      // One separately tracked attempt on what is still owned keeps the joined
+      // failure beside its own.
+      const retry = await run.start(`release retry of start ${number} of ${adapter.name}`,
+        () => stopOwned(number, owned, {}, null, { retryOwn: true })).wait({ ms: Infinity, clock });
+      if (retry.length > 0) throw failureOf([failed.error, ...retry]);
+      throw failed.error;
     });
     return instance;
   }
