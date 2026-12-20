@@ -8,6 +8,7 @@ import { inspect } from 'node:util';
 import { HoldAlreadyArmed, ModelRequestFailed, startModel } from './simulation/model.mjs';
 import { MissingDependency, runHarness } from './simulation/scope.mjs';
 import { failureOf } from '../shared/wait-all.ts';
+import { changes } from './support/changes.ts';
 import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 import { fakeHarnessClock } from './support/timers.ts';
@@ -92,23 +93,30 @@ const ask = (url, body = { model: 'claude-sonnet-4-6[1m]', messages: [{ role: 'u
     body: typeof body === 'string' ? body : JSON.stringify(body) })
     .then(async response => ({ status: response.status, text: await response.text() }), error => ({ error }));
 
-// Waits until the request `answer` takes `hold`. A request that settles first
-// fails the row with what it got, rather than waiting for a hold it will never
-// take; a test that ends first (its timeout aborts `signal`) fails it too. The
-// body then throws, so the driver still ends the owner and closes the model.
+// Waits until the request `answer` takes `hold`, on the state each of them
+// leaves. A request that settles first fails the row with what it got, rather
+// than waiting for a hold it will never take; a test that ends first (its
+// timeout aborts `signal`) fails it too. The body then throws, so the driver
+// still ends the owner and closes the model.
 async function heldBy(hold, answer, signal) {
-  let leave;
-  const ended = new Promise((resolve, reject) => {
-    leave = () => { reject(signal.reason); };
-    if (signal.aborted) leave();
-    else signal.addEventListener('abort', leave, { once: true });
-  });
-  const early = answer.then(outcome => assert.fail(`the request settled before it took the hold: ${inspect(outcome)}`));
+  const seen = changes();
+  let took = false, early, broken;
+  const changed = () => { seen.changed(); };
+  const failed = error => { broken = error; changed(); };
+  hold.reached.then(() => { took = true; changed(); }).catch(failed);
+  answer.then(outcome => { early = { outcome }; changed(); }).catch(failed);
+  signal.addEventListener('abort', changed);
   try {
-    await Promise.race([hold.reached, early, ended]);
+    await seen.until(() => {
+      if (broken !== undefined) throw broken;
+      return took || early !== undefined || signal.aborted;
+    });
   } finally {
-    signal.removeEventListener('abort', leave);
+    signal.removeEventListener('abort', changed);
   }
+  if (took) return;
+  if (signal.aborted) throw signal.reason;
+  assert.fail(`the request settled before it took the hold: ${inspect(early.outcome)}`);
 }
 
 // A process stand-in for a run made in a test: nothing it records ends the test.
