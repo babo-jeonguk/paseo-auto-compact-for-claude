@@ -1116,6 +1116,18 @@ test('product code, scripts and the suites write a duration where one goes throu
       'function wait(limitMs = 10_000) {}',
       'const wait = ({ timeout = 30_000 } = {}) => timeout;',
       'function stop({ ms = 1_000_000 }) {}',
+      // Every decimal spelling of a whole number of seconds, an integer exponent included.
+      'const STEP_MS = 15e3;',
+      'const STEP_MS = 50e2;',
+      'const STEP_MS = 5E3;',
+      'const STEP_MS = 1e4;',
+      'const STEP_MS = 5_000.00;',
+      // A raw addend beside a count of a named duration is still a raw duration.
+      'const LONG_MS = 3 * STEP_MS + 5_000;',
+      'const LONG_MS = 2000 * STEP_MS + 5_000;',
+      'start({ timeoutMs: 5_000 + 2000 * POLL_MS });',
+      // Only bounded's own `ms` is the named-timing rule's.
+      "bounded('close', work, { ms: CLOSE_MS, graceMs: 5_000, clock });",
     ]) flags(file, code, /CODING_STANDARDS\.md "Named timings"/);
     for (const code of [
       'const STEP_MS = 5 * SECOND_MS;',
@@ -1130,6 +1142,12 @@ test('product code, scripts and the suites write a duration where one goes throu
       'const big = 10_000_000;',
       "const flag = { timeout: '30' };",
       'function page(size = 2000) {}',
+      // A count multiplied by a named duration, in either order, is a count.
+      'const LONG_MS = 2000 * STEP_MS;',
+      'const LONG_MS = STEP_MS * 3000;',
+      'start({ timeoutMs: 5000 * POLL_MS });',
+      'const STEP_MS = 25e2;',
+      'const STEP_MS = 5e2;',
     ]) passes(file, code);
   }
   passes('shared/units.ts', 'export const SECOND_MS = 1000; export const MINUTE_MS = 60 * SECOND_MS;');
@@ -1170,6 +1188,36 @@ test('the suites wait on real time only through the harness clock', () => {
   for (const code of ['setTimeout(fire, POLL_MS);', 'const signal = AbortSignal.timeout(STEP_MS);',
     "import { setTimeout as sleep } from 'node:timers/promises';"])
     passes('tests/simulation/real-clock.mjs', code);
+});
+
+// Server code and the suites read real time through one boundary each, from
+// one inventory of the ways real time is reached: every form either rule
+// knows is a finding in both, each with its own boundary's message.
+test('server code and the suites reject the same ways of reaching real time', () => {
+  const forms = [
+    'setTimeout(fire, POLL_MS);',
+    'setInterval(tick, TICK_MS);',
+    'new setTimeout(fire, POLL_MS);',
+    'globalThis.setTimeout(fire, POLL_MS);',
+    "global['setInterval'](tick, TICK_MS);",
+    'AbortSignal.timeout(REGISTRY_TIMEOUT_MS);',
+    "AbortSignal['timeout'](REGISTRY_TIMEOUT_MS);",
+    'globalThis.AbortSignal.timeout(REGISTRY_TIMEOUT_MS);',
+    "globalThis['AbortSignal'][`timeout`](REGISTRY_TIMEOUT_MS);",
+    "import { setTimeout } from 'node:timers/promises';",
+    "import timers from 'timers';",
+    "export { setTimeout } from 'node:timers/promises';",
+    "export * from 'timers';",
+    "await import('node:timers');",
+    "process.getBuiltinModule('node:timers/promises');",
+    "process['getBuiltinModule'](`timers`);",
+    "require('node:timers');",
+  ];
+  for (const code of forms) {
+    flags('server/a.ts', code, /CODING_STANDARDS\.md "Decisions apart from effects"/);
+    flags('tests/simulation/a.mjs', code, /the harness clock/);
+    flags('tests/e2e/a.mjs', code, /the harness clock/);
+  }
 });
 
 test('the timing rule leaves unit tests alone', () => {

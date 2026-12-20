@@ -308,29 +308,132 @@ test('a command that times out or is interrupted is stopped, and fails with that
   assertSame(await interrupted, anInstanceOf(CommandFailed, { cut: 'signal', cause: reason }));
 });
 
-test('output a descendant still holds open fails the command at the output limit, and destroying it leaves nothing registered', async () => {
+// A command is its process and both its pipes: one limit (`timeout`) and one
+// signal cover them from spawn to the end of its output. A child that exits 0
+// while a descendant holds a pipe open has not ended.
+const exitHolding = (child, key = 'stdout') => {
+  child.exitCode = 0;
+  child.emit('exit', 0, null);
+  for (const other of ['stdout', 'stderr']) if (other !== key) child[other].end();
+};
+
+test('a command\'s limit covers its output: a descendant holding a pipe is cut at that limit, its group stopped, partial output kept', async () => {
+  const drained = drainer();
+  const { run, host, timers, works, notes } = setup();
+  host.kill = (pid, signal) => {
+    host.kills.push([pid, signal, timers.now()]);
+    if (signal === 'SIGKILL') host.children[0].stdout.end();
+  };
+  let outcome;
+  const running = runCommand(run, 'adb', 'adb', ['logcat', '-d'], { timeout: 1000, forceMs: 5000, host })
+    .then(() => assert.fail('the command did not end within its limit'), error => { outcome = { error, at: timers.now() }; });
+  await timers.tick(0);
+  const child = host.children[0];
+  child.stdout.write('partial');
+  await timers.tick(400);
+  exitHolding(child);
+  await drained();
+  await timers.tick(599);
+  await drained();
+  assert.equal(outcome, undefined, 'the exit starts no fresh limit');
+  assert.deepEqual(host.kills, []);
+  await timers.tick(1);
+  await drained();
+  assert.deepEqual(host.kills, [[-1000, 'SIGKILL', 1000]], 'the group outlives its leader and is stopped');
+  await running;
+  assertSame(outcome, { at: 1000, error: anInstanceOf(CommandFailed, { code: 0, signal: null, stdout: 'partial', stderr: '',
+    cut: 'timeout', cause: anInstanceOf(TimedOut, { what: 'adb', ms: 1000 }), io: undefined }) });
+  await drained();
+  assert.deepEqual(works.open(), []);
+  assert.deepEqual(notes, []);
+});
+
+test('a caller\'s signal covers the output too: an abort after the exit stops the group at once', async () => {
+  const drained = drainer();
+  const { run, host, timers } = setup();
+  host.kill = (pid, signal) => {
+    host.kills.push([pid, signal, timers.now()]);
+    if (signal === 'SIGKILL') host.children[0].stdout.end();
+  };
+  const controller = new AbortController();
+  const reason = new Interrupted('SIGINT');
+  let outcome;
+  const running = runCommand(run, 'git', 'git', ['status'], { signal: controller.signal, forceMs: 5000, host })
+    .then(() => assert.fail('the command was interrupted'), error => { outcome = error; });
+  await timers.tick(0);
+  host.children[0].stdout.write('On branch');
+  exitHolding(host.children[0]);
+  await timers.tick(10_000);
+  assert.deepEqual(host.kills, []);
+  controller.abort(reason);
+  await drained();
+  assert.deepEqual(host.kills, [[-1000, 'SIGKILL', 10_000]]);
+  await running;
+  assertSame(outcome, anInstanceOf(CommandFailed, { code: 0, stdout: 'On branch', cut: 'signal', cause: reason, io: undefined }));
+});
+
+test('without a limit or a signal, a command waits for its output as long as it needs, named while it is open', async () => {
+  const drained = drainer();
+  const { run, host, timers, works } = setup();
+  let ended = false;
+  const running = runCommand(run, 'gradle', 'gradle', ['assemble'], { host, forceMs: 1000 })
+    .finally(() => { ended = true; });
+  await timers.tick(0);
+  const child = host.children[0];
+  exitHolding(child);
+  await drained();
+  await timers.tick(60 * 60_000);
+  await drained();
+  assert.equal(ended, false);
+  assert.deepEqual(host.kills, []);
+  assert.deepEqual(works.open().map(({ name }) => name), ['output of gradle']);
+  child.stdout.end('BUILD SUCCESSFUL');
+  assert.deepEqual(await running, { stdout: 'BUILD SUCCESSFUL', stderr: '' });
+  await drained();
+  assert.deepEqual(works.open(), []);
+});
+
+test('output the cut does not release is let go after the cleanup grace: the held output is the one failure, its destroyed pipe is not a second', async () => {
   const drained = drainer();
   const { run, host, timers, works } = setup();
   let outcome;
-  const running = runCommand(run, 'gradle', 'gradle', ['assemble'], { host, forceMs: 1000 })
-    .then(() => assert.fail('output that did not end fails the command'), error => { outcome = { error, at: timers.now() }; });
+  const running = runCommand(run, 'adb', 'adb', ['shell'], { timeout: 1000, forceMs: 1000, host })
+    .then(() => assert.fail('the command did not end within its limit'), error => { outcome = { error, at: timers.now() }; });
   await timers.tick(0);
   const child = host.children[0];
-  child.exitCode = 0;
-  child.emit('exit', 0, null);
-  // A descendant holds stdout: it neither ends nor closes.
-  child.stderr.end();
+  await timers.tick(400);
+  exitHolding(child);
   await drained();
+  await timers.tick(600);
+  await drained();
+  assert.deepEqual(host.kills, [[-1000, 'SIGKILL']]);
   await timers.tick(999);
   await drained();
-  assert.equal(outcome, undefined);
+  assert.equal(outcome, undefined, 'the cleanup has its grace');
   await timers.tick(1);
   await running;
-  assertSame(outcome, { at: 1000, error: anInstanceOf(CommandFailed, { code: 0, cause: undefined, cut: undefined,
-    io: anInstanceOf(TimedOut, { what: 'output of gradle', ms: 1000 }) }) });
+  assertSame(outcome, { at: 2000, error: anInstanceOf(CommandFailed, { code: 0, cut: 'timeout',
+    cause: anInstanceOf(TimedOut, { what: 'adb', ms: 1000 }), io: anInstanceOf(TimedOut, { what: 'output of adb', ms: 1000 }) }) });
   assert(child.stdout.destroyed);
   await drained();
   assert.deepEqual(works.open(), [], 'the destroyed pipe settles the output wait');
+});
+
+test('on Windows a cut after the child exited cannot reach its tree: no taskkill on the exited pid, and the held output fails after the grace', async () => {
+  const calls = [];
+  const { run, host, timers } = setup({ platform: 'win32', spawnSync: (command, args) => { calls.push([command, ...args]); return { status: 0 }; } });
+  let outcome;
+  const running = runCommand(run, 'npm pack', 'npm.cmd pack --json', [], { shell: true, timeout: 1000, forceMs: 1000, host })
+    .then(() => assert.fail('the command did not end within its limit'), error => { outcome = { error, at: timers.now() }; });
+  await timers.tick(0);
+  await timers.tick(400);
+  exitHolding(host.children[0]);
+  await timers.tick(600);
+  await timers.tick(1000);
+  await running;
+  assert.deepEqual(calls, [], 'an exited child\'s pid no longer names its tree');
+  assertSame(outcome, { at: 2000, error: anInstanceOf(CommandFailed, { code: 0, cut: 'timeout',
+    cause: anInstanceOf(TimedOut, { what: 'npm pack', ms: 1000 }), io: anInstanceOf(TimedOut, { what: 'output of npm pack', ms: 1000 }) }) });
 });
 
 test('a pipe that closes before its end fails the command at once as incomplete output, and nothing stays registered', async () => {

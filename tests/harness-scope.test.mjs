@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 import { DeadlineExceeded, Stopped } from '../server/deadline.ts';
-import { Interrupted, Leaked, RunEnded, RunEndedHolding, TimedOut, bounded, pause, reported, runHarness, waitFor } from './simulation/scope.mjs';
+import { Interrupted, Leaked, MissingDependency, RunEnded, RunEndedHolding, TimedOut, bounded, pause, reported, runHarness, waitFor } from './simulation/scope.mjs';
 import { EndedHolding } from './support/gate.ts';
 import { TrackedAfterRelease, Unsettled, trackedWorks } from './support/tracked.ts';
 import { existsSync } from 'node:fs';
@@ -237,6 +237,32 @@ test('B12: a removal of the root that does not end is named by the watchdog, and
   await done;
 });
 
+test('B13: a signal after the run committed to removing its root is late: the removal goes on, the run is not interrupted, and stderr says so', async (t) => {
+  const drained = drainer();
+  const cleanup = cleanupScope(t);
+  const removing = held(cleanup);
+  const rooted = held(cleanup);
+  let root;
+  const { done, host, published } = start(async s => {
+    root = await s.run.tempRoot('compact-run-test-');
+    cleanup.defer(() => removeFolder(root));
+    rooted.resolve();
+  }, { remove: async path => { await removing.promise; await removeFolder(path); } });
+  await rooted.promise;
+  await drained();
+  host.emit('SIGINT');
+  removing.resolve();
+  const outcome = await done;
+  assertSame(summary(outcome), { result: 'passed', interrupted: null, failures: [] });
+  assert.equal(outcome.root, undefined);
+  assert.equal(existsSync(root), false);
+  assertSame(published, [outcome]);
+  assert.equal(host.errors.length, 1);
+  assert.match(host.errors[0], /SIGINT/);
+  assert.match(host.errors[0], /late/);
+  assert.deepEqual(host.exits, [0]);
+});
+
 test('work left behind at a deadline is not followed: its own failure is noted, the abort it honours is not', async (t) => {
   const timers = fakeTimers();
   const notes = [];
@@ -363,16 +389,17 @@ test('a signal after the reports are written exits at once with 130', async () =
 });
 
 // Every wait and the run itself read time from the clock they are given: one
-// started without it fails at once and starts nothing.
-test('a wait or a run started without a clock throws a TypeError and starts nothing', async () => {
+// started without it fails at once, naming the clock, and starts nothing.
+test('a wait or a run started without a clock throws a missing clock and starts nothing', async () => {
   let started = false;
   const work = async () => { started = true; };
   const owner = trackedWorks({ note: () => {}, clock: fakeTimers() });
-  await assert.rejects(bounded('step', work, { ms: 1000, owner }), TypeError);
-  await assert.rejects(waitFor(work, 'row', 1000, { owner }), TypeError);
-  await assert.rejects(pause(1000, {}), TypeError);
+  const noClock = sameAs(anInstanceOf(MissingDependency, { dependency: 'clock' }));
+  await assert.rejects(bounded('step', work, { ms: 1000, owner }), noClock);
+  await assert.rejects(waitFor(work, 'row', 1000, { owner }), noClock);
+  await assert.rejects(pause(1000, {}), noClock);
   const host = fakeProcess();
-  await assert.rejects(runHarness(work, { process: host, publish: () => {} }), TypeError);
+  await assert.rejects(runHarness(work, { process: host, publish: () => {} }), noClock);
   assert.equal(started, false);
   assert.deepEqual(host.exits, []);
 });

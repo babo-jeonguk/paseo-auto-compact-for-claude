@@ -69,7 +69,3 @@ test('the simulation model registers the port it bound', async (t) => {
   const model = await startModel({ owner: cleanupScope(t), clock: fakeHarnessClock(), ports });
   assert.deepEqual(ports.ports.map(({ port }) => port), [portOf(model.url)]);
 });
-
-test('the simulation model needs its ports given', async (t) => {
-  await assert.rejects(startModel({ owner: cleanupScope(t), clock: fakeHarnessClock() }), TypeError);
-});

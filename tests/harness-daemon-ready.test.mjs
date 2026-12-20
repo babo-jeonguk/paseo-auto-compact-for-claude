@@ -8,6 +8,7 @@ import { createServer, Socket } from 'node:net';
 import { once } from 'node:events';
 import WebSocket from 'ws';
 import { accepting } from './simulation/fixture.mjs';
+import { sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 
 const coded = (code) => Object.assign(new Error(code), { code });
@@ -47,4 +48,16 @@ test('any other connect failure is the probe\'s own', async () => {
   const failure = coded('EACCES');
   await assert.rejects(accepting('ws://127.0.0.1:1/ws', failingWith(failure), new AbortController().signal),
     error => error === failure);
+});
+
+test('a probe whose signal has already aborted rejects with its reason and opens no socket', async () => {
+  let opened = 0;
+  const Counting = class extends failingWith(coded('ECONNREFUSED')) {
+    constructor(url) { super(url); opened += 1; }
+  };
+  const controller = new AbortController();
+  const reason = new Error('the start is failing');
+  controller.abort(reason);
+  await assert.rejects(accepting('ws://127.0.0.1:1/ws', Counting, controller.signal), sameAs(reason));
+  assert.equal(opened, 0);
 });

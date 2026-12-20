@@ -11,8 +11,9 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { DAEMON_POLL_MS, DaemonNotReady, DaemonUnowned, daemonOwner, listeningPort, logFiles } from './simulation/daemon.mjs';
+import { DAEMON_POLL_MS, DRAIN_SCAN_MS, DaemonNotReady, DaemonUnowned, daemonOwner, listeningPort, logFiles } from './simulation/daemon.mjs';
 import { waitAll } from '../shared/wait-all.ts';
+import { StopFailed } from './simulation/process-tree.mjs';
 import { Interrupted, TimedOut } from './simulation/scope.mjs';
 import { drainer } from './support/drained.ts';
 import { held } from './support/gate.ts';
@@ -528,6 +529,178 @@ test('bound: the newest line is ready only once the adapter adopted its daemon; 
   assertSame(offered, [40151, 40151, 40151, 40152]);
   assertSame(f.run.evidence.daemonStarts[0].unadopted, [40152]);
   assertSame(f.run.evidence.daemonStops.map(({ process }) => process), ['app daemon', 'fake daemon']);
+});
+
+// C2': the start's foreground signal reaches the adapter's callbacks while it
+// launches and waits; the terminal ones (quit, the wind's bound, stops) run on
+// their own limits, without it.
+test('C2\': launch and a bound offered while waiting get the start\'s signal; quit and a bound offered by a stop get none', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40161, 'accept');
+  const gone = { kill: () => { throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' }); } };
+  const seen = [];
+  const starting = f.owner.start(f.adapter({
+    launch: async ctx => { seen.push(['launch', ctx.signal]); await f.adapter().launch(ctx); await f.write(listening(40161)); },
+    bound: async (port, ctx) => {
+      seen.push([`bound ${port}`, ctx.signal]);
+      ctx.adoptPid(`app daemon ${port}`, port, { owned: async () => true, host: gone });
+      return true;
+    },
+    quit: async ctx => { seen.push(['quit', ctx.signal]); },
+  }), { readyMs: 10_000 });
+  await f.drained();
+  await f.step();
+  const instance = await starting;
+  await f.write(listening(40162));
+  await instance.stop();
+  assertSame(seen.map(([step]) => step), ['launch', 'bound 40161', 'quit', 'bound 40162']);
+  const [[, launching], [, waiting], [, quitting], [, winding]] = seen;
+  assert.ok(launching instanceof AbortSignal);
+  assert.equal(waiting, launching, 'one foreground signal for the start');
+  assert.equal(launching.aborted, false, 'a start that became ready does not abort its foreground signal');
+  assert.equal(quitting, undefined);
+  assert.equal(winding, undefined);
+});
+
+test('C2\': a failing start aborts its foreground signal with its cause before its quit, which gets none', async (t) => {
+  const f = await setup(t);
+  const seen = [];
+  const starting = watch(f.owner.start(f.adapter({
+    launch: async ctx => { seen.push(['launch', ctx.signal]); await f.adapter().launch(ctx); },
+    quit: async ctx => { seen.push(['quit', ctx.signal, seen[0][1]?.aborted]); },
+  }), { readyMs: 1000 }));
+  await f.drained();
+  await f.step(7);
+  await f.drained();
+  assertSame(starting.error, anInstanceOf(DaemonNotReady, { reason: 'deadline' }));
+  const [[, launching], [, quitting, abortedAtQuit]] = seen;
+  assert.equal(abortedAtQuit, true, 'the foreground is revoked before the wind');
+  assert.equal(launching.reason, starting.error);
+  assert.equal(quitting, undefined);
+});
+
+// C5': each start has one scanner. A scan reads the new complete lines, then
+// offers each unadopted line once; a scan asked for while one runs waits
+// behind it. Counts the offers running at once.
+const offers = () => {
+  const seen = { active: 0, most: 0, offered: [] };
+  seen.enter = port => { seen.active += 1; seen.most = Math.max(seen.most, seen.active); seen.offered.push(port); };
+  seen.leave = () => { seen.active -= 1; };
+  return seen;
+};
+
+test('K2, K4: a failing start\'s drain waits behind the open scan, then reads, offers each unadopted line once and probes it', async (t) => {
+  const f = await setup(t);
+  const firstOffer = held(f.cleanup);
+  const seen = offers();
+  const starting = watch(f.owner.start(f.adapter({
+    launch: async ctx => { await f.adapter().launch(ctx); await f.write(listening(40171)); },
+    bound: async port => {
+      seen.enter(port);
+      try {
+        if (seen.offered.length === 1) await firstOffer.promise;
+        return false;
+      } finally { seen.leave(); }
+    },
+  }), { readyMs: 1000 }));
+  await f.drained();
+  await f.step();
+  await f.write(listening(40172));
+  await f.step(7);
+  assert.equal(starting.settled, false, 'the drain is queued behind the open scan');
+  assertSame(seen.offered, [40171]);
+  firstOffer.resolve();
+  await f.drained();
+  await f.step();
+  assertSame(starting.error, anInstanceOf(DaemonNotReady, { reason: 'deadline' }));
+  assert.equal(seen.most, 1, 'no two scans of one start overlap');
+  assertSame(seen.offered, [40171, 40171, 40172], 'the drain offers each unadopted line once, in its order');
+  assertSame(f.probed, [40171, 40172], 'a failed start probes the lines it never adopted');
+  assertSame(f.run.evidence.daemonStarts[0].unadopted, [40171, 40172]);
+});
+
+test('S7: a failed start\'s unadopted line that accepts is a daemon it does not own, beside its cause', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40175, 'accept');
+  const starting = watch(f.owner.start(f.adapter({
+    launch: async ctx => { await f.adapter().launch(ctx); await f.write(listening(40175)); },
+    bound: async () => false,
+  }), { readyMs: 1000 }));
+  await f.drained();
+  await f.step(8);
+  await f.drained();
+  assertSame(starting.error, anInstanceOf(AggregateError, { errors: [anInstanceOf(DaemonNotReady, { reason: 'deadline' }),
+    anInstanceOf(DaemonUnowned, { port: 40175 })] }));
+  assertSame(f.run.evidence.daemonStarts[0].unadopted, [40175]);
+});
+
+test('K4, K5: a drain still behind the open scan at its limit names it; the scan that ends later still drains, and a late adoption gets its own stop', async (t) => {
+  const f = await setup(t);
+  const firstOffer = held(f.cleanup);
+  const stuck = new Error('not this daemon anymore');
+  // A fake pid table where every pid is alive, so each stop asks whose it is.
+  const alive = { kill: () => true };
+  const seen = offers();
+  const starting = watch(f.owner.start(f.adapter({
+    launch: async ctx => { await f.adapter().launch(ctx); await f.write(listening(40176)); },
+    bound: async (port, ctx) => {
+      seen.enter(port);
+      try {
+        if (seen.offered.length === 1) await firstOffer.promise;
+        ctx.adoptPid(`app daemon ${port}`, port, { owned: async () => { throw stuck; }, host: alive });
+        return true;
+      } finally { seen.leave(); }
+    },
+  }), { readyMs: 1000 }));
+  await f.drained();
+  await f.step();
+  await f.write(listening(40177));
+  await f.step(7);
+  await f.clock.tick(DRAIN_SCAN_MS);
+  await f.drained();
+  assertSame(starting.error, anInstanceOf(AggregateError, { errors: [anInstanceOf(DaemonNotReady, { reason: 'deadline' }),
+    anInstanceOf(TimedOut, { ms: DRAIN_SCAN_MS })] }));
+  assertSame(f.notes, []);
+  firstOffer.resolve();
+  await f.drained();
+  await f.step();
+  assert.equal(seen.most, 1);
+  assertSame(seen.offered, [40176, 40177], 'the queued drain offers only the line not adopted yet');
+  assertSame(f.run.evidence.daemonStops.filter(({ process }) => process.startsWith('app daemon')).map(({ process, attempt }) => [process, attempt]),
+    [['app daemon 40176', 1], ['app daemon 40177', 1]], 'each late adoption is stopped at once');
+  assertSame(f.notes.map(({ error }) => error), [anInstanceOf(StopFailed, { what: 'app daemon 40176' }), anInstanceOf(StopFailed, { what: 'app daemon 40177' })],
+    'each late stop that fails reaches the owner once');
+  await f.drained();
+  assertSame(f.works.open(), []);
+});
+
+test('I5, I6: the owner\'s release that joins a stop which then fails keeps that failure and makes one more attempt on what is still owned', async (t) => {
+  for (const retryFails of [false, true]) {
+    const f = await setup(t);
+    f.answers.set(40178, 'accept');
+    const firstStop = held(f.cleanup);
+    const stuck = new Error('still running'), stillStuck = new Error('still running again');
+    let attempts = 0;
+    const starting = f.owner.start(f.adapter({ launch: async ctx => {
+      await ctx.spawn('fake daemon', 'paseo', [], { host: f.host }, { critical: true, stop: async tracked => {
+        attempts += 1;
+        if (attempts === 1) { await firstStop.promise; throw stuck; }
+        if (retryFails) throw stillStuck;
+        tracked.child.finish(0);
+        return { exited: true };
+      } });
+      await f.write(listening(40178));
+    } }), { readyMs: 10_000 });
+    await f.drained();
+    const instance = await starting;
+    const stopping = instance.stop().then(() => assert.fail('the stop failed'), error => error);
+    const releasing = f.releases[0].release().then(() => assert.fail('the release keeps the failure it joined'), error => error);
+    await f.drained();
+    firstStop.resolve();
+    assert.equal(await stopping, stuck);
+    assertSame(await releasing, retryFails ? anInstanceOf(AggregateError, { errors: [stuck, stillStuck] }) : stuck);
+    assertSame(f.run.evidence.daemonStops.map(({ process, attempt }) => [process, attempt]), [['fake daemon', 1], ['fake daemon', 2]]);
+  }
 });
 
 test('the default files seam reads the real log: a missing log is empty, and a read starts at its offset', async (t) => {
