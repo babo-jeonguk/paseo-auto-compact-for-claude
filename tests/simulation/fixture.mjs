@@ -256,11 +256,16 @@ export async function startFixture({ scope, root, packaged, cliPackage, appVersi
   // log of its own for each start, which is where it logs the port it bound.
   const spawned = logPath => ({
     name: 'paseo daemon run', log: logPath,
-    // Its launch opens the log for writing, which empties it, so a log reused
-    // from an earlier run is read from its start.
-    logOrigin: () => 0,
+    // A start's log begins empty: the origin empties it before the start reads
+    // anything, so a log reused from an earlier run is read from its start,
+    // and a log that cannot be emptied fails the start before any old line is
+    // read. The launch appends to what the origin emptied.
+    logOrigin: () => {
+      closeSync(openSync(logPath, 'w'));
+      return 0;
+    },
     async launch(ctx) {
-      const log = openSync(logPath, 'w');
+      const log = openSync(logPath, 'a');
       try {
         await ctx.spawn('fixture daemon', process.execPath, ['--no-maglev', paseoBin, 'daemon', 'run', '--home', home],
           { env: { ...environment, ...daemonEnv }, stdio: ['ignore', log, log], windowsHide: true },

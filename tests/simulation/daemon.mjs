@@ -12,7 +12,9 @@
 // What a start launches varies (the seam): an adapter
 // `{ name, log, logOrigin(), launch(ctx), ready?(signal), bound?(port, ctx), quit?(ctx) }`.
 // - `log` is the file the start's daemon logs to.
-// - `logOrigin()` is the byte offset where this start's lines begin.
+// - `logOrigin()` is the byte offset where this start's lines begin, true
+//   before the start reads anything: an adapter whose launch would empty the
+//   log empties it here, so a failed launch leaves no earlier run's lines.
 // - `launch(ctx)` starts the processes through `ctx.spawn(name, command, args,
 //   options, { critical, stop })`, which owns a process before it returns:
 //   `critical` says its exit fails a start still waiting, and `stop(tracked,

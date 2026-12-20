@@ -25,8 +25,6 @@ const option = (name, fallback) => {
 const version = option('--paseo', '0.16.2');
 const cliAlias = paseoPackages.get(version);
 assert(cliAlias, `Unsupported Paseo lifecycle version: ${version}`);
-const cliPackage = require.resolve(`${cliAlias}/package.json`);
-const binary = join(dirname(require.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)), process.platform === 'win32' ? 'claude.exe' : 'claude');
 const scenario = process.argv[2];
 assert(new Set(['reload', 'automatic', 'cleanup']).has(scenario),
   'Usage: node --no-maglev tests/simulation/lifecycle.mjs <reload|automatic|cleanup>');
@@ -172,6 +170,10 @@ const checks = {
 await runChecks({
   name: `lifecycle ${scenario}`, reportDir, clock, extra, rootPrefix: 'paseo-lifecycle-',
   async setup(scope, { temp, packaged }) {
+    // The tools are found here, inside the loop, so one that is missing is
+    // this run's setup failure in its report.
+    const cliPackage = require.resolve(`${cliAlias}/package.json`);
+    const binary = join(dirname(require.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)), process.platform === 'win32' ? 'claude.exe' : 'claude');
     const marker = join(temp, 'cleanup');
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;

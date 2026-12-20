@@ -278,9 +278,12 @@ export async function runCommand(run, name, command, args, { input, signal, time
   const io = [];
   // The pipes `runCommand` destroys itself: their close says nothing about the output.
   const destroying = new Set();
-  // Each pipe settles one observation on the first of its end, error or close.
-  // The listeners are attached before the exit is awaited, so an early error has one.
-  const outputEnded = waitAll(pipes.map(([key, pipe]) => new Promise(resolve => {
+  // One observation of a stream: it settles on the first of `done` (a pipe's
+  // end, the input's finish), an error or a close, which `closed` judges.
+  // Every error is the command's input or output failure, also one after the
+  // observation settled, until the verdict. The listeners are attached before
+  // the exit is awaited, so an early error has one.
+  const observe = (stream, done, closed) => new Promise(resolve => {
     let settled = false;
     const settle = push => {
       if (settled) return;
@@ -288,22 +291,26 @@ export async function runCommand(run, name, command, args, { input, signal, time
       push?.();
       resolve();
     };
-    pipe.once("end", () => settle());
-    pipe.once("error", error => settle(() => io.push(error)));
-    pipe.once("close", () => settle(() => {
-      if (!destroying.has(pipe)) io.push(new OutputIncomplete(name, key));
-    }));
+    stream.once(done, () => settle());
+    stream.on("error", error => { io.push(error); settle(); });
+    stream.once("close", () => settle(closed));
+  });
+  const outputEnded = waitAll(pipes.map(([key, pipe]) => observe(pipe, "end", () => {
+    if (!destroying.has(pipe)) io.push(new OutputIncomplete(name, key));
   })));
   const output = () => Object.fromEntries(["stdout", "stderr"].map(key => {
     const bytes = Buffer.concat(chunks[key]);
     return [key, encoding === "buffer" ? bytes : bytes.toString("utf8")];
   }));
-  child.stdin?.on("error", error => { io.push(error); });
-  child.stdin?.end(input);
+  // The input is part of the command's lifetime as its output is, so a
+  // failure to write it is the command's wherever it falls against the exit.
+  const { stdin } = child;
+  const inputEnded = stdin ? observe(stdin, "finish") : undefined;
+  stdin?.end(input);
 
-  // The output wait is one tracked work of the run, open from its start to
-  // its end, so a run that ends while it is open names it.
-  const outputWork = run.start(`output of ${name}`, () => outputEnded);
+  // The output wait, with the input's, is one tracked work of the run, open
+  // from its start to its end, so a run that ends while it is open names it.
+  const outputWork = run.start(`output of ${name}`, () => waitAll(inputEnded ? [inputEnded, outputEnded] : [outputEnded]));
   const limit = new TimedOut(name, timeout);
   const deadlineAt = timeout === Infinity ? Infinity : startedAt + timeout;
   const remaining = () => (deadlineAt === Infinity ? Infinity : Math.max(0, deadlineAt - run.clock.now()));
@@ -331,6 +338,7 @@ export async function runCommand(run, name, command, args, { input, signal, time
     } catch (error) {
       if (error !== unended) throw error;
       io.push(unended);
+      stdin?.destroy();
       for (const [, pipe] of pipes) {
         destroying.add(pipe);
         pipe.destroy();

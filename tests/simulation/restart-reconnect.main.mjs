@@ -37,10 +37,6 @@ const run = part => suite === 'all' || suite === part || suite === 'restart' && 
   suite === 'graceful-recovery' && part === 'recovery' || suite === 'forced-interrupted' && part === 'interrupted';
 const tools = createRequire(join(resolve(option('--tools', here)), 'package.json'));
 const nativeTools = createRequire(join(here, 'package.json'));
-// A tools folder made for one version holds the plain package; the pinned tools hold an alias.
-const cliPackage = resolveCli(tools, version, { prefer: 'plain' });
-const binary = join(dirname(nativeTools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
-  process.platform === 'win32' ? 'claude.exe' : 'claude');
 const reportDir = resolve(option('--report-dir', join(plugin, 'test-results', `restart-reconnect-${version}`)));
 // The run's clock: every wait, stamp and duration of this run reads it.
 const clock = realClock;
@@ -326,6 +322,12 @@ if (run('browser')) checks.push({ name: 'disconnect removes stale countdown; rec
 await runChecks({
   name: 'restart-reconnect', reportDir, clock, extra, rootPrefix: 'paseo-restart-reconnect-',
   async setup(scope, { temp, packaged }) {
+    // The tools are found here, inside the loop, so one that is missing is
+    // this run's setup failure in its report. A tools folder made for one
+    // version holds the plain package; the pinned tools hold an alias.
+    const cliPackage = resolveCli(tools, version, { prefer: 'plain' });
+    const binary = join(dirname(nativeTools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
+      process.platform === 'win32' ? 'claude.exe' : 'claude');
     await scope.use('native slot', () => acquireNativeSlot(clock), (release, { failed }) => (failed ? undefined : release()));
     if (run('interrupted') || run('recovery')) assert.equal(process.platform, 'linux',
       'This restart suite distinguishes Linux graceful shutdown and process-group SIGKILL; use --suite browser|hooks on other systems');

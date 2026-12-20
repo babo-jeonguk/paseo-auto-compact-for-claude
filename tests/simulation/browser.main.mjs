@@ -21,7 +21,6 @@ if (process.argv.includes('--help')) {
 const value=(name, fallback)=>{const at=process.argv.indexOf(name); return at<0 ? fallback : process.argv[at+1];};
 const playwright=value('--playwright'), executablePath=value('--browser');
 assert(playwright && executablePath, 'Specify --playwright /path/to/playwright-core/index.mjs and --browser /path/to/chromium');
-const { chromium }=await import(pathToFileURL(resolve(playwright)));
 const req=createRequire(join(plugin,'tests/simulation/package.json'));
 const version=value('--paseo','0.16.2');
 const alias=paseoPackages.get(version);
@@ -49,9 +48,14 @@ const control = (page, name) => page.getByTestId(CONTROL_IDS[name]);
 await runChecks({
   name: 'browser', reportDir, clock, extra, rootPrefix: 'paseo-ui-validation-',
   async setup(scope, { temp, packaged }) {
+    // The tools are found here, inside the loop, so one that is missing is
+    // this run's setup failure in its report.
+    const { chromium }=await import(pathToFileURL(resolve(playwright)));
+    const cliPackage=req.resolve(`${alias}/package.json`);
+    const binary=join(req.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`),process.platform === 'win32' ? '../claude.exe' : '../claude');
     const model=await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    const fixture=await startFixture({scope,root:temp,packaged,cliPackage:req.resolve(`${alias}/package.json`),appVersion:version,binary:join(req.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`),process.platform === 'win32' ? '../claude.exe' : '../claude'),model,reportDir,webUi:true});
+    const fixture=await startFixture({scope,root:temp,packaged,cliPackage,appVersion:version,binary,model,reportDir,webUi:true});
     const id=await fixture.agent('claude', { ownWorkspace: true }); await fixture.turn(id,'UI_READY: reply without tools.');
     await waitFor(async()=> (await fixture.row(id)).status==='scheduled', 'UI reservation', STEP_MS, fixture.waits);
     // The run owns the signals, so the browser's own handlers stay off.
