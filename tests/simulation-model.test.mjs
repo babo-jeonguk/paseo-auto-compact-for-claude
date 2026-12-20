@@ -134,14 +134,15 @@ const owners = {
       try { await end(); } catch (error) { failures = error instanceof AggregateError ? error.errors : [error]; }
     }
     if (broken !== null) throw failureOf([broken, ...failures]);
-    return { value, failures };
+    return { value, returned: true, failures };
   },
   'the run': async body => {
-    let value;
+    let value, returned = false;
     const outcome = await underRun(async run => {
       value = await body(run, on => startModel({ owner: on, clock: run.clock, ports: run }));
+      returned = true;
     });
-    return { value, failures: outcome.failures.map(({ error }) => error), phases: outcome.failures.map(({ phase }) => phase) };
+    return { value, returned, failures: outcome.failures.map(({ error }) => error), phases: outcome.failures.map(({ phase }) => phase) };
   },
 };
 
@@ -254,11 +255,16 @@ const rows = [
 for (const [ownerName, drive] of Object.entries(owners)) {
   for (const row of rows) {
     test(`${row.name}, under ${ownerName}`, async () => {
-      const { value, failures, phases } = await drive(row.body);
-      if (row.afterEnd) await row.afterEnd(value);
-      assertSame(failures, row.failures);
+      const { value, returned, failures, phases } = await drive(row.body);
+      // The checks after the end run only on what the body returned, and each
+      // failure is kept beside the owner's report rather than instead of it.
+      const checks = [];
+      const check = async step => { try { await step(); } catch (error) { checks.push(error); } };
+      if (row.afterEnd && returned) await check(() => row.afterEnd(value));
+      await check(() => assertSame(failures, row.failures));
       // Every failure the model makes is a tracked work's, noted to the run (Table W7).
-      if (phases) assertSame(phases, row.failures.map(() => 'tracked'));
+      if (phases) await check(() => assertSame(phases, row.failures.map(() => 'tracked')));
+      if (checks.length > 0) throw failureOf(checks);
     });
   }
 }

@@ -766,6 +766,27 @@ test('K1, A-I7: a bound that fails for one line still has every later line offer
   assertSame(f.run.evidence.daemonStarts[0].unadopted, [40191]);
 });
 
+test('I6, K5: a late adoption whose own stop failed gets one attempt from the owner\'s release', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40183, 'accept');
+  const stuck = new Error('not this daemon anymore');
+  let asked = 0;
+  // A fake pid table where every pid is alive, so each stop asks whose it is.
+  const alive = { kill: () => true };
+  const owned = async () => { asked += 1; if (asked === 1) throw stuck; return false; };
+  const starting = f.owner.start(f.adapter({
+    launch: async ctx => { await f.adapter().launch(ctx); await f.write(listening(40183)); },
+    quit: async ctx => { ctx.adoptPid('late daemon', 4003, { owned, host: alive }); },
+  }), { readyMs: 10_000 });
+  await f.drained();
+  const instance = await starting;
+  await instance.stop();
+  assertSame(f.notes.map(({ error }) => error), [anInstanceOf(StopFailed, { what: 'late daemon' })], 'the own stop\'s failure reaches the owner once');
+  await f.releases[0].release();
+  assertSame(f.run.evidence.daemonStops.filter(({ process }) => process === 'late daemon').map(({ attempt, error }) => [attempt, error === undefined]),
+    [[1, false], [2, true]]);
+});
+
 test('the default files seam reads the real log: a missing log is empty, and a read starts at its offset', async (t) => {
   const folder = await cleanupScope(t).folder('compact-daemon-log-');
   const path = join(folder, 'daemon.log');

@@ -446,6 +446,34 @@ test('a cut\'s cleanup has one grace: the time its child takes to exit comes out
   await running;
 });
 
+test('on Windows a cut\'s force and its wait for the exit share the one cleanup grace', async () => {
+  const drained = drainer();
+  const calls = [];
+  const { run, host, timers, notes } = setup({ platform: 'win32', spawnSync: (command, args, options) => {
+    calls.push([command, options.timeout]);
+    // taskkill takes 600 ms of the grace and the child survives it.
+    timers.stepClock(600);
+    return { status: 0 };
+  } });
+  host.kill = () => true;
+  let outcome;
+  const running = runCommand(run, 'adb', 'adb.exe', ['logcat'], { timeout: 1000, forceMs: 1000, host })
+    .then(() => assert.fail('the command did not end within its limit'), error => { outcome = { error, at: timers.now() }; });
+  await timers.tick(0);
+  await timers.tick(1000);
+  await drained();
+  assert.deepEqual(calls, [['taskkill', 1000]]);
+  await timers.tick(399);
+  await drained();
+  assert.equal(outcome, undefined);
+  await timers.tick(1);
+  await drained();
+  assert.notEqual(outcome, undefined, 'the stop gives up at the end of the one grace');
+  assert.equal(outcome.at, 2000);
+  assertSame(notes, [{ phase: 'stop', name: 'adb', error: anInstanceOf(StopFailed, { what: 'adb' }) }]);
+  await running;
+});
+
 test('on Windows a cut after the child exited cannot reach its tree: no taskkill on the exited pid, and the held output fails after the grace', async () => {
   const drained = drainer();
   const calls = [];

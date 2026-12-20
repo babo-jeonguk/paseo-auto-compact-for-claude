@@ -1116,7 +1116,12 @@ test('product code, scripts and the suites write a duration where one goes throu
       'function wait(limitMs = 10_000) {}',
       'const wait = ({ timeout = 30_000 } = {}) => timeout;',
       'function stop({ ms = 1_000_000 }) {}',
-      // Every decimal spelling of a whole number of seconds, an integer exponent included.
+      // A default under a written duration key, renamed to a local name of its own.
+      'function stop({ timeout: limit = 5000 }) {}',
+      "const { 'ms': wait = 5_000 } = options;",
+      'function wait({ graceMs: grace = 10_000 }) {}',
+      // The decimal spellings lint reads: digits with separators, a fraction of zeros,
+      // and a non-negative integer exponent written without separators.
       'const STEP_MS = 15e3;',
       'const STEP_MS = 50e2;',
       'const STEP_MS = 5E3;',
