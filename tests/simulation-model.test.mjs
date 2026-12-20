@@ -87,36 +87,34 @@ for (const missing of ['owner', 'clock', 'ports']) {
 }
 
 // A request to the model that resolves with its status and text, or with the
-// failure of a connection the model ended unanswered.
-const ask = (url, body = { model: 'claude-sonnet-4-6[1m]', messages: [{ role: 'user', content: 'BASELINE' }] }) =>
-  fetch(`${url}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' },
+// failure of a connection the model ended unanswered. The whole request, its
+// answer read included, is the test's: when the test ends (its timeout aborts
+// `signal`) the request rejects with that end, never as an unanswered one, so
+// a row waiting on it fails and the driver still ends the owner.
+const ask = (url, signal, body = { model: 'claude-sonnet-4-6[1m]', messages: [{ role: 'user', content: 'BASELINE' }] }) =>
+  fetch(`${url}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, signal,
     body: typeof body === 'string' ? body : JSON.stringify(body) })
-    .then(async response => ({ status: response.status, text: await response.text() }), error => ({ error }));
+    .then(async response => ({ status: response.status, text: await response.text() }), error => {
+      if (signal.aborted) throw signal.reason;
+      return { error };
+    });
 
 // Waits until the request `answer` takes `hold`, on the state each of them
 // leaves. A request that settles first fails the row with what it got, rather
-// than waiting for a hold it will never take; a test that ends first (its
-// timeout aborts `signal`) fails it too. The body then throws, so the driver
-// still ends the owner and closes the model.
-async function heldBy(hold, answer, signal) {
+// than waiting for a hold it will never take, and so does one the test's end
+// rejected (see ask). The body then throws, so the driver still ends the owner
+// and closes the model.
+async function heldBy(hold, answer) {
   const seen = changes();
   let took = false, early, broken;
-  const changed = () => { seen.changed(); };
-  const failed = error => { broken = error; changed(); };
-  hold.reached.then(() => { took = true; changed(); }).catch(failed);
-  answer.then(outcome => { early = { outcome }; changed(); }).catch(failed);
-  signal.addEventListener('abort', changed);
-  try {
-    await seen.until(() => {
-      if (broken !== undefined) throw broken;
-      return took || early !== undefined || signal.aborted;
-    });
-  } finally {
-    signal.removeEventListener('abort', changed);
-  }
-  if (took) return;
-  if (signal.aborted) throw signal.reason;
-  assert.fail(`the request settled before it took the hold: ${inspect(early.outcome)}`);
+  const failed = error => { broken = error; seen.changed(); };
+  hold.reached.then(() => { took = true; seen.changed(); }).catch(failed);
+  answer.then(outcome => { early = { outcome }; seen.changed(); }).catch(failed);
+  await seen.until(() => {
+    if (broken !== undefined) throw broken;
+    return took || early !== undefined;
+  });
+  if (!took) assert.fail(`the request settled before it took the hold: ${inspect(early.outcome)}`);
 }
 
 // A process stand-in for a run made in a test: nothing it records ends the test.
@@ -175,7 +173,7 @@ const owners = {
 };
 
 // Table C, one row set for both owners: `body(owner, start, signal)` drives the model
-// (`signal` is the test's, for heldBy)
+// (`signal` is the test's, for every request it makes)
 // and may give a value for `afterEnd(value)`, checked once the owner has ended; `failures` is
 // what the owner must report.
 const rows = [
@@ -188,19 +186,19 @@ const rows = [
     const model = await start(owner);
     const hold = model.holdNext();
     assert.equal(hold.requestId, null);
-    const answer = ask(model.url);
-    await heldBy(hold, answer, signal);
+    const answer = ask(model.url, signal);
+    await heldBy(hold, answer);
     assert.equal(hold.requestId, 1);
     assert.equal(model.requests[0].answered, false);
     hold.release();
     assert.equal((await answer).status, 200);
     assert.equal(model.requests[0].answered, true);
   } },
-  { name: 'C3: a hold released before any request arrives lets the next request pass at once', failures: [], async body(owner, start) {
+  { name: 'C3: a hold released before any request arrives lets the next request pass at once', failures: [], async body(owner, start, signal) {
     const model = await start(owner);
     const hold = model.holdNext();
     hold.release();
-    assert.equal((await ask(model.url)).status, 200);
+    assert.equal((await ask(model.url, signal)).status, 200);
     assert.equal(hold.requestId, 1);
   } },
   { name: 'C5, C9: an armed hold is disarmed by close, and close and release again do nothing', failures: [], async body(owner, start) {
@@ -214,8 +212,8 @@ const rows = [
   { name: 'C6, C-I1: close ends a held request unanswered', failures: [], async body(owner, start, signal) {
     const model = await start(owner);
     const hold = model.holdNext();
-    const answer = ask(model.url);
-    await heldBy(hold, answer, signal);
+    const answer = ask(model.url, signal);
+    await heldBy(hold, answer);
     await model.close();
     assert.ok((await answer).error, 'the connection ended without an answer');
     hold.release();
@@ -224,8 +222,8 @@ const rows = [
   { name: 'C7: the owner\'s end ends a held request unanswered', failures: [], async body(owner, start, signal) {
     const model = await start(owner);
     const hold = model.holdNext();
-    const answer = ask(model.url);
-    await heldBy(hold, answer, signal);
+    const answer = ask(model.url, signal);
+    await heldBy(hold, answer);
     return { model, answer };
   }, async afterEnd({ model, answer }) {
     assert.ok((await answer).error, 'the connection ended without an answer');
@@ -234,11 +232,11 @@ const rows = [
   { name: 'two holds in sequence: each request keeps its own id, whichever is released first', failures: [], async body(owner, start, signal) {
     const model = await start(owner);
     const first = model.holdNext();
-    const one = ask(model.url);
-    await heldBy(first, one, signal);
+    const one = ask(model.url, signal);
+    await heldBy(first, one);
     const second = model.holdNext();
-    const two = ask(model.url);
-    await heldBy(second, two, signal);
+    const two = ask(model.url, signal);
+    await heldBy(second, two);
     assertSame([first.requestId, second.requestId], [1, 2]);
     second.release();
     assert.match((await two).text, /SIMULATION_REPLY_2/);
@@ -246,9 +244,9 @@ const rows = [
     assert.match((await one).text, /SIMULATION_REPLY_1/);
   } },
   { name: 'C11: a body that is not JSON makes no entry and gets a typed 500, and the failure is noted',
-    failures: [anInstanceOf(ModelRequestFailed, { request: 'r1' })], async body(owner, start) {
+    failures: [anInstanceOf(ModelRequestFailed, { request: 'r1' })], async body(owner, start, signal) {
       const model = await start(owner);
-      const answer = await ask(model.url, '{not json');
+      const answer = await ask(model.url, signal, '{not json');
       assert.equal(answer.status, 500);
       assert.equal(JSON.parse(answer.text).type, 'error');
       assert.equal(failureType(answer), 'simulation_model_failure');
@@ -267,8 +265,8 @@ const rows = [
         keep = true;
         const hold = model.holdNext();
         keep = false;
-        const answering = ask(model.url);
-        await heldBy(hold, answering, signal);
+        const answering = ask(model.url, signal);
+        await heldBy(hold, answering);
         assert.equal(hold.requestId, 1);
         assert.equal(stepEnds.length, 1, 'only the step\'s hold is kept');
         stepEnds[0](fault);
@@ -276,7 +274,7 @@ const rows = [
         assert.equal(answer.status, 500);
         assert.equal(failureType(answer), 'simulation_model_failure');
         assertSame(model.requests.map(({ id, answered, failed }) => ({ id, answered, failed })), [{ id: 1, answered: false, failed: true }]);
-        assert.equal((await ask(model.url)).status, 200, 'the model still answers');
+        assert.equal((await ask(model.url, signal)).status, 200, 'the model still answers');
       } };
   })(),
 ];

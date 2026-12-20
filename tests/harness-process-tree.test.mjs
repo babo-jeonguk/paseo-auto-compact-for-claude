@@ -4,7 +4,7 @@
 // Driven through a fake host; one real detached child pins the POSIX group path.
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import { test } from 'node:test';
 import { CommandFailed, OutputIncomplete, StopFailed, exitedOnItsOwn, runCommand, spawnTracked, stopPid, stopTree } from './simulation/process-tree.mjs';
 import { realClock } from './simulation/real-clock.mjs';
@@ -280,6 +280,30 @@ test('a command whose stdin fails fails, even when it exits 0, with the failure 
   host.children[0].stdin.destroy(broken);
   host.children[0].finish(0);
   await assert.rejects(running, sameAs(anInstanceOf(CommandFailed, { code: 0, cause: undefined, cut: undefined, io: broken })));
+});
+
+test('a command\'s input is part of its lifetime: a write that fails after the exit and the output still fails the command', async () => {
+  const drained = drainer();
+  const { run, host, timers } = setup();
+  // The child's stdin takes the input and holds the write until the test settles it.
+  let written;
+  const spawn = host.spawn;
+  host.spawn = (...args) => {
+    const child = spawn(...args);
+    child.stdin = new Writable({ write: (chunk, encoding, done) => { written = done; } });
+    return child;
+  };
+  const broken = coded('EPIPE');
+  let outcome;
+  const running = runCommand(run, 'avdmanager', 'avdmanager', ['create', 'avd'], { input: 'no\n', timeout: 60_000, host })
+    .then(value => { outcome = { value }; }, error => { outcome = { error }; });
+  await timers.tick(0);
+  host.children[0].finish(0);
+  await drained();
+  assert.equal(outcome, undefined, 'the command waits for its input as for its output');
+  written(broken);
+  await running;
+  assertSame(outcome, { error: anInstanceOf(CommandFailed, { code: 0, cause: undefined, cut: undefined, io: broken }) });
 });
 
 test('a command that times out or is interrupted is stopped, and fails with that reason as its cause', async () => {

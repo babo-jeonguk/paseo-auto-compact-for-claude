@@ -34,3 +34,25 @@ for (const [entry, flags] of [...entries, ...focused])
     const { stdout } = await scope.run(process.execPath, [...flags, join(plugin, entry), '--help'], { timeout: 30_000 });
     assert.ok(stdout.trim().length > 0, `${entry} prints how to run it`);
   });
+
+// A tool a focused runner cannot find fails its setup inside the check loop,
+// like any other setup failure: the run writes its report, which names the
+// failure, runs no check, and the process exits 1. The report folder is the
+// test's own, so no earlier report can stand in for it.
+const unfound = [
+  ['tests/simulation/browser.mjs', folder => ['--playwright', join(folder, 'absent', 'index.mjs'), '--browser', join(folder, 'absent-chromium'),
+    '--report-dir', folder], folder => join(folder, 'browser-0.16.2'), /absent/],
+  ['tests/simulation/restart-reconnect.mjs', folder => ['--tools', folder, '--suite', 'completed', '--report-dir', folder], folder => folder, /ToolsAbsent/],
+];
+for (const [entry, args, reportOf, cause] of unfound)
+  test(`${entry} reports a tool it cannot find as its setup failure`, async (t) => {
+    const scope = cleanupScope(t);
+    const folder = await scope.folder('compact-entry-tools-');
+    const failed = await scope.run(process.execPath, ['--no-maglev', join(plugin, entry), ...args(folder)], { timeout: 60_000 })
+      .then(() => assert.fail(`${entry} succeeded without its tool`), error => error);
+    assert.equal(failed.code, 1);
+    const report = JSON.parse(await readFile(join(reportOf(folder), 'report.json'), 'utf8'));
+    assert.deepEqual(report.failures.map(({ phase }) => phase), ['setup']);
+    assert.match(report.failures[0].error, cause);
+    assert.ok(report.checks.length > 0 && report.checks.every(({ result }) => result === 'not-run'), 'no check ran');
+  });
