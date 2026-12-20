@@ -67,6 +67,17 @@ export class OutputIncomplete extends Error {
   }
 }
 
+// The input a command was given is not known written whole: its stdin closed
+// before the write finished, with no error of its own.
+export class InputIncomplete extends Error {
+  name = "InputIncomplete";
+
+  constructor(what) {
+    super(`Input of ${what} closed before it was written whole`);
+    this.what = what;
+  }
+}
+
 // Whether a command ended on its own: a CommandFailed with its own numeric
 // exit code and no cut or input/output failure beside it.
 export const exitedOnItsOwn = error => error instanceof CommandFailed &&
@@ -276,7 +287,7 @@ export async function runCommand(run, name, command, args, { input, signal, time
   const pipes = [["stdout", child.stdout], ["stderr", child.stderr]].filter(([, pipe]) => pipe);
   for (const [key, pipe] of pipes) pipe.on("data", chunk => { chunks[key].push(Buffer.from(chunk)); });
   const io = [];
-  // The pipes `runCommand` destroys itself: their close says nothing about the output.
+  // The streams `runCommand` destroys itself: their close says nothing about the input or output.
   const destroying = new Set();
   // One observation of a stream: it settles on the first of `done` (a pipe's
   // end, the input's finish), an error or a close, which `closed` judges.
@@ -305,7 +316,11 @@ export async function runCommand(run, name, command, args, { input, signal, time
   // The input is part of the command's lifetime as its output is, so a
   // failure to write it is the command's wherever it falls against the exit.
   const { stdin } = child;
-  const inputEnded = stdin ? observe(stdin, "finish") : undefined;
+  // A close before the write finished is incomplete input, when there was
+  // input to write.
+  const inputEnded = stdin ? observe(stdin, "finish", () => {
+    if (input !== undefined && !destroying.has(stdin)) io.push(new InputIncomplete(name));
+  }) : undefined;
   stdin?.end(input);
 
   // The output wait, with the input's, is one tracked work of the run, open
@@ -327,6 +342,7 @@ export async function runCommand(run, name, command, args, { input, signal, time
     // second failure.
     const cleanupEnds = run.clock.now() + forceMs;
     for (const [, pipe] of pipes) destroying.add(pipe);
+    if (stdin) destroying.add(stdin);
     try {
       await stopTree(run, name, tracked, { graceMs: 0, forceMs, host });
     } catch (stopError) {

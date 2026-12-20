@@ -1,5 +1,5 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { paseoPackages } from './paseo-versions.mjs';
 import { runCommand } from './process-tree.mjs';
@@ -75,6 +75,12 @@ export class ToolsAbsent extends Error {
     this.causes = causes;
   }
 }
+
+// The native Claude Code executable a tools folder holds for this host: its
+// platform package `@anthropic-ai/claude-code-<platform>-<arch>`, found
+// through that folder's `require`.
+export const claudeIn = requireTools => join(dirname(requireTools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
+  process.platform === 'win32' ? 'claude.exe' : 'claude');
 
 // The path of the `package.json` of the Paseo CLI for `version` in a tools
 // folder, through that folder's `require`. The pinned tools install each

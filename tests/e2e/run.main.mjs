@@ -9,6 +9,7 @@ import { access, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runChecks } from '../simulation/checks.mjs';
+import { claudeIn } from '../simulation/execution.mjs';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { requiredCapabilities } from '../simulation/paseo-versions.mjs';
@@ -225,8 +226,7 @@ await runChecks({
     extra.paseo = JSON.parse(await readFile(cliPackage, 'utf8')).version;
     assert.equal(extra.paseo, PASEO);
     let binary = arg('--claude');
-    if (!binary) binary = join(dirname(tools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
-      process.platform === 'win32' ? 'claude.exe' : 'claude');
+    if (!binary) binary = claudeIn(tools);
     await access(binary);
     const version = (name, command) => runCommand(scope.run, name, command, ['--version'], { timeout: VERSION_MS, signal: scope.signal });
     extra.claude = (await version('claude --version', binary)).stdout.trim();

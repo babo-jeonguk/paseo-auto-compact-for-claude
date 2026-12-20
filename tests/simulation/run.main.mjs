@@ -8,7 +8,7 @@ import { startFixture } from './fixture.mjs';
 import { startModel } from './model.mjs';
 import { scenarios } from './scenarios.mjs';
 import { checkPluginReports, stderrOf } from '../e2e/common.mjs';
-import { ToolsAbsent, acquireNativeSlot, requireClaudeVersion, requireMatch, resolveCli } from './execution.mjs';
+import { ToolsAbsent, acquireNativeSlot, claudeIn, requireClaudeVersion, requireMatch, resolveCli } from './execution.mjs';
 import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
 import { paseoPackages, requiredCapabilities } from './paseo-versions.mjs';
@@ -83,11 +83,7 @@ await runChecks({
     extra.paseo = JSON.parse(await readFile(cliPackage, 'utf8')).version;
     assert.equal(extra.paseo, paseoRequested, 'Resolved Paseo version does not match the requested version');
     let binary = value('--claude', process.env.SIMULATION_CLAUDE_BINARY);
-    if (!binary) {
-      const vendor = `@anthropic-ai/claude-code-${process.platform}-${process.arch}`;
-      const location = dirname(requireTools.resolve(`${vendor}/package.json`));
-      binary = join(location, process.platform === 'win32' ? 'claude.exe' : 'claude');
-    }
+    if (!binary) binary = claudeIn(requireTools);
     binary = resolve(binary); await access(binary);
     extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: VERSION_MS, signal: scope.signal })).stdout.trim();
     if (expectedClaude !== undefined) requireClaudeVersion(extra.claude, expectedClaude);

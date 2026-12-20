@@ -11,6 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { runChecks } from '../simulation/checks.mjs';
+import { claudeIn } from '../simulation/execution.mjs';
 import { WaitTimedOut, startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { hasExited, runCommand, spawnTracked, stopTree } from '../simulation/process-tree.mjs';
@@ -338,8 +339,7 @@ await runChecks({
     extra.paseo = JSON.parse(await readFile(cliPackage, 'utf8')).version;
     assert.equal(extra.paseo, PASEO);
     let binary = arg('--claude');
-    if (!binary) binary = join(dirname(tools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
-      process.platform === 'win32' ? 'claude.exe' : 'claude');
+    if (!binary) binary = claudeIn(tools);
     await access(binary);
     const version = (name, command, args, env) =>
       runCommand(scope.run, name, command, args, { env, timeout: VERSION_MS, signal: scope.signal });

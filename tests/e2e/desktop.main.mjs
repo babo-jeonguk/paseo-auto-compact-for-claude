@@ -16,6 +16,7 @@ import { exitedOnItsOwn, hasExited, pidAlive as alive, runCommand, stopTree } fr
 import { realClock } from '../simulation/real-clock.mjs';
 import { TimedOut, bounded } from '../simulation/scope.mjs';
 import { runChecks } from '../simulation/checks.mjs';
+import { claudeIn } from '../simulation/execution.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
@@ -404,8 +405,7 @@ await runChecks({
       { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, timeout: RUNTIME_QUERY_MS, signal: scope.signal })).stdout);
     extra.electron = runtime.electron; extra.electronNode = runtime.node;
     let binary = arg('--claude');
-    if (!binary) binary = join(dirname(tools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
-      isWin ? 'claude.exe' : 'claude');
+    if (!binary) binary = claudeIn(tools);
     await access(binary);
     extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: VERSION_MS, signal: scope.signal })).stdout.trim();
     extra.playwright = JSON.parse(await readFile(tools.resolve('playwright-core/package.json'), 'utf8')).version;

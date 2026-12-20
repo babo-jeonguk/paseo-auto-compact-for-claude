@@ -419,7 +419,7 @@ const definiteRules = [{
 
 // The real clock and a random number in server code: the wall and elapsed
 // clock, and `Math.random` called or taken as a value, by name or through the
-// global object with a written key. The plugin's entry point wires the real
+// global object with a written key. The plugin's entry point wires the wall
 // clock in, and server/deadline.ts reads elapsed time for the real Timers.
 const realClockRules = clockRules(ambient);
 const randomSelector = `MemberExpression${globalObject("Math")}${writtenKey("random")}`;
@@ -768,10 +768,11 @@ export const projectRules = [
     // The plugin's server entry point wires real time in: its timers and its
     // wall clock are options it defaults to the one real implementation, so it
     // waits on time only through them, and it combines server work and throws
-    // as server code does.
+    // as server code does. It reads no elapsed time: that is the server timers
+    // file's (server/deadline.ts).
     files: ["index.server.ts"],
     rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...serverRealTimeRules,
-      ...combinatorRules,
+      realClockRules[1], ...combinatorRules,
       ...plainErrorRules, ...definiteRules, ...droppedErrorRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules,
       ...fileSystemRules] },
   },

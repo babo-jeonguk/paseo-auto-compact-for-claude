@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runChecks } from './checks.mjs';
+import { claudeIn } from './execution.mjs';
 import { startFixture, waitFor } from './fixture.mjs';
 import { startModel } from './model.mjs';
 import { realClock } from './real-clock.mjs';
@@ -52,7 +53,7 @@ await runChecks({
     // this run's setup failure in its report.
     const { chromium }=await import(pathToFileURL(resolve(playwright)));
     const cliPackage=req.resolve(`${alias}/package.json`);
-    const binary=join(req.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`),process.platform === 'win32' ? '../claude.exe' : '../claude');
+    const binary=claudeIn(req);
     const model=await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     const fixture=await startFixture({scope,root:temp,packaged,cliPackage,appVersion:version,binary,model,reportDir,webUi:true});

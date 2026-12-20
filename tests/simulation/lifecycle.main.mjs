@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID, createHash } from 'node:crypto';
 import { runChecks } from './checks.mjs';
+import { claudeIn } from './execution.mjs';
 import { notYetWritten, startFixture, waitFor } from './fixture.mjs';
 import { realClock } from './real-clock.mjs';
 import { startModel } from './model.mjs';
@@ -173,7 +174,7 @@ await runChecks({
     // The tools are found here, inside the loop, so one that is missing is
     // this run's setup failure in its report.
     const cliPackage = require.resolve(`${cliAlias}/package.json`);
-    const binary = join(dirname(require.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)), process.platform === 'win32' ? 'claude.exe' : 'claude');
+    const binary = claudeIn(require);
     const marker = join(temp, 'cleanup');
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;

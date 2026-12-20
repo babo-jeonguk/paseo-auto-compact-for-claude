@@ -10,7 +10,7 @@ import { notYetWritten, startFixture, waitFor } from './fixture.mjs';
 import { startModel } from './model.mjs';
 import { withUiSession } from './ui.mjs';
 import { connectionProxy } from './proxy.mjs';
-import { acquireNativeSlot, resolveCli } from './execution.mjs';
+import { acquireNativeSlot, claudeIn, resolveCli } from './execution.mjs';
 import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
 import { bounded } from './scope.mjs';
@@ -37,6 +37,8 @@ const run = part => suite === 'all' || suite === part || suite === 'restart' && 
   suite === 'graceful-recovery' && part === 'recovery' || suite === 'forced-interrupted' && part === 'interrupted';
 const tools = createRequire(join(resolve(option('--tools', here)), 'package.json'));
 const nativeTools = createRequire(join(here, 'package.json'));
+const executablePath = option('--browser');
+if (run('browser')) assert(executablePath, 'Specify --browser /path/to/chromium for rendered reconnect tests');
 const reportDir = resolve(option('--report-dir', join(plugin, 'test-results', `restart-reconnect-${version}`)));
 // The run's clock: every wait, stamp and duration of this run reads it.
 const clock = realClock;
@@ -242,10 +244,7 @@ if (run('recovery')) checks.push({ name: `ordinary running work is automatically
 // The browser checks share one page on one conversation: the first opens it on
 // the run's root scope, with the proxy it connects through.
 async function openBrowser(context, root) {
-  const executablePath = option('--browser');
-  assert(executablePath, 'Specify --browser /path/to/chromium for rendered reconnect tests');
-  const loaded = await import(pathToFileURL(nativeTools.resolve('playwright-core')));
-  const { chromium } = loaded.chromium ? loaded : loaded.default;
+  const { chromium } = context;
   // Registered before the browser, so the browser that connects through it closes first.
   const proxy = await root.use('connection proxy', () => connectionProxy(root.run, () => fixture.target), started => started.close());
   // The run owns the signals, so the browser's own handlers stay off.
@@ -326,8 +325,13 @@ await runChecks({
     // this run's setup failure in its report. A tools folder made for one
     // version holds the plain package; the pinned tools hold an alias.
     const cliPackage = resolveCli(tools, version, { prefer: 'plain' });
-    const binary = join(dirname(nativeTools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
-      process.platform === 'win32' ? 'claude.exe' : 'claude');
+    const binary = claudeIn(nativeTools);
+    // Playwright only for a suite with the browser checks.
+    let chromium = null;
+    if (run('browser')) {
+      const loaded = await import(pathToFileURL(nativeTools.resolve('playwright-core')));
+      ({ chromium } = loaded.chromium ? loaded : loaded.default);
+    }
     await scope.use('native slot', () => acquireNativeSlot(clock), (release, { failed }) => (failed ? undefined : release()));
     if (run('interrupted') || run('recovery')) assert.equal(process.platform, 'linux',
       'This restart suite distinguishes Linux graceful shutdown and process-group SIGKILL; use --suite browser|hooks on other systems');
@@ -340,7 +344,7 @@ await runChecks({
       recoverySettings: { resumeOnStartup: true, resumePrompt: 'RESTART_RECOVERY: reply without tools.' } });
     await fixture.settings({ idleMinutes: 55 });
     // The run owns every approval a UI session starts, and keeps their evidence.
-    return { model, temp, ui: { owner: scope.run, evidence: scope.run.evidence.approvals } };
+    return { model, temp, chromium, ui: { owner: scope.run, evidence: scope.run.evidence.approvals } };
   },
   checks,
   // What the screen showed when a check failed, once a browser check opened it.
