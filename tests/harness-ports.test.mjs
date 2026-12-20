@@ -24,7 +24,10 @@ test('listenLoopback binds port 0 on loopback and registers the bound port befor
   const scope = cleanupScope(t);
   const ports = recorder();
   const server = createServer();
-  scope.defer(() => new Promise(done => { server.close(() => done()); }));
+  scope.defer(async () => {
+    if (!server.listening) return;
+    await new Promise((done, failed) => { server.close(error => (error ? failed(error) : done())); });
+  });
   const port = await listenLoopback(ports, server, 'test listener');
   assert.deepEqual(server.address(), { address: '127.0.0.1', family: 'IPv4', port });
   assert.deepEqual(ports.ports, [{ port, what: 'test listener' }]);
@@ -41,7 +44,10 @@ test('a listener that fails to bind registers nothing and rejects with its error
 test('a port the run registered that still accepts at its end is a leak', async (t) => {
   const scope = cleanupScope(t);
   const server = createServer();
-  scope.defer(() => new Promise(done => { server.close(() => done()); }));
+  scope.defer(async () => {
+    if (!server.listening) return;
+    await new Promise((done, failed) => { server.close(error => (error ? failed(error) : done())); });
+  });
   const host = Object.assign(new EventEmitter(), { exitCode: undefined, exits: [], exit(code) { host.exits.push(code); },
     stderr: { write: (text, done) => { done?.(); } }, stdout: { write: (text, done) => { done?.(); } } });
   let port;

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
+import { MissingDependency } from './simulation/scope.mjs';
 import { PluginApprovalError, UiSessionActiveError, withUiSession } from './simulation/ui.mjs';
 import { changes } from './support/changes.ts';
 import { drainer } from './support/drained.ts';
@@ -372,17 +373,19 @@ test('D10: once the session ended, its handler admits no approval, even when its
   assert.equal(driver.clickCount(), 0);
 });
 
-test('withUiSession takes no session without the owner of its approvals', async () => {
-  const { page } = fakePlaywrightPage();
-  await assert.rejects(() => withUiSession(page, async () => 'unreachable'), TypeError);
-});
-
-test('withUiSession takes no session without a list for evidence of approvals that fail after it', async (t) => {
-  const { page } = fakePlaywrightPage();
-  let ran = false;
-  await assert.rejects(() => withUiSession(page, async () => { ran = true; }, { owner: cleanupScope(t) }), TypeError);
-  assert.equal(ran, false);
-});
+// Each missing dependency on its own, the other given: the session is not
+// taken, nothing runs, and the failure names the one it lacks.
+for (const missing of ['owner', 'evidence']) {
+  test(`withUiSession takes no session without its ${missing}`, async (t) => {
+    const { page } = fakePlaywrightPage();
+    let ran = false;
+    const given = { owner: cleanupScope(t), evidence: [] };
+    delete given[missing];
+    await assert.rejects(() => withUiSession(page, async () => { ran = true; }, given),
+      sameAs(anInstanceOf(MissingDependency, { dependency: missing })));
+    assert.equal(ran, false);
+  });
+}
 
 test('withUiSession releases listeners and session lock when handler registration or cleanup fails', async (t) => {
   const drained = drainer();

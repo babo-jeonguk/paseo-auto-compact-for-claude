@@ -419,10 +419,37 @@ test('output the cut does not release is let go after the cleanup grace: the hel
   assert.deepEqual(works.open(), [], 'the destroyed pipe settles the output wait');
 });
 
+test('a cut\'s cleanup has one grace: the time its child takes to exit comes out of the output\'s wait', async () => {
+  const drained = drainer();
+  const { run, host, timers } = setup();
+  let outcome;
+  const running = runCommand(run, 'adb', 'adb', ['shell'], { timeout: 1000, forceMs: 1000, host })
+    .then(() => assert.fail('the command did not end within its limit'), error => { outcome = { error, at: timers.now() }; });
+  await timers.tick(0);
+  const child = host.children[0];
+  child.stderr.end();
+  await timers.tick(1000);
+  await drained();
+  assert.deepEqual(host.kills, [[-1000, 'SIGKILL']]);
+  // The leader exits 600 ms into the grace; a descendant still holds stdout.
+  await timers.tick(600);
+  child.exitCode = null; child.signalCode = 'SIGKILL';
+  child.emit('exit', null, 'SIGKILL');
+  await drained();
+  await timers.tick(399);
+  await drained();
+  assert.equal(outcome, undefined);
+  await timers.tick(1);
+  await drained();
+  assertSame(outcome, { at: 2000, error: anInstanceOf(CommandFailed, { cut: 'timeout', signal: 'SIGKILL',
+    io: anInstanceOf(TimedOut, { what: 'output of adb', ms: 1000 }) }) });
+  await running;
+});
+
 test('on Windows a cut after the child exited cannot reach its tree: no taskkill on the exited pid, and the held output fails after the grace', async () => {
   const drained = drainer();
   const calls = [];
-  const { run, host, timers } = setup({ platform: 'win32', spawnSync: (command, args) => { calls.push([command, ...args]); return { status: 0 }; } });
+  const { run, host, timers, notes } = setup({ platform: 'win32', spawnSync: (command, args) => { calls.push([command, ...args]); return { status: 0 }; } });
   let outcome;
   const running = runCommand(run, 'npm pack', 'npm.cmd pack --json', [], { shell: true, timeout: 1000, forceMs: 1000, host })
     .then(() => assert.fail('the command did not end within its limit'), error => { outcome = { error, at: timers.now() }; });
@@ -437,6 +464,7 @@ test('on Windows a cut after the child exited cannot reach its tree: no taskkill
   assert.notEqual(outcome, undefined, 'the command fails at the end of its cleanup grace');
   await running;
   assert.deepEqual(calls, [], 'an exited child\'s pid no longer names its tree');
+  assertSame(notes, [], 'no stop is claimed or failed: the held output is the outcome');
   assertSame(outcome, { at: 2000, error: anInstanceOf(CommandFailed, { code: 0, cut: 'timeout',
     cause: anInstanceOf(TimedOut, { what: 'npm pack', ms: 1000 }), io: anInstanceOf(TimedOut, { what: 'output of npm pack', ms: 1000 }) }) });
 });

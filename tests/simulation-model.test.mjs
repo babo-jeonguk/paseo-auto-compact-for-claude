@@ -6,6 +6,7 @@ import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 import { HoldAlreadyArmed, ModelRequestFailed, startModel } from './simulation/model.mjs';
 import { MissingDependency, runHarness } from './simulation/scope.mjs';
+import { failureOf } from '../shared/wait-all.ts';
 import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 import { fakeHarnessClock } from './support/timers.ts';
@@ -111,35 +112,36 @@ function underRun(work) {
 }
 
 // The model's work under each of its owners, as one driver: it begins the
-// owner, starts the model on it with that owner's clock and ports and its
-// close as a release, runs `body`, then ends the owner (settling every step
-// still held) and gives what the owner reported. A cleanup scope is ended here
-// rather than by the test runner, so its report can be read.
+// owner, starts the model on it with that owner's clock and ports (the model
+// registers its own close with the owner), runs `body`, then ends the owner
+// (settling every step still held) whatever `body` did, and gives what the
+// owner reported. A cleanup scope is ended here rather than by the test
+// runner, so its report can be read; a body that failed fails the test with
+// the owner's failures beside it. Under a run, `phases` says how each failure
+// reached it.
 const owners = {
   'a cleanup scope': async body => {
     const ends = [];
     const owner = cleanupScope({ after: end => { ends.push(end); }, diagnostic: () => {} });
-    const value = await body(owner, async on => {
-      const model = await startModel({ owner: on, clock: fakeHarnessClock(), ports: unprobed });
-      owner.defer(() => model.close());
-      return model;
-    });
+    let value, broken = null;
+    try {
+      value = await body(owner, on => startModel({ owner: on, clock: fakeHarnessClock(), ports: unprobed }));
+    } catch (error) {
+      broken = error;
+    }
     let failures = [];
     for (const end of ends.reverse()) {
       try { await end(); } catch (error) { failures = error instanceof AggregateError ? error.errors : [error]; }
     }
+    if (broken !== null) throw failureOf([broken, ...failures]);
     return { value, failures };
   },
   'the run': async body => {
     let value;
     const outcome = await underRun(async run => {
-      value = await body(run, async on => {
-        const model = await startModel({ owner: on, clock: run.clock, ports: run });
-        run.defer(() => model.close());
-        return model;
-      });
+      value = await body(run, on => startModel({ owner: on, clock: run.clock, ports: run }));
     });
-    return { value, failures: outcome.failures.map(({ error }) => error) };
+    return { value, failures: outcome.failures.map(({ error }) => error), phases: outcome.failures.map(({ phase }) => phase) };
   },
 };
 
@@ -252,9 +254,11 @@ const rows = [
 for (const [ownerName, drive] of Object.entries(owners)) {
   for (const row of rows) {
     test(`${row.name}, under ${ownerName}`, async () => {
-      const { value, failures } = await drive(row.body);
+      const { value, failures, phases } = await drive(row.body);
       if (row.afterEnd) await row.afterEnd(value);
       assertSame(failures, row.failures);
+      // Every failure the model makes is a tracked work's, noted to the run (Table W7).
+      if (phases) assertSame(phases, row.failures.map(() => 'tracked'));
     });
   }
 }

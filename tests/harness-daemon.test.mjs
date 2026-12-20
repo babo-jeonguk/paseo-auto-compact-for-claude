@@ -703,6 +703,69 @@ test('I5, I6: the owner\'s release that joins a stop which then fails keeps that
   }
 });
 
+test('I5, I6: a release that starts the stop itself and sees it fail makes no second attempt', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40179, 'accept');
+  const stuck = new Error('still running');
+  const starting = f.owner.start(f.adapter({ launch: async ctx => {
+    await ctx.spawn('fake daemon', 'paseo', [], { host: f.host }, { critical: true, stop: async () => { throw stuck; } });
+    await f.write(listening(40179));
+  } }), { readyMs: 10_000 });
+  await f.drained();
+  await starting;
+  await assert.rejects(f.releases[0].release(), sameAs(stuck));
+  assertSame(f.run.evidence.daemonStops.map(({ process, attempt }) => [process, attempt]), [['fake daemon', 1]]);
+});
+
+test('K5: a wind joins the stop a late adoption started during it, so the process has one attempt', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40181, 'accept');
+  const ownership = held(f.cleanup);
+  let asked = 0;
+  // A fake pid table where every pid is alive, so the stop asks whose it is.
+  const alive = { kill: () => true };
+  const owned = async () => { asked += 1; await ownership.promise; return false; };
+  const starting = f.owner.start(f.adapter({
+    launch: async ctx => { await f.adapter().launch(ctx); await f.write(listening(40181)); },
+    quit: async ctx => { ctx.adoptPid('late daemon', 4001, { owned, host: alive }); },
+  }), { readyMs: 10_000 });
+  await f.drained();
+  const instance = await starting;
+  const stopping = instance.stop();
+  await f.drained();
+  assert.equal(asked, 1, 'one stop of the late daemon is running');
+  ownership.resolve();
+  await stopping;
+  assert.equal(asked, 1);
+  assertSame(f.run.evidence.daemonStops.filter(({ process }) => process === 'late daemon').map(({ attempt }) => attempt), [1]);
+});
+
+test('K1, A-I7: a bound that fails for one line still has every later line offered in the same scan, and its failure is kept', async (t) => {
+  const f = await setup(t);
+  const broken = new Error('the app daemon file could not be read');
+  const gone = { kill: () => { throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' }); } };
+  const offered = [];
+  const starting = watch(f.owner.start(f.adapter({
+    launch: async ctx => { await f.adapter().launch(ctx); await f.write(listening(40191) + listening(40192)); },
+    bound: async (port, ctx) => {
+      offered.push(port);
+      if (port === 40191) {
+        if (offered.length === 1) throw broken;
+        return false;
+      }
+      ctx.adoptPid(`app daemon ${port}`, port, { owned: async () => true, host: gone });
+      return true;
+    },
+  }), { readyMs: 10_000 }));
+  await f.drained();
+  await f.step();
+  await f.drained();
+  assertSame(starting.error, broken);
+  assertSame(offered, [40191, 40192, 40191], 'the scan goes on past the failed offer; the drain offers only what is still unadopted');
+  assertSame(f.run.evidence.daemonStops.map(({ process }) => process).sort(), ['app daemon 40192', 'fake daemon']);
+  assertSame(f.run.evidence.daemonStarts[0].unadopted, [40191]);
+});
+
 test('the default files seam reads the real log: a missing log is empty, and a read starts at its offset', async (t) => {
   const folder = await cleanupScope(t).folder('compact-daemon-log-');
   const path = join(folder, 'daemon.log');

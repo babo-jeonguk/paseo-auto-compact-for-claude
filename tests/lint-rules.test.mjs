@@ -1122,6 +1122,10 @@ test('product code, scripts and the suites write a duration where one goes throu
       'const STEP_MS = 5E3;',
       'const STEP_MS = 1e4;',
       'const STEP_MS = 5_000.00;',
+      'const STEP_MS = 5_000.0_0;',
+      'const STEP_MS = 1e010;',
+      // A computed key is not a written name: its value is not known to be a duration.
+      'const LONG_MS = 2000 * table[INDEX_MS];',
       // A raw addend beside a count of a named duration is still a raw duration.
       'const LONG_MS = 3 * STEP_MS + 5_000;',
       'const LONG_MS = 2000 * STEP_MS + 5_000;',
@@ -1146,6 +1150,8 @@ test('product code, scripts and the suites write a duration where one goes throu
       'const LONG_MS = 2000 * STEP_MS;',
       'const LONG_MS = STEP_MS * 3000;',
       'start({ timeoutMs: 5000 * POLL_MS });',
+      'const LONG_MS = 2000 * timing.POLL_MS;',
+      "const LONG_MS = timing['POLL_MS'] * 2000;",
       'const STEP_MS = 25e2;',
       'const STEP_MS = 5e2;',
     ]) passes(file, code);
