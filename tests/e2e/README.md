@@ -97,7 +97,7 @@ The report adds the Electron and bundled Node versions, the daemon executable an
 
 ## Android app
 
-`tests/e2e/android.mjs` runs the released **Paseo Android app** in a fresh emulator. The app connects by **Direct connection** to an isolated daemon on this host, where the plugin is installed from GitHub at `--to`. Paseo sends the plugin's client bundle to every connected app, so the plugin's controls run natively there: React Native views on Hermes. That includes the operation-ID fallback in `client/compact-submission.ts`, which browsers never take. uiautomator drives the app. It finds the plugin's controls by their test IDs, which the app exposes as `resource-id`, and the pill by its title, its content description; the daemon's state is the evidence. From Paseo 0.19 the app first asks to approve the plugin, which the run does not answer yet, so it runs with the 0.16.2 APK.
+`tests/e2e/android.mjs` runs the released **Paseo Android app** in a fresh emulator. The app connects by **Direct connection** to an isolated daemon on this host, where the plugin is installed from GitHub at `--to`. Paseo sends the plugin's client bundle to every connected app, so the plugin's controls run natively there: React Native views on Hermes. That includes the operation-ID fallback in `client/compact-submission.ts`, which browsers never take. uiautomator drives the app. It finds the plugin's controls by their test IDs, which the app exposes as `resource-id`, and the pill by its title, its content description; the daemon's state is the evidence. From Paseo 0.19 the app first asks to approve the plugin, and the run approves it.
 
 Requirements:
 
@@ -106,7 +106,10 @@ Requirements:
 
 ```sh
 npm run test:e2e:android -- --paseo 0.16.2 --apk paseo-v0.16.2-android.apk --to <ref>
+npm run test:e2e:android -- --paseo 0.21.1 --apk paseo-v0.21.1-android.apk --to <ref> --expect-plugin-approval required
 ```
+
+With `--expect-plugin-approval required`, for Paseo 0.19 and later, the run fails when the app does not ask to approve the plugin on its first connection. By default it approves the plugin if asked.
 
 The run boots a fresh emulator of its own, leaves your other AVDs alone, and stops it at the end. The emulator needs about 2 GB of memory.
 
