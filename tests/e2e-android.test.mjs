@@ -76,6 +76,12 @@ test('the app under test is waited for too: not responding is no crash', async (
   assert.deepEqual({ title, id: answer.resourceId }, { title: 'System UI isn\'t responding', id: 'android:id/aerr_wait' });
 });
 
+test('the system process is not waited for: its dialog comes back after every Wait, so it is closed', async () => {
+  const { title, answer } = systemDialog(uiTree(await dump('system-process-not-responding.xml')), 'Paseo');
+  assert.deepEqual({ title, id: answer.resourceId, x: answer.x, y: answer.y },
+    { title: 'Process system isn\'t responding', id: 'android:id/aerr_close', x: 540, y: 1265 });
+});
+
 test('a system app that crashed offers no Wait: the dialog is answered with its Close button', async () => {
   const { title, answer } = systemDialog(uiTree(await dump('bluetooth-crashed.xml')), 'Paseo');
   assert.deepEqual({ title, id: answer.resourceId, x: answer.x, y: answer.y },
