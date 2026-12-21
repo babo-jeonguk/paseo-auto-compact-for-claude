@@ -101,14 +101,18 @@ The report adds the Electron and bundled Node versions, the daemon executable an
 
 Requirements:
 
-- An Android SDK with `platform-tools`, `emulator`, `cmdline-tools` and the system image (default `system-images;android-34;google_apis;x86_64`), plus hardware acceleration (KVM on Linux).
+- An Android SDK with `platform-tools`, `emulator`, `cmdline-tools` and the system image (default `system-images;android-34;google_atd;x86_64`), plus hardware acceleration (KVM on Linux).
 - The APK of the same Paseo version from its [GitHub release](https://github.com/getpaseo/paseo/releases): `paseo-v<version>-android.apk`.
 
 ```sh
 npm run test:e2e:android -- --paseo 0.16.2 --apk paseo-v0.16.2-android.apk --to <ref>
 ```
 
-The run creates its own AVD for each system image under `--avd-home` (a temporary directory by default) and leaves other AVDs alone. It wipes its data on every boot and stops the emulator at the end. `adb reverse` maps the device's `127.0.0.1:<port>` to the daemon, so no password, relay or network setup is needed. The emulator needs about 2 GB of memory. On a heavily loaded host its own watchdog may stop it ("detected a hanging thread"); the run then fails at that step and should be repeated when the host is quieter. The emulator sometimes reports its System UI as not responding; the run taps Wait and counts these in `anrDismissed`. Such a dialog can also take a tap: when the plugin's popover has not opened 20 seconds after the run tapped its pill, the run taps the pill once more and lists it in `pillRetaps`.
+The run creates its own AVD for each system image under `--avd-home` (a temporary directory by default) and leaves other AVDs alone. It wipes its data on every boot and stops the emulator at the end. `adb reverse` maps the device's `127.0.0.1:<port>` to the daemon, so no password, relay or network setup is needed. The emulator needs about 2 GB of memory. On a heavily loaded host its own watchdog may stop it ("detected a hanging thread"); the run then fails at that step and should be repeated when the host is quieter.
+
+The default image is Google's image for automated tests (Automated Test Device), which leaves out the System UI, Settings and most bundled apps. The full `google_apis` image starts dozens of apps after a wiped boot; on the emulator's two cores they stall, are killed and start again throughout the run, and Android's error dialogs then cover the app. `--system-image` still takes any installed image. The test image boots with drawing off, which would leave every screenshot blank, so the run turns it on before the app starts.
+
+When Android reports an app that stalled or crashed, the run answers the dialog (Wait, or Close when there is no Wait) and lists its title in `systemDialogs`. A dialog that says the Paseo app itself crashed fails the check instead. Such a dialog can also take a tap: when the plugin's popover has not opened 20 seconds after the run tapped its pill, the run taps the pill once more and lists it in `pillRetaps`.
 
 | # | Item |
 |---|---|
