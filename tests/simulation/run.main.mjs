@@ -9,6 +9,7 @@ import { startModel } from './model.mjs';
 import { scenarios } from './scenarios.mjs';
 import { checkPluginReports, stderrOf } from '../e2e/common.mjs';
 import { ToolsAbsent, acquireNativeSlot, claudeIn, requireClaudeVersion, requireMatch, resolveCli } from './execution.mjs';
+import { optionReader, valueAt } from './options.mjs';
 import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
 import { paseoPackages, requiredCapabilities } from './paseo-versions.mjs';
@@ -20,12 +21,7 @@ if (process.argv.includes('--help')) {
   console.log('npm run test:simulation:0.16.2 -- [--expect-platform linux|win32] [--expect-claude <version>] [--claude /native/claude] [--tools /npm/prefix] [--report-dir /results]');
   process.exit(0);
 }
-const value = (name, fallback) => {
-  const at = process.argv.indexOf(name);
-  if (at < 0) return fallback;
-  assert(process.argv[at + 1] && !process.argv[at + 1].startsWith('--'), `Missing value: ${name}`);
-  return process.argv[at + 1];
-};
+const value = optionReader(process.argv);
 const paseoRequested = value('--paseo', '0.16.2');
 assert(paseoPackages.has(paseoRequested), `Unsupported Paseo simulation version: ${paseoRequested}`);
 const reportRoot = resolve(value('--report-dir', join(plugin, 'test-results', `${process.platform}-${process.arch}`)));
@@ -56,7 +52,7 @@ await runChecks({
     const accepted = new Set(['--paseo', '--expect-platform', '--expect-claude', '--claude', '--tools', '--report-dir']);
     for (let i = 2; i < process.argv.length; i += 2) {
       assert(accepted.has(process.argv[i]), `Unknown simulation option: ${process.argv[i]}`);
-      assert(process.argv[i + 1] && !process.argv[i + 1].startsWith('--'), `Missing value: ${process.argv[i]}`);
+      valueAt(process.argv, i);
     }
     assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
     const expected = value('--expect-platform', process.platform);

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { paseoPackages } from '../simulation/paseo-versions.mjs';
 import { runCommand } from '../simulation/process-tree.mjs';
 import { listenLoopback } from '../simulation/scope.mjs';
+import { valueAt } from '../simulation/options.mjs';
 import { MINUTE_MS } from '../../shared/units.ts';
 
 export const PLUGIN = 'auto-compact-for-claude';
@@ -27,8 +28,7 @@ export function parseOptions(script, defaults, required = []) {
   }
   for (let i = 2; i < process.argv.length; i += 2) {
     assert(options.has(process.argv[i]), `Unknown option: ${process.argv[i]}`);
-    assert(process.argv[i + 1] !== undefined && !process.argv[i + 1].startsWith('--'), `Missing value: ${process.argv[i]}`);
-    options.set(process.argv[i], process.argv[i + 1]);
+    options.set(process.argv[i], valueAt(process.argv, i));
   }
   for (const [name, hint] of required) assert(options.get(name), `Specify ${name} with ${hint} (see README.md)`);
   return name => options.get(name);

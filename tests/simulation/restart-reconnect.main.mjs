@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { mkdir, readFile, writeFile, readdir } from 'node:fs/promises';
+import { access, mkdir, readFile, writeFile, readdir } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runChecks } from './checks.mjs';
@@ -11,6 +11,7 @@ import { startModel } from './model.mjs';
 import { withUiSession } from './ui.mjs';
 import { connectionProxy } from './proxy.mjs';
 import { acquireNativeSlot, claudeIn, resolveCli } from './execution.mjs';
+import { optionReader } from './options.mjs';
 import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
 import { bounded } from './scope.mjs';
@@ -24,10 +25,7 @@ if (process.argv.includes('--help')) {
   console.log('node --no-maglev tests/simulation/restart-reconnect.mjs [--paseo <version>] [--suite all|restart|browser|recovery|graceful-recovery|completed|interrupted|forced-interrupted|hooks] [--tools /npm/prefix] [--browser /path/to/chromium] [--report-dir /results] [--minimal-builtins]');
   process.exit(0);
 }
-const option = (name, fallback) => {
-  const at = process.argv.indexOf(name);
-  return at < 0 ? fallback : process.argv[at + 1];
-};
+const option = optionReader(process.argv);
 const version = option('--paseo', '0.16.2');
 const minimalBuiltins = process.argv.includes('--minimal-builtins');
 const suite = option('--suite', 'all');
@@ -326,9 +324,10 @@ await runChecks({
     // version holds the plain package; the pinned tools hold an alias.
     const cliPackage = resolveCli(tools, version, { prefer: 'plain' });
     const binary = claudeIn(nativeTools);
-    // Playwright only for a suite with the browser checks.
+    // Playwright and the browser only for a suite with the browser checks.
     let chromium = null;
     if (run('browser')) {
+      await access(resolve(executablePath));
       const loaded = await import(pathToFileURL(nativeTools.resolve('playwright-core')));
       ({ chromium } = loaded.chromium ? loaded : loaded.default);
     }

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID, createHash } from 'node:crypto';
 import { runChecks } from './checks.mjs';
 import { claudeIn } from './execution.mjs';
+import { optionReader } from './options.mjs';
 import { notYetWritten, startFixture, waitFor } from './fixture.mjs';
 import { realClock } from './real-clock.mjs';
 import { startModel } from './model.mjs';
@@ -19,10 +20,7 @@ if (process.argv.includes('--help')) {
   process.exit(0);
 }
 const require = createRequire(join(here, 'package.json'));
-const option = (name, fallback) => {
-  const at = process.argv.indexOf(name);
-  return at < 0 ? fallback : process.argv[at + 1];
-};
+const option = optionReader(process.argv);
 const version = option('--paseo', '0.16.2');
 const cliAlias = paseoPackages.get(version);
 assert(cliAlias, `Unsupported Paseo lifecycle version: ${version}`);

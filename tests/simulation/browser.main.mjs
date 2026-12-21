@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runChecks } from './checks.mjs';
 import { claudeIn } from './execution.mjs';
+import { optionReader } from './options.mjs';
 import { startFixture, waitFor } from './fixture.mjs';
 import { startModel } from './model.mjs';
 import { realClock } from './real-clock.mjs';
@@ -19,7 +20,7 @@ if (process.argv.includes('--help')) {
   console.log('node --no-maglev tests/simulation/browser.mjs --playwright /path/to/playwright-core/index.mjs --browser /path/to/chromium [--paseo <version>] [--report-dir /results]');
   process.exit(0);
 }
-const value=(name, fallback)=>{const at=process.argv.indexOf(name); return at<0 ? fallback : process.argv[at+1];};
+const value=optionReader(process.argv);
 const playwright=value('--playwright'), executablePath=value('--browser');
 assert(playwright && executablePath, 'Specify --playwright /path/to/playwright-core/index.mjs and --browser /path/to/chromium');
 const req=createRequire(join(plugin,'tests/simulation/package.json'));

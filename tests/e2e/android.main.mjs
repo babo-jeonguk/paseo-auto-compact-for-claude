@@ -244,9 +244,8 @@ const checks = [
     await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'reservation', STEP_MS, fixture.waits);
     state.sessionId = (await fixture.refresh(state.id)).persistence.sessionId;
   } },
-  { name: 'the Android app installs and connects to the isolated daemon by direct connection', async run(context, { scope, root }) {
+  { name: 'the Android app installs and connects to the isolated daemon by direct connection', async run(context, { scope }) {
     const { signal } = scope;
-    await bootEmulator(root, signal);
     await adb(['install', '-r', apk], { signal, timeout: APK_INSTALL_MS });
     const installed = await shell(signal, 'dumpsys', 'package', PACKAGE);
     extra.appVersion = installed.match(/versionName=(\S+)/)?.[1] ?? null;
@@ -353,6 +352,9 @@ await runChecks({
     fixture = await startFixture({ scope, root: temp, packaged: null, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
       readyTimeoutMs: DAEMON_READY_MS, providerEnv: proxy.env,
       install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', TO, '--json'); } });
+    // The device is part of what the run needs: an image, a tool or a boot
+    // that fails is this run's setup failure, not the app's.
+    await bootEmulator(scope, scope.signal);
     return {};
   },
   checks,
