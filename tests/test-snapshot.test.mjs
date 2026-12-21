@@ -19,11 +19,11 @@ const WRAPPER_MS = 40_000;
 async function repository(scope) {
   const root = realpathSync(await scope.folder('compact-snapshot-test-'));
   const repo = join(root, 'repo');
-  await mkdir(join(repo, 'scripts'), { recursive: true });
   await mkdir(join(repo, 'tests/simulation'), { recursive: true });
   await mkdir(join(repo, 'node_modules'));
   await writeFile(join(repo, 'node_modules', 'keep'), 'shared dependencies');
-  await copyFile(new URL('../scripts/test-snapshot.mjs', import.meta.url), join(repo, 'scripts/test-snapshot.mjs'));
+  await copyFile(new URL('./snapshot.mjs', import.meta.url), join(repo, 'tests/snapshot.mjs'));
+  await copyFile(new URL('./simulation/real-clock.mjs', import.meta.url), join(repo, 'tests/simulation/real-clock.mjs'));
   await writeFile(join(repo, '.gitignore'), 'node_modules/\ntest-results/\n');
   await writeFile(join(repo, 'package.json'), JSON.stringify({ scripts: { check: 'node check.mjs' } }));
   for (const path of ['package-lock.json', 'tests/simulation/package-lock.json'])
@@ -51,7 +51,7 @@ test('snapshot keeps testing its recorded commit while the source advances, prop
   const { repo, git, revision, report, worktrees } = await repository(scope);
   // The wrapper makes its worktree in its temp directory, which the scope
   // removes once the wrapper and the check it started have ended.
-  const child = await scope.spawn(process.execPath, ['scripts/test-snapshot.mjs'], {
+  const child = await scope.spawn(process.execPath, ['tests/snapshot.mjs'], {
     // The check inherits the wrapper's input through npm and waits on it.
     cwd: repo, timeout: WRAPPER_MS, stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -89,7 +89,7 @@ test('snapshot fails, and runs no check, when a dependency folder exists but can
   // The fault is injected into the wrapper's own process: its check of the
   // optional folder fails as it would on a folder it may not read.
   const failed = await scope.run(process.execPath,
-    ['--import', new URL('./support/access-fault.mjs', import.meta.url).href, 'scripts/test-snapshot.mjs'],
+    ['--import', new URL('./support/access-fault.mjs', import.meta.url).href, 'tests/snapshot.mjs'],
     { cwd: repo, timeout: WRAPPER_MS, env: { ...process.env, COMPACT_ACCESS_FAULT: folder } })
     .then(() => assert.fail('the wrapper must fail'), error => error);
   assert.equal(failed.code, 1, failed.stdout);

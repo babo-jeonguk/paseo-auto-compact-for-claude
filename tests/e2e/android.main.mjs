@@ -4,25 +4,28 @@
 // through uiautomator. Simulated: model responses only (tests/simulation/model.mjs); other Claude
 // traffic goes to a refusing proxy.
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
-import { access, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { closeSync, openSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { homedir, tmpdir, release } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { startFixture, waitFor } from '../simulation/fixture.mjs';
+import { runChecks } from '../simulation/checks.mjs';
+import { claudeIn } from '../simulation/execution.mjs';
+import { WaitTimedOut, startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { hasExited, runCommand, spawnTracked, stopTree } from '../simulation/process-tree.mjs';
-import { pause, runProcess } from '../simulation/scope.mjs';
-import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, publishReport, refusingProxy, remoteRevision, revisionOf,
-  runChecks, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
+import { realClock } from '../simulation/real-clock.mjs';
+import { pause } from '../simulation/scope.mjs';
+import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
+import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
+import { adbRefused, allNodes, avdFor, nodeById, pillOf, uiTree } from './android-ui.mjs';
+import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, refusingProxy, remoteRevision, revisionOf,
+  SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
 const PACKAGE = 'sh.paseo';
-const run = promisify(execFile);
 const arg = parseOptions('android.mjs', [['--paseo', '0.16.2'], ['--to', 'main'], ['--apk', ''],
   ['--source', DEFAULT_SOURCE],
   ['--sdk', process.env.ANDROID_HOME ?? join(homedir(), 'Android', 'Sdk')],
@@ -33,245 +36,333 @@ const arg = parseOptions('android.mjs', [['--paseo', '0.16.2'], ['--to', 'main']
 const [TO, SOURCE, PASEO] = [arg('--to'), arg('--source'), arg('--paseo')];
 const apk = resolve(arg('--apk')), sdk = resolve(arg('--sdk')), avdHome = resolve(arg('--avd-home'));
 const serial = `emulator-${arg('--port')}`;
-const AVD = 'auto-compact-e2e';
+const AVD = avdFor(arg('--system-image'));
 
 const reportDir = join(resolve(arg('--report-dir')), `android-paseo-${PASEO}`);
-await mkdir(reportDir, { recursive: true });
-const root = await mkdtemp(join(tmpdir(), 'Auto Compact android 한글 '));
-const report = { startedAt: new Date().toISOString(), result: 'running', host: process.platform, arch: process.arch,
-  osRelease: release(), node: process.version, to: TO, source: SOURCE, apk, checks: [], anrDismissed: 0,
-  model: 'synthetic-loopback; no paid model requests', root };
-const checks = [];
-const check = (name, fn) => checks.push({ name, run: fn });
-let fixture, model, emulator;
+// The run's clock: every wait, stamp and duration of this run reads it.
+const clock = realClock;
+// How long a check waits for one step of the daemon, the app or the plugin
+// when the step names no limit of its own: seconds on a loaded runner, so this
+// only bounds a step that hangs.
+const STEP_MS = 45 * SECOND_MS;
+// How long the app's drawer takes to settle after a tap, before the screen is read again.
+const DRAWER_SETTLE_MS = 3 * SECOND_MS;
+// How long one adb command (a UI dump, a screenshot, a tap) may take on a
+// loaded emulator.
+const ADB_QUERY_MS = MINUTE_MS;
+// How long installing the APK may take: it is hundreds of megabytes.
+const APK_INSTALL_MS = 20 * MINUTE_MS;
+// How long the emulator may take to boot: a cold boot with a wiped data
+// partition and software rendering takes minutes on a CI runner.
+const EMULATOR_BOOT_MS = 10 * MINUTE_MS;
+// How long the emulator gets to stop on adb's kill request, and then on its
+// signals; its release is bounded by both.
+const EMULATOR_GRACE_MS = 30 * SECOND_MS;
+const EMULATOR_STOP_MS = 2 * EMULATOR_GRACE_MS;
+// How long reaching the conversation may take from whatever the app shows: its
+// start, its connection to the daemon, and the taps in between.
+const NAVIGATE_MS = 3 * MINUTE_MS;
+// How long the conversation's pill must stay on screen, with the drawer closed,
+// before the conversation counts as open: after a restart the app can show the
+// last conversation briefly and then move to a new chat.
+const PILL_HOLD_MS = 8 * SECOND_MS;
+// How long a selected conversation may take to show its pill on the emulator
+// before the drawer is opened again.
+const SELECT_SETTLE_MS = 30 * SECOND_MS;
+// How long an element of the app or the plugin may take to appear.
+const SCREEN_MS = 2 * MINUTE_MS;
+// How long a tapped pill may take to show its popover before the run taps it once
+// more. The popover shows by the first screen read after a tap that lands; a
+// later one would be closed by the second tap, which the screen wait then reports.
+const POPOVER_MS = 20 * SECOND_MS;
+// How long the app may take to connect to the daemon after it starts.
+const CONNECT_MS = 3 * MINUTE_MS;
+// How long a compaction started on the device may take to its recorded
+// outcome: a native compaction, reached through the device's slower client.
+const DEVICE_COMPACTION_MS = 3 * MINUTE_MS;
+// How long the SDK may take to list the virtual devices, and to create one.
+const AVD_LIST_MS = MINUTE_MS;
+const AVD_CREATE_MS = 5 * MINUTE_MS;
+// How long a tool may take to print its version.
+const VERSION_MS = 30 * SECOND_MS;
+// A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
+const DAEMON_READY_MS = 4 * MINUTE_MS;
+// The runner's own report fields, filled as the run learns them.
+const extra = { to: TO, source: SOURCE, apk, anrDismissed: 0, pillRetaps: [], blocked: [],
+  model: 'synthetic-loopback; no paid model requests', requests: [] };
+const NOTIFICATIONS = 'android.permission.POST_NOTIFICATIONS';
+// What setup starts, which the checks use.
+let harness, fixture, model, emulator;
 
 // ---- emulator and adb -------------------------------------------------------------------------
 const tool = (...path) => join(sdk, ...path);
 const androidEnv = { ...process.env, ANDROID_HOME: sdk, ANDROID_SDK_ROOT: sdk, ANDROID_AVD_HOME: avdHome };
-const adb = async (args, timeout = 120_000) =>
-  (await run(tool('platform-tools', 'adb'), ['-s', serial, ...args], { env: androidEnv, timeout, maxBuffer: 32 * 1024 * 1024 })).stdout;
-const shell = (...args) => adb(['shell', ...args]);
-// The device is not answering yet: adb exited with a code (no device, or the
-// device refused), or its timeout cut it. A command that could not run is not that.
-const adbRefused = error => typeof error.code === 'number' || error.killed === true;
-// How long the SDK may take to list the virtual devices, and to create one.
-const AVD_LIST_MS = 60_000;
-const AVD_CREATE_MS = 300_000;
-const NOTIFICATIONS = 'android.permission.POST_NOTIFICATIONS';
-// The emulator belongs to the run's scope from its spawn: whatever happens
-// after it, the scope's end asks it to quit and then ends its process group.
-async function bootEmulator(scope) {
+// One adb command against this run's device. Work passes its signal; a stop step passes none.
+const adb = async (args, { signal, timeout = ADB_QUERY_MS, encoding } = {}) =>
+  (await runCommand(harness, `adb ${args[0]}`, tool('platform-tools', 'adb'), ['-s', serial, ...args],
+    { env: androidEnv, signal, timeout, encoding })).stdout;
+const shell = (signal, ...args) => adb(['shell', ...args], { signal });
+// The emulator belongs to the run's root scope from its spawn, so it lives through
+// the last check and the failure screenshot: the root's end asks it to quit and
+// then ends its process group.
+async function bootEmulator(root, signal) {
   await mkdir(avdHome, { recursive: true });
   // The serial must be this run's alone: a device already answering to it would take the run's
   // commands, and its end would stop that device.
-  const devices = (await run(tool('platform-tools', 'adb'), ['devices'], { env: androidEnv, timeout: AVD_LIST_MS })).stdout;
+  const devices = (await runCommand(harness, 'adb devices', tool('platform-tools', 'adb'), ['devices'],
+    { env: androidEnv, signal, timeout: AVD_LIST_MS })).stdout;
   assert(!devices.split(/\r?\n/).some(line => line.split(/\s+/)[0] === serial),
     `${serial} is already running; stop it or choose another --port`);
-  const avds = (await run(tool('emulator', 'emulator'), ['-list-avds'], { env: androidEnv, timeout: AVD_LIST_MS })).stdout.split(/\r?\n/);
+  const avds = (await runCommand(harness, 'emulator -list-avds', tool('emulator', 'emulator'), ['-list-avds'],
+    { env: androidEnv, signal, timeout: AVD_LIST_MS })).stdout.split(/\r?\n/);
   if (!avds.includes(AVD)) {
     // avdmanager asks whether to build a custom hardware profile.
-    await runCommand(scope.run, 'avdmanager create avd', tool('cmdline-tools', 'latest', 'bin', 'avdmanager'),
+    await runCommand(harness, 'avdmanager create avd', tool('cmdline-tools', 'latest', 'bin', 'avdmanager'),
       ['create', 'avd', '-n', AVD, '-k', arg('--system-image'), '-d', 'pixel_6', '--force'],
-      { env: androidEnv, input: 'no\n', signal: scope.signal, timeout: AVD_CREATE_MS });
+      { env: androidEnv, input: 'no\n', signal, timeout: AVD_CREATE_MS });
     const config = join(avdHome, `${AVD}.avd`, 'config.ini');
     await writeFile(config, (await readFile(config, 'utf8')).replace(/^hw\.ramSize=.*$/m, 'hw.ramSize=2048'));
   }
   const log = openSync(join(reportDir, 'emulator.log'), 'w');
   try {
     // A fresh data partition per run; two cores keep the emulator's own hang watchdog quieter on a busy host.
-    emulator = await scope.use('emulator', () => spawnTracked(scope.run, 'emulator', tool('emulator', 'emulator'),
+    emulator = await root.use('emulator', () => spawnTracked(harness, 'emulator', tool('emulator', 'emulator'),
       ['-avd', AVD, '-port', arg('--port'), '-wipe-data', '-no-window',
         '-no-audio', '-no-snapshot', '-no-boot-anim', '-gpu', 'swiftshader_indirect', '-cores', '2'],
       { env: androidEnv, stdio: ['ignore', log, log] }),
     async started => {
-      report.emulatorStop = await stopTree(scope.run, 'emulator', started, { request: () => adb(['emu', 'kill'], 30_000), graceMs: 30_000 });
+      extra.emulatorStop = await stopTree(harness, 'emulator', started,
+        { request: () => adb(['emu', 'kill'], { timeout: EMULATOR_GRACE_MS }), graceMs: EMULATOR_GRACE_MS });
     },
-    { ms: 60_000 });
+    { ms: EMULATOR_STOP_MS });
   } finally { closeSync(log); }
-  await waitFor(async () => {
+  await waitFor(async attempt => {
     assert(!hasExited(emulator.child), 'emulator exited; see emulator.log');
-    return (await shell('getprop', 'sys.boot_completed')).trim() === '1';
-  }, 'emulator boot', 600_000, { retry: adbRefused });
-  report.android = (await shell('getprop', 'ro.build.version.release')).trim();
-  report.androidSdk = Number((await shell('getprop', 'ro.build.version.sdk')).trim());
+    return (await shell(attempt.signal, 'getprop', 'sys.boot_completed')).trim() === '1';
+  }, 'emulator boot', EMULATOR_BOOT_MS, { ...fixture.waits, signal, retry: adbRefused });
+  // The boot wait proved this run's own emulator answers on its serial (the
+  // spawned emulator has not exited and sys.boot_completed is 1); a requested
+  // --port alone names no process of this run, so its console port P and adb
+  // port P+1 are registered for the leak check only now.
+  const port = Number(arg('--port'));
+  harness.port(port, 'emulator console');
+  harness.port(port + 1, 'emulator adb');
+  extra.android = (await shell(signal, 'getprop', 'ro.build.version.release')).trim();
+  extra.androidSdk = Number((await shell(signal, 'getprop', 'ro.build.version.sdk')).trim());
 }
 
 // ---- UI through uiautomator -------------------------------------------------------------------
-const attribute = (node, name) => node.match(new RegExp(`${name}="([^"]*)"`))?.[1] ?? '';
-async function nodes() {
-  const xml = await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty'], 60_000);
-  return [...xml.matchAll(/<node [^>]*>/g)].map(([node]) => {
-    const [x1, y1, x2, y2] = (attribute(node, 'bounds').match(/\d+/g) ?? []).map(Number);
-    return { text: attribute(node, 'text').replace(/&amp;/g, '&'), desc: attribute(node, 'content-desc').replace(/&amp;/g, '&'),
-      cls: attribute(node, 'class'), pkg: attribute(node, 'package'), x: (x1 + x2) / 2, y: (y1 + y2) / 2 };
-  });
-}
-const matches = (node, label) => typeof label === 'function' ? label(node)
-  : [node.text, node.desc].some(value => label instanceof RegExp ? label.test(value) : value === label);
-// A busy emulator reports its own System UI as not responding; waiting is the safe answer.
-async function find(label, what = String(label), timeout = 120_000) {
-  return waitFor(async () => {
-    const list = await nodes();
+// What the device shows, as uiautomator's tree.
+const screen = async signal => uiTree(await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty'], { signal }));
+// The first node `pick` chooses from the screen, once one is there. A busy emulator reports its
+// own System UI as not responding; waiting is the safe answer.
+async function find(pick, what, signal, timeout = SCREEN_MS) {
+  return waitFor(async attempt => {
+    const tree = await screen(attempt.signal);
+    const list = [...allNodes(tree)];
     const anr = list.find(n => /isn.t responding/.test(n.text)) && list.find(n => n.text === 'Wait');
-    if (anr) { report.anrDismissed++; await shell('input', 'tap', String(anr.x), String(anr.y)); return null; }
-    return list.find(n => matches(n, label)) ?? null;
-  }, what, timeout, { retry: adbRefused });
+    if (anr) { extra.anrDismissed++; await shell(attempt.signal, 'input', 'tap', String(anr.x), String(anr.y)); return null; }
+    return pick(tree);
+  }, what, timeout, { ...fixture.waits, signal, retry: adbRefused });
 }
-const tap = async (label, what) => { const node = await find(label, what); await shell('input', 'tap', String(node.x), String(node.y)); };
+const press = (node, signal) => shell(signal, 'input', 'tap', String(node.x), String(node.y));
+const tap = async (pick, what, signal) => press(await find(pick, what, signal), signal);
+// A node by its visible text or its accessibility description: Paseo's own screens.
+const labelled = label => tree => [...allNodes(tree)].find(n => [n.text, n.desc].includes(label)) ?? null;
+// A plugin control by its test ID (client/controls.ts).
+const control = name => tree => nodeById(tree, CONTROL_IDS[name]);
+// The plugin's composer pill, by its accessibility description, the pill title.
+const pill = tree => pillOf(tree, PILL_TITLE)?.node ?? null;
+// Opens the pill's popover. A busy emulator can lose a tap (a System UI dialog
+// takes it), which looks like a popover that never opens; a user taps again, and
+// so does the run, once, recording it in `pillRetaps`.
+async function openPopover(what, signal) {
+  await tap(pill, what, signal);
+  try {
+    return await find(control('header'), `the popover after tapping ${what}`, signal, POPOVER_MS);
+  } catch (error) {
+    if (!(error instanceof WaitTimedOut)) throw error;
+  }
+  extra.pillRetaps.push(what);
+  await tap(pill, `${what}, again`, signal);
+  return find(control('header'), `the popover after tapping ${what} again`, signal);
+}
+const lastCompaction = tree => [...allNodes(tree)].find(n => /^Last compaction: /.test(n.text)) ?? null;
 // The field itself, not its visible label of the same name.
-async function type(label, value) {
-  await tap(node => node.cls === 'android.widget.EditText' && node.desc === label, `${label} field`);
-  await shell('input', 'keyevent', 'KEYCODE_MOVE_END', ...Array(24).fill('KEYCODE_DEL'));
-  await shell('input', 'text', value);
+async function type(label, value, signal) {
+  await tap(tree => [...allNodes(tree)].find(n => n.cls === 'android.widget.EditText' && n.desc === label) ?? null,
+    `${label} field`, signal);
+  await shell(signal, 'input', 'keyevent', 'KEYCODE_MOVE_END', ...Array(24).fill('KEYCODE_DEL'));
+  await shell(signal, 'input', 'text', value);
 }
-const shot = async name => writeFile(join(reportDir, `${name}.png`),
-  (await run(tool('platform-tools', 'adb'), ['-s', serial, 'exec-out', 'screencap', '-p'],
-    { env: androidEnv, encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, timeout: 60_000 })).stdout);
-const launch = () => shell('monkey', '-p', PACKAGE, '-c', 'android.intent.category.LAUNCHER', '1');
+const shot = async (name, signal) =>
+  writeFile(join(reportDir, `${name}.png`), await adb(['exec-out', 'screencap', '-p'], { signal, encoding: 'buffer' }));
+const launch = signal => shell(signal, 'monkey', '-p', PACKAGE, '-c', 'android.intent.category.LAUNCHER', '1');
 // Reach the conversation from whatever the app shows: it may reopen it, show a new chat, or leave
 // the drawer over an already selected conversation. After a restart the app can show the last
 // conversation briefly and then move to a new chat, so require the view to hold.
 // The drawer lists "New workspace" with "Schedules"; a home screen can show "New workspace" alone.
-// Never press Back: on the home screen it leaves the app. A selected conversation can take ten
-// seconds to show its pill on the emulator, so wait before acting again.
-const openConversation = () => { let since = 0, tries = 0, selectedAt = 0; return waitFor(async () => {
-  const list = await nodes();
-  if (list.length && !list.some(n => n.pkg === PACKAGE)) { await launch(); selectedAt = Date.now(); return null; }
+// Never press Back: on the home screen it leaves the app.
+const openConversation = signal => { let since = 0, tries = 0, selectedAt = 0; return waitFor(async attempt => {
+  const tree = await screen(attempt.signal);
+  const list = [...allNodes(tree)];
+  if (list.length && !list.some(n => n.pkg === PACKAGE)) { await launch(attempt.signal); selectedAt = clock.now(); return null; }
   const label = value => list.some(n => n.text === value || n.desc === value);
   const drawer = label('New workspace') && label('Schedules');
-  const pill = list.some(n => /^Compact (on|in \d+m)$/.test(n.text));
-  if (pill && !drawer) { since ||= Date.now(); return Date.now() - since >= 8_000; }
+  if (pill(tree) && !drawer) { since ||= clock.now(); return clock.now() - since >= PILL_HOLD_MS; }
   since = 0;
-  if (!drawer && Date.now() - selectedAt < 30_000) return null;
+  if (!drawer && clock.now() - selectedAt < SELECT_SETTLE_MS) return null;
   if (drawer) {
     const conversation = list.find(n => /^Auto Compact simulation/.test(n.desc) || n.text === 'Auto Compact simulation');
     // Alternate: select the conversation, and if the drawer stays over it, close the drawer.
     if (conversation && tries++ % 2 === 0) {
-      await shell('input', 'tap', String(conversation.x), String(conversation.y));
-      selectedAt = Date.now();
+      await press(conversation, attempt.signal);
+      selectedAt = clock.now();
     } else {
       const close = list.find(n => /^Close (menu|sidebar)$/.test(n.desc));
-      if (close) await shell('input', 'tap', String(close.x), String(close.y));
+      if (close) await press(close, attempt.signal);
     }
-    await pause(3_000);
+    await pause(DRAWER_SETTLE_MS, { clock, signal: attempt.signal });
   } else {
     const menu = list.find(n => n.desc === 'Open menu');
-    if (menu) await shell('input', 'tap', String(menu.x), String(menu.y));
+    if (menu) await press(menu, attempt.signal);
   }
   return null;
-}, 'the conversation with the plugin pill', 180_000, { retry: adbRefused }); };
+}, 'the conversation with the plugin pill', NAVIGATE_MS, { ...fixture.waits, signal, retry: adbRefused }); };
 
 // ---- checks -------------------------------------------------------------------------------------
 const state = {};
-check(`the plugin installs from GitHub at ${TO} and a conversation earns a 55-minute reservation`, async () => {
-  const info = await installedPlugin(fixture);
-  assert.equal(info.status, 'running', JSON.stringify(info));
-  report.revision = revisionOf(info);
-  const expected = await remoteRevision(SOURCE, TO);
-  if (expected) assert.equal(report.revision, expected);
-  state.id = await fixture.agent();
-  await fixture.turn(state.id, 'ANDROID_READY: reply without tools.');
-  await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'reservation');
-  state.sessionId = (await fixture.refresh(state.id)).persistence.sessionId;
-});
-check('the Android app installs and connects to the isolated daemon by direct connection', async (scope) => {
-  await bootEmulator(scope);
-  await adb(['install', '-r', apk], 1_200_000);
-  const installed = await shell('dumpsys', 'package', PACKAGE);
-  report.appVersion = installed.match(/versionName=(\S+)/)?.[1] ?? null;
-  assert.equal(report.appVersion, PASEO, 'the app must match the requested Paseo version');
-  // Granted where there is something to grant: the permission exists from Android 13 (SDK 33),
-  // and only for an app that requests it.
-  const grantable = Number.isInteger(report.androidSdk) && report.androidSdk >= 33 && installed.includes(NOTIFICATIONS);
-  if (grantable) await shell('pm', 'grant', PACKAGE, NOTIFICATIONS);
-  report.notificationPermission = grantable ? 'granted' : 'not applicable';
-  // The device's 127.0.0.1:<port> reaches this host's daemon; the daemon sees a loopback client.
-  const port = fixture.target.split(':').at(-1);
-  await adb(['reverse', `tcp:${port}`, `tcp:${port}`]);
-  await launch();
-  await tap('Direct connection');
-  await type('Host', '127.0.0.1');
-  await type('Port', port);
-  await tap('Connect');
-  await find(/^Open menu$/, 'the connected app', 180_000);
-  await openConversation();
-  await shot('connected');
-});
-check('the plugin pill renders natively with the reservation', async () => {
-  state.pill = (await find(/^Compact \d+[mh]$/, 'the plugin pill with its countdown', 120_000)).text;
-  await shot('pill');
-});
-check('Skip and Undo in the native sheet update the daemon', async () => {
-  await tap(/^Compact \d+[mh]$/, 'the plugin pill');
-  await tap('Skip this time');
-  await waitFor(async () => (await fixture.row(state.id)).status === 'skipped', 'skip on the daemon');
-  await tap('Undo skip');
-  await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'undo on the daemon');
-  await shot('undone');
-});
-check('confirmed Compact now on the device compacts once with an operation ID made on the device', async () => {
-  const requests = model.count;
-  await tap('Compact now');
-  await tap('Confirm compact');
-  const row = await waitFor(async () => { const r = await fixture.row(state.id);
-    return r.status === 'completed' && r.latestOperation?.state === 'succeeded' ? r : null; }, 'device compaction', 180_000);
-  state.operation = row.latestOperation;
-  assert.equal(state.operation.kind, 'manual');
-  assert.match(state.operation.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-  assert.equal(model.count, requests + 1);
-  assert.equal((await fixture.refresh(state.id)).persistence.sessionId, state.sessionId);
-  const boundaries = (await fixture.timeline(state.id)).filter(e => e.item.type === 'compaction' && e.item.status === 'completed');
-  assert.equal(boundaries.length, 1);
-});
-check('the native sheet shows the last compaction', async () => {
-  await find(/^Last compaction: /, 'the last compaction in the sheet', 120_000);
-  await shot('completed');
-});
-check('force-stopping and reopening the app shows the last result and sends nothing', async () => {
-  // Like the OS killing the app: its in-memory submission state is gone; the daemon's record remains.
-  const requests = model.count;
-  await shell('am', 'force-stop', PACKAGE);
-  await launch();
-  await find(/^Open menu$/, 'the reconnected app', 180_000);
-  await openConversation();
-  await tap(/^Compact (on|in \d+m)$/, 'the plugin pill after restart');
-  await find(/^Last compaction: /, 'the last compaction after restart', 120_000);
-  await shot('after-app-restart');
-  assert.deepEqual((await fixture.rpc('operation', { operationId: state.operation.id })).operation, state.operation);
-  assert.equal(model.count, requests);
-});
-check('the plugin log has no plugin errors', async () => {
-  checkPluginReports(stderrOf(await fixture.pluginLog()), [], report);
-});
+const checks = [
+  { name: `the plugin installs from GitHub at ${TO} and a conversation earns a 55-minute reservation`, async run() {
+    const info = await installedPlugin(fixture);
+    assert.equal(info.status, 'running', JSON.stringify(info));
+    extra.revision = revisionOf(info);
+    const expected = await remoteRevision(harness, SOURCE, TO);
+    if (expected) assert.equal(extra.revision, expected);
+    state.id = await fixture.agent();
+    await fixture.turn(state.id, 'ANDROID_READY: reply without tools.');
+    await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'reservation', STEP_MS, fixture.waits);
+    state.sessionId = (await fixture.refresh(state.id)).persistence.sessionId;
+  } },
+  { name: 'the Android app installs and connects to the isolated daemon by direct connection', async run(context, { scope }) {
+    const { signal } = scope;
+    await adb(['install', '-r', apk], { signal, timeout: APK_INSTALL_MS });
+    const installed = await shell(signal, 'dumpsys', 'package', PACKAGE);
+    extra.appVersion = installed.match(/versionName=(\S+)/)?.[1] ?? null;
+    assert.equal(extra.appVersion, PASEO, 'the app must match the requested Paseo version');
+    // Granted where there is something to grant: the permission exists from Android 13 (SDK 33),
+    // and only for an app that requests it.
+    const grantable = Number.isInteger(extra.androidSdk) && extra.androidSdk >= 33 && installed.includes(NOTIFICATIONS);
+    if (grantable) await shell(signal, 'pm', 'grant', PACKAGE, NOTIFICATIONS);
+    extra.notificationPermission = grantable ? 'granted' : 'not applicable';
+    // The device's 127.0.0.1:<port> reaches this host's daemon; the daemon sees a loopback client.
+    const port = fixture.target.split(':').at(-1);
+    await adb(['reverse', `tcp:${port}`, `tcp:${port}`], { signal });
+    await launch(signal);
+    await tap(labelled('Direct connection'), 'Direct connection', signal);
+    await type('Host', '127.0.0.1', signal);
+    await type('Port', port, signal);
+    await tap(labelled('Connect'), 'Connect', signal);
+    await find(labelled('Open menu'), 'the connected app', signal, CONNECT_MS);
+    await openConversation(signal);
+    await shot('connected', signal);
+  } },
+  { name: 'the plugin pill renders natively with the reservation', async run(context, { scope }) {
+    // The pill is found by its title, and its countdown is the text inside it.
+    const shown = await find(tree => {
+      const found = pillOf(tree, PILL_TITLE);
+      return found && /^Compact \d+[mh]$/.test(found.label) ? found : null;
+    }, 'the plugin pill with its countdown', scope.signal);
+    state.pill = shown.label;
+    await shot('pill', scope.signal);
+  } },
+  { name: 'Skip and Undo in the native sheet update the daemon', async run(context, { scope }) {
+    const { signal } = scope;
+    await openPopover('the plugin pill', signal);
+    await tap(control('skip'), 'Skip', signal);
+    await waitFor(async () => (await fixture.row(state.id)).status === 'skipped', 'skip on the daemon', STEP_MS,
+      { ...fixture.waits, signal });
+    await tap(control('undoSkip'), 'Undo skip', signal);
+    await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'undo on the daemon', STEP_MS,
+      { ...fixture.waits, signal });
+    await shot('undone', signal);
+  } },
+  { name: 'confirmed Compact now on the device compacts once with an operation ID made on the device', async run(context, { scope }) {
+    const { signal } = scope;
+    const requests = model.count;
+    await tap(control('compactNow'), 'Compact now', signal);
+    await tap(control('confirmCompact'), 'Confirm compact', signal);
+    const row = await waitFor(async () => { const r = await fixture.row(state.id);
+      return r.status === 'completed' && r.latestOperation?.state === 'succeeded' ? r : null; },
+    'device compaction', DEVICE_COMPACTION_MS, { ...fixture.waits, signal });
+    state.operation = row.latestOperation;
+    assert.equal(state.operation.kind, 'manual');
+    assert.match(state.operation.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.equal(model.count, requests + 1);
+    assert.equal((await fixture.refresh(state.id)).persistence.sessionId, state.sessionId);
+    const boundaries = (await fixture.timeline(state.id)).filter(e => e.item.type === 'compaction' && e.item.status === 'completed');
+    assert.equal(boundaries.length, 1);
+  } },
+  { name: 'the native sheet shows the last compaction', async run(context, { scope }) {
+    await find(lastCompaction, 'the last compaction in the sheet', scope.signal);
+    await shot('completed', scope.signal);
+  } },
+  { name: 'force-stopping and reopening the app shows the last result and sends nothing', async run(context, { scope }) {
+    const { signal } = scope;
+    // Like the OS killing the app: its in-memory submission state is gone; the daemon's record remains.
+    const requests = model.count;
+    await shell(signal, 'am', 'force-stop', PACKAGE);
+    await launch(signal);
+    await find(labelled('Open menu'), 'the reconnected app', signal, CONNECT_MS);
+    await openConversation(signal);
+    await openPopover('the plugin pill after restart', signal);
+    await find(lastCompaction, 'the last compaction after restart', signal);
+    await shot('after-app-restart', signal);
+    assert.deepEqual((await fixture.rpc('operation', { operationId: state.operation.id })).operation, state.operation);
+    assert.equal(model.count, requests);
+  } },
+  { name: 'the plugin log has no plugin errors', async run() {
+    checkPluginReports(stderrOf(await fixture.pluginLog()), [], extra);
+  } },
+];
 
 // ---- run ----------------------------------------------------------------------------------------
-await runProcess(async scope => {
-  assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
-  for (const path of [apk, tool('platform-tools', 'adb'), tool('emulator', 'emulator')]) await access(path);
-  const tools = createRequire(join(resolve(arg('--tools')), 'package.json'));
-  const cliPackage = cliPackagePath(tools, PASEO);
-  report.paseo = JSON.parse(await readFile(cliPackage, 'utf8')).version;
-  assert.equal(report.paseo, PASEO);
-  let binary = arg('--claude');
-  if (!binary) binary = join(dirname(tools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
-    process.platform === 'win32' ? 'claude.exe' : 'claude');
-  await access(binary);
-  report.claude = (await run(binary, ['--version'], { timeout: 30_000 })).stdout.trim();
-  report.emulatorVersion = (await run(tool('emulator', 'emulator'), ['-version'], { env: androidEnv })).stdout.split('\n')[0].trim();
-  console.log(`Android E2E on ${process.platform}/${process.arch}; Paseo ${PASEO} app ${apk}; ${report.emulatorVersion}; Claude ${report.claude}; ${TO}`);
-
-  report.blocked = [];
-  const proxy = await scope.use('refusing proxy', () => refusingProxy(report.blocked), started => started.close());
-  model = await scope.use('model', () => startModel(), started => started.close());
-  fixture = await startFixture({ scope, root, plugin: null, cliPackage, appVersion: report.paseo, binary, model, reportDir,
-    readyTimeoutMs: 240_000, providerEnv: proxy.env,
-    install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', TO, '--json'); } });
-  // What the device showed when a check failed, once there is a device.
-  await runChecks(checks, report, scope, { diagnose: async () => { if (emulator) await shot('failure'); } });
-}, {
-  // The temporary root goes only after a run with no failure; a failed run keeps it for inspection.
-  retention: async () => { await fixture.remove(); delete report.root; },
-  publish(outcome) {
-    publishReport(report, checks, outcome, { reportDir, model, fixture, refused: `${report.blocked?.length ?? 0} refused connections` });
+await runChecks({
+  name: 'android', reportDir, clock, extra, rootPrefix: 'Auto Compact android 한글 ',
+  async setup(scope, { temp }) {
+    harness = scope.run;
+    assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
+    for (const path of [apk, tool('platform-tools', 'adb'), tool('emulator', 'emulator')]) await access(path);
+    const tools = createRequire(join(resolve(arg('--tools')), 'package.json'));
+    const cliPackage = cliPackagePath(tools, PASEO);
+    extra.paseo = JSON.parse(await readFile(cliPackage, 'utf8')).version;
+    assert.equal(extra.paseo, PASEO);
+    let binary = arg('--claude');
+    if (!binary) binary = claudeIn(tools);
+    await access(binary);
+    const version = (name, command, args, env) =>
+      runCommand(scope.run, name, command, args, { env, timeout: VERSION_MS, signal: scope.signal });
+    extra.claude = (await version('claude --version', binary, ['--version'])).stdout.trim();
+    extra.emulatorVersion = (await version('emulator -version', tool('emulator', 'emulator'), ['-version'], androidEnv))
+      .stdout.split('\n')[0].trim();
+    console.log(`Android E2E on ${process.platform}/${process.arch}; Paseo ${PASEO} app ${apk}; ${extra.emulatorVersion}; Claude ${extra.claude}; ${TO}`);
+    const proxy = await scope.use('refusing proxy', () => refusingProxy(scope.run, extra.blocked), started => started.close());
+    model = await startModel({ owner: scope.run, clock, ports: scope.run });
+    extra.requests = model.requests;
+    fixture = await startFixture({ scope, root: temp, packaged: null, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
+      readyTimeoutMs: DAEMON_READY_MS, providerEnv: proxy.env,
+      install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', TO, '--json'); } });
+    // The device is part of what the run needs: an image, a tool or a boot
+    // that fails is this run's setup failure, not the app's.
+    await bootEmulator(scope, scope.signal);
+    return {};
+  },
+  checks,
+  // What the device showed when a check failed, once there is a device: its
+  // screen, and the tree uiautomator read from it.
+  async diagnose() {
+    if (!emulator) return undefined;
+    await shot('failure');
+    return { screen: await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty']) };
   },
 });

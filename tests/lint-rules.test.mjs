@@ -310,11 +310,7 @@ test('unit tests start child processes through their cleanup scope', () => {
   ]) passes('server/a.test.ts', code);
 });
 
-test('the unit-test real-time rule leaves process suites and product code alone', () => {
-  for (const file of ['tests/simulation/run.mjs', 'tests/e2e/run.mjs', 'tests/simulation/a.test.mjs']) {
-    passes(file, 'await new Promise(resolve => setTimeout(resolve, 50));');
-    passes(file, 'await new Promise(resolve => setImmediate(resolve));');
-  }
+test('the unit-test real-time rule leaves product code alone', () => {
   for (const file of ['client/a.tsx', 'scripts/a.ts']) {
     passes(file, 'setTimeout(fire, delay);');
     passes(file, 'setImmediate(fire);');
@@ -400,13 +396,13 @@ test('server code reaches the disk only through the files it is given', () => {
 
 // A fail-fast built-in combinator consumes the rejection of a sibling that
 // fails after it already failed, and a race leaves the rest running unowned,
-// so server code, the server entry point and the unit tests wait on several
-// works only through waitAll in shared/wait-all.ts.
-test('product code, scripts and unit tests combine waits only through waitAll', () => {
+// so product code, the unit tests and the suites wait on several works only
+// through waitAll in shared/wait-all.ts.
+test('product code, scripts, unit tests and the suites combine waits only through waitAll', () => {
   for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'index.server.ts', 'server/deadline.ts',
     'client/a.tsx', 'client/nested/a.ts', 'index.client.tsx', 'scripts/a.ts', 'scripts/a.mjs', 'tests/unit.mjs',
     'server/a.test.ts', 'tests/a.test.mjs', 'client/nested/a.test.tsx', 'tests/support/a.ts', 'tests/support/scope.ts',
-    'tests/fixtures/a.generate.mts']) {
+    'tests/fixtures/a.generate.mts', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
     for (const code of [
       'await Promise.all([read(), write()]);',
       'await Promise.allSettled(works);',
@@ -433,8 +429,6 @@ test('product code, scripts and unit tests combine waits only through waitAll', 
       'await helpers.Promise.all(works);',
     ]) passes(file, code);
   }
-  for (const file of ['tests/simulation/a.mjs', 'tests/e2e/a.mjs'])
-    passes(file, 'const values = await Promise.all([read(), write()]);');
 });
 
 // A handler that takes no error cannot classify one, so it drops every
@@ -473,14 +467,6 @@ test('product code, unit tests and the process suites drop no error', () => {
       'work.finally(() => done());',
     ]) passes(file, code);
   }
-  // Where the combinators are allowed, a discarded allSettled is its own
-  // finding: it keeps every outcome and then drops them all. Everywhere else
-  // the combinator rule rejects it.
-  for (const file of ['tests/simulation/a.mjs', 'tests/e2e/a.mjs']) {
-    for (const code of ['await Promise.allSettled(works);', 'Promise.allSettled(works);', 'void Promise.allSettled(works);'])
-      flags(file, code, dropped);
-    passes(file, 'const outcomes = await Promise.allSettled(works);');
-  }
   // The observer inside Claude drops none either; its hook catch takes the
   // runtime's arguments, so it is a handler that takes them.
   for (const code of shapes) flags('server/observer-source.mjs', code, dropped);
@@ -489,8 +475,9 @@ test('product code, unit tests and the process suites drop no error', () => {
 
 // An error told apart only by its wording can be classified, tested and
 // deduplicated only by reading its message, so code that throws gives each
-// condition its own type.
-test('product code throws no plain Error', () => {
+// condition its own type: product code, and the suites, whose failures the
+// check loop and the report classify.
+test('product code and the suites throw no plain Error', () => {
   const plainError = /give each condition it throws for its own type or code[^]*CODING_STANDARDS\.md "Errors are classified"/;
   const plain = [
     "throw new Error('Plugin stopped');",
@@ -501,7 +488,7 @@ test('product code throws no plain Error', () => {
     "throw globalThis['Error']('Plugin stopped');",
   ];
   for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'scripts/a.ts', 'scripts/a.mjs', 'index.server.ts',
-    'server/deadline.ts', 'client/a.ts', 'client/nested/a.tsx', 'client/clock.ts', 'index.client.tsx'])
+    'server/deadline.ts', 'client/a.ts', 'client/nested/a.tsx', 'client/clock.ts', 'index.client.tsx', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs'])
     for (const code of plain) flags(file, code, plainError);
   for (const code of [
     'throw new StateUnreadable(path, error);',
@@ -509,9 +496,8 @@ test('product code throws no plain Error', () => {
     "throw new AggregateError(failures, 'cleanup failed');",
     'if (error instanceof Error) report(error);',
   ]) passes('server/a.ts', code);
-  // The tests and the suites are outside this rule.
-  for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs',
-    'tests/support/a.ts', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'])
+  // The unit tests are outside this rule.
+  for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts'])
     passes(file, "throw new Error('Plugin stopped');");
 });
 
@@ -568,9 +554,9 @@ test('product code and every test reject a cast of a parsed JSON value', () => {
     ]) passes(file, code);
   }
   flags('server/a.ts', 'const value = <Foo>JSON.parse(text);', cast);
-  // A non-null assertion is its own finding outside the process suites.
+  // A non-null assertion is its own finding.
   for (const code of ['const value = JSON.parse(text)! as Foo;', 'const value = (JSON.parse(text) satisfies unknown)! as Foo;'])
-    flags('tests/simulation/a.ts', code, cast);
+    flags('tests/simulation/a.ts', code, cast, /Forbidden non-null assertion/);
 });
 
 // A unit test starts the plugin's entry only through startEntry, which passes
@@ -659,11 +645,12 @@ test('product code and every test reject a double type assertion', () => {
 
 // A value a test asserts present fails, when it is not, with a TypeError far
 // from the cause, or passes on a value the test never looked at.
-test('unit tests, their support and the fixture generator assert no value present', () => {
+test('unit tests, their support, the fixture generator and the suites assert no value present', () => {
   const nonNull = /Forbidden non-null assertion/;
   const definite = /handle the case where it is not[^]*CODING_STANDARDS\.md "General path first"/;
   for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'client/nested/a.test.tsx',
-    'tests/support/a.ts', 'tests/support/scope.ts', 'tests/support/gate.ts', 'tests/fixtures/a.generate.mts']) {
+    'tests/support/a.ts', 'tests/support/scope.ts', 'tests/support/gate.ts', 'tests/fixtures/a.generate.mts',
+    'tests/simulation/a.ts', 'tests/e2e/a.ts', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
     for (const code of [
       'const row = (await s.session("a"))!;',
       'await s.skip("a", f.agents[0].revision!);',
@@ -680,14 +667,12 @@ test('unit tests, their support and the fixture generator assert no value presen
       'let listener: ((message: unknown) => void) | undefined;',
     ]) passes(file, code);
   }
-  for (const file of ['tests/simulation/a.ts', 'tests/e2e/a.ts'])
-    for (const code of ['const row = rows.get("a")!;', 'let release!: () => void;']) passes(file, code);
 });
 
 // A resolver captured by hand is held by nothing: when the test ends early,
 // code waiting on it waits until the runner's bound, and every release behind
 // it with it. The shared helpers hold each step through the cleanup scope.
-test('unit tests hold a step only through the shared helpers, never with a resolver of their own', () => {
+test('unit tests and the suites hold a step only through the shared helpers, never with a resolver of their own', () => {
   const heldStep = /held\(\) or gate\(\) in tests\/support\/gate\.ts[^]*cleanup scope[^]*CODING_STANDARDS\.md "Tests"/;
   const captures = [
     ['let release; const held = new Promise(resolve => { release = resolve; });', 1],
@@ -714,22 +699,22 @@ test('unit tests hold a step only through the shared helpers, never with a resol
     'const { resolve } = Promise;',
   ];
   for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'client/nested/a.test.tsx',
-    'tests/support/a.ts', 'tests/support/scope.ts', 'tests/fixtures/a.generate.mts']) {
+    'tests/support/a.ts', 'tests/support/scope.ts', 'tests/fixtures/a.generate.mts', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
     for (const [code, count] of captures) flags(file, code, ...Array.from({ length: count }, () => heldStep));
     for (const code of others) passes(file, code);
   }
   // The held-step helpers' own module is the one place a resolver is handed out.
-  for (const file of ['tests/support/gate.ts', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs', 'server/a.ts', 'client/a.tsx'])
+  for (const file of ['tests/support/gate.ts', 'server/a.ts', 'client/a.tsx'])
     for (const [code] of captures) passes(file, code);
 });
 
 // A promise discarded with void has no owner: its failure goes nowhere.
-test('no code but the process suites discards a value with void', () => {
+test('no code discards a value with void', () => {
   const discarded = /void[^]*owner/;
   for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'server/deadline.ts', 'index.server.ts',
     'client/a.tsx', 'client/nested/a.ts', 'index.client.tsx', 'scripts/a.ts', 'scripts/a.mjs', 'tests/unit.mjs',
     'server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'client/nested/a.test.tsx',
-    'tests/support/a.ts', 'tests/support/scope.ts', 'tests/support/gate.ts', 'tests/fixtures/a.generate.mts']) {
+    'tests/support/a.ts', 'tests/support/scope.ts', 'tests/support/gate.ts', 'tests/fixtures/a.generate.mts', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
     for (const code of [
       'void run();',
       'void held.reached.then(reach);',
@@ -741,8 +726,6 @@ test('no code but the process suites discards a value with void', () => {
   for (const file of ['server/a.ts', 'client/a.tsx', 'server/a.test.ts', 'client/nested/a.test.tsx', 'tests/support/a.ts',
     'tests/fixtures/a.generate.mts'])
     for (const code of ['type Done = () => void;', 'function stop(): void {}', 'let done: Promise<void>;']) passes(file, code);
-  for (const file of ['tests/simulation/a.mjs', 'tests/e2e/a.mjs'])
-    passes(file, 'void run();');
 });
 
 // A decision that reads the real clock or a random number gives different
@@ -758,20 +741,29 @@ test('server code reads neither the real clock nor a random number', () => {
       'const at = globalThis.Date.now();',
       "const random = Math['random'];",
       'const at = Date[`now`]();',
+      'const stamp = new Date().toISOString();',
+      'const text = Date();',
+      'const text = Date(at);',
     ]) flags(file, code, ambient);
     for (const code of [
       'const at = now();',
       'const at = timers.now();',
       "const jitter = createHash('sha256').update(id).digest().readUInt32BE(0) % RETRY_JITTER_MS;",
       'const parsed = Date.parse(agent.revision);',
-      'const at = performance.now();',
+      'const stamp = new Date(at).toISOString();',
       'const bound = Math.min(a, b);',
     ]) passes(file, code);
   }
-  // The entry point wires the real clock in; the scripts and the suites are
-  // outside this rule, and the client's own rule follows.
-  for (const file of ['index.server.ts', 'scripts/a.mjs', 'tests/simulation/a.mjs'])
-    for (const code of ['const now = Date.now;', 'const id = Math.random();']) passes(file, code);
+  // Elapsed time too: only the one real Timers module reads it.
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs']) {
+    for (const code of ['const at = performance.now();', 'const now = performance.now;', "const at = globalThis.performance['now']();"])
+      flags(file, code, ambient);
+  }
+  passes('server/deadline.ts', 'export const elapsedNow = () => performance.now();');
+  // The entry point wires the real clock in; the scripts and the suites have
+  // their own rules, and the client's follows.
+  for (const code of ['const now = Date.now;', 'const id = Math.random();']) passes('index.server.ts', code);
+  for (const file of ['scripts/a.mjs', 'tests/simulation/a.mjs']) passes(file, 'const id = Math.random();');
 });
 
 // An operation ID is the one random value the client makes, so one module
@@ -808,13 +800,18 @@ test('the client reads time only through its shared clock', () => {
       'const now = options.now ?? Date.now;',
       'const at = globalThis.Date.now();',
       'const at = Date[`now`]();',
+      'const today = new Date();',
+      'const text = Date();',
+      'const at = performance.now();',
+      'const at = globalThis.performance.now();',
     ]) flags(file, code, clientClock);
     for (const code of [
       'const at = sharedClock.now();',
       'const parsed = Date.parse(row.updatedAt);',
+      'const shown = new Date(row.updatedAt);',
     ]) passes(file, code);
   }
-  passes('client/clock.ts', 'export const systemClockTimers = { now: () => Date.now() };');
+  passes('client/clock.ts', 'export const systemClockTimers = { now: () => Date.now(), elapsed: () => performance.now(), today: () => new Date() };');
 });
 
 // A default handles a new member of the union silently; naming every member
@@ -921,6 +918,8 @@ test('unit tests read no real clock', () => {
     'const stamp = new Date().toISOString();',
     'const text = Date();',
     'const today = new globalThis.Date();',
+    'const at = performance.now();',
+    "const at = globalThis['performance'].now();",
   ];
   for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts', 'tests/support/scope.ts']) {
     for (const code of realClock) flags(file, code, /never the real clock/);
@@ -931,13 +930,51 @@ test('unit tests read no real clock', () => {
       'const at = Date.parse(text);',
     ]) passes(file, code);
   }
-  // The entry point wires the real clock in, and the simulation and E2E suites
-  // run real processes on real time; the client has its own rule.
-  for (const file of ['index.server.ts', 'scripts/a.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'])
-    for (const code of realClock) passes(file, code);
+  // The entry point wires the wall clock in; the elapsed clock is the server
+  // timers file's alone.
+  for (const code of realClock.filter(code => !code.includes('performance'))) passes('index.server.ts', code);
+  for (const code of realClock.filter(code => code.includes('performance'))) flags('index.server.ts', code, /elapsed|real clock|deadline/i);
 });
 
-test('product timer and deadline arguments are named constants', () => {
+// The suites and the snapshot runner read real time through the harness clock
+// they are given, whose one real implementation is tests/simulation/real-clock.mjs.
+test('the suites and their runner read real time only through the harness clock', () => {
+  const harnessClock = /only through the harness clock[^]*tests\/simulation\/real-clock\.mjs[^]*CODING_STANDARDS\.md "Tests"/;
+  for (const file of ['tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
+    for (const code of [
+      'const at = Date.now();',
+      'const started = performance.now();',
+      'const stamp = new Date().toISOString();',
+      'const text = Date();',
+      'const text = Date(at);',
+      "const at = globalThis['Date'].now();",
+      'const now = performance.now;',
+    ]) flags(file, code, harnessClock);
+    for (const code of [
+      'const at = clock.wallNow();',
+      'const elapsed = clock.now() - started;',
+      'const stamp = new Date(clock.wallNow()).toISOString();',
+      'const due = Date.parse(row.dueAt);',
+    ]) passes(file, code);
+  }
+  passes('tests/simulation/real-clock.mjs', 'export const realClock = { wallNow: () => Date.now(), now: () => performance.now() };');
+});
+
+// A script decides on the time it is given; the update CLI's entry is the one
+// place that reads the wall clock and passes it on.
+test('scripts read the real clock only in the update CLI\'s entry', () => {
+  const scriptClock = /scripts\/claude-code-update-cli\.ts[^]*CODING_STANDARDS\.md "Decisions apart from effects"/;
+  for (const file of ['scripts/a.ts', 'scripts/a.mjs', 'tests/unit.mjs']) {
+    for (const code of ['const at = Date.now();', 'const started = performance.now();', 'const stamp = new Date().toISOString();'])
+      flags(file, code, scriptClock);
+    for (const code of ['const at = options.nowMs;', 'const due = Date.parse(release.date);', 'const day = new Date(nowMs);'])
+      passes(file, code);
+  }
+  passes('scripts/claude-code-update-cli.ts', 'const decision = decide({ nowMs: Date.now() });');
+  flags('scripts/claude-code-update-cli.ts', 'const started = performance.now();', scriptClock);
+});
+
+test('product and suite timer and deadline arguments are named constants', () => {
   // Server code and the server entry call no global timer at all, so their
   // timers are injected ones.
   for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'index.server.ts']) {
@@ -984,17 +1021,59 @@ test('product timer and deadline arguments are named constants', () => {
       'AbortSignal.timeout(REGISTRY_TIMEOUT_MS);',
     ]) passes(file, code);
   }
+  // The suites wait only on the harness clock (their real-time rule), so its
+  // timers are where their delays are written.
+  for (const file of ['tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
+    for (const code of [
+      'clock.setTimeout(fire, 50);',
+      'clock.setInterval(tick, 10_000);',
+      'clock.setTimeout(fire, 5 * 30_000);',
+      'clock.setTimeout(fire, options.pollMs ?? 50);',
+      'clock.setTimeout(fire, 2000);',
+      'bounded(work, 5_000);',
+      'await $.clock.every(5_000, save);',
+      'clock.setTimeout(fire, .5);',
+      'clock.every(500, read);',
+    ]) flags(file, code, /CODING_STANDARDS\.md "Named timings"/);
+    for (const code of [
+      'clock.setTimeout(fire, POLL_MS);',
+      'clock.setTimeout(fire, Math.max(0, at - now));',
+      'clock.setTimeout(fire, 0);',
+      'bounded(work, Math.min(INSPECT_TIMEOUT_MS, deadline - now));',
+      'clock.every(HEARTBEAT_MS, save);',
+      'items.every(item => item.size > 2000);',
+      'items.every(hasAtLeast(2000));',
+    ]) passes(file, code);
+  }
+  // The harness waits: waitFor's limit, pause's duration and bounded's `ms`.
+  for (const file of ['server/a.ts', 'client/a.tsx', 'scripts/a.mjs', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
+    for (const code of [
+      "await waitFor(ready, 'row', 45_000, { clock, signal });",
+      'await pause(2_750, { clock, signal });',
+      "await bounded('close', work, { ms: 5_000, clock });",
+      "await bounded('close', work, { clock, ms: 2 * 30_000 });",
+      "await bounded('close', work, { 'ms': 500, clock });",
+    ]) flags(file, code, /CODING_STANDARDS\.md "Named timings"/);
+    for (const code of [
+      "await waitFor(ready, 'row', ROW_MS, { clock, signal });",
+      'await pause(BATCH_WAIT_MS, { clock, signal });',
+      "await bounded('close', work, { ms: CLOSE_MS, clock });",
+      "await bounded('close', work, { ms: Math.max(0, until - clock.now()), clock });",
+      "await bounded('close', async () => { await step(5_000); }, { ms: CLOSE_MS, clock });",
+      "await waitFor(() => attempts > 3, 'row', ROW_MS, { clock });",
+    ]) passes(file, code);
+  }
 });
 
 // A duration or token count is written through the units module, so no
-// product file holds the numbers of a second, a minute or an hour, in any
-// spelling. The module itself names them; tests keep their own values.
-test('product code writes durations and token counts through the units module', () => {
+// product or suite file holds the numbers of a second, a minute or an hour, in
+// any spelling. The module itself names them; unit tests keep their own values.
+test('product code and the suites write durations and token counts through the units module', () => {
   for (const file of ['server/a.ts', 'shared/a.ts', 'server/deadline.ts', 'server/observer-source.mjs',
     'shared/observer.ts', 'shared/queue.ts', 'index.server.ts', 'scripts/a.ts', 'scripts/a.mjs', 'tests/unit.mjs',
-    'client/a.ts', 'client/a.tsx', 'index.client.tsx']) {
+    'client/a.ts', 'client/a.tsx', 'index.client.tsx', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
     for (const code of [
-      'const TICK_MS = 10_000 / 10 * 1000;',
+      'const tick = 10_000 / 10 * 1000;',
       'const LOOKBACK_MS = 3_600_000;',
       'const at = now - 60_000;',
       'const ms = seconds * 1e3;',
@@ -1013,12 +1092,149 @@ test('product code writes durations and token counts through the units module', 
     ]) passes(file, code);
   }
   passes('shared/units.ts', 'export const SECOND_MS = 1000; export const MINUTE_MS = 60_000; export const HOUR_MS = 3_600_000;');
-  for (const file of ['server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts', 'tests/simulation/run.mjs', 'tests/e2e/run.mjs'])
+  for (const file of ['server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts'])
     passes(file, 'const at = now - 60_000 + 1000;');
 });
 
-test('the timing rule leaves tests alone', () => {
-  for (const file of ['server/a.test.ts', 'tests/simulation/run.mjs', 'tests/e2e/run.mjs'])
+// A whole number of seconds written where a duration goes is a duration in
+// milliseconds whose unit the reader must guess: the value of a *_MS name, an
+// option or parameter named timeout, ms or *Ms, in any spelling. It is
+// written through the units module; other numbers in those files are not.
+test('product code, scripts and the suites write a duration where one goes through the units module', () => {
+  for (const file of ['server/a.ts', 'shared/a.ts', 'index.server.ts', 'scripts/a.ts', 'scripts/a.mjs', 'tests/unit.mjs',
+    'client/a.tsx', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
+    for (const code of [
+      'const STEP_MS = 5_000;',
+      'const STEP_MS = 5000;',
+      'const STEP_MS = 5e3;',
+      'const STEP_MS = 5000.0;',
+      'const GRACEFUL_MS = STOP_MS + 30_000;',
+      'export const READY_MS = 2_000;',
+      'await run(command, { timeout: 30_000 });',
+      'await run(command, { "timeout": 30000 });',
+      'bounded(what, work, { ms: 2000, clock });',
+      'start({ readyTimeoutMs: 180_000 });',
+      'start({ graceMS: 4000 });',
+      'function wait(limitMs = 10_000) {}',
+      'const wait = ({ timeout = 30_000 } = {}) => timeout;',
+      'function stop({ ms = 1_000_000 }) {}',
+      // A default under a written duration key, renamed to a local name of its own.
+      'function stop({ timeout: limit = 5000 }) {}',
+      "const { 'ms': wait = 5_000 } = options;",
+      'function wait({ graceMs: grace = 10_000 }) {}',
+      // The decimal spellings lint reads: digits with separators, a fraction of zeros,
+      // and a non-negative integer exponent written without separators.
+      'const STEP_MS = 15e3;',
+      'const STEP_MS = 50e2;',
+      'const STEP_MS = 5E3;',
+      'const STEP_MS = 1e4;',
+      'const STEP_MS = 5_000.00;',
+      'const STEP_MS = 5_000.0_0;',
+      'const STEP_MS = 1e010;',
+      // A computed key is not a written name: its value is not known to be a duration.
+      'const LONG_MS = 2000 * table[INDEX_MS];',
+      // A raw addend beside a count of a named duration is still a raw duration.
+      'const LONG_MS = 3 * STEP_MS + 5_000;',
+      'const LONG_MS = 2000 * STEP_MS + 5_000;',
+      'start({ timeoutMs: 5_000 + 2000 * POLL_MS });',
+      // Only bounded's own `ms` is the named-timing rule's.
+      "bounded('close', work, { ms: CLOSE_MS, graceMs: 5_000, clock });",
+    ]) flags(file, code, /CODING_STANDARDS\.md "Named timings"/);
+    for (const code of [
+      'const STEP_MS = 5 * SECOND_MS;',
+      'const RETRY_MS = 250;',
+      'const BACKOFF_MS = 1500;',
+      'const NONE_MS = 0;',
+      'await run(command, { timeout: STEP_MS });',
+      'await run(command, { ms: 500 });',
+      'const head = text.slice(0, 4000);',
+      'const LIMIT = 2_000;',
+      'const tokens = { limit: 200_000 };',
+      'const big = 10_000_000;',
+      "const flag = { timeout: '30' };",
+      'function page(size = 2000) {}',
+      // A count multiplied by a named duration, in either order, is a count.
+      'const LONG_MS = 2000 * STEP_MS;',
+      'const LONG_MS = STEP_MS * 3000;',
+      'start({ timeoutMs: 5000 * POLL_MS });',
+      'const LONG_MS = 2000 * timing.POLL_MS;',
+      "const LONG_MS = timing['POLL_MS'] * 2000;",
+      'const STEP_MS = 25e2;',
+      'const STEP_MS = 5e2;',
+    ]) passes(file, code);
+  }
+  passes('shared/units.ts', 'export const SECOND_MS = 1000; export const MINUTE_MS = 60 * SECOND_MS;');
+  // The Mod embeds what it shares with the server and imports nothing
+  // (scripts/build-observer.mjs), so the units module cannot reach it.
+  for (const file of ['server/observer-source.mjs', 'shared/observer.ts', 'shared/queue.ts'])
+    passes(file, 'const HEARTBEAT_MS = 5_000;');
+  for (const file of ['server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts'])
+    for (const code of ['const STEP_MS = 5_000;', 'await run(command, { timeout: 30_000 });', 'function wait(limitMs = 10_000) {}'])
+      passes(file, code);
+});
+
+// The suites read real time only through the harness clock; its one real
+// implementation (tests/simulation/real-clock.mjs) is the boundary. A page
+// callback runs in the browser, where the harness clock does not reach, and
+// writes window.setTimeout.
+test('the suites wait on real time only through the harness clock', () => {
+  const realTime = /the harness clock/;
+  for (const file of ['tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
+    for (const code of [
+      'setTimeout(fire, POLL_MS);',
+      'setInterval(tick, TICK_MS);',
+      'setImmediate(fire);',
+      'globalThis.setTimeout(fire, POLL_MS);',
+      "global['setInterval'](tick, TICK_MS);",
+      'const signal = AbortSignal.timeout(STEP_MS);',
+      'const signal = globalThis.AbortSignal.timeout(STEP_MS);',
+      "import { setTimeout as sleep } from 'node:timers/promises';",
+      "import timers from 'timers';",
+      "const { setTimeout: sleep } = await import('node:timers/promises');",
+    ]) flags(file, code, realTime);
+    for (const code of [
+      'await page.evaluate(ms => window.setTimeout(() => {}, ms), SETTLE_MS);',
+      'clock.setTimeout(fire, POLL_MS);',
+      'await pause(POLL_MS, f.waits);',
+    ]) passes(file, code);
+  }
+  for (const code of ['setTimeout(fire, POLL_MS);', 'const signal = AbortSignal.timeout(STEP_MS);',
+    "import { setTimeout as sleep } from 'node:timers/promises';"])
+    passes('tests/simulation/real-clock.mjs', code);
+});
+
+// Server code and the suites read real time through one boundary each, from
+// one inventory of the ways real time is reached: every form either rule
+// knows is a finding in both, each with its own boundary's message.
+test('server code and the suites reject the same ways of reaching real time', () => {
+  const forms = [
+    'setTimeout(fire, POLL_MS);',
+    'setInterval(tick, TICK_MS);',
+    'new setTimeout(fire, POLL_MS);',
+    'globalThis.setTimeout(fire, POLL_MS);',
+    "global['setInterval'](tick, TICK_MS);",
+    'AbortSignal.timeout(REGISTRY_TIMEOUT_MS);',
+    "AbortSignal['timeout'](REGISTRY_TIMEOUT_MS);",
+    'globalThis.AbortSignal.timeout(REGISTRY_TIMEOUT_MS);',
+    "globalThis['AbortSignal'][`timeout`](REGISTRY_TIMEOUT_MS);",
+    "import { setTimeout } from 'node:timers/promises';",
+    "import timers from 'timers';",
+    "export { setTimeout } from 'node:timers/promises';",
+    "export * from 'timers';",
+    "await import('node:timers');",
+    "process.getBuiltinModule('node:timers/promises');",
+    "process['getBuiltinModule'](`timers`);",
+    "require('node:timers');",
+  ];
+  for (const code of forms) {
+    flags('server/a.ts', code, /CODING_STANDARDS\.md "Decisions apart from effects"/);
+    flags('tests/simulation/a.mjs', code, /the harness clock/);
+    flags('tests/e2e/a.mjs', code, /the harness clock/);
+  }
+});
+
+test('the timing rule leaves unit tests alone', () => {
+  for (const file of ['server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts'])
     passes(file, 'bounded(work, 5_000);');
 });
 
@@ -1143,30 +1359,36 @@ test('each group of files ends with every selector it is meant to have', async (
     ...g.entryStartRules];
   const testSupport = [...g.unitTestRules, ...g.sharedMockTimersRules, ...g.droppedErrorRules, ...g.combinatorRules,
     ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules, ...g.entryStartRules];
-  const server = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules,
+  const server = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules,
     ...g.definiteRules, ...g.realClockRules, ...g.randomRules, ...g.voidRules, ...g.fileSystemRules];
-  const client = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.droppedErrorRules, ...g.plainErrorRules,
+  const client = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.droppedErrorRules, ...g.plainErrorRules,
     ...g.definiteRules, ...g.clientClockRules, ...g.clientRandomRules, ...g.combinatorRules, ...g.voidRules];
+  const script = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
+    ...g.voidRules, ...g.combinatorRules, ...g.scriptClockRules];
+  const suite = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.plainErrorRules, ...g.combinatorRules,
+    ...g.capturedResolverRules, ...g.voidRules, ...g.definiteRules, ...g.droppedErrorRules, ...g.suiteClockRules,
+    ...g.suiteRealTimeRules];
+  // The Mod's files cannot import the units module, so they write durations as numbers.
+  const mod = server.filter(rule => !g.durationUnitRules.includes(rule));
   const expected = {
     'server/a.ts': [...server, ...g.droppedErrorRules],
     'shared/a.ts': [...server, ...g.droppedErrorRules],
-    'server/deadline.ts': [...server, ...g.droppedErrorRules].filter(rule => rule !== g.globalTimer),
+    'server/deadline.ts': [...server, ...g.droppedErrorRules].filter(rule => rule !== g.globalTimer && rule !== g.realClockRules[1]),
     'server/files.ts': [...server, ...g.droppedErrorRules].filter(rule => !g.fileSystemRules.includes(rule)),
-    'shared/units.ts': [...server, ...g.droppedErrorRules].filter(rule => !g.unitLiteralRules.includes(rule)),
-    'server/observer-source.mjs': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
-    'shared/observer.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
-    'shared/queue.ts': [...server, ...g.droppedErrorRules, ...g.modLoaderRules],
-    'index.server.ts': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
+    'shared/units.ts': [...server, ...g.droppedErrorRules].filter(rule => !g.unitLiteralRules.includes(rule) && !g.durationUnitRules.includes(rule)),
+    'server/observer-source.mjs': [...mod, ...g.droppedErrorRules, ...g.modLoaderRules],
+    'shared/observer.ts': [...mod, ...g.droppedErrorRules, ...g.modLoaderRules],
+    'shared/queue.ts': [...mod, ...g.droppedErrorRules, ...g.modLoaderRules],
+    'index.server.ts': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.serverRealTimeRules, g.realClockRules[1], ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
       ...g.droppedErrorRules, ...g.voidRules, ...g.fileSystemRules],
     'client/a.tsx': client,
     'client/nested/a.ts': client,
     'index.client.tsx': client,
     'client/clock.ts': client.filter(rule => !g.clientClockRules.includes(rule)),
     'client/operation-id.ts': client.filter(rule => !g.clientRandomRules.includes(rule)),
-    'scripts/a.mjs': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
-      ...g.voidRules, ...g.combinatorRules],
-    'tests/unit.mjs': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
-      ...g.voidRules, ...g.combinatorRules],
+    'scripts/a.mjs': script,
+    'tests/unit.mjs': script,
+    'scripts/claude-code-update-cli.ts': script.filter(rule => rule !== g.scriptClockRules[0]),
     'server/a.test.ts': unitTest,
     'server/nested/a.test.ts': unitTest,
     'scripts/a.test.ts': unitTest,
@@ -1178,8 +1400,10 @@ test('each group of files ends with every selector it is meant to have', async (
     'tests/support/scope.ts': testSupport.filter(rule => rule !== g.delayedTimeout),
     'tests/support/gate.ts': testSupport.filter(rule => rule !== g.capturedResolver),
     'tests/support/plugin-host.ts': testSupport.filter(rule => !g.entryStartRules.includes(rule)),
-    'tests/simulation/a.mjs': [...g.droppedErrorRules, ...g.discardedOutcomeRules],
-    'tests/e2e/a.mjs': [...g.droppedErrorRules, ...g.discardedOutcomeRules],
+    'tests/simulation/a.mjs': suite,
+    'tests/e2e/a.mjs': suite,
+    'tests/snapshot.mjs': suite,
+    'tests/simulation/real-clock.mjs': suite.filter(rule => !g.suiteClockRules.includes(rule) && !g.suiteRealTimeRules.includes(rule)),
   };
   const eslint = new ESLint({ cwd: root });
   for (const [file, rules] of Object.entries(expected)) {
@@ -1189,9 +1413,8 @@ test('each group of files ends with every selector it is meant to have', async (
     // assertion and a cast of a parsed JSON value.
     assert.deepEqual(entries.map(entry => entry.selector).sort(),
       [...rules, ...g.doubleAssertionRules, ...g.parsedAssertionRules].map(rule => rule.selector).sort(), file);
-    // Every unit test, support module and the generator, and the product
-    // reject a non-null assertion.
-    const nonNull = !['tests/unit.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'].includes(file);
+    // Every file but the unit-test runner rejects a non-null assertion.
+    const nonNull = file !== 'tests/unit.mjs';
     assert.equal(config.rules['@typescript-eslint/no-non-null-assertion']?.[0] === 2, nonNull, `${file}: non-null`);
   }
 });
@@ -1229,7 +1452,7 @@ test('the observer and the shared modules it embeds use only the globals Claude\
       "new DOMException('x');", 'setTimeout(run, POLL_MS);'])
       flags(file, code, ...findings('server/a.ts', code).filter(message => !absent.test(message)).map(() => /./), absent);
     for (const code of ['crypto.randomUUID();', 'Temporal.Now.instant();', "new URL('https://example.com');",
-      'new TextEncoder().encode(text);', 'structuredClone(value);', 'console.log(text);', 'performance.now();',
+      'new TextEncoder().encode(text);', 'structuredClone(value);', 'console.log(text);', 'performance.timeOrigin;',
       "atob('eA==');", 'new AbortController();', 'JSON.parse(text);', 'Number.isSafeInteger(value);'])
       passes(file, code);
   }

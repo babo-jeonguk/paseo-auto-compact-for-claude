@@ -42,7 +42,7 @@ npm run test:e2e -- --paseo 0.16.2 --to <branch, tag or commit>
 
 On Windows, run `node.exe --no-maglev tests\e2e\run.mjs …` with Windows Node and the same flags. `--expect-platform win32` makes a run under WSL fail instead of reporting Linux as Windows.
 
-Each run writes `report.json` and the daemon logs to `<report-dir>/<platform>-paseo-<version>/`. The report records the installed revisions, the Claude/Git/Node versions, the synthetic request count and every refused connection. A passing run deletes its temporary home; a failing one keeps it and records its path.
+Each run writes `report.json`, `junit.xml` and the daemon logs to `<report-dir>/<platform>-paseo-<version>/`. The report records the installed revisions, the Claude/Git/Node versions, the synthetic request count and every refused connection. A passing run deletes its temporary home; a failing one keeps it and records its path.
 
 ## Checked items
 
@@ -97,7 +97,7 @@ The report adds the Electron and bundled Node versions, the daemon executable an
 
 ## Android app
 
-`tests/e2e/android.mjs` runs the released **Paseo Android app** in a fresh emulator. The app connects by **Direct connection** to an isolated daemon on this host, where the plugin is installed from GitHub at `--to`. Paseo sends the plugin's client bundle to every connected app, so the plugin's controls run natively there: React Native views on Hermes. That includes the operation-ID fallback in `client/compact-submission.ts`, which browsers never take. uiautomator drives the app; the daemon's state is the evidence.
+`tests/e2e/android.mjs` runs the released **Paseo Android app** in a fresh emulator. The app connects by **Direct connection** to an isolated daemon on this host, where the plugin is installed from GitHub at `--to`. Paseo sends the plugin's client bundle to every connected app, so the plugin's controls run natively there: React Native views on Hermes. That includes the operation-ID fallback in `client/compact-submission.ts`, which browsers never take. uiautomator drives the app. It finds the plugin's controls by their test IDs, which the app exposes as `resource-id`, and the pill by its title, its content description; the daemon's state is the evidence. From Paseo 0.19 the app first asks to approve the plugin, which the run does not answer yet, so it runs with the 0.16.2 APK.
 
 Requirements:
 
@@ -108,7 +108,7 @@ Requirements:
 npm run test:e2e:android -- --paseo 0.16.2 --apk paseo-v0.16.2-android.apk --to <ref>
 ```
 
-The run creates its own AVD under `--avd-home` (a temporary directory by default) and leaves other AVDs alone. It wipes its data on every boot and stops the emulator at the end. `adb reverse` maps the device's `127.0.0.1:<port>` to the daemon, so no password, relay or network setup is needed. The emulator needs about 2 GB of memory. On a heavily loaded host its own watchdog may stop it ("detected a hanging thread"); the run then fails at that step and should be repeated when the host is quieter. The emulator sometimes reports its System UI as not responding; the run taps Wait and counts these in `anrDismissed`.
+The run creates its own AVD for each system image under `--avd-home` (a temporary directory by default) and leaves other AVDs alone. It wipes its data on every boot and stops the emulator at the end. `adb reverse` maps the device's `127.0.0.1:<port>` to the daemon, so no password, relay or network setup is needed. The emulator needs about 2 GB of memory. On a heavily loaded host its own watchdog may stop it ("detected a hanging thread"); the run then fails at that step and should be repeated when the host is quieter. The emulator sometimes reports its System UI as not responding; the run taps Wait and counts these in `anrDismissed`. Such a dialog can also take a tap: when the plugin's popover has not opened 20 seconds after the run tapped its pill, the run taps the pill once more and lists it in `pillRetaps`.
 
 | # | Item |
 |---|---|
@@ -121,7 +121,7 @@ The run creates its own AVD under `--avd-home` (a temporary directory by default
 | 7 | Force-stopping and reopening the app shows the last result and sends nothing |
 | 8 | No plugin errors in the plugin log, read from the daemon and checked whole (see the [testing guide](../../docs/testing.md#reports-and-failure-handling)) |
 
-The report records the Android, app and emulator versions, and the screenshots.
+The report records the Android, app and emulator versions, and the screenshots; a failed step adds the screen's view tree and a screenshot.
 
 ## Not covered
 

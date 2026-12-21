@@ -1,3 +1,6 @@
+import { failureOf } from '../../shared/wait-all.ts';
+import { MissingDependency } from './scope.mjs';
+
 export class PluginApprovalError extends Error {
   constructor(cause, foregroundError) {
     const detail = cause instanceof Error ? cause.message : String(cause);
@@ -30,7 +33,20 @@ const sessions = new WeakMap();
 // (all isolated harnesses install only this plugin). Close/crash/disconnect
 // lifecycle events classify teardown deterministically without sniffing
 // Playwright's unexported TargetClosedError.
-export async function withUiSession(page, fn) {
+//
+// Each approval the handler starts is a work `owner` tracks (Table D of the
+// run's design). The function Playwright calls always resolves: it awaits a
+// classification that never rejects. An approval that fails while the session
+// is active joins the session's outcome; one that fails after the session
+// ended, with the page live, rejects its tracked work, so the owner notes it;
+// one that fails once the page or browser is gone is `evidence`
+// (`{ gone: true, error }`) and settles; a removal failure once the page is
+// gone is evidence too. Both `owner` and `evidence` (a list) are required.
+// The close, crash and disconnect listeners stay attached until the last
+// approval of the session settles.
+export async function withUiSession(page, fn, { owner, evidence } = {}) {
+  if (!owner) throw new MissingDependency('withUiSession', 'owner', 'the owner of its approvals');
+  if (!Array.isArray(evidence)) throw new MissingDependency('withUiSession', 'evidence', 'the list for evidence of approvals that fail after the session');
   const existing = sessions.get(page);
   if (existing?.active) throw new UiSessionActiveError();
 
@@ -52,26 +68,64 @@ export async function withUiSession(page, fn) {
     page.on('crash', markGone);
   }
   if (hasBrowserEvents) browser.on('disconnected', markGone);
+  let listening = true;
+  const stopListening = () => {
+    if (!listening) return;
+    listening = false;
+    if (hasPageEvents) {
+      page.off('close', markGone);
+      page.off('crash', markGone);
+    }
+    if (hasBrowserEvents) browser.off('disconnected', markGone);
+  };
 
-  const scope = { active: true, error: null };
+  // Whether the session still takes approvals, whether it has ended, its
+  // approvals' failures while active, and how many approvals are in flight.
+  let admitted = true, ended = false, inFlight = 0;
+  const approvalFailures = [];
   const allow = typeof page.addLocatorHandler === 'function'
     ? page.getByTestId('plugin-execution-approval-allow')
     : null;
   const canRemove = typeof page.removeLocatorHandler === 'function';
   let removableRegistered = false;
 
-  const approve = async () => {
-    try {
-      await allow.click();
-      // Playwright 1.44+ waits for the trigger locator to hide by default
-      // (noWaitAfter: false). Earlier 1.42-1.43 drivers (which also lack
-      // removeLocatorHandler) do not, so wait explicitly before returning
-      // so a retried action cannot click the fading button again.
-      if (!canRemove) await allow.waitFor({ state: 'hidden' });
-    } catch (error) {
-      if (!scope.active || isGone()) return;
-      if (scope.error === null) scope.error = error;
+  // One approval's failure, by when it happened: what the tracked work then
+  // rejects with, or null.
+  const classify = error => {
+    if (isGone()) {
+      evidence.push({ gone: true, error });
+      return null;
     }
+    if (!ended) {
+      approvalFailures.push(error);
+      return null;
+    }
+    return new PluginApprovalError(error);
+  };
+  const approve = async () => {
+    if (!admitted) return;
+    inFlight += 1;
+    const classified = (async () => {
+      try {
+        await allow.click();
+        // Playwright 1.44+ waits for the trigger locator to hide by default
+        // (noWaitAfter: false). Earlier 1.42-1.43 drivers (which also lack
+        // removeLocatorHandler) do not, so wait explicitly before returning
+        // so a retried action cannot click the fading button again.
+        if (!canRemove) await allow.waitFor({ state: 'hidden' });
+        return null;
+      } catch (error) {
+        return classify(error);
+      } finally {
+        inFlight -= 1;
+        if (ended && inFlight === 0) stopListening();
+      }
+    })();
+    owner.track('plugin approval', async () => {
+      const failure = await classified;
+      if (failure) throw failure;
+    });
+    await classified;
   };
 
   let result;
@@ -101,31 +155,36 @@ export async function withUiSession(page, fn) {
       foregroundError = error;
     }
   } finally {
-    scope.active = false;
+    // The session ends here: no approval is admitted after it, and one still
+    // in flight is classified as after the end.
+    admitted = false;
+    ended = true;
     if (slot.current === approve) slot.current = null;
     try {
       if (removableRegistered) {
         try {
           await page.removeLocatorHandler(allow);
         } catch (error) {
-          if (!isGone()) cleanupError = error;
+          if (isGone()) evidence.push({ gone: true, error });
+          else cleanupError = error;
         }
       }
     } finally {
       slot.active = false;
       if (!slot.registered) sessions.delete(page);
-      if (hasPageEvents) {
-        page.off('close', markGone);
-        page.off('crash', markGone);
-      }
-      if (hasBrowserEvents) browser.off('disconnected', markGone);
+      if (inFlight === 0) stopListening();
     }
   }
 
-  if (scope.error !== null) {
-    throw new PluginApprovalError(scope.error, foregroundFailed ? foregroundError : undefined);
+  // Approvals first (the foreground failure rides along in them), then the
+  // foreground failure alone when no approval failed, then the removal failure.
+  const failures = [];
+  if (approvalFailures.length > 0) {
+    failures.push(new PluginApprovalError(failureOf(approvalFailures), foregroundFailed ? foregroundError : undefined));
+  } else if (foregroundFailed) {
+    failures.push(foregroundError);
   }
-  if (foregroundFailed) throw foregroundError;
-  if (cleanupError !== null) throw cleanupError;
+  if (cleanupError !== null) failures.push(cleanupError);
+  if (failures.length > 0) throw failureOf(failures);
   return result;
 }

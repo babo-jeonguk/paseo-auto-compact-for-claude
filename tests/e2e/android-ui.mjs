@@ -1,0 +1,67 @@
+// What the Android E2E reads from the device: uiautomator's dump of the screen
+// as a tree, the AVD it runs on, and whether a failed adb command was the
+// device refusing.
+import { CommandFailed, exitedOnItsOwn } from '../simulation/process-tree.mjs';
+
+// The AVD the run keeps for one system image, by a name that says which: an
+// AVD made from another image is not this one.
+export const avdFor = image => `auto-compact-e2e-${image.replace(/[^A-Za-z0-9._-]+/g, '-')}`;
+
+// The device is not answering yet: adb exited with an exit code and nothing
+// else of it failed (no device, or the device refused), or its own limit cut
+// it with no I/O failure beside it. A command the run's signal cut, one whose
+// pipes failed, or one that could not start is not that, and is never retried.
+export const adbRefused = error => exitedOnItsOwn(error) ||
+  (error instanceof CommandFailed && error.cut === 'timeout' && error.io === undefined);
+
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: '\'' };
+const decoded = value => value.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, name) =>
+  name[0] === '#' ? String.fromCodePoint(Number(name[1] === 'x' || name[1] === 'X' ? `0${name.slice(1)}` : name.slice(1)))
+    : ENTITIES[name] ?? whole);
+const attributes = tag => Object.fromEntries([...tag.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, name, value]) => [name, decoded(value)]));
+
+// A node of the screen: its resource-id (a React Native test ID as written),
+// accessibility description, text, class and package, the centre of its
+// bounds, and its children in order.
+function nodeOf(tag) {
+  const a = attributes(tag);
+  const [x1, y1, x2, y2] = (a.bounds?.match(/-?\d+/g) ?? []).map(Number);
+  return { resourceId: a['resource-id'] ?? '', desc: a['content-desc'] ?? '', text: a.text ?? '', cls: a.class ?? '',
+    pkg: a.package ?? '', x: (x1 + x2) / 2, y: (y1 + y2) / 2, children: [] };
+}
+
+// The screen uiautomator dumped, as a tree under one root. Output after the
+// closing tag (the dump's own "dumped to" line) is not part of it.
+export function uiTree(xml) {
+  const root = { resourceId: '', desc: '', text: '', cls: '', pkg: '', x: NaN, y: NaN, children: [] };
+  const open = [root];
+  for (const [tag] of xml.matchAll(/<\/?node\b[^>]*>/g)) {
+    if (tag.startsWith('</')) {
+      if (open.length > 1) open.pop();
+      continue;
+    }
+    const node = nodeOf(tag);
+    open.at(-1).children.push(node);
+    if (!tag.endsWith('/>')) open.push(node);
+  }
+  return root;
+}
+
+// Every node under `node`, depth first, in screen order.
+export function* allNodes(node) {
+  for (const child of node.children) {
+    yield child;
+    yield* allNodes(child);
+  }
+}
+
+// The first node with resource-id `id`, or null.
+export const nodeById = (tree, id) => [...allNodes(tree)].find(node => node.resourceId === id) ?? null;
+
+// The composer pill: the node whose description is exactly `title`, with its
+// label, the first text inside it; or null when no such node is on screen.
+export function pillOf(tree, title) {
+  const node = [...allNodes(tree)].find(candidate => candidate.desc === title);
+  if (!node) return null;
+  return { node, label: [...allNodes(node)].find(child => child.text)?.text ?? '' };
+}

@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { ChildCleanupFailed, cleanupScope, IpcChannelRefused, removeFolder, TestEnded, TestEndedHolding, tree } from './support/scope.ts';
-import { gate, held } from './support/gate.ts';
+import { EndedHolding, gate, held } from './support/gate.ts';
+import { Unsettled } from './support/tracked.ts';
 import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
 import { tether } from './support/tether.ts';
 
@@ -169,6 +170,46 @@ test('every step a test still holds at its end is rejected with the scope\'s one
   const ended = await valueEnded;
   assertSame(ended, anInstanceOf(TestEndedHolding));
   assert.equal(await stepEnded, ended, 'one error for every step the test held');
+});
+
+test('the scope\'s end error is an EndedHolding, so a work can tell its owner\'s end by type', async () => {
+  const t = context();
+  const step = held(cleanupScope(t));
+  const ended = step.promise.then(() => 'resolved', error => error);
+  await t.end();
+  assert.ok(await ended instanceof EndedHolding);
+});
+
+test('work the scope tracks sees the end of its held step, is waited for after the releases, and its failure is one of the test\'s cleanup failures', async () => {
+  const t = context();
+  const scope = cleanupScope(t);
+  const order = [];
+  const failure = new Error('the handler failed after the test');
+  const step = gate(scope);
+  scope.track('model request r1', async () => {
+    const outcome = await step.pass().then(() => 'released', error => error);
+    order.push(['work', outcome instanceof TestEndedHolding]);
+    throw failure;
+  });
+  scope.defer(() => { order.push('release'); });
+  await step.reached;
+  await assert.rejects(t.end(), error => error === failure);
+  // The first release is called in the turn the holds are settled; the drain then waits for the work.
+  assert.deepEqual(order, ['release', ['work', true]]);
+  assert.equal(t.notes.length, 1);
+});
+
+test('work the scope tracks that has not settled within the drain\'s limit fails the test\'s cleanup by its name', async () => {
+  const t = context();
+  const scope = cleanupScope(t);
+  scope.track('plugin approval', () => new Promise(() => {}));
+  const registration = scope.start('leak probe', () => new Promise(() => {}));
+  await assert.rejects(t.end(), sameAs(anInstanceOf(Unsettled)));
+  await t.end().catch(error => {
+    assertSame(error.works.map(({ name, route }) => ({ name, route })),
+      [{ name: 'plugin approval', route: 'owner' }, { name: 'leak probe', route: 'owner' }]);
+    assert.equal(error.works[1].id, registration.id);
+  });
 });
 
 test('a step the test settled is left as the test settled it when the test ends', async () => {

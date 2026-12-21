@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
-import { checkPluginReports, matchPluginReports, pluginLogEntries, pluginLogOfRun, PluginLogIncomplete, pluginStderr, runChecks } from './e2e/common.mjs';
+import { checkPluginReports, matchPluginReports, pluginLogEntries, pluginLogOfRun, PluginLogIncomplete, pluginStderr } from './e2e/common.mjs';
 import { cleanupScope } from './support/scope.ts';
 import { anInstanceOf, sameAs } from './support/same.ts';
 
@@ -296,18 +296,4 @@ test('a daemon log file that cannot be read fails the read, never reads as a log
     message: 'a report', msg: 'Plugin output' }) + '\n');
   assert.deepEqual(await pluginStderr(log), ['a report']);
   await assert.rejects(pluginStderr(join(folder, 'missing.log')), error => error?.code === 'ENOENT');
-});
-
-test('no check starts once the run is interrupted, though the check before it passed', async () => {
-  const controller = new AbortController();
-  const interrupt = new Error('interrupted');
-  const ran = [];
-  const report = { checks: [] };
-  const checks = [
-    { name: 'first', run: async () => { ran.push('first'); controller.abort(interrupt); } },
-    { name: 'second', run: async () => { ran.push('second'); } },
-  ];
-  await assert.rejects(runChecks(checks, report, { signal: controller.signal }), error => error === interrupt);
-  assert.deepEqual(ran, ['first']);
-  assert.deepEqual(report.checks.map(({ name, result }) => [name, result]), [['first', 'passed']]);
 });

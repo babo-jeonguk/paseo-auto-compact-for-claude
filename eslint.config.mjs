@@ -71,22 +71,22 @@ const turnWait = 'A unit test does not wait for a bare event-loop turn: work can
 const serverRealTime = 'Server code waits on time only through the injected timers (Timers), whose one real ' +
   'implementation is systemTimers in server/deadline.ts, so a unit test drives every wait and can tell when ' +
   'processing has ended (CODING_STANDARDS.md "Decisions apart from effects").';
-const combinedWait = 'Server code and unit tests wait on several works through waitAll in shared/wait-all.ts, ' +
+const combinedWait = 'Product code, unit tests and the suites wait on several works through waitAll in shared/wait-all.ts, ' +
   'which waits for every work and delivers every failure. A fail-fast combinator consumes the rejection of a work ' +
   'that fails after another already has, and race or any leaves the other works running unowned; a test that ' +
   'waits for whichever of two things happens first waits on observable state (CODING_STANDARDS.md ' +
   '"One rule, one place", "Tests").';
-const droppedError = 'This drops an error: a catch with no binding, a rejection or error handler that takes no ' +
-  'error (or only an underscored one), or a discarded allSettled turns every failure into nothing, whatever ' +
+const droppedError = 'This drops an error: a catch with no binding, or a rejection or error handler that takes no ' +
+  'error (or only an underscored one), turns every failure into nothing, whatever ' +
   'comment stands beside it. Take the error, handle the conditions it is classified as by type or code, and ' +
   'rethrow or report the rest (CODING_STANDARDS.md "Errors are classified").';
 const plainError = 'A plain Error can be told apart only by its wording: give each condition it throws for its own ' +
   'type or code, with what the failure concerns (a path, an ID) as a field, so an owner, a test and the reporter ' +
   'classify it by type (CODING_STANDARDS.md "Errors are classified").';
 const heldStep = 'A test holds a step the code under test waits on through held() or gate() in tests/support/gate.ts, ' +
-  'given the test\'s cleanup scope, which settles a step the test has not settled first when the test ends, so the ' +
-  'code waiting on it takes its failure path instead of holding the test, and every release behind it, until the ' +
-  'runner\'s bound. A resolver captured out of a promise executor or taken from Promise.withResolvers is held by ' +
+  'given its owner (a unit test\'s cleanup scope, or the run in a suite), which settles a step not yet settled ' +
+  'when its owner ends, so the code waiting on it takes its failure path instead of holding the test, and every ' +
+  'release behind it, until the runner\'s bound. A resolver captured out of a promise executor or taken from Promise.withResolvers is held by ' +
   'nothing (CODING_STANDARDS.md "Tests").';
 const discardedPromise = 'void discards a value, and a promise it discards has no owner: its failure goes nowhere. ' +
   'Await the promise where its outcome is observed, or hand it to its owner (CODING_STANDARDS.md "Errors are classified").';
@@ -97,8 +97,15 @@ const looseMatcher = 'A test names an error by its type, its code or fields, or,
   'sameAs(anInstanceOf(Type, fields)) from tests/support/same.ts, or `error => error === made` ' +
   '(CODING_STANDARDS.md "Tests").';
 const testClock = 'A unit test reads time from its fake clock or a fixed value, never the real clock, so it ' +
-  'gives the same result whenever it runs: no Date.now, no Date() and no new Date() without an argument ' +
-  '(CODING_STANDARDS.md "Tests").';
+  'gives the same result whenever it runs: no Date.now, no performance.now, no Date() and no new Date() without ' +
+  'an argument (CODING_STANDARDS.md "Tests").';
+const harnessClock = 'The simulation and E2E suites and the scripts that run them read real time only through the ' +
+  'harness clock their run is given (clock.wallNow() for epoch time, clock.now() for elapsed time), whose one real ' +
+  'implementation is realClock in tests/simulation/real-clock.mjs, so a helper that waits or stamps can be driven ' +
+  'on fake time (CODING_STANDARDS.md "Tests").';
+const scriptClock = 'A script decides on the time it is given; the update CLI\'s entry ' +
+  '(scripts/claude-code-update-cli.ts) is the one place that reads the wall clock and passes it on as nowMs ' +
+  '(CODING_STANDARDS.md "Decisions apart from effects").';
 const ambient = 'Server code takes its clock as a required option and reads it once per decision, and derives ' +
   'what must vary from its input, so the same input gives the same decision and a test can pin it: no real clock ' +
   'and no random number (CODING_STANDARDS.md "Decisions apart from effects").';
@@ -133,6 +140,16 @@ const writtenKey = (name, path = "") => writtenKeyMatching(`'${name}'`, path);
 // written key.
 const globalObject = (name) => `:matches([object.name='${name}'], ` +
   `[object.object.name=/^global(This)?$/]${writtenKey(name, "object.")})`;
+// The real clock, in two parts. Wall: Date.now called or taken as a value,
+// Date() called as a function, which gives the current time as text whatever
+// its argument, and new Date() with no time; new Date(x) is a given time.
+// Elapsed: performance.now called or taken as a value. Both by name or through
+// the global object with a written key. Each group that reads no real clock
+// takes both with its own message, and a boundary leaves out what it may read.
+const wallClock = `MemberExpression${globalObject("Date")}${writtenKey("now")}, ` +
+  `${globalCall("/^Date$/")}:matches(CallExpression, [arguments.length=0])`;
+const elapsedClock = `MemberExpression${globalObject("performance")}${writtenKey("now")}`;
+const clockRules = (message) => [{ selector: wallClock, message }, { selector: elapsedClock, message }];
 // The timer modules loaded at run time, named by a string or a template
 // without interpolation: import(), require(), or process.getBuiltinModule()
 // (also through the global object).
@@ -238,13 +255,8 @@ const unitTestRules = [
           selector: `${assertCall("/^(match|doesNotMatch)$/")} > MemberExpression:nth-child(1)${writtenKey("message")}`,
           message: looseMatcher,
         },
-        {
-          // The real clock: Date.now called or taken as a value, Date() as a
-          // function, which gives the time as text, and new Date() with no time.
-          selector: `MemberExpression${globalObject("Date")}${writtenKey("now")}, ` +
-            `${globalCall("/^Date$/")}:matches(CallExpression, [arguments.length=0])`,
-          message: testClock,
-        },
+        // The real clock, wall and elapsed.
+        ...clockRules(testClock),
         {
           // A wait inside finally: it runs only when the test body ends on its
           // own. A finally that only calls something passes; a held step needs
@@ -317,6 +329,12 @@ const namedTimingRules = [{
     literal("CallExpression[callee.property.name=/^(every|after)$/]:matches([callee.object.name='clock'], " +
       "[callee.object.property.name='clock'])", 1),
     literal("CallExpression[callee.object.name='AbortSignal'][callee.property.name='timeout']", 1),
+    // The harness waits (tests/simulation/scope.mjs): waitFor's limit,
+    // pause's duration and bounded's `ms` option.
+    literal("CallExpression[callee.name='waitFor']", 3),
+    literal("CallExpression[callee.name='pause']", 1),
+    `CallExpression[callee.name='bounded'] > ObjectExpression:nth-child(3) > Property${writtenAt("key", "'ms'")}` +
+      ` > :not(:function):matches(${number}, :has(${number}))`,
   ].join(", "),
   message: namedTiming,
 }];
@@ -327,19 +345,64 @@ const unitLiteralRules = [{
   selector: "Literal[value=type(number)]:matches([value=1000], [value=60000], [value=3600000])",
   message: unitLiteral,
 }];
+// A count of a named duration is a count, not a duration: a whole-seconds
+// literal directly multiplied by an identifier or member property named *_MS,
+// in either order. A whole-seconds literal anywhere else in the value still
+// makes the value a raw duration.
+const namedDuration = `:matches(Identifier[name=/_MS$/], MemberExpression${writtenAt("property", "/_MS$/")})`;
+const countDuration = `BinaryExpression[operator='*']:has(> ${namedDuration}) > Literal`;
+// A whole number of seconds in milliseconds, in decimal spellings: digits
+// with separators, a fraction of zeros (5000.0, 5_000.0_0) and a non-negative
+// integer exponent (5e3, 15e3, 50e2, 1e4, 1e010). Hexadecimal, octal and
+// binary, negative exponents (50_000e-1), separators inside an exponent and
+// fractional mantissas with exponents (1.5e4) are left to review: no code has
+// them. The values the unit rule rejects already are left to it.
+const zeroFraction = "(?:\\.(?:0(?:_?0)*)?)?";
+const wholeSeconds = "Literal[value=type(number)][raw=/^(?:" +
+  `[1-9](?:_?[0-9])*(?:_?0){3}${zeroFraction}(?:e\\+?0+)?|` +
+  `[1-9](?:_?[0-9])*(?:_?0){2}${zeroFraction}e\\+?0*1|` +
+  `[1-9](?:_?[0-9])*_?0${zeroFraction}e\\+?0*2|` +
+  `[1-9](?:_?[0-9])*${zeroFraction}e\\+?0*(?:[3-9]|[1-9][0-9]+)` +
+  ")$/i]" +
+  `:not(${countDuration}):not([value=1000]):not([value=60000]):not([value=3600000])`;
+const inDuration = `:not(:function):matches(${wholeSeconds}, :has(${wholeSeconds}))`;
+const durationKey = "/^(timeout|ms|.*(Ms|MS))$/";
+const durationUnitRules = [{
+  selector: [
+    `VariableDeclarator[id.name=/_MS$/] > ${inDuration}.init`,
+    // Only bounded's own `ms` option is the named-timing rule's already.
+    `Property${writtenAt("key", durationKey)}:not(CallExpression[callee.name='bounded'] > ` +
+      `ObjectExpression:nth-child(3) > Property${writtenAt("key", "'ms'")}) > ${inDuration}.value:not(AssignmentPattern)`,
+    `AssignmentPattern[left.name=${durationKey}] > ${inDuration}.right`,
+    // A default under a written duration key, whatever local name it binds.
+    `Property${writtenAt("key", durationKey)} > AssignmentPattern.value > ${inDuration}.right`,
+  ].join(", "),
+  message: unitLiteral,
+}];
 
-// Real time reached in server code: a global timer, a timeout signal (also
-// through the global object), or the timer modules imported, re-exported,
-// required or loaded as a built-in by a written name. The global setTimeout and
-// setInterval are their own rule: the one real implementation of Timers is the
-// boundary for them.
-const globalTimer = { selector: globalCall("/^(setTimeout|setInterval)$/"), message: serverRealTime };
+// Real time reached in server code and the suites: a global timer or
+// immediate, a timeout signal, or the timer modules imported, re-exported or
+// loaded as a built-in by a written name. The two groups share the inventory,
+// each with its own boundary's message. The global setTimeout and setInterval
+// are their own rule: the one real implementation of Timers is the boundary
+// for them.
+const realTimeReached = [
+  globalCall("/^(setTimeout|setInterval)$/"),
+  globalCall("/^setImmediate$/"),
+  abortTimeout,
+  `:matches(ImportDeclaration, ExportNamedDeclaration, ExportAllDeclaration)[source.value=${timersModule}]`,
+  timersLoad,
+];
+const globalTimer = { selector: realTimeReached[0], message: serverRealTime };
 const serverRealTimeRules = [globalTimer, {
-  selector: `${globalCall("/^setImmediate$/")}, ` +
-    `${abortTimeout}, ` +
-    `:matches(ImportDeclaration, ExportNamedDeclaration, ExportAllDeclaration)[source.value=${timersModule}], ` +
-    timersLoad,
+  selector: realTimeReached.slice(1).join(", "),
   message: serverRealTime,
+}];
+// The suites wait on real time no more than server code does: the same ways of
+// reaching it reach real time rather than the harness clock they are given.
+const suiteRealTimeRules = [{
+  selector: realTimeReached.join(", "),
+  message: harnessClock,
 }];
 
 // A plain Error, made with or without `new`, by name or through the global
@@ -354,13 +417,11 @@ const definiteRules = [{
   message: definiteAssignment,
 }];
 
-// The real clock and a random number in server code: `Date.now` and
-// `Math.random`, called or taken as a value, by name or through the global
-// object with a written key. The plugin's entry point wires the real clock in.
-const realClockRules = [{
-  selector: `MemberExpression${globalObject("Date")}${writtenKey("now")}`,
-  message: ambient,
-}];
+// The real clock and a random number in server code: the wall and elapsed
+// clock, and `Math.random` called or taken as a value, by name or through the
+// global object with a written key. The plugin's entry point wires the wall
+// clock in, and server/deadline.ts reads elapsed time for the real Timers.
+const realClockRules = clockRules(ambient);
 const randomSelector = `MemberExpression${globalObject("Math")}${writtenKey("random")}`;
 const randomRules = [{
   selector: randomSelector,
@@ -371,10 +432,11 @@ const randomRules = [{
 const clientClock = 'The client reads time only through its shared clock (sharedClock in client/clock.ts), so one ' +
   'clock decides every time-based display and a test drives it with fake timers; systemClockTimers there is its one ' +
   'real clock (CODING_STANDARDS.md "Decisions apart from effects").';
-const clientClockRules = [{
-  selector: `MemberExpression${globalObject("Date")}${writtenKey("now")}`,
-  message: clientClock,
-}];
+const clientClockRules = clockRules(clientClock);
+// The suites and the scripts that run them read real time through the harness
+// clock; scripts decide on the time their entry passes them.
+const suiteClockRules = clockRules(harnessClock);
+const scriptClockRules = clockRules(scriptClock);
 // The client's operation IDs are its one source of randomness, owned by
 // client/operation-id.ts, so every other client module takes its IDs as given.
 const clientRandom = 'The client takes a random number only in client/operation-id.ts, the one module where ' +
@@ -435,15 +497,6 @@ const droppedErrorRules = [{
     `CallExpression${writtenKeyMatching(listeners, "callee.")}${written("arguments.0.", "'error'")} > ` +
       `:function:nth-child(2)${noError}`,
   ].join(", "),
-  message: droppedError,
-}];
-// An allSettled whose outcomes nobody reads: a statement of its own, awaited
-// or not, or behind void. Where the combinators themselves are rejected, that
-// rule covers it.
-const allSettled = `CallExpression[callee.object.name='Promise']${writtenKey("allSettled", "callee.")}`;
-const discardedOutcomeRules = [{
-  selector: `ExpressionStatement > ${allSettled}, ExpressionStatement > AwaitExpression > ${allSettled}, ` +
-    `ExpressionStatement > UnaryExpression[operator='void'] > ${allSettled}`,
   message: droppedError,
 }];
 
@@ -600,17 +653,21 @@ const modLoaderRules = [
     `[object.callee.object.callee.type='Identifier'][object.callee.object.callee.name='on']`, message: modLoader },
 ];
 
-const serverSyntax = [...namedTimingRules, ...unitLiteralRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
+const serverSyntax = [...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
   ...definiteRules, ...realClockRules, ...randomRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules,
   ...fileSystemRules];
-const scriptSyntax = [...namedTimingRules, ...unitLiteralRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
-  ...voidRules, ...combinatorRules, ...doubleAssertionRules, ...parsedAssertionRules];
+const scriptSyntax = [...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
+  ...voidRules, ...combinatorRules, ...doubleAssertionRules, ...parsedAssertionRules, ...scriptClockRules];
+// What the simulation and E2E suites and the snapshot runner end with.
+const suiteSyntax = [...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...plainErrorRules, ...combinatorRules, ...capturedResolverRules,
+  ...voidRules, ...definiteRules, ...doubleAssertionRules, ...parsedAssertionRules, ...droppedErrorRules, ...suiteClockRules,
+  ...suiteRealTimeRules];
 // What the client ends with; the client's one real clock takes this list less
 // its clock rule, and its operation-ID module takes this list less its random
 // rule.
-const clientSyntax = [...namedTimingRules, ...unitLiteralRules, ...droppedErrorRules, ...plainErrorRules,
+const clientSyntax = [...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...droppedErrorRules, ...plainErrorRules,
   ...definiteRules, ...clientClockRules, ...clientRandomRules, ...combinatorRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules];
-const without = (rules, boundary) => rules.filter(rule => rule !== boundary);
+const without = (rules, ...boundaries) => rules.filter(rule => !boundaries.includes(rule));
 // TanStack Query's recommended rules, each taken from its own config as an
 // error (the config lists one as a warning).
 const queryRules = Object.fromEntries(
@@ -666,10 +723,9 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...without(testSupportSyntax, entryStartRules[0])] },
   },
   {
-    // A value a test asserts present fails, when it is not, far from the cause.
-    // Process suites drive real processes and are left to review.
-    files: unitTests,
-    ignores: processSuites,
+    // A value a test or a suite asserts present fails, when it is not, far
+    // from the cause.
+    files: [...unitTests, ...processSuites, "tests/snapshot.mjs"],
     rules: { "@typescript-eslint/no-non-null-assertion": "error" },
   },
   {
@@ -684,7 +740,7 @@ export const projectRules = [
     // systemClockTimers, the client's one real clock (CODING_STANDARDS.md
     // "Decisions apart from effects").
     files: ["client/clock.ts"],
-    rules: { "no-restricted-syntax": ["error", ...without(clientSyntax, clientClockRules[0])] },
+    rules: { "no-restricted-syntax": ["error", ...without(clientSyntax, ...clientClockRules)] },
   },
   {
     // client/operation-id.ts, the client's one module that takes a random
@@ -703,13 +759,20 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...scriptSyntax] },
   },
   {
+    // The update CLI's entry reads the wall clock and passes it to its
+    // decisions as nowMs (CODING_STANDARDS.md "Decisions apart from effects").
+    files: ["scripts/claude-code-update-cli.ts"],
+    rules: { "no-restricted-syntax": ["error", ...without(scriptSyntax, scriptClockRules[0])] },
+  },
+  {
     // The plugin's server entry point wires real time in: its timers and its
     // wall clock are options it defaults to the one real implementation, so it
     // waits on time only through them, and it combines server work and throws
-    // as server code does.
+    // as server code does. It reads no elapsed time: that is the server timers
+    // file's (server/deadline.ts).
     files: ["index.server.ts"],
-    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...unitLiteralRules, ...serverRealTimeRules,
-      ...combinatorRules,
+    rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...serverRealTimeRules,
+      realClockRules[1], ...combinatorRules,
       ...plainErrorRules, ...definiteRules, ...droppedErrorRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules,
       ...fileSystemRules] },
   },
@@ -719,10 +782,12 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...serverSyntax, ...droppedErrorRules] },
   },
   {
-    // The observer and what it embeds run inside Claude's Mod sandbox.
+    // The observer and what it embeds run inside Claude's Mod sandbox. The Mod
+    // embeds what it shares with the server and imports nothing
+    // (scripts/build-observer.mjs), so the units module cannot reach it.
     files: mod,
     rules: { "no-restricted-globals": ["error", ...modGlobalRules],
-      "no-restricted-syntax": ["error", ...serverSyntax, ...droppedErrorRules, ...modLoaderRules] },
+      "no-restricted-syntax": ["error", ...without(serverSyntax, durationUnitRules[0]), ...droppedErrorRules, ...modLoaderRules] },
   },
   {
     // A value asserted present hides the case where it is not. The unit tests'
@@ -735,13 +800,13 @@ export const projectRules = [
     // The units module names the numbers every duration and token count is
     // written through (CODING_STANDARDS.md "Named timings").
     files: ["shared/units.ts"],
-    rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], unitLiteralRules[0])] },
+    rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], unitLiteralRules[0], durationUnitRules[0])] },
   },
   {
     // systemTimers, the one real implementation of the injected Timers
     // (CODING_STANDARDS.md "Decisions apart from effects").
     files: ["server/deadline.ts"],
-    rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], globalTimer)] },
+    rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], globalTimer, realClockRules[1])] },
   },
   {
     // systemFiles, the one real implementation of the injected Files
@@ -750,19 +815,26 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], fileSystemRules[0])] },
   },
   {
-    // The simulation and E2E suites drive real processes; a fake built with a
-    // double assertion there still drifts from what it stands in for.
-    files: processSuites,
-    rules: { "no-restricted-syntax": ["error", ...doubleAssertionRules, ...parsedAssertionRules, ...droppedErrorRules, ...discardedOutcomeRules] },
+    // The simulation and E2E suites and the snapshot runner keep the product's
+    // rules for timings, errors, waits and assertions; they hold steps through
+    // tests/support/gate.ts and read real time only through the harness clock.
+    files: [...processSuites, "tests/snapshot.mjs"],
+    rules: { "no-restricted-syntax": ["error", ...suiteSyntax] },
+  },
+  {
+    // realClock, the harness clock's one real implementation and the one real
+    // implementation of its timers too (CODING_STANDARDS.md "Tests").
+    files: ["tests/simulation/real-clock.mjs"],
+    rules: { "no-restricted-syntax": ["error", ...without(suiteSyntax, ...suiteClockRules, ...suiteRealTimeRules)] },
   },
 ];
 
 // Each group's selectors, for the test that pins what every group of files
 // ends with.
 export const ruleGroups = { unitTestRules, mockTimersRules, ownTimerFakeRules, turnWaitRules, scopeRules,
-  sharedMockTimersRules, namedTimingRules, unitLiteralRules, serverRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
-  realClockRules, randomRules, clientClockRules, clientRandomRules, globalTimer, delayedTimeout, droppedErrorRules,
-  discardedOutcomeRules, capturedResolverRules, capturedResolver, voidRules, doubleAssertionRules, parsedAssertionRules,
+  sharedMockTimersRules, namedTimingRules, unitLiteralRules, durationUnitRules, serverRealTimeRules, suiteRealTimeRules, combinatorRules, plainErrorRules, definiteRules,
+  realClockRules, randomRules, clientClockRules, clientRandomRules, suiteClockRules, scriptClockRules, globalTimer, delayedTimeout, droppedErrorRules,
+  capturedResolverRules, capturedResolver, voidRules, doubleAssertionRules, parsedAssertionRules,
   entryStartRules, fileSystemRules, modGlobalRules, modLoaderRules };
 
 // Rules that read types, so they apply where type information is: every

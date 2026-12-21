@@ -103,6 +103,15 @@ export function fakeTimers(start = 0) {
   };
 }
 
+// The harness clock (tests/simulation/real-clock.mjs) on fake time: the fake
+// timers, whose `now()` is the elapsed time the harness waits by, and
+// `wallNow()`, the epoch time a suite stamps and compares with what the daemon
+// recorded, `wallStart` at elapsed 0 and moving with it.
+export function fakeHarnessClock(wallStart = 1_800_000_000_000) {
+  const timers = fakeTimers();
+  return Object.assign(timers, { wallNow: () => wallStart + timers.now() });
+}
+
 // Timers whose handles take the forms `bounded()` must still clear by: an
 // opaque `Timers` may return no handle at all, or reuse a retired one. The
 // handles `fakeTimers()` returns are distinct objects, so it cannot show

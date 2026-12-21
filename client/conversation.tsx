@@ -30,6 +30,7 @@ import { Toggle } from "./toggle";
 import { bindAgentStatus } from "./agent-status";
 import type { AgentChanges } from "./discovery";
 import { useReport } from "./report";
+import { CONTROL_IDS } from "./controls";
 
 // The host's own rejection of an RPC call, kept as its cause so the one error
 // path can tell it from this client's own failure and report what the host said.
@@ -294,8 +295,9 @@ export function ConversationControls({
     paddingVertical: 9,
     paddingHorizontal: 12,
   };
-  const button = (label: string, onPress: () => void, isDisabled = false, icon?: string) => (
+  const button = (label: string, onPress: () => void, isDisabled = false, icon?: string, testID?: string) => (
     <Pressable
+      testID={testID}
       accessibilityRole="button"
       accessibilityLabel={label}
       disabled={isDisabled}
@@ -318,7 +320,7 @@ export function ConversationControls({
       contentContainerStyle={{ padding: 16, gap: 16 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
         <View style={{ flex: 1, gap: 4 }}>
-          <Text style={{ ...textStyle, fontSize: layout.compact ? 14 : 16, fontWeight: "600" }} accessibilityRole="header">{state.presentation?.label ?? "Auto Compact"}</Text>
+          <Text testID={CONTROL_IDS.header} style={{ ...textStyle, fontSize: layout.compact ? 14 : 16, fontWeight: "600" }} accessibilityRole="header">{state.presentation?.label ?? "Auto Compact"}</Text>
           <Text style={mutedStyle}>{state.description}</Text>
         </View>
         {state.loading ? <ActivityIndicator size="small" color={colors.foregroundMuted} /> : null}
@@ -330,7 +332,7 @@ export function ConversationControls({
           <Text style={textStyle}>Auto compact this conversation</Text>
           {automaticOff ? <Text style={mutedStyle}>Also enable automation in Settings.</Text> : null}
         </View>
-        <Toggle theme={theme} value={row?.enabled ?? false} disabled={controls.locked}
+        <Toggle testID={CONTROL_IDS.toggle} theme={theme} value={row?.enabled ?? false} disabled={controls.locked}
           accessibilityLabel="Auto compact this conversation"
           onValueChange={(enabled) => action.mutate({ kind: "toggle", enabled })} />
       </View>
@@ -346,13 +348,13 @@ export function ConversationControls({
         const skip = controls.skip;
         if (skip === null) return;
         action.mutate({ kind: "skip", revision: skip.revision });
-      }, controls.locked || controls.skip === null, "SkipForward")}
+      }, controls.locked || controls.skip === null, "SkipForward", CONTROL_IDS.skip)}
       {controls.undo ? <View style={{ gap: 6 }}>
         {button("Undo skip", () => {
           const undo = controls.undo;
           if (undo === null) return;
           action.mutate({ kind: "undo-skip", revision: undo.revision, skipId: undo.skipId });
-        }, controls.locked, "Undo2")}
+        }, controls.locked, "Undo2", CONTROL_IDS.undoSkip)}
         <Text style={mutedStyle}>Restores the skipped schedule.</Text>
       </View> : null}
       {controls.undoGone ? <Text style={mutedStyle}>This skip can no longer be undone.</Text> : null}
@@ -361,14 +363,14 @@ export function ConversationControls({
         <Text style={textStyle}>Compact this conversation? Older messages will be summarized.</Text>
         <Text style={mutedStyle}>Keep this conversation idle until compaction finishes.</Text>
         <View style={{ flexDirection: "row", gap: 8 }}>
-          {button("Confirm compact", () => action.mutate({ kind: "compact", revision: confirmRevision }), controls.locked)}
+          {button("Confirm compact", () => action.mutate({ kind: "compact", revision: confirmRevision }), controls.locked, undefined, CONTROL_IDS.confirmCompact)}
           {button("Cancel", () => setConfirmRevision(null), state.mutations > 0)}
         </View>
       </View> : button("Compact now", () => {
         const compactNow = controls.compactNow;
         if (compactNow === null) return;
         setConfirmRevision(compactNow.revision);
-      }, controls.locked || controls.compactNow === null, "Minimize2")}
+      }, controls.locked || controls.compactNow === null, "Minimize2", CONTROL_IDS.compactNow)}
       </View>
       {controls.refresh ? button("Refresh status", () => {
         const refresh = controls.refresh;

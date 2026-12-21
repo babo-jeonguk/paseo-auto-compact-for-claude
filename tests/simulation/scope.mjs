@@ -2,47 +2,71 @@
 // and how every failure reaches its reports (docs/testing.md, "The run").
 //
 // A runner is sequential: a promise is awaited where it is made, so when a
-// scope ends none of its work is still running, and the only place work can be
-// left behind is a wait that reached its limit (`bounded`). That is why a scope
-// is no more than a list of releases, an interrupt no more than an abort of the
-// run's signal, and the run's end one function read from top to bottom.
+// scope ends none of its steps is still running. What can still run is work
+// the run owns (`run.start`, `run.track`): every wait registers its work there
+// from its start to its end (tests/support/tracked.ts), and so does work a
+// callback starts. So a scope is no more than a list of releases, an
+// interrupt no more than an abort of the run's signal, and the run's end one
+// function read from top to bottom (Table B of the run's design): holds, then
+// releases, then a drain of the owned work, then the checks and the reports.
 import { renameSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { once } from "node:events";
 import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { inspect } from "node:util";
-import { DeadlineExceeded, Stopped, bounded as deadlineWait, pause as pauseFor } from "../../server/deadline.ts";
+import { Stopped, pause as pauseFor } from "../../server/deadline.ts";
+import { MINUTE_MS, SECOND_MS } from "../../shared/units.ts";
 import { failureOf } from "../../shared/wait-all.ts";
+import { EndedHolding } from "../support/gate.ts";
+import { TimedOut, Unsettled, trackedWorks } from "../support/tracked.ts";
+import { hasExited } from "./process-tree.mjs";
+
+export { TimedOut };
 
 // How long one release may take: a client closes, a browser shuts down, a
 // daemon stops. A release that hangs must not hold the rest.
-const RELEASE_MS = 30_000;
+const RELEASE_MS = 30 * SECOND_MS;
 // How long the run's whole end may take, from its first release to its
 // reports: every stop in a run at its own limit still fits, and a run that
 // cannot end still reports and exits.
-const TEARDOWN_MS = 300_000;
+const TEARDOWN_MS = 5 * MINUTE_MS;
 // How long the leak check waits for a port to answer or refuse.
-const PORT_MS = 5000;
+const PORT_MS = 5 * SECOND_MS;
+// How long the run waits, after its releases, for the work it owns to settle:
+// a model request or an approval still in flight ends within seconds once the
+// daemon and the browser are gone, so this bounds only work that hangs.
+const DRAIN_MS = 30 * SECOND_MS;
+// How often, and how far apart, removing the temporary root is tried again: a
+// Windows handle that closes late gets time to go.
+const REMOVE_RETRIES = 12;
+const REMOVE_RETRY_DELAY_MS = 400;
+// How long removing the temporary root may take, its retries included.
+const REMOVE_MS = MINUTE_MS;
+// Removes a run's temporary root, retrying a Windows handle that closes late.
+const removeTree = path => rm(path, { recursive: true, force: true, maxRetries: REMOVE_RETRIES, retryDelay: REMOVE_RETRY_DELAY_MS });
 // The pause between two attempts of a polling wait.
 const POLL_MS = 150;
 
-// The runners keep real time. Unlike the plugin's own timers these hold the
-// process open: a runner that is waiting must not exit.
-export const realTimers = {
-  setTimeout: (callback, ms) => setTimeout(callback, ms),
-  clearTimeout: handle => clearTimeout(handle),
-  now: () => performance.now(),
-};
+// What a wait and the run need from an owner, clock or port registry: a
+// component started without a required dependency fails with MissingDependency
+// naming the dependency, so a test tells which check fired.
+export class MissingDependency extends TypeError {
+  name = 'MissingDependency';
 
-// A wait reached its limit. The work it waited for may still be running.
-export class TimedOut extends Error {
-  name = "TimedOut";
-
-  // `what` names the work and `ms` the limit it passed.
-  constructor(what, ms) {
-    super(`${what} did not end within ${ms} ms`);
-    this.what = what;
-    this.ms = ms;
+  constructor(what, dependency, description) {
+    super(`${what} needs ${description}`);
+    this.dependency = dependency;
   }
 }
+
+// Every wait and the run read time only from the clock they are given (the
+// harness clock, tests/simulation/real-clock.mjs in a runner, a fake in a
+// test), and a wait registers its work with the owner it is given. One started
+// without either fails at once and starts nothing.
+const missingClock = what => new MissingDependency(what, 'clock', "the run's clock");
+const missingOwner = what => new MissingDependency(what, 'owner', 'the owner of its work');
 
 // A polling wait did not see its condition before its deadline.
 export class WaitTimedOut extends TimedOut {
@@ -69,58 +93,86 @@ export class Interrupted extends Error {
   }
 }
 
+// Something was to be held after the run's work had ended: nothing is held
+// after the end.
+export class RunEnded extends Error {
+  name = "RunEnded";
+
+  constructor() {
+    super("The run's work has ended: a step can no longer be held");
+  }
+}
+
+// The one rejection a step the run still holds when its work ends is settled
+// with, so the code waiting on it takes its failure path; an EndedHolding, so
+// that code can tell its owner's end by type.
+export class RunEndedHolding extends EndedHolding {
+  name = "RunEndedHolding";
+
+  constructor() {
+    super("The run's work ended while holding this step");
+  }
+}
+
+// What the leak check found still there once the run had ended: a port that
+// accepts, a process group that exists, or a child that has not exited.
+export class Leaked extends Error {
+  name = "Leaked";
+
+  constructor(kind, id) {
+    super(kind === "port" ? `Port ${id} still accepts connections`
+      : kind === "group" ? `Process group ${id} still exists` : `Child ${id} has not exited`);
+    this.kind = kind;
+    this.id = id;
+  }
+}
+
 // Text for stderr for a failure of any value.
 const textOf = error => (error instanceof Error ? error.stack ?? `${error.name}: ${error.message}` : String(error));
 
-// The run of this process, once a runner script has started it (`runProcess`).
-// A runner is one process with one run, so a wait its scenarios start without
-// naming a run is that run's: its interrupt ends the wait, and what the wait
-// leaves behind is noted there.
-let processRun = null;
+// One list of what the run saw. An entry before the reports are published
+// joins it; a late entry cannot reach them, so it goes to stderr with the
+// list's name as one line and leaves the exit code alone.
+class EvidenceList extends Array {
+  static get [Symbol.species]() { return Array; }
 
-// A failure with no caller goes to the process's run, and without one still
-// fails the process, on stderr.
-function noteAnywhere(failure) {
-  if (processRun) {
-    processRun.note(failure);
-    return;
+  #name;
+  #isPublished;
+  #proc;
+
+  constructor(name, { isPublished, proc }) {
+    super();
+    this.#name = name;
+    this.#isPublished = isPublished;
+    this.#proc = proc;
   }
-  process.exitCode = 1;
-  process.stderr.write(`${textOf(failure.error)}\n`);
+
+  push(...entries) {
+    if (!this.#isPublished()) return super.push(...entries);
+    for (const entry of entries) this.#proc.stderr.write(`${this.#name}: ${inspect(entry, { depth: 6 })}\n`);
+    return 0;
+  }
 }
 
-// Waits for `work(signal)` up to `ms`, or until `signal` aborts. At either the
-// wait rejects (with `deadline`, or with the abort's reason), aborts the
-// work's own signal with that same error, and stops following the work: a
-// failure the work ends with later goes to `note`, unless it is that very
-// error or carries it as its cause, which is the work honouring the abort.
-// Work that fails in time reaches the caller alone.
-export function bounded(what, work, { ms, signal, timers = realTimers, note = noteAnywhere, deadline = new TimedOut(what, ms) }) {
+// Waits for `work(signal)` up to `ms`, or until `signal` aborts, and registers
+// the work with `owner` from its start to its end (W0-W7 of tracked.ts). At
+// either end the wait rejects (with `deadline`, or with the abort's reason)
+// and aborts the work's own signal with that same error; what the work ends
+// with after that goes to the owner, unless it honours the abort. Work that
+// settles in time reaches the caller alone. A caller whose signal has already
+// aborted starts nothing and registers nothing.
+export function bounded(what, work, { ms, signal, clock, owner, deadline }) {
+  if (!clock) return Promise.reject(missingClock(`bounded wait "${what}"`));
+  if (!owner) return Promise.reject(missingOwner(`bounded wait "${what}"`));
   if (signal?.aborted) return Promise.reject(signal.reason);
-  const own = new AbortController();
-  // The error this wait gave up with, once it has.
-  let gaveUp;
-  // The work's own failure, so a deadline it fails with is not taken for this wait's.
-  let failed = false;
-  const started = Promise.resolve().then(() => work(own.signal)).catch(error => { failed = true; throw error; });
-  const late = error => {
-    if (error === gaveUp || error?.cause === gaveUp) return;
-    note({ phase: "late", name: what, error });
-  };
-  return deadlineWait(started, ms, timers, late, signal).catch(error => {
-    if (failed) throw error;
-    if (error instanceof DeadlineExceeded) gaveUp = deadline;
-    else if (error instanceof Stopped) gaveUp = signal.reason;
-    else throw error;
-    own.abort(gaveUp);
-    throw gaveUp;
-  });
+  return owner.start(what, work).wait({ ms, clock, signal, deadline });
 }
 
 // A pause of `ms` that an abort of `signal` ends with its reason.
-export async function pause(ms, { signal, timers = realTimers } = {}) {
+export async function pause(ms, { signal, clock } = {}) {
+  if (!clock) throw missingClock("pause");
   try {
-    await pauseFor(ms, timers, signal);
+    await pauseFor(ms, clock, signal);
   } catch (error) {
     if (error instanceof Stopped) throw signal.reason;
     throw error;
@@ -130,23 +182,27 @@ export async function pause(ms, { signal, timers = realTimers } = {}) {
 // Polls `fn` until it returns a truthy value or `timeout` passes. `fn` gets a
 // signal aborted when the wait ends. A falsy value means "not yet"; a thrown
 // error rejects at once unless `retry` names it, so a wait retries only what
-// its caller knows to be "not yet".
-export async function waitFor(fn, label, timeout = 45_000, { retry, signal = processRun?.signal, timers = realTimers, note = noteAnywhere } = {}) {
-  const until = timers.now() + timeout;
+// its caller knows to be "not yet". `signal` is the caller's: the run's for
+// work, none for a step after the work, so an interrupt never cuts teardown.
+export async function waitFor(fn, label, timeout, { retry, signal, clock, owner } = {}) {
+  if (!clock) throw missingClock(`wait "${label}"`);
+  if (!owner) throw missingOwner(`wait "${label}"`);
+  signal?.throwIfAborted();
+  const until = clock.now() + timeout;
   let lastRetried;
   for (;;) {
-    const left = until - timers.now();
+    const left = until - clock.now();
     const deadline = new WaitTimedOut(label, timeout, lastRetried);
     if (left <= 0) throw deadline;
     try {
-      const value = await bounded(label, attemptSignal => fn({ signal: attemptSignal }), { ms: left, signal, timers, note, deadline });
+      const value = await bounded(label, attemptSignal => fn({ signal: attemptSignal }), { ms: left, signal, clock, owner, deadline });
       if (value) return value;
     } catch (error) {
       if (error === deadline || (signal?.aborted && error === signal.reason)) throw error;
       if (!retry?.(error)) throw error;
       lastRetried = error;
     }
-    await pause(Math.min(POLL_MS, Math.max(0, until - timers.now())), { signal, timers });
+    await pause(Math.min(POLL_MS, Math.max(0, until - clock.now())), { signal, clock });
   }
 }
 
@@ -204,7 +260,7 @@ class Scope {
     const failures = [];
     for (const { name, release, ms } of this.#releases.splice(0).reverse()) {
       try {
-        await bounded(`release ${name}`, () => release({ failed: failures.length > 0 }), { ms, timers: this.run.timers, note: this.run.note });
+        await bounded(`release ${name}`, () => release({ failed: failures.length > 0 }), { ms, clock: this.run.clock, owner: this.run });
       } catch (error) {
         const failure = { phase: "release", name, error };
         failures.push(failure);
@@ -219,7 +275,8 @@ class Scope {
 // causes, grouped errors and fields, and `error` as the first of them (or the
 // interrupt), for a reader who wants one line.
 export function reported(outcome) {
-  const failures = outcome.failures.map(({ phase, name, error }) => ({ phase, ...(name ? { name } : {}), error: inspect(error, { depth: 6 }) }));
+  const failures = outcome.failures.map(({ phase, id, name, error }) => ({ phase, ...(id ? { id } : {}), ...(name ? { name } : {}),
+    error: inspect(error, { depth: 6 }) }));
   const error = failures[0]?.error ?? (outcome.interrupted ? `Interrupted by ${outcome.interrupted}` : undefined);
   return { result: outcome.result, interrupted: outcome.interrupted, failures, ...(error === undefined ? {} : { error }) };
 }
@@ -232,61 +289,109 @@ export function writeReport(path, text) {
   renameSync(temporary, path);
 }
 
+// Binds `server` on loopback port 0 and registers the port it chose with
+// `ports` before resolving. A bind that fails rejects with its error and
+// registers nothing.
+export async function listenLoopback(ports, server, what) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address();
+  ports.port(port, what);
+  return port;
+}
+
 // One leak target's failure, or null when what it names is gone: a port that
 // refuses, a process group that no longer exists, a child that has exited.
+// The port's probe classifies its answer inside its work, so an answer that
+// comes after the probe's limit reaches the run as that work's own failure,
+// never as a pass.
 async function leakOf(run, proc, target) {
   if ("port" in target) {
-    const state = await bounded(`port ${target.port}`, () => portState(target.port), { ms: PORT_MS, timers: run.timers, note: run.note });
-    if (state === null) return null;
-    return state === true ? new Error(`Port ${target.port} still accepts connections`) : state;
+    try {
+      await bounded(`port ${target.port}`, () => portRefuses(target.port), { ms: PORT_MS, clock: run.clock, owner: run });
+      return null;
+    } catch (error) {
+      return error;
+    }
   }
   if ("group" in target) {
     const pid = target.group.pid;
     try {
       proc.kill(-pid, 0);
-      return new Error(`Process group ${pid} still exists`);
+      return new Leaked("group", pid);
     } catch (error) {
       return error.code === "ESRCH" ? null : error;
     }
   }
-  const child = target.child.child;
-  return child.exitCode !== null || child.signalCode !== null ? null : new Error(`Child ${target.child.pid} has not exited`);
+  return hasExited(target.child.child) ? null : new Leaked("child", target.child.pid);
 }
 
-// Whether anything accepts on `port`: true when it does, null when the port
-// refuses, and the error when the check could not tell.
-function portState(port) {
-  return new Promise(resolve => {
+// Resolves when nothing accepts on `port` (it refuses), and rejects with
+// Leaked when something does, or with the error when the probe could not tell.
+function portRefuses(port) {
+  return new Promise((resolve, reject) => {
     const socket = createConnection({ port, host: "127.0.0.1" });
-    socket.once("connect", () => { socket.destroy(); resolve(true); });
-    socket.once("error", error => { socket.destroy(); resolve(error.code === "ECONNREFUSED" ? null : error); });
+    socket.once("connect", () => { socket.destroy(); reject(new Leaked("port", port)); });
+    socket.once("error", error => {
+      socket.destroy();
+      if (error.code === "ECONNREFUSED") resolve();
+      else reject(error);
+    });
   });
 }
 
-// Runs a whole suite: `work(root)`, then the root's releases, the post-release
-// checks, the leak check and retention, then `publish(outcome)` and the exit.
+// Runs a whole suite: `work(root)`, then the run's end (Table B of the run's
+// design), then `publish(outcome)` and the exit.
 //
+// - `run` is the owner of everything the suite starts: `run.hold(end)` holds
+//   a step (held() and gate() in tests/support/gate.ts take it), `run.defer`
+//   registers a release on the root scope, `run.start` and `run.track`
+//   register work (every wait registers its work through `run.start`), and
+//   `run.tempRoot(prefix)` makes the run's temporary root. `run.evidence` is
+//   what the reports are written from, filled as things happen; after `publish`
+//   an entry goes to stderr with its list, never to the outcome or exit code.
+// - The end: every step still held is settled with the run's one
+//   RunEndedHolding, then the releases run, then the run takes no new work
+//   without noting it (TrackedAfterRelease) and waits up to `drainMs` for
+//   what it owns to settle, then every registered leak target is probed. The
+//   temporary root is removed, as one work the run owns (`removal of
+//   <root>`), only after a run with no failure, no interrupt and no work
+//   still open; `remove` is the host's (a fake in a test).
 // - A failure of any step is kept and the next step still runs; the outcome is
 //   `failed` when there is any failure or an interrupt, and the exit code
-//   follows it.
+//   follows it. A work still open when the reports are written is named once,
+//   in one Unsettled, and fails the run.
 // - The first SIGINT or SIGTERM aborts the run's signal with `Interrupted`.
 //   Whatever is waiting on it rejects and the run ends as on any failure,
-//   without the post-release checks and retention. A second signal, or one
-//   after the reports are written, exits at once with 130.
+//   keeping the root; no step after the work
+//   takes the signal, so the end goes on. Once a clean end has committed to
+//   removing its root, a signal is late: it is written to stderr once and the
+//   removal goes on. A second signal, or one after the reports are written,
+//   exits at once with 130.
 // - `publish` is synchronous and runs once, so a report is never half
 //   written, rewritten or overtaken. A failure noted after it goes to stderr
 //   with a failing exit code.
 // - One limit covers everything after the work (`teardownMs`): past it the run
-//   publishes a failed outcome and exits. The limits inside it say what hung;
-//   that the run ends rests on this one.
-// - The run exits by itself once published, so work a wait left behind cannot
-//   hold the process open.
-export async function runHarness(work, { publish, postRelease, leakCheck, retention, teardownMs = TEARDOWN_MS,
-  timers = realTimers, process: proc = process, signals = ["SIGINT", "SIGTERM"], adopt }) {
+//   publishes a failed outcome, naming what was still running, and exits. The
+//   limits inside it say what hung; that the run ends rests on this one.
+// - The run exits by itself once published, so work left running cannot hold
+//   the process open.
+// - `clock` is required: the run and every wait in it read time from it.
+export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drainMs = DRAIN_MS, clock,
+  process: proc = process, signals = ["SIGINT", "SIGTERM"], remove = removeTree }) {
+  if (!clock) throw missingClock("the run");
   const controller = new AbortController();
   const failures = [];
   let interrupted = null;
   let outcome = null;
+  let workEnded = false;
+  let published = false;
+  // The temporary root while it exists.
+  let root = null;
+  // Set in the same step the run commits to removing its root, before its
+  // removal is awaited: a signal from then on is late and does not abort it.
+  let removing = false;
+  let lateSignal = null;
   const note = failure => {
     if (outcome === null) {
       failures.push(failure);
@@ -295,12 +400,37 @@ export async function runHarness(work, { publish, postRelease, leakCheck, retent
     proc.exitCode = 1;
     proc.stderr.write(`${textOf(failure.error)}\n`);
   };
-  const run = { signal: controller.signal, timers, note, leaks: [] };
-  adopt?.(run);
+  const works = trackedWorks({ note, clock });
+  const holds = [];
+  const evidenceList = name => new EvidenceList(name, { isPublished: () => published, proc });
+  const run = {
+    signal: controller.signal, clock, note, leaks: [],
+    evidence: { daemonStarts: evidenceList("daemonStarts"), daemonStops: evidenceList("daemonStops"),
+      diagnostics: evidenceList("diagnostics"), approvals: evidenceList("approvals") },
+    port(port, what) { run.leaks.push({ port, what }); },
+    hold(end) {
+      if (workEnded) throw new RunEnded();
+      holds.push(end);
+    },
+    defer(release) { rootScope.add(release.name || "deferred release", release); },
+    start: works.start,
+    track: works.track,
+    async tempRoot(prefix) {
+      if (root !== null) throw new TypeError("A run has one temporary root");
+      root = await mkdtemp(join(tmpdir(), prefix));
+      return root;
+    },
+  };
+  const rootScope = new Scope(run);
   for (const name of signals) {
     proc.on(name, () => {
-      if (interrupted !== null || outcome !== null) {
+      if (interrupted !== null || outcome !== null || lateSignal !== null) {
         proc.exit(130);
+        return;
+      }
+      if (removing) {
+        lateSignal = name;
+        proc.stderr.write(`${name} is late: it came after the run committed to removing its root; the removal goes on\n`);
         return;
       }
       interrupted = name;
@@ -309,8 +439,13 @@ export async function runHarness(work, { publish, postRelease, leakCheck, retent
   }
   const finish = () => {
     if (outcome !== null) return;
-    outcome = { result: interrupted !== null || failures.length > 0 ? "failed" : "passed", interrupted, failures: failures.slice() };
+    // Whatever is still running is named once, as it is at this moment.
+    const open = works.open();
+    if (open.length > 0) failures.push({ phase: "unsettled", error: new Unsettled(open) });
+    outcome = { result: interrupted !== null || failures.length > 0 ? "failed" : "passed", interrupted, failures: failures.slice(),
+      evidence: run.evidence, ...(root === null ? {} : { root }) };
     if (outcome.result === "failed") proc.exitCode = 1;
+    published = true;
     try {
       const written = publish(outcome);
       if (written !== undefined) throw new TypeError("publish must write its reports synchronously and return nothing");
@@ -327,25 +462,37 @@ export async function runHarness(work, { publish, postRelease, leakCheck, retent
     }
   };
 
-  const root = new Scope(run);
-  await step("work", () => work(root));
-  const watchdog = timers.setTimeout(() => {
+  await step("work", () => work(rootScope));
+  workEnded = true;
+  const watchdog = clock.setTimeout(() => {
     failures.push({ phase: "teardown", error: new TimedOut("the run's end", teardownMs) });
     finish();
     proc.exit(1);
   }, teardownMs);
+  // Every step still held is settled before any release runs.
+  const ending = new RunEndedHolding();
+  for (const end of holds.splice(0)) await step("hold", () => end(ending));
   // Each release failure is kept as it happens: the watchdog reports what it has.
-  await root.release(failure => failures.push(failure));
-  if (postRelease && interrupted === null) await step("post-release", () => postRelease(run));
-  await step("leak", async () => {
-    if (leakCheck) await leakCheck(run);
-    for (const target of run.leaks) {
-      const leak = await leakOf(run, proc, target);
-      if (leak) failures.push({ phase: "leak", error: leak });
-    }
-  });
-  if (retention && interrupted === null && failures.length === 0) await step("retention", () => retention(run));
-  timers.clearTimeout(watchdog);
+  await rootScope.release(failure => failures.push(failure));
+  works.close();
+  // What is still open after the drain stays open: it is named at publication.
+  await step("tracked", () => works.drain(drainMs));
+  for (const target of run.leaks) {
+    const leak = await leakOf(run, proc, target);
+    if (leak) failures.push({ phase: "leak", error: leak });
+  }
+  // A work still running may still need the root.
+  if (root !== null && interrupted === null && failures.length === 0 && works.open().length === 0) {
+    const removingRoot = root;
+    // The decision and the commit are one synchronous step: a signal after it
+    // is late and the removal goes on.
+    removing = true;
+    await step("removal", async () => {
+      await bounded(`removal of ${removingRoot}`, () => remove(removingRoot), { ms: REMOVE_MS, clock, owner: run });
+      root = null;
+    });
+  }
+  clock.clearTimeout(watchdog);
   if (outcome !== null) return outcome;
   finish();
   // The exit waits for what was already written to the two streams.
@@ -353,9 +500,4 @@ export async function runHarness(work, { publish, postRelease, leakCheck, retent
   await new Promise(resolve => { proc.stderr.write("", resolve); });
   proc.exit(proc.exitCode ?? 0);
   return outcome;
-}
-
-// Runs a runner script's whole suite as this process's run (see `processRun`).
-export function runProcess(work, options) {
-  return runHarness(work, { ...options, adopt: run => { processRun = run; } });
 }

@@ -4,9 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { inspect } from "node:util";
+import { systemTimers, type Timers } from "../../server/deadline";
 import { failureOf } from "../../server/group";
 import { causesOf } from "../../server/report";
 import { changes } from "./changes";
+import { EndedHolding } from "./gate";
+import { Unsettled, trackedWorks, type Registration, type TrackedNote, type Work } from "./tracked";
 
 // What the scope needs from a test context; the runner's TestContext has both.
 export interface ScopeContext {
@@ -24,6 +27,16 @@ export interface CleanupScope {
   // release may wait on work behind a held step, such as draining writes, so
   // the steps go first. Throws TestEnded once the test has ended.
   hold(end: (ended: TestEndedHolding) => void): void;
+  // Registers work the code under test waits for (`start`, as the harness's
+  // bounded waits do) or that a callback starts (`track`), from its start to
+  // its end, by the one rule of tests/support/tracked.ts. When the test ends,
+  // after its holds are settled and its releases have run, the scope waits up
+  // to TRACK_MS for every such work to settle. A work's failure that no caller
+  // received is one of the test's cleanup failures, and so is an Unsettled
+  // naming the works still running at that limit. A failure after the scope
+  // has ended goes to stderr with a failing exit code.
+  start<T>(name: string, work: Work<T>): Registration<T>;
+  track<T>(name: string, work: Work<T>): Registration<T>;
   // Creates a folder under the system temp directory and registers its removal
   // in the same call, so no step between the two can leak it.
   folder(prefix: string): Promise<string>;
@@ -68,8 +81,9 @@ export class TestEnded extends Error {
 // The one rejection a step the test still holds when it ends is settled with,
 // so the code under test waiting on it takes its failure path. The scope makes
 // one per test; a test reporter leaves it, and any failure it caused, out of
-// the reports the test did not expect.
-export class TestEndedHolding extends Error {
+// the reports the test did not expect. An EndedHolding, as the run's is, so a
+// work can tell its owner's end by type.
+export class TestEndedHolding extends EndedHolding {
   override readonly name = "TestEndedHolding";
   constructor() {
     super("The test ended while holding this step");
@@ -132,6 +146,16 @@ const REMOVE_RETRY_DELAY_MS = 20;
 // limit and gets it as its own timeout, so a taskkill that hangs fails the
 // tree end, and one that takes nearly all of it leaves the cleanup incomplete.
 const CLEANUP_MS = 5_000;
+// How long the end of a test waits for the work the scope tracks, once its
+// held steps are settled and its releases have run: such work settles within
+// milliseconds then, so this bounds only work that hangs.
+const TRACK_MS = 2_000;
+// The time the scope's tracked works keep: the elapsed clock of the one real
+// Timers, with a timeout that keeps the test's process running while the end
+// of the test waits on it.
+const trackClock: Timers = { ...systemTimers,
+  setTimeout: (callback, ms) => setTimeout(callback, ms),
+  clearTimeout: handle => { clearTimeout(handle as ReturnType<typeof setTimeout>); } };
 
 // The one way a test-owned folder is removed: the retries give a Windows
 // handle that closes late time to go.
@@ -171,6 +195,16 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
   const releases: (() => unknown)[] = [];
   const holds: ((ended: TestEndedHolding) => void)[] = [];
   let ended = false;
+  // The failures of tracked work nobody received, until the test's end
+  // reports them; after it, on stderr.
+  const tracked: unknown[] = [];
+  let reported = false;
+  const note = ({ error }: TrackedNote) => {
+    if (!reported) { tracked.push(error); return; }
+    process.exitCode = 1;
+    process.stderr.write(`A test's tracked work failed after the test ended: ${inspect(error)}\n`);
+  };
+  const works = trackedWorks({ note, clock: trackClock });
   t.after(async () => {
     ended = true;
     // Every step the test still holds is settled before any release runs.
@@ -180,6 +214,11 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
     for (const release of releases.reverse()) {
       try { await release(); } catch (error) { failures.push(error); }
     }
+    works.close();
+    const open = await works.drain(TRACK_MS);
+    reported = true;
+    failures.push(...tracked);
+    if (open.length > 0) failures.push(new Unsettled(open));
     if (failures.length === 0) return;
     // The runner reports only the test's own error when the test failed too,
     // so each cleanup failure is also printed under the test, each cause of a
@@ -331,6 +370,8 @@ export function cleanupScope(t: ScopeContext): CleanupScope {
   };
   const scope: CleanupScope = {
     defer,
+    start: works.start,
+    track: works.track,
     hold(end) {
       if (ended) throw new TestEnded("held step");
       holds.push(end);
