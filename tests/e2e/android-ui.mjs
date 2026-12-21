@@ -3,6 +3,7 @@
 // Paseo's plugin approval sheet over it, the way to the conversation, the AVD it
 // runs on, and whether a failed adb command was the device refusing.
 import { CommandFailed, exitedOnItsOwn } from '../simulation/process-tree.mjs';
+import { PluginApprovalError } from '../simulation/ui.mjs';
 import { SECOND_MS } from '../../shared/units.ts';
 
 // The AVD the run keeps for one system image, by a name that says which: an
@@ -99,13 +100,107 @@ export function systemDialog(tree, app) {
   return { title, answer: wait && !about(SYSTEM_PROCESS) ? wait : close };
 }
 
-class NotImplemented extends Error {}
-export class ApprovalStuck extends Error {}
-export class UnexpectedApproval extends Error {}
+// The app under test, as uiautomator names the owner of a node.
+export const PACKAGE = 'sh.paseo';
+const ofApp = nodes => nodes.some(node => node.pkg === PACKAGE);
+
+// How long the approval sheet may stay up from the first read that showed it. On
+// the emulator it was gone by the next read after Allow, and a read takes seconds.
 export const APPROVAL_SETTLE_MS = 20 * SECOND_MS;
+
+// The sheet was still up at its limit; `allowed` says whether Allow was tapped.
+export class ApprovalStuck extends Error {
+  name = 'ApprovalStuck';
+
+  constructor(allowed) {
+    super(`The plugin approval sheet was still up after ${APPROVAL_SETTLE_MS} ms, Allow ${allowed ? 'tapped' : 'not tapped'}`);
+    this.allowed = allowed;
+  }
+}
+
+// The sheet asks about something else than this run's plugin on its daemon.
+export class UnexpectedApproval extends Error {
+  name = 'UnexpectedApproval';
+
+  constructor({ plugin, host }) {
+    super(`The app asks to approve ${plugin} on ${host}`);
+    this.plugin = plugin;
+    this.host = host;
+  }
+}
+
+// Paseo's plugin approval sheet (0.19 and later), or null when it is not up: its
+// Allow button, null while it is not there yet, and the plugin and host it names.
+// What is behind the sheet stays in the dump.
+export function approvalSheet(tree) {
+  const nodes = [...allNodes(tree)].filter(node => node.resourceId.startsWith('plugin-execution-approval'));
+  if (!nodes.length) return null;
+  const part = name => nodes.find(node => node.resourceId === `plugin-execution-approval-${name}`) ?? null;
+  return { allow: part('allow'), plugin: part('plugin')?.text ?? '', host: part('host')?.text ?? '' };
+}
+
+// The sheet shows a name with its ID in brackets, or the ID alone.
+const names = (shown, id) => shown === id || shown.endsWith(` (${id})`);
+
+// What one read of the screen means for the approval of `subject`, the plugin
+// and host IDs of this run. `state` is null, or what is known of the sheet since
+// the read that first showed it: `since`, and whether Allow was tapped, which the
+// caller sets once the device took the tap. `absent` and `cleared` are ordinary
+// screens. Allow is tapped once: a sheet that is closing looks like a lost tap.
+export function approvalStep(state, tree, { subject, now }) {
+  const sheet = approvalSheet(tree);
+  if (!sheet) {
+    // Only the app itself, without the sheet, shows that the sheet is gone.
+    if (state && !ofApp([...allNodes(tree)])) return { state, kind: 'wait' };
+    return { state: null, kind: state?.allowed ? 'cleared' : 'absent' };
+  }
+  const open = state ?? { since: now, allowed: false };
+  if (now - open.since >= APPROVAL_SETTLE_MS) throw new PluginApprovalError(new ApprovalStuck(open.allowed));
+  if (open.allowed || !sheet.allow) return { state: open, kind: 'wait' };
+  if (!names(sheet.plugin, subject.plugin) || !names(sheet.host, subject.host)) throw new PluginApprovalError(new UnexpectedApproval(sheet));
+  return { state: open, kind: 'allow', node: sheet.allow };
+}
+
+// Whether the app's drawer is open: its button for a new workspace is there. The
+// conversation behind the drawer stays in the dump.
+export const drawerOpen = tree => nodeById(tree, 'sidebar-global-new-workspace') !== null;
+
+// How long the conversation's pill must stay on screen, with the drawer closed,
+// before the conversation counts as open: after a restart the app can show the
+// last conversation briefly and then move to a new chat.
 export const PILL_HOLD_MS = 8 * SECOND_MS;
+// How long a selected conversation may take to show its pill on the emulator
+// before the drawer is opened again.
 export const SELECT_SETTLE_MS = 30 * SECOND_MS;
-export function approvalSheet(tree) { throw new NotImplemented(tree); }
-export function drawerOpen(tree) { throw new NotImplemented(tree); }
-export function approvalStep(state, tree, { subject, now }) { throw new NotImplemented({ state, tree, subject, now }); }
-export function conversationMove(state, tree, { row, pill, now }) { throw new NotImplemented({ state, tree, row, pill, now }); }
+
+// The next move towards the conversation whose drawer row has the test ID `row`,
+// from one read of the screen (`tree`, or null when it was no ordinary screen),
+// until its pill, described by `pill`, has held. `state` starts as null; the
+// caller keeps the returned one once the device took the move.
+export function conversationMove(state, tree, { row, pill, now }) {
+  const { rowTapped, selectedAt, heldSince } = state ?? { rowTapped: false, selectedAt: null, heldSince: null };
+  // Any read but one that shows the pill starts the hold over.
+  const waiting = { rowTapped, selectedAt, heldSince: null };
+  const nodes = tree ? [...allNodes(tree)] : [];
+  if (!nodes.length) return { state: waiting, kind: 'wait' };
+  if (!ofApp(nodes)) return { state: { ...waiting, selectedAt: now }, kind: 'launch' };
+  if (drawerOpen(tree)) {
+    if (!rowTapped) {
+      const node = nodeById(tree, row);
+      return node ? { state: { rowTapped: true, selectedAt: now, heldSince: null }, kind: 'tap', node } : { state: waiting, kind: 'wait' };
+    }
+    // The drawer stayed over the selected conversation. The 0.21.1 drawer has no
+    // button to close it; Back does, but on the home screen Back leaves the app.
+    const node = nodeById(tree, 'sidebar-close');
+    const left = { ...waiting, rowTapped: false };
+    return node ? { state: left, kind: 'tap', node } : { state: left, kind: 'back' };
+  }
+  const closed = { ...waiting, rowTapped: false };
+  if (pillOf(tree, pill)) {
+    const since = heldSince ?? now;
+    return { state: { ...closed, heldSince: since }, kind: now - since >= PILL_HOLD_MS ? 'done' : 'wait' };
+  }
+  const menu = nodeById(tree, 'menu-button');
+  if (!menu || (selectedAt !== null && now - selectedAt < SELECT_SETTLE_MS)) return { state: closed, kind: 'wait' };
+  return { state: closed, kind: 'tap', node: menu };
+}
