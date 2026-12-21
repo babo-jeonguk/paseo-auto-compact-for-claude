@@ -81,6 +81,11 @@ export class AppCrashed extends Error {
 // `title` and the button that `answer`s it. An app that does not respond is
 // waited for; a crash offers no Wait and is closed. A crash of the app named
 // `app` throws `AppCrashed`.
-export function systemDialog() {
-  throw new TypeError('not implemented');
+export function systemDialog(tree, app) {
+  const close = nodeById(tree, 'android:id/aerr_close');
+  if (!close) return null;
+  const title = nodeById(tree, 'android:id/alertTitle')?.text ?? '';
+  const wait = nodeById(tree, 'android:id/aerr_wait');
+  if (!wait && title.startsWith(`${app} `)) throw new AppCrashed(title);
+  return { title, answer: wait ?? close };
 }
