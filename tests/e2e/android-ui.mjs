@@ -77,16 +77,22 @@ export class AppCrashed extends Error {
   }
 }
 
+// The name Android's dialog gives its own system process.
+const SYSTEM_PROCESS = 'Process system';
+
 // Android's own error dialog, when that is what the screen shows, or null: its
 // `title` and the button that `answer`s it. An app that does not respond is
-// waited for; a crash offers no Wait and is closed. A crash of the app named
-// `app` throws `AppCrashed`. The dialog names the app only in its title, which
-// starts with the name on the English device the run boots.
+// waited for; a crash offers no Wait and is closed. The system process is closed
+// too: its dialog can come back after every Wait, and Close only ends the dialog,
+// since Android never kills that process for it. A crash of the app named `app`
+// throws `AppCrashed`. The dialog says whose it is only in its title, which starts
+// with the name on the English device the run boots.
 export function systemDialog(tree, app) {
   const close = nodeById(tree, 'android:id/aerr_close');
   if (!close) return null;
   const title = nodeById(tree, 'android:id/alertTitle')?.text ?? '';
+  const about = name => title.startsWith(`${name} `);
   const wait = nodeById(tree, 'android:id/aerr_wait');
-  if (!wait && title.startsWith(`${app} `)) throw new AppCrashed(title);
-  return { title, answer: wait ?? close };
+  if (!wait && about(app)) throw new AppCrashed(title);
+  return { title, answer: wait && !about(SYSTEM_PROCESS) ? wait : close };
 }
