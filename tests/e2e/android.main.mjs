@@ -19,7 +19,7 @@ import { realClock } from '../simulation/real-clock.mjs';
 import { pause } from '../simulation/scope.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
-import { adbRefused, allNodes, nodeById, pillOf, uiTree } from './android-ui.mjs';
+import { adbRefused, allNodes, avdFor, nodeById, pillOf, uiTree } from './android-ui.mjs';
 import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, refusingProxy, remoteRevision, revisionOf,
   SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 
@@ -36,7 +36,7 @@ const arg = parseOptions('android.mjs', [['--paseo', '0.16.2'], ['--to', 'main']
 const [TO, SOURCE, PASEO] = [arg('--to'), arg('--source'), arg('--paseo')];
 const apk = resolve(arg('--apk')), sdk = resolve(arg('--sdk')), avdHome = resolve(arg('--avd-home'));
 const serial = `emulator-${arg('--port')}`;
-const AVD = 'auto-compact-e2e';
+const AVD = avdFor(arg('--system-image'));
 
 const reportDir = join(resolve(arg('--report-dir')), `android-paseo-${PASEO}`);
 // The run's clock: every wait, stamp and duration of this run reads it.
@@ -91,7 +91,7 @@ const DAEMON_READY_MS = 4 * MINUTE_MS;
 const extra = { to: TO, source: SOURCE, apk, anrDismissed: 0, pillRetaps: [], blocked: [],
   model: 'synthetic-loopback; no paid model requests', requests: [] };
 const NOTIFICATIONS = 'android.permission.POST_NOTIFICATIONS';
-// What setup starts, which the checks use, and the emulator the connect check boots.
+// What setup starts, which the checks use.
 let harness, fixture, model, emulator;
 
 // ---- emulator and adb -------------------------------------------------------------------------

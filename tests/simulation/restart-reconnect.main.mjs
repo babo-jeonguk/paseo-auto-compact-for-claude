@@ -11,7 +11,7 @@ import { startModel } from './model.mjs';
 import { withUiSession } from './ui.mjs';
 import { connectionProxy } from './proxy.mjs';
 import { acquireNativeSlot, claudeIn, resolveCli } from './execution.mjs';
-import { optionReader } from './options.mjs';
+import { readOptions } from './options.mjs';
 import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
 import { bounded } from './scope.mjs';
@@ -25,9 +25,10 @@ if (process.argv.includes('--help')) {
   console.log('node --no-maglev tests/simulation/restart-reconnect.mjs [--paseo <version>] [--suite all|restart|browser|recovery|graceful-recovery|completed|interrupted|forced-interrupted|hooks] [--tools /npm/prefix] [--browser /path/to/chromium] [--report-dir /results] [--minimal-builtins]');
   process.exit(0);
 }
-const option = optionReader(process.argv);
+const option = readOptions(process.argv.slice(2),
+  { values: ['--paseo', '--suite', '--tools', '--browser', '--report-dir'], flags: ['--minimal-builtins'] });
 const version = option('--paseo', '0.16.2');
-const minimalBuiltins = process.argv.includes('--minimal-builtins');
+const minimalBuiltins = option('--minimal-builtins', false);
 const suite = option('--suite', 'all');
 assert(['all', 'restart', 'browser', 'recovery', 'graceful-recovery', 'completed', 'interrupted', 'forced-interrupted', 'hooks'].includes(suite),
   'Use --suite all|restart|browser|recovery|graceful-recovery|completed|interrupted|forced-interrupted|hooks');
@@ -239,16 +240,20 @@ if (run('recovery')) checks.push({ name: `ordinary running work is automatically
     return { row, launch: ledger.launchId, generations: { before: old.generation, after: ledger.generation }, automaticRecoveryRequests: model.count - requests };
   } });
 
-// The browser checks share one page on one conversation: the first opens it on
-// the run's root scope, with the proxy it connects through.
-async function openBrowser(context, root) {
-  const { chromium } = context;
+// Starts the browser the browser checks use, and the proxy it connects
+// through, on the run's root scope.
+async function startBrowser(root, chromium) {
   // Registered before the browser, so the browser that connects through it closes first.
   const proxy = await root.use('connection proxy', () => connectionProxy(root.run, () => fixture.target), started => started.close());
   // The run owns the signals, so the browser's own handlers stay off.
   const browser = await root.use('browser', () => chromium.launch({ headless: true, executablePath: resolve(executablePath), args: ['--no-sandbox'],
     handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }), launched => launched.close());
   extra.chromium = browser.version();
+  return { proxy, browser };
+}
+// The browser checks share one page on one conversation, which the first opens.
+async function openPage(context) {
+  const { proxy, browser } = context.started;
   context.screen = await browser.newPage();
   return withUiSession(context.screen, async (page) => {
     page.setDefaultTimeout(UI_MS);
@@ -268,8 +273,8 @@ async function openBrowser(context, root) {
   }, context.ui);
 }
 if (run('browser')) checks.push({ name: 'disconnect removes stale countdown; reconnect shows changed schedule without reloading the page',
-  async run(context, { root }) {
-    context.browser = await openBrowser(context, root);
+  async run(context) {
+    context.browser = await openPage(context);
     const { proxy, page, panel, id, baseline } = context.browser;
     return withUiSession(page, async () => {
     // Status is the header text; the panel's whole text also carries the
@@ -322,12 +327,12 @@ await runChecks({
     // The tools are found here, inside the loop, so one that is missing is
     // this run's setup failure in its report. A tools folder made for one
     // version holds the plain package; the pinned tools hold an alias.
+    // The browser and Playwright are only for a suite with the browser checks.
+    if (run('browser')) await access(resolve(executablePath));
     const cliPackage = resolveCli(tools, version, { prefer: 'plain' });
     const binary = claudeIn(nativeTools);
-    // Playwright and the browser only for a suite with the browser checks.
     let chromium = null;
     if (run('browser')) {
-      await access(resolve(executablePath));
       const loaded = await import(pathToFileURL(nativeTools.resolve('playwright-core')));
       ({ chromium } = loaded.chromium ? loaded : loaded.default);
     }
@@ -343,7 +348,8 @@ await runChecks({
       recoverySettings: { resumeOnStartup: true, resumePrompt: 'RESTART_RECOVERY: reply without tools.' } });
     await fixture.settings({ idleMinutes: 55 });
     // The run owns every approval a UI session starts, and keeps their evidence.
-    return { model, temp, chromium, ui: { owner: scope.run, evidence: scope.run.evidence.approvals } };
+    const started = run('browser') ? await startBrowser(scope, chromium) : null;
+    return { model, temp, started, ui: { owner: scope.run, evidence: scope.run.evidence.approvals } };
   },
   checks,
   // What the screen showed when a check failed, once a browser check opened it.

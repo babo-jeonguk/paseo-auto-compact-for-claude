@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID, createHash } from 'node:crypto';
 import { runChecks } from './checks.mjs';
 import { claudeIn } from './execution.mjs';
-import { optionReader } from './options.mjs';
+import { readOptions } from './options.mjs';
 import { notYetWritten, startFixture, waitFor } from './fixture.mjs';
 import { realClock } from './real-clock.mjs';
 import { startModel } from './model.mjs';
@@ -20,13 +20,13 @@ if (process.argv.includes('--help')) {
   process.exit(0);
 }
 const require = createRequire(join(here, 'package.json'));
-const option = optionReader(process.argv);
-const version = option('--paseo', '0.16.2');
-const cliAlias = paseoPackages.get(version);
-assert(cliAlias, `Unsupported Paseo lifecycle version: ${version}`);
 const scenario = process.argv[2];
 assert(new Set(['reload', 'automatic', 'cleanup']).has(scenario),
   'Usage: node --no-maglev tests/simulation/lifecycle.mjs <reload|automatic|cleanup>');
+const option = readOptions(process.argv.slice(3), { values: ['--paseo', '--report-dir'] });
+const version = option('--paseo', '0.16.2');
+const cliAlias = paseoPackages.get(version);
+assert(cliAlias, `Unsupported Paseo lifecycle version: ${version}`);
 const reportDir = resolve(option('--report-dir', join(plugin, 'test-results', `lifecycle-${version}`, scenario)));
 // The run's clock: every wait and stamp of this run reads it.
 const clock = realClock;

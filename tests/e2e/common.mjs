@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { paseoPackages } from '../simulation/paseo-versions.mjs';
 import { runCommand } from '../simulation/process-tree.mjs';
 import { listenLoopback } from '../simulation/scope.mjs';
-import { valueAt } from '../simulation/options.mjs';
+import { readOptions } from '../simulation/options.mjs';
 import { MINUTE_MS } from '../../shared/units.ts';
 
 export const PLUGIN = 'auto-compact-for-claude';
@@ -26,12 +26,10 @@ export function parseOptions(script, defaults, required = []) {
     console.log(`node --no-maglev tests/e2e/${script} ${named}${rest}`);
     process.exit(0);
   }
-  for (let i = 2; i < process.argv.length; i += 2) {
-    assert(options.has(process.argv[i]), `Unknown option: ${process.argv[i]}`);
-    options.set(process.argv[i], valueAt(process.argv, i));
-  }
-  for (const [name, hint] of required) assert(options.get(name), `Specify ${name} with ${hint} (see README.md)`);
-  return name => options.get(name);
+  const given = readOptions(process.argv.slice(2), { values: [...options.keys()] });
+  const read = name => given(name, options.get(name));
+  for (const [name, hint] of required) assert(read(name), `Specify ${name} with ${hint} (see README.md)`);
+  return read;
 }
 
 // The pinned simulation tools install each Paseo release under an alias; the simulation's

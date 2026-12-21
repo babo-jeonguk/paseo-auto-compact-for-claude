@@ -1,6 +1,11 @@
 // What the Android E2E reads from the device: uiautomator's dump of the screen
-// as a tree, and whether a failed adb command was the device refusing.
+// as a tree, the AVD it runs on, and whether a failed adb command was the
+// device refusing.
 import { CommandFailed, exitedOnItsOwn } from '../simulation/process-tree.mjs';
+
+// The AVD the run keeps for one system image, by a name that says which: an
+// AVD made from another image is not this one.
+export const avdFor = image => `auto-compact-e2e-${image.replace(/[^A-Za-z0-9._-]+/g, '-')}`;
 
 // The device is not answering yet: adb exited with an exit code and nothing
 // else of it failed (no device, or the device refused), or its own limit cut

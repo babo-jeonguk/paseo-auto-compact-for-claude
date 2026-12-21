@@ -9,7 +9,7 @@ import { startModel } from './model.mjs';
 import { scenarios } from './scenarios.mjs';
 import { checkPluginReports, stderrOf } from '../e2e/common.mjs';
 import { ToolsAbsent, acquireNativeSlot, claudeIn, requireClaudeVersion, requireMatch, resolveCli } from './execution.mjs';
-import { optionReader, valueAt } from './options.mjs';
+import { readOptions } from './options.mjs';
 import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
 import { paseoPackages, requiredCapabilities } from './paseo-versions.mjs';
@@ -21,7 +21,8 @@ if (process.argv.includes('--help')) {
   console.log('npm run test:simulation:0.16.2 -- [--expect-platform linux|win32] [--expect-claude <version>] [--claude /native/claude] [--tools /npm/prefix] [--report-dir /results]');
   process.exit(0);
 }
-const value = optionReader(process.argv);
+const value = readOptions(process.argv.slice(2),
+  { values: ['--paseo', '--expect-platform', '--expect-claude', '--claude', '--tools', '--report-dir'] });
 const paseoRequested = value('--paseo', '0.16.2');
 assert(paseoPackages.has(paseoRequested), `Unsupported Paseo simulation version: ${paseoRequested}`);
 const reportRoot = resolve(value('--report-dir', join(plugin, 'test-results', `${process.platform}-${process.arch}`)));
@@ -49,11 +50,6 @@ await runChecks({
   name: 'simulation', reportDir, clock, extra, rootPrefix: 'Auto Compact simulation 한글 ',
   required: requiredCapabilities.get(paseoRequested) ?? new Set(),
   async setup(scope, { temp, packaged }) {
-    const accepted = new Set(['--paseo', '--expect-platform', '--expect-claude', '--claude', '--tools', '--report-dir']);
-    for (let i = 2; i < process.argv.length; i += 2) {
-      assert(accepted.has(process.argv[i]), `Unknown simulation option: ${process.argv[i]}`);
-      valueAt(process.argv, i);
-    }
     assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
     const expected = value('--expect-platform', process.platform);
     const expectedClaude = value('--expect-claude');
