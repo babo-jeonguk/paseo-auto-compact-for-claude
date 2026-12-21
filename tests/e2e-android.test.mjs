@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { CommandFailed } from './simulation/process-tree.mjs';
 import { TimedOut } from './simulation/scope.mjs';
-import { adbRefused, allNodes, avdFor, nodeById, pillOf, uiTree } from './e2e/android-ui.mjs';
+import { AppCrashed, adbRefused, allNodes, avdFor, nodeById, pillOf, systemDialog, uiTree } from './e2e/android-ui.mjs';
+import { anInstanceOf, sameAs } from './support/same.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../client/controls.ts';
 
 // What uiautomator read from the released Paseo 0.16.2 app on an emulator: a
@@ -62,11 +63,40 @@ test('attribute values are read as XML writes them', () => {
     { text: 'Skip & undo <now>', id: 'a"b', desc: 'It\'s é', x: 5, y: 10 });
 });
 
+// The dialogs below are what a run read when a system app stalled, a system app
+// crashed and the Paseo app crashed. While one is up, the dump holds nothing else.
+test('an app that does not respond is waited for: the dialog is answered with its Wait button', async () => {
+  const { title, answer } = systemDialog(uiTree(await dump('system-ui-not-responding.xml')), 'Paseo');
+  assert.deepEqual({ title, id: answer.resourceId, x: answer.x, y: answer.y },
+    { title: 'System UI isn\'t responding', id: 'android:id/aerr_wait', x: 540, y: 1395 });
+});
+
+test('a system app that crashed offers no Wait: the dialog is answered with its Close button', async () => {
+  const { title, answer } = systemDialog(uiTree(await dump('bluetooth-crashed.xml')), 'Paseo');
+  assert.deepEqual({ title, id: answer.resourceId, x: answer.x, y: answer.y },
+    { title: 'Bluetooth keeps stopping', id: 'android:id/aerr_close', x: 540, y: 1363 });
+});
+
+test('a crash of the app under test is a failure, never a dialog to close', async () => {
+  const tree = uiTree(await dump('paseo-crashed.xml'));
+  assert.throws(() => systemDialog(tree, 'Paseo'),
+    sameAs(anInstanceOf(AppCrashed, { title: 'Paseo keeps stopping' })));
+  // The name is the whole app's: an app whose name only starts the same is another one.
+  assert.equal(systemDialog(tree, 'Pas').title, 'Paseo keeps stopping');
+});
+
+test('a screen of the app is no system dialog, whatever its text says', async () => {
+  assert.equal(systemDialog(uiTree(await dump('paseo-0.16.2-conversation.xml')), 'Paseo'), null);
+  assert.equal(systemDialog(uiTree('<hierarchy><node text="Bluetooth keeps stopping" resource-id="title" class="c" ' +
+    'package="sh.paseo" content-desc="" bounds="[0,0][10,20]" /></hierarchy>'), 'Paseo'), null);
+  assert.equal(systemDialog(uiTree('ERROR: null root node returned by UiTestAutomationBridge.'), 'Paseo'), null);
+});
+
 // The run keeps its AVD between runs, so the name must say which image it has:
 // an AVD made from another image is never booted in its place.
 test('each system image has an AVD of its own, named with the characters an AVD name may hold', () => {
   const images = ['system-images;android-34;google_apis;x86_64', 'system-images;android-35;google_apis;x86_64',
-    'system-images;android-34;google_apis_playstore;x86_64', 'system-images;android-34;google_apis;arm64-v8a'];
+    'system-images;android-34;google_atd;x86_64', 'system-images;android-34;google_apis;arm64-v8a'];
   const names = images.map(avdFor);
   assert.equal(new Set(names).size, images.length);
   for (const name of names) assert.match(name, /^[A-Za-z0-9._-]+$/);

@@ -1,6 +1,6 @@
 // What the Android E2E reads from the device: uiautomator's dump of the screen
-// as a tree, the AVD it runs on, and whether a failed adb command was the
-// device refusing.
+// as a tree, the system's own error dialog over it, the AVD it runs on, and
+// whether a failed adb command was the device refusing.
 import { CommandFailed, exitedOnItsOwn } from '../simulation/process-tree.mjs';
 
 // The AVD the run keeps for one system image, by a name that says which: an
@@ -64,4 +64,23 @@ export function pillOf(tree, title) {
   const node = [...allNodes(tree)].find(candidate => candidate.desc === title);
   if (!node) return null;
   return { node, label: [...allNodes(node)].find(child => child.text)?.text ?? '' };
+}
+
+// The app under test crashed: Android's dialog names it. The crash is the
+// check's result, so the dialog is left on the screen for the diagnostics.
+export class AppCrashed extends Error {
+  name = 'AppCrashed';
+
+  constructor(title) {
+    super(`The app under test crashed: ${title}`);
+    this.title = title;
+  }
+}
+
+// Android's own error dialog, when that is what the screen shows, or null: its
+// `title` and the button that `answer`s it. An app that does not respond is
+// waited for; a crash offers no Wait and is closed. A crash of the app named
+// `app` throws `AppCrashed`.
+export function systemDialog() {
+  throw new TypeError('not implemented');
 }
