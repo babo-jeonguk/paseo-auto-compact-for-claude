@@ -20,7 +20,7 @@ import { pause } from '../simulation/scope.mjs';
 import { PluginApprovalError } from '../simulation/ui.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
-import { PACKAGE, adbRefused, allNodes, approvalStep, avdFor, conversationMove, nodeById, pillOf, systemDialog, uiTree } from './android-ui.mjs';
+import { APPROVAL_OBSERVE_MS, PACKAGE, adbRefused, allNodes, approvalStep, avdFor, conversationMove, nodeById, pillOf, systemDialog, uiTree } from './android-ui.mjs';
 import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, PLUGIN, refusingProxy, remoteRevision, revisionOf,
   SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 
@@ -69,10 +69,6 @@ const EMULATOR_STOP_MS = 2 * EMULATOR_GRACE_MS;
 // How long reaching the conversation may take from whatever the app shows: its
 // start, its connection to the daemon, and the taps in between.
 const NAVIGATE_MS = 3 * MINUTE_MS;
-// How long a freshly launched app is watched without a tap when it may show no
-// approval sheet at all: on the emulator the sheet came 8 seconds after the app
-// connected, and a tap that meets it opening declines the plugin for good.
-const APPROVAL_OBSERVE_MS = 30 * SECOND_MS;
 // How long an element of the app or the plugin may take to appear.
 const SCREEN_MS = 2 * MINUTE_MS;
 // How long a tapped pill may take to show its popover before the run taps it once
@@ -160,8 +156,10 @@ async function bootEmulator(root, signal) {
 
 // ---- UI through uiautomator -------------------------------------------------------------------
 // The app since it was last started: which start that was, what is known of an approval sheet that is up
-// (`approvalStep`), and whether one was answered and is gone.
-let app = { launch: 'connect', approval: null, approved: false };
+// (`approvalStep`), whether one was answered and is gone, and the way taken to the conversation
+// (`conversationMove`). A start replaces all of it.
+const started = launch => ({ launch, approval: null, approved: false, route: null });
+let app = started('connect');
 // What the device shows, as uiautomator's tree, or null when that was no ordinary screen: the system's
 // own error dialog, since a busy device reports its own apps as stalled or crashed over whatever the
 // app shows, or Paseo's plugin approval sheet. Either is answered here, before anything behind it is
@@ -262,24 +260,28 @@ async function settleApp(expected, signal) {
 }
 // Starts the app again. It keeps the answer it was given, so it normally asks no more.
 async function reopen(signal) {
-  app = { launch: 'reopen', approval: null, approved: false };
+  app = started('reopen');
   await startApp(signal);
   await settleApp('optional', signal);
 }
 // Reach the conversation from whatever the app shows: it may reopen it, show a new chat, or leave the
 // drawer over an already selected conversation (`conversationMove`).
 async function openConversation(signal) {
-  let route = null;
+  app.route = null;
   const move = (from, tree) => conversationMove(from, tree, { row: state.row, pill: PILL_TITLE, now: clock.now() });
   await watch(async (read, attempt) => {
     // Until this read and its move succeed, it counts as one that showed no ordinary screen.
-    const before = route;
-    route = move(before, null).state;
+    const before = app.route;
+    app.route = move(before, null).state;
     const step = move(before, await read());
-    if (step.kind === 'launch') await reopen(attempt);
+    if (step.kind === 'launch') {
+      // The new start begins its own way.
+      await reopen(attempt);
+      return false;
+    }
     if (step.kind === 'back') await shell(attempt, 'input', 'keyevent', 'KEYCODE_BACK');
     if (step.kind === 'tap') await press(step.node, attempt);
-    route = step.state;
+    app.route = step.state;
     if (step.kind === 'back' || step.kind === 'tap') await pause(DRAWER_SETTLE_MS, { clock, signal: attempt });
     return step.kind === 'done';
   }, 'the conversation with the plugin pill', signal, NAVIGATE_MS);

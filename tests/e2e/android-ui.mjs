@@ -107,6 +107,10 @@ const ofApp = nodes => nodes.some(node => node.pkg === PACKAGE);
 // How long the approval sheet may stay up from the first read that showed it. On
 // the emulator it was gone by the next read after Allow, and a read takes seconds.
 export const APPROVAL_SETTLE_MS = 20 * SECOND_MS;
+// How long a freshly started app is watched without a tap when it may show no
+// approval sheet at all: on the emulator the sheet came 8 seconds after the app
+// connected, and a tap that meets it opening declines the plugin for good.
+export const APPROVAL_OBSERVE_MS = 30 * SECOND_MS;
 
 // The sheet was still up at its limit; `allowed` says whether Allow was tapped.
 export class ApprovalStuck extends Error {
@@ -183,7 +187,8 @@ export function conversationMove(state, tree, { row, pill, now }) {
   const waiting = { rowTapped, selectedAt, heldSince: null };
   const nodes = tree ? [...allNodes(tree)] : [];
   if (!nodes.length) return { state: waiting, kind: 'wait' };
-  if (!ofApp(nodes)) return { state: waiting, kind: 'launch' };
+  // The app is started again, and that start knows nothing of this one's way.
+  if (!ofApp(nodes)) return { state: null, kind: 'launch' };
   if (drawerOpen(tree)) {
     if (!rowTapped) {
       const node = nodeById(tree, row);
