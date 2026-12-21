@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { CommandFailed } from './simulation/process-tree.mjs';
 import { TimedOut } from './simulation/scope.mjs';
-import { APPROVAL_SETTLE_MS, ApprovalStuck, AppCrashed, PILL_HOLD_MS, SELECT_SETTLE_MS, UnexpectedApproval, adbRefused, allNodes,
+import { APPROVAL_OBSERVE_MS, APPROVAL_SETTLE_MS, ApprovalStuck, AppCrashed, PILL_HOLD_MS, SELECT_SETTLE_MS, UnexpectedApproval, adbRefused, allNodes,
   approvalSheet, approvalStep, avdFor, conversationMove, drawerOpen, nodeById, pillOf, systemDialog, uiTree } from './e2e/android-ui.mjs';
 import { PluginApprovalError } from './simulation/ui.mjs';
 import { anInstanceOf, sameAs } from './support/same.ts';
@@ -286,6 +286,21 @@ test('the app is started again when only another app shows, and a read of nothin
   assert.equal(moveOf(null, otherApp).move, 'launch');
   assert.equal(moveOf(null, empty).move, 'wait');
   assert.equal(moveOf(null, null).move, 'wait');
+});
+
+test('a start of the app forgets the way taken before it: its drawer gets the row and its new chat the menu at once', async () => {
+  const tapped = moveOf(null, await screenOf('drawer'), { now: 1000 });
+  const away = moveOf(tapped.state, otherApp, { now: 2000 });
+  assert.deepEqual(away, { move: 'launch', state: null });
+  assert.equal(moveOf(away.state, await screenOf('drawer'), { now: 3000 }).move, newRow);
+  assert.equal(moveOf(away.state, await screenOf('newChat'), { now: 3000 }).move, 'menu-button');
+});
+
+test('the approval and navigation limits keep their agreed values', () => {
+  assert.equal(APPROVAL_SETTLE_MS, 20_000);
+  assert.equal(APPROVAL_OBSERVE_MS, 30_000);
+  assert.equal(PILL_HOLD_MS, 8_000);
+  assert.equal(SELECT_SETTLE_MS, 30_000);
 });
 
 // The run keeps its AVD between runs, so the name must say which image it has:
