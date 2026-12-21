@@ -108,11 +108,11 @@ Requirements:
 npm run test:e2e:android -- --paseo 0.16.2 --apk paseo-v0.16.2-android.apk --to <ref>
 ```
 
-The run creates its own AVD for each system image under `--avd-home` (a temporary directory by default) and leaves other AVDs alone. It wipes its data on every boot and stops the emulator at the end. `adb reverse` maps the device's `127.0.0.1:<port>` to the daemon, so no password, relay or network setup is needed. The emulator needs about 2 GB of memory. On a heavily loaded host its own watchdog may stop it ("detected a hanging thread"); the run then fails at that step and should be repeated when the host is quieter.
+The run boots a fresh emulator of its own, leaves your other AVDs alone, and stops it at the end. The emulator needs about 2 GB of memory.
 
-The default image is Google's image for automated tests (Automated Test Device), which leaves out the System UI, Settings and most bundled apps. The full `google_apis` image starts dozens of apps after a wiped boot; on the emulator's two cores they stall, are killed and start again throughout the run, and Android's error dialogs then cover the app. `--system-image` still takes any installed image. The test image boots with drawing off, which would leave every screenshot blank, so the run turns it on before the app starts.
+The default image is Google's image for automated tests, which is lighter and steadier than the full `google_apis` image; `--system-image` takes another one. The run answers Android's own error dialogs, and fails when one says the Paseo app crashed.
 
-When Android reports an app that stalled or crashed, the run answers the dialog (Wait, or Close when there is no Wait) and lists its title in `systemDialogs`. A dialog that says the Paseo app itself crashed fails the check instead. Such a dialog can also take a tap: when the plugin's popover has not opened 20 seconds after the run tapped its pill, the run taps the pill once more and lists it in `pillRetaps`.
+On a busy host the emulator can be too slow and a step can time out; run it again when the host is quieter.
 
 | # | Item |
 |---|---|
@@ -125,7 +125,7 @@ When Android reports an app that stalled or crashed, the run answers the dialog 
 | 7 | Force-stopping and reopening the app shows the last result and sends nothing |
 | 8 | No plugin errors in the plugin log, read from the daemon and checked whole (see the [testing guide](../../docs/testing.md#reports-and-failure-handling)) |
 
-The report records the Android, app and emulator versions, and the screenshots; a failed step adds the screen's view tree and a screenshot. `emulator.log` holds the emulator's output and the device's kernel messages, which help to investigate a boot that never finished.
+The report folder holds the screenshots and logs to look into a failed run.
 
 ## Not covered
 
