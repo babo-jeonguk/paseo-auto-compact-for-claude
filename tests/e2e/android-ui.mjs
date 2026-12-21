@@ -80,7 +80,8 @@ export class AppCrashed extends Error {
 // Android's own error dialog, when that is what the screen shows, or null: its
 // `title` and the button that `answer`s it. An app that does not respond is
 // waited for; a crash offers no Wait and is closed. A crash of the app named
-// `app` throws `AppCrashed`.
+// `app` throws `AppCrashed`. The dialog names the app only in its title, which
+// starts with the name on the English device the run boots.
 export function systemDialog(tree, app) {
   const close = nodeById(tree, 'android:id/aerr_close');
   if (!close) return null;

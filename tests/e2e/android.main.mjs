@@ -130,7 +130,7 @@ async function bootEmulator(root, signal) {
   const log = openSync(join(reportDir, 'emulator.log'), 'w');
   try {
     // A fresh data partition per run; two cores keep the emulator's own hang watchdog quieter on a busy host.
-    // The device's kernel messages go to emulator.log: a boot that hangs leaves no other evidence.
+    // The device's kernel messages go to emulator.log, to help investigate a boot that hangs.
     emulator = await root.use('emulator', () => spawnTracked(harness, 'emulator', tool('emulator', 'emulator'),
       ['-avd', AVD, '-port', arg('--port'), '-wipe-data', '-no-window',
         '-no-audio', '-no-snapshot', '-no-boot-anim', '-gpu', 'swiftshader_indirect', '-cores', '2', '-show-kernel'],
@@ -161,13 +161,14 @@ async function bootEmulator(root, signal) {
 // ---- UI through uiautomator -------------------------------------------------------------------
 // What the device shows, as uiautomator's tree, or null when that was the system's own error dialog:
 // a busy device reports its own apps as stalled or crashed over whatever the app shows. The dialog is
-// answered and its title kept in `systemDialogs`; a crash of the Paseo app itself fails the check.
+// answered and then its title kept in `systemDialogs`; one whose answer the device refused is read
+// again. A crash of the Paseo app itself fails the check.
 async function screen(signal) {
   const tree = uiTree(await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty'], { signal }));
   const dialog = systemDialog(tree, APP_NAME);
   if (!dialog) return tree;
-  extra.systemDialogs.push(dialog.title);
   await press(dialog.answer, signal);
+  extra.systemDialogs.push(dialog.title);
   return null;
 }
 // The first node `pick` chooses from the screen, once one is there.
@@ -214,14 +215,16 @@ const launch = signal => shell(signal, 'monkey', '-p', PACKAGE, '-c', 'android.i
 // The drawer lists "New workspace" with "Schedules"; a home screen can show "New workspace" alone.
 // Never press Back: on the home screen it leaves the app.
 const openConversation = signal => { let since = 0, tries = 0, selectedAt = 0; return waitFor(async attempt => {
+  // Only reads in a row that show the pill hold: whatever else this one ends in starts the hold over.
+  const held = since;
+  since = 0;
   const tree = await screen(attempt.signal);
-  if (!tree) { since = 0; return null; }
+  if (!tree) return null;
   const list = [...allNodes(tree)];
   if (list.length && !list.some(n => n.pkg === PACKAGE)) { await launch(attempt.signal); selectedAt = clock.now(); return null; }
   const label = value => list.some(n => n.text === value || n.desc === value);
   const drawer = label('New workspace') && label('Schedules');
-  if (pill(tree) && !drawer) { since ||= clock.now(); return clock.now() - since >= PILL_HOLD_MS; }
-  since = 0;
+  if (pill(tree) && !drawer) { since = held || clock.now(); return clock.now() - since >= PILL_HOLD_MS; }
   if (!drawer && clock.now() - selectedAt < SELECT_SETTLE_MS) return null;
   if (drawer) {
     const conversation = list.find(n => /^Auto Compact simulation/.test(n.desc) || n.text === 'Auto Compact simulation');
