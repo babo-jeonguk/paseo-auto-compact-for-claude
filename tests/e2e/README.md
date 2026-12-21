@@ -101,14 +101,18 @@ The report adds the Electron and bundled Node versions, the daemon executable an
 
 Requirements:
 
-- An Android SDK with `platform-tools`, `emulator`, `cmdline-tools` and the system image (default `system-images;android-34;google_apis;x86_64`), plus hardware acceleration (KVM on Linux).
+- An Android SDK with `platform-tools`, `emulator`, `cmdline-tools` and the system image (default `system-images;android-34;google_atd;x86_64`), plus hardware acceleration (KVM on Linux).
 - The APK of the same Paseo version from its [GitHub release](https://github.com/getpaseo/paseo/releases): `paseo-v<version>-android.apk`.
 
 ```sh
 npm run test:e2e:android -- --paseo 0.16.2 --apk paseo-v0.16.2-android.apk --to <ref>
 ```
 
-The run creates its own AVD for each system image under `--avd-home` (a temporary directory by default) and leaves other AVDs alone. It wipes its data on every boot and stops the emulator at the end. `adb reverse` maps the device's `127.0.0.1:<port>` to the daemon, so no password, relay or network setup is needed. The emulator needs about 2 GB of memory. On a heavily loaded host its own watchdog may stop it ("detected a hanging thread"); the run then fails at that step and should be repeated when the host is quieter. The emulator sometimes reports its System UI as not responding; the run taps Wait and counts these in `anrDismissed`. Such a dialog can also take a tap: when the plugin's popover has not opened 20 seconds after the run tapped its pill, the run taps the pill once more and lists it in `pillRetaps`.
+The run boots a fresh emulator of its own, leaves your other AVDs alone, and stops it at the end. The emulator needs about 2 GB of memory.
+
+The default image is Google's image for automated tests, which is lighter and steadier than the full `google_apis` image; `--system-image` takes another one. The run answers Android's own error dialogs, and fails when one says the Paseo app crashed.
+
+On a busy host the emulator can be too slow and a step can time out; run it again when the host is quieter.
 
 | # | Item |
 |---|---|
@@ -121,7 +125,7 @@ The run creates its own AVD for each system image under `--avd-home` (a temporar
 | 7 | Force-stopping and reopening the app shows the last result and sends nothing |
 | 8 | No plugin errors in the plugin log, read from the daemon and checked whole (see the [testing guide](../../docs/testing.md#reports-and-failure-handling)) |
 
-The report records the Android, app and emulator versions, and the screenshots; a failed step adds the screen's view tree and a screenshot.
+The report folder holds the screenshots and logs to look into a failed run.
 
 ## Not covered
 

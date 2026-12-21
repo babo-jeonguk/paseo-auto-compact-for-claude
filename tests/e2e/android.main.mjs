@@ -19,17 +19,21 @@ import { realClock } from '../simulation/real-clock.mjs';
 import { pause } from '../simulation/scope.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
-import { adbRefused, allNodes, avdFor, nodeById, pillOf, uiTree } from './android-ui.mjs';
+import { adbRefused, allNodes, avdFor, nodeById, pillOf, systemDialog, uiTree } from './android-ui.mjs';
 import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, refusingProxy, remoteRevision, revisionOf,
   SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
 const PACKAGE = 'sh.paseo';
+// The app's name, as the device's own dialogs give it.
+const APP_NAME = 'Paseo';
 const arg = parseOptions('android.mjs', [['--paseo', '0.16.2'], ['--to', 'main'], ['--apk', ''],
   ['--source', DEFAULT_SOURCE],
   ['--sdk', process.env.ANDROID_HOME ?? join(homedir(), 'Android', 'Sdk')],
-  ['--system-image', 'system-images;android-34;google_apis;x86_64'], ['--avd-home', join(tmpdir(), 'auto-compact-e2e-avd')],
+  // Google's image for automated tests. The full image starts dozens of apps after a wiped boot, and on
+  // two cores they stall, are killed and start again for the whole run.
+  ['--system-image', 'system-images;android-34;google_atd;x86_64'], ['--avd-home', join(tmpdir(), 'auto-compact-e2e-avd')],
   ['--port', '5584'], ['--claude', ''], ['--tools', simulation],
   ['--report-dir', join(resolve(here, '../..'), 'test-results', 'e2e')]],
   [['--apk', 'the Paseo Android APK of the same version, paseo-v<version>-android.apk']]);
@@ -88,7 +92,7 @@ const VERSION_MS = 30 * SECOND_MS;
 // A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
 const DAEMON_READY_MS = 4 * MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
-const extra = { to: TO, source: SOURCE, apk, anrDismissed: 0, pillRetaps: [], blocked: [],
+const extra = { to: TO, source: SOURCE, apk, systemDialogs: [], pillRetaps: [], blocked: [],
   model: 'synthetic-loopback; no paid model requests', requests: [] };
 const NOTIFICATIONS = 'android.permission.POST_NOTIFICATIONS';
 // What setup starts, which the checks use.
@@ -126,9 +130,10 @@ async function bootEmulator(root, signal) {
   const log = openSync(join(reportDir, 'emulator.log'), 'w');
   try {
     // A fresh data partition per run; two cores keep the emulator's own hang watchdog quieter on a busy host.
+    // The device's kernel messages go to emulator.log, to help investigate a boot that hangs.
     emulator = await root.use('emulator', () => spawnTracked(harness, 'emulator', tool('emulator', 'emulator'),
       ['-avd', AVD, '-port', arg('--port'), '-wipe-data', '-no-window',
-        '-no-audio', '-no-snapshot', '-no-boot-anim', '-gpu', 'swiftshader_indirect', '-cores', '2'],
+        '-no-audio', '-no-snapshot', '-no-boot-anim', '-gpu', 'swiftshader_indirect', '-cores', '2', '-show-kernel'],
       { env: androidEnv, stdio: ['ignore', log, log] }),
     async started => {
       extra.emulatorStop = await stopTree(harness, 'emulator', started,
@@ -147,24 +152,30 @@ async function bootEmulator(root, signal) {
   const port = Number(arg('--port'));
   harness.port(port, 'emulator console');
   harness.port(port + 1, 'emulator adb');
+  // The test image boots with drawing off, which leaves every screenshot blank; an app reads this as it starts.
+  await shell(signal, 'setprop', 'debug.hwui.drawing_enabled', '1');
   extra.android = (await shell(signal, 'getprop', 'ro.build.version.release')).trim();
   extra.androidSdk = Number((await shell(signal, 'getprop', 'ro.build.version.sdk')).trim());
 }
 
 // ---- UI through uiautomator -------------------------------------------------------------------
-// What the device shows, as uiautomator's tree.
-const screen = async signal => uiTree(await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty'], { signal }));
-// The first node `pick` chooses from the screen, once one is there. A busy emulator reports its
-// own System UI as not responding; waiting is the safe answer.
-async function find(pick, what, signal, timeout = SCREEN_MS) {
-  return waitFor(async attempt => {
-    const tree = await screen(attempt.signal);
-    const list = [...allNodes(tree)];
-    const anr = list.find(n => /isn.t responding/.test(n.text)) && list.find(n => n.text === 'Wait');
-    if (anr) { extra.anrDismissed++; await shell(attempt.signal, 'input', 'tap', String(anr.x), String(anr.y)); return null; }
-    return pick(tree);
-  }, what, timeout, { ...fixture.waits, signal, retry: adbRefused });
+// What the device shows, as uiautomator's tree, or null when that was the system's own error dialog:
+// a busy device reports its own apps as stalled or crashed over whatever the app shows. The dialog is
+// answered and then its title kept in `systemDialogs`; one whose answer the device refused is read
+// again. A crash of the Paseo app itself fails the check.
+async function screen(signal) {
+  const tree = uiTree(await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty'], { signal }));
+  const dialog = systemDialog(tree, APP_NAME);
+  if (!dialog) return tree;
+  await press(dialog.answer, signal);
+  extra.systemDialogs.push(dialog.title);
+  return null;
 }
+// The first node `pick` chooses from the screen, once one is there.
+const find = (pick, what, signal, timeout = SCREEN_MS) => waitFor(async attempt => {
+  const tree = await screen(attempt.signal);
+  return tree && pick(tree);
+}, what, timeout, { ...fixture.waits, signal, retry: adbRefused });
 const press = (node, signal) => shell(signal, 'input', 'tap', String(node.x), String(node.y));
 const tap = async (pick, what, signal) => press(await find(pick, what, signal), signal);
 // A node by its visible text or its accessibility description: Paseo's own screens.
@@ -204,13 +215,16 @@ const launch = signal => shell(signal, 'monkey', '-p', PACKAGE, '-c', 'android.i
 // The drawer lists "New workspace" with "Schedules"; a home screen can show "New workspace" alone.
 // Never press Back: on the home screen it leaves the app.
 const openConversation = signal => { let since = 0, tries = 0, selectedAt = 0; return waitFor(async attempt => {
+  // Only reads in a row that show the pill hold: whatever else this one ends in starts the hold over.
+  const held = since;
+  since = 0;
   const tree = await screen(attempt.signal);
+  if (!tree) return null;
   const list = [...allNodes(tree)];
   if (list.length && !list.some(n => n.pkg === PACKAGE)) { await launch(attempt.signal); selectedAt = clock.now(); return null; }
   const label = value => list.some(n => n.text === value || n.desc === value);
   const drawer = label('New workspace') && label('Schedules');
-  if (pill(tree) && !drawer) { since ||= clock.now(); return clock.now() - since >= PILL_HOLD_MS; }
-  since = 0;
+  if (pill(tree) && !drawer) { since = held || clock.now(); return clock.now() - since >= PILL_HOLD_MS; }
   if (!drawer && clock.now() - selectedAt < SELECT_SETTLE_MS) return null;
   if (drawer) {
     const conversation = list.find(n => /^Auto Compact simulation/.test(n.desc) || n.text === 'Auto Compact simulation');

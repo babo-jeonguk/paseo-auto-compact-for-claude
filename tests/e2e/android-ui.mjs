@@ -1,6 +1,6 @@
 // What the Android E2E reads from the device: uiautomator's dump of the screen
-// as a tree, the AVD it runs on, and whether a failed adb command was the
-// device refusing.
+// as a tree, the system's own error dialog over it, the AVD it runs on, and
+// whether a failed adb command was the device refusing.
 import { CommandFailed, exitedOnItsOwn } from '../simulation/process-tree.mjs';
 
 // The AVD the run keeps for one system image, by a name that says which: an
@@ -64,4 +64,35 @@ export function pillOf(tree, title) {
   const node = [...allNodes(tree)].find(candidate => candidate.desc === title);
   if (!node) return null;
   return { node, label: [...allNodes(node)].find(child => child.text)?.text ?? '' };
+}
+
+// The app under test crashed: Android's dialog names it. The crash is the
+// check's result, so the dialog is left on the screen for the diagnostics.
+export class AppCrashed extends Error {
+  name = 'AppCrashed';
+
+  constructor(title) {
+    super(`The app under test crashed: ${title}`);
+    this.title = title;
+  }
+}
+
+// The name Android's dialog gives its own system process.
+const SYSTEM_PROCESS = 'Process system';
+
+// Android's own error dialog, when that is what the screen shows, or null: its
+// `title` and the button that `answer`s it. An app that does not respond is
+// waited for; a crash offers no Wait and is closed. The system process is closed
+// too: its dialog can come back after every Wait, and Close only ends the dialog,
+// since Android never kills that process for it. A crash of the app named `app`
+// throws `AppCrashed`. The dialog says whose it is only in its title, which starts
+// with the name on the English device the run boots.
+export function systemDialog(tree, app) {
+  const close = nodeById(tree, 'android:id/aerr_close');
+  if (!close) return null;
+  const title = nodeById(tree, 'android:id/alertTitle')?.text ?? '';
+  const about = name => title.startsWith(`${name} `);
+  const wait = nodeById(tree, 'android:id/aerr_wait');
+  if (!wait && about(app)) throw new AppCrashed(title);
+  return { title, answer: wait && !about(SYSTEM_PROCESS) ? wait : close };
 }
