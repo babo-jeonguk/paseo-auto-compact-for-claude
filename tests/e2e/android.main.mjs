@@ -130,9 +130,10 @@ async function bootEmulator(root, signal) {
   const log = openSync(join(reportDir, 'emulator.log'), 'w');
   try {
     // A fresh data partition per run; two cores keep the emulator's own hang watchdog quieter on a busy host.
+    // The device's kernel messages go to emulator.log: a boot that hangs leaves no other evidence.
     emulator = await root.use('emulator', () => spawnTracked(harness, 'emulator', tool('emulator', 'emulator'),
       ['-avd', AVD, '-port', arg('--port'), '-wipe-data', '-no-window',
-        '-no-audio', '-no-snapshot', '-no-boot-anim', '-gpu', 'swiftshader_indirect', '-cores', '2'],
+        '-no-audio', '-no-snapshot', '-no-boot-anim', '-gpu', 'swiftshader_indirect', '-cores', '2', '-show-kernel'],
       { env: androidEnv, stdio: ['ignore', log, log] }),
     async started => {
       extra.emulatorStop = await stopTree(harness, 'emulator', started,

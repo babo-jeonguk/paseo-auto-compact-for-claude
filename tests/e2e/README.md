@@ -125,7 +125,7 @@ When Android reports an app that stalled or crashed, the run answers the dialog 
 | 7 | Force-stopping and reopening the app shows the last result and sends nothing |
 | 8 | No plugin errors in the plugin log, read from the daemon and checked whole (see the [testing guide](../../docs/testing.md#reports-and-failure-handling)) |
 
-The report records the Android, app and emulator versions, and the screenshots; a failed step adds the screen's view tree and a screenshot.
+The report records the Android, app and emulator versions, and the screenshots; a failed step adds the screen's view tree and a screenshot. `emulator.log` holds the emulator's output and the device's kernel messages, which show where a boot stopped that never finished.
 
 ## Not covered
 
