@@ -42,6 +42,10 @@ const scheduled = (f, id, source) => waitFor(async () => {
   return row.status === 'scheduled' && row.dueAt && (!source || row.cache?.source === source) ? row : null;
 }, `scheduled reservation${source ? ` (${source})` : ''}`, STEP_MS, f.waits);
 const boundaries = rows => rows.filter(row => row.item.type === 'compaction' && row.item.status === 'completed');
+// Waits until Paseo has closed the conversation's turn. An operation can settle
+// before that, and a plugin stopped in between fails the turn's end hook, which
+// Paseo logs as the plugin's error.
+const turnClosed = (f, id) => waitFor(async () => (await f.row(id)).status !== 'busy', 'the /compact turn closed', STEP_MS, f.waits);
 // Waits for the plugin's outcome of `operationId`, then checks it against what
 // Claude and Paseo recorded themselves, read apart from the plugin: Claude's
 // receipt for that request, and a completed manual compaction boundary in the
@@ -485,6 +489,7 @@ export const scenarios = [
       const receiptPath = (agentId, receiptId) => join(f.home, 'plugin-data/auto-compact-for-claude/observers',
         createHash('sha256').update(agentId).digest('hex'), 'receipts', `${encodeURIComponent(receiptId)}.json`);
       const recentId = randomUUID(), orphanId = randomUUID(), recentOrphanId = randomUUID();
+      await turnClosed(f, id);
       // Age and clone records only while the plugin is stopped. These are
       // retention fixtures, not simulated passage of real reservation time.
       await f.client.disablePlugin('auto-compact-for-claude');
@@ -951,6 +956,7 @@ export const scenarios = [
       // reopens every session after a reload), else under the observer folder.
       await waitFor(async () => JSON.parse(await readFile(join(parent, launchId, 'ledger.json'), 'utf8')).closed === true,
         'the old launch closed', STEP_MS, { ...f.waits, retry: torn });
+      await turnClosed(f, id);
       // The report must come from the next instance: Paseo logs that the old one stopped
       // once its process has closed, so only what follows that entry is the new one's.
       const reloadedAfter = (await f.client.getPluginLogs(PLUGIN)).at(-1).sequence;
@@ -1064,6 +1070,7 @@ export const scenarios = [
       assert.equal(boundaries(rows).length, 0, 'no completed compaction boundary may exist');
       // Verify the same durable refusal receipt finishes the operation on restart reconciliation without resending.
       const statePath = join(f.home, 'plugin-data/auto-compact-for-claude/state.json');
+      await turnClosed(f, id);
       await f.client.disablePlugin('auto-compact-for-claude');
       const state = JSON.parse(await readFile(statePath, 'utf8'));
       const stored = state.operations.find(entry => entry.id === operationId);
@@ -1254,6 +1261,7 @@ export const scenarios = [
       // so the attached host must establish the failure before expiry.
       const requestsBefore = model.count;
       const statePath = join(f.home, 'plugin-data/auto-compact-for-claude/state.json');
+      await turnClosed(f, id);
       await f.client.disablePlugin('auto-compact-for-claude');
       const state = JSON.parse(await readFile(statePath, 'utf8'));
       const stored = state.operations.find(entry => entry.id === operationId);
