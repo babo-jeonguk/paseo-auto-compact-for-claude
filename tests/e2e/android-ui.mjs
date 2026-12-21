@@ -1,7 +1,9 @@
-// What the Android E2E reads from the device: uiautomator's dump of the screen
-// as a tree, the system's own error dialog over it, the AVD it runs on, and
-// whether a failed adb command was the device refusing.
+// What the Android E2E reads from the device and what it does about it:
+// uiautomator's dump of the screen as a tree, the system's own error dialog and
+// Paseo's plugin approval sheet over it, the way to the conversation, the AVD it
+// runs on, and whether a failed adb command was the device refusing.
 import { CommandFailed, exitedOnItsOwn } from '../simulation/process-tree.mjs';
+import { SECOND_MS } from '../../shared/units.ts';
 
 // The AVD the run keeps for one system image, by a name that says which: an
 // AVD made from another image is not this one.
@@ -96,3 +98,14 @@ export function systemDialog(tree, app) {
   if (!wait && about(app)) throw new AppCrashed(title);
   return { title, answer: wait && !about(SYSTEM_PROCESS) ? wait : close };
 }
+
+class NotImplemented extends Error {}
+export class ApprovalStuck extends Error {}
+export class UnexpectedApproval extends Error {}
+export const APPROVAL_SETTLE_MS = 20 * SECOND_MS;
+export const PILL_HOLD_MS = 8 * SECOND_MS;
+export const SELECT_SETTLE_MS = 30 * SECOND_MS;
+export function approvalSheet(tree) { throw new NotImplemented(tree); }
+export function drawerOpen(tree) { throw new NotImplemented(tree); }
+export function approvalStep(state, tree, { subject, now }) { throw new NotImplemented({ state, tree, subject, now }); }
+export function conversationMove(state, tree, { row, pill, now }) { throw new NotImplemented({ state, tree, row, pill, now }); }

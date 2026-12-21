@@ -3,7 +3,9 @@ import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { CommandFailed } from './simulation/process-tree.mjs';
 import { TimedOut } from './simulation/scope.mjs';
-import { AppCrashed, adbRefused, allNodes, avdFor, nodeById, pillOf, systemDialog, uiTree } from './e2e/android-ui.mjs';
+import { APPROVAL_SETTLE_MS, ApprovalStuck, AppCrashed, PILL_HOLD_MS, SELECT_SETTLE_MS, UnexpectedApproval, adbRefused, allNodes,
+  approvalSheet, approvalStep, avdFor, conversationMove, drawerOpen, nodeById, pillOf, systemDialog, uiTree } from './e2e/android-ui.mjs';
+import { PluginApprovalError } from './simulation/ui.mjs';
 import { anInstanceOf, sameAs } from './support/same.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../client/controls.ts';
 
@@ -121,6 +123,164 @@ test('a screen of the app is no system dialog, whatever its text says', async ()
   for (const name of ['system-ui-not-responding.xml', 'bluetooth-crashed.xml', 'paseo-crashed.xml'])
     assert.equal(systemDialog(uiTree((await dump(name)).replaceAll('resource-id="android:id/', 'resource-id="app-')), 'Paseo'), null);
   assert.equal(systemDialog(uiTree('ERROR: null root node returned by UiTestAutomationBridge.'), 'Paseo'), null);
+});
+
+// The screens below are the 0.21.1 app's while it asks to approve the plugin, and both apps' drawers.
+// In these dumps attributes this reader does not use are left out.
+const screens = {
+  newChat: 'paseo-0.21.1-new-chat.xml', sheet: 'paseo-0.21.1-sheet-over-new-chat.xml', sheetOverDrawer: 'paseo-0.21.1-sheet-over-drawer.xml',
+  drawer: 'paseo-0.21.1-drawer-over-conversation.xml', oldDrawer: 'paseo-0.16.2-drawer.xml', conversation: 'paseo-0.16.2-conversation.xml',
+};
+const screenOf = async name => uiTree(await dump(screens[name]));
+// What a dump holds while the app is not there: nothing at all, or another app.
+const empty = uiTree('ERROR: null root node returned by UiTestAutomationBridge.');
+const otherApp = uiTree('<hierarchy><node class="c" package="com.android.launcher3" content-desc="Paseo" bounds="[0,0][10,10]" /></hierarchy>');
+const subject = { plugin: 'auto-compact-for-claude', host: 'srv_BBLsqN179e6i' };
+
+test('the approval sheet is read by its test IDs, over a chat and over the drawer', async () => {
+  const read = async name => { const sheet = approvalSheet(await screenOf(name));
+    return sheet && { allow: { id: sheet.allow.resourceId, x: sheet.allow.x, y: sheet.allow.y }, plugin: sheet.plugin, host: sheet.host }; };
+  const allow = { id: 'plugin-execution-approval-allow', x: 784, y: 1867.5 };
+  const plugin = 'Auto Compact for Claude (auto-compact-for-claude)';
+  assert.deepEqual(await read('sheet'), { allow, plugin, host: 'localhost (srv_BBLsqN179e6i)' });
+  assert.deepEqual(await read('sheetOverDrawer'), { allow, plugin, host: 'localhost (srv_otHUChPjen0G)' });
+  for (const name of ['newChat', 'drawer', 'oldDrawer', 'conversation']) assert.equal(await read(name), null, name);
+  // Every label is changed, and the sheet is the same one.
+  const relabelled = (await dump(screens.sheet)).replaceAll(/content-desc="[^"]*"/g, 'content-desc="다른 말"').replaceAll('text="Allow"', 'text="허용"');
+  assert.equal(approvalSheet(uiTree(relabelled)).allow.resourceId, 'plugin-execution-approval-allow');
+});
+
+test('the drawer is read by a test ID both apps have, whatever it says', async () => {
+  for (const [name, open] of [['drawer', true], ['oldDrawer', true], ['sheetOverDrawer', true], ['newChat', false], ['sheet', false],
+    ['conversation', false]]) assert.equal(drawerOpen(await screenOf(name)), open, name);
+  const relabelled = (await dump(screens.drawer)).replaceAll(/(content-desc|text)="[^"]*"/g, '$1="다른 말"');
+  assert.equal(drawerOpen(uiTree(relabelled)), true);
+});
+
+test('a sheet is allowed once, waited for until it is gone, and only then counts as cleared', async () => {
+  const sheet = await screenOf('sheet');
+  const first = approvalStep(null, sheet, { subject, now: 1000 });
+  assert.deepEqual({ kind: first.kind, id: first.node.resourceId, state: first.state },
+    { kind: 'allow', id: 'plugin-execution-approval-allow', state: { since: 1000, allowed: false } });
+  // The tap was taken: the sheet closing, or a lost tap, is never tapped again.
+  const allowed = { ...first.state, allowed: true };
+  const waiting = approvalStep(allowed, sheet, { subject, now: 2000 });
+  assert.deepEqual(waiting, { state: allowed, kind: 'wait' });
+  assert.deepEqual(approvalStep(allowed, await screenOf('newChat'), { subject, now: 3000 }), { state: null, kind: 'cleared' });
+  // A sheet after that is a new one.
+  assert.deepEqual(approvalStep(null, sheet, { subject, now: 9000 }).state, { since: 9000, allowed: false });
+});
+
+test('an app with no sheet shows an ordinary screen, and a sheet that goes unanswered is not approved', async () => {
+  for (const name of ['newChat', 'drawer', 'oldDrawer', 'conversation'])
+    assert.deepEqual(approvalStep(null, await screenOf(name), { subject, now: 5 }), { state: null, kind: 'absent' }, name);
+  const unanswered = { since: 1, allowed: false };
+  assert.deepEqual(approvalStep(unanswered, await screenOf('newChat'), { subject, now: 5 }), { state: null, kind: 'absent' });
+});
+
+test('a read with nothing of the app proves neither that a sheet is gone nor that none is up', () => {
+  for (const allowed of [true, false]) for (const tree of [empty, otherApp]) {
+    const state = { since: 1, allowed };
+    assert.deepEqual(approvalStep(state, tree, { subject, now: 5 }), { state, kind: 'wait' });
+  }
+  for (const tree of [empty, otherApp]) assert.deepEqual(approvalStep(null, tree, { subject, now: 5 }), { state: null, kind: 'absent' });
+});
+
+test('a sheet without its button yet is waited for, from when it was first seen', async () => {
+  const unready = uiTree((await dump(screens.sheet)).replaceAll('plugin-execution-approval-allow', 'other'));
+  const first = approvalStep(null, unready, { subject, now: 1000 });
+  assert.deepEqual(first, { state: { since: 1000, allowed: false }, kind: 'wait' });
+  const ready = approvalStep(first.state, await screenOf('sheet'), { subject, now: 2000 });
+  assert.deepEqual({ kind: ready.kind, state: ready.state }, { kind: 'allow', state: { since: 1000, allowed: false } });
+});
+
+test('a sheet still up at its limit is a failed approval, tapped or not', async () => {
+  const sheet = await screenOf('sheet');
+  for (const allowed of [true, false]) {
+    const state = { since: 1000, allowed };
+    assert.equal(approvalStep(state, sheet, { subject, now: 1000 + APPROVAL_SETTLE_MS - 1 }).kind, allowed ? 'wait' : 'allow');
+    assert.throws(() => approvalStep(state, sheet, { subject, now: 1000 + APPROVAL_SETTLE_MS }),
+      sameAs(anInstanceOf(PluginApprovalError, { cause: anInstanceOf(ApprovalStuck, { allowed }) })));
+  }
+});
+
+test('a sheet for another plugin or another host is never allowed', async () => {
+  const sheet = await screenOf('sheet');
+  // The ID is the whole name in the brackets, not a part of it.
+  for (const other of [{ ...subject, plugin: 'compact-for-claude' }, { ...subject, host: 'srv_otHUChPjen0G' }])
+    assert.throws(() => approvalStep(null, sheet, { subject: other, now: 1 }), sameAs(anInstanceOf(PluginApprovalError, {
+      cause: anInstanceOf(UnexpectedApproval, { plugin: 'Auto Compact for Claude (auto-compact-for-claude)', host: 'localhost (srv_BBLsqN179e6i)' }) })));
+  // A plugin or a host without a name of its own is shown as its bare ID.
+  const bare = uiTree((await dump(screens.sheet)).replace('Auto Compact for Claude (auto-compact-for-claude)', 'auto-compact-for-claude')
+    .replace('localhost (srv_BBLsqN179e6i)', 'srv_BBLsqN179e6i'));
+  assert.equal(approvalStep(null, bare, { subject, now: 1 }).kind, 'allow');
+});
+
+const newRow = 'sidebar-workspace-row-srv_m323b0faaNue:wks_81643649eb3d7595';
+const oldRow = 'sidebar-workspace-row-srv_soDGYzAacNbU:wks_56928229fae3784b';
+// What the run does next, as the ID it taps or the kind of move.
+const moveOf = (state, tree, { row = newRow, now = 1000 } = {}) => {
+  const { kind, node, state: next } = conversationMove(state, tree, { row, pill: PILL_TITLE, now });
+  return { move: node?.resourceId ?? kind, state: next };
+};
+
+test('the conversation is opened by its own row in both drawers, not by a title that reads the same', async () => {
+  // Behind the 0.21.1 drawer the conversation's header has the same title, earlier on the screen.
+  assert.equal([...allNodes(await screenOf('drawer'))].find(n => n.text === 'Auto Compact simulation').resourceId, 'workspace-header-title');
+  assert.equal(moveOf(null, await screenOf('drawer')).move, newRow);
+  assert.equal(moveOf(null, await screenOf('oldDrawer'), { row: oldRow }).move, oldRow);
+  // Another conversation's row is not taken in its place.
+  assert.equal(moveOf(null, await screenOf('drawer'), { row: oldRow }).move, 'wait');
+});
+
+test('a drawer that stays open after the row was tapped is left, then the row is tapped again', async () => {
+  for (const [name, row, leave] of [['drawer', newRow, 'back'], ['oldDrawer', oldRow, 'sidebar-close']]) {
+    const tree = await screenOf(name);
+    const tapped = moveOf(null, tree, { row });
+    const left = moveOf(tapped.state, tree, { row, now: 2000 });
+    assert.equal(left.move, leave);
+    assert.equal(moveOf(left.state, tree, { row, now: 3000 }).move, row);
+  }
+});
+
+test('Back is pressed only on an open drawer whose row was tapped: anywhere else it can leave the app', async () => {
+  const { state } = moveOf(null, await screenOf('drawer'));
+  for (const tree of [await screenOf('newChat'), await screenOf('conversation'), otherApp, empty, null])
+    for (const now of [1001, 1000 + SELECT_SETTLE_MS]) assert.notEqual(moveOf(state, tree, { now }).move, 'back');
+  // The row tapped in one drawer says nothing about the next one.
+  const closed = moveOf(state, await screenOf('newChat'), { now: 1001 });
+  assert.equal(moveOf(closed.state, await screenOf('drawer'), { now: 1002 }).move, newRow);
+});
+
+test('without the drawer the menu is opened, once a selected conversation had its time to show', async () => {
+  const chat = await screenOf('newChat');
+  assert.equal(moveOf(null, chat).move, 'menu-button');
+  const { state } = moveOf(null, await screenOf('drawer'), { now: 1000 });
+  assert.equal(moveOf(state, chat, { now: 1000 + SELECT_SETTLE_MS - 1 }).move, 'wait');
+  assert.equal(moveOf(state, chat, { now: 1000 + SELECT_SETTLE_MS }).move, 'menu-button');
+});
+
+test('the conversation is open once its pill held over reads in a row, the drawer closed', async () => {
+  const conversation = await screenOf('conversation');
+  const first = moveOf(null, conversation, { now: 1000 });
+  assert.equal(first.move, 'wait');
+  const held = moveOf(first.state, conversation, { now: 1000 + PILL_HOLD_MS - 1 });
+  assert.equal(held.move, 'wait');
+  assert.equal(moveOf(held.state, conversation, { now: 1000 + PILL_HOLD_MS }).move, 'done');
+  // Any other read starts the hold over: a dialog or the sheet (no ordinary screen), nothing, another app, a new chat, the drawer.
+  for (const tree of [null, empty, otherApp, await screenOf('newChat'), await screenOf('oldDrawer')]) {
+    const broken = moveOf(first.state, tree, { now: 2000 });
+    assert.equal(moveOf(broken.state, conversation, { now: 1000 + PILL_HOLD_MS }).move, 'wait');
+  }
+});
+
+test('the app is started again when only another app shows, and a read of nothing is waited out', async () => {
+  const launched = moveOf(null, otherApp, { now: 1000 });
+  assert.equal(launched.move, 'launch');
+  // The app gets the same time to show the conversation it reopens.
+  assert.equal(moveOf(launched.state, await screenOf('newChat'), { now: 1000 + SELECT_SETTLE_MS - 1 }).move, 'wait');
+  assert.equal(moveOf(null, empty).move, 'wait');
+  assert.equal(moveOf(null, null).move, 'wait');
 });
 
 // The run keeps its AVD between runs, so the name must say which image it has:
