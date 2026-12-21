@@ -97,7 +97,7 @@ test('the dialog and its buttons are read by their IDs, whatever they say', asyn
     { 'System UI isn\'t responding': '시스템 UI 응답 없음', 'Close app': '앱 닫기', Wait: '대기' }),
   { title: '시스템 UI 응답 없음', id: 'android:id/aerr_wait' });
   assert.deepEqual(await relabelled('bluetooth-crashed.xml',
-    { 'Bluetooth keeps stopping': '블루투스 중지됨', 'Close app': '앱 닫기' }),
+    { 'Bluetooth keeps stopping': '블루투스 중지됨', 'App info': '앱 정보', 'Close app': '앱 닫기' }),
   { title: '블루투스 중지됨', id: 'android:id/aerr_close' });
 });
 
