@@ -159,8 +159,9 @@ async function bootEmulator(root, signal) {
 }
 
 // ---- UI through uiautomator -------------------------------------------------------------------
-// Which start of the app this is, and what is known of an approval sheet that is up (`approvalStep`).
-let launched = 'connect', approval = null;
+// The app since it was last started: which start that was, what is known of an approval sheet that is up
+// (`approvalStep`), and whether one was answered and is gone.
+let app = { launch: 'connect', approval: null, approved: false };
 // What the device shows, as uiautomator's tree, or null when that was no ordinary screen: the system's
 // own error dialog, since a busy device reports its own apps as stalled or crashed over whatever the
 // app shows, or Paseo's plugin approval sheet. Either is answered here, before anything behind it is
@@ -174,8 +175,8 @@ async function screen(signal) {
     extra.systemDialogs.push(dialog.title);
     return null;
   }
-  const step = approvalStep(approval, tree, { subject: state.subject, now: clock.now() });
-  approval = step.state;
+  const step = approvalStep(app.approval, tree, { subject: state.subject, now: clock.now() });
+  app.approval = step.state;
   if (step.kind === 'allow') {
     try {
       await press(step.node, signal);
@@ -183,10 +184,13 @@ async function screen(signal) {
       if (signal?.aborted) throw error;
       throw new PluginApprovalError(error);
     }
-    approval = { ...approval, allowed: true };
-    extra.pluginApprovals.push({ launch: launched, pluginId: state.subject.plugin, serverId: state.subject.host, outcome: 'tap-accepted' });
+    app.approval = { ...step.state, allowed: true };
+    extra.pluginApprovals.push({ launch: app.launch, pluginId: state.subject.plugin, serverId: state.subject.host, outcome: 'tap-accepted' });
   }
-  if (step.kind === 'cleared') extra.pluginApprovals.at(-1).outcome = 'sheet-cleared';
+  if (step.kind === 'cleared') {
+    app.approved = true;
+    extra.pluginApprovals.at(-1).outcome = 'sheet-cleared';
+  }
   return step.kind === 'absent' || step.kind === 'cleared' ? tree : null;
 }
 // Runs `look(read, signal)` until it gives something; `read()` is one read of the screen. A wait that ends while an approval sheet is up is that approval's failure.
@@ -195,7 +199,7 @@ async function watch(look, what, signal, timeout) {
     return await waitFor(attempt => look(() => screen(attempt.signal), attempt.signal), what, timeout,
       { ...fixture.waits, signal, retry: adbRefused });
   } catch (error) {
-    if (error instanceof WaitTimedOut && approval) throw new PluginApprovalError(error);
+    if (error instanceof WaitTimedOut && app.approval) throw new PluginApprovalError(error);
     throw error;
   }
 }
@@ -238,22 +242,29 @@ async function type(label, value, signal) {
 }
 const shot = async (name, signal) =>
   writeFile(join(reportDir, `${name}.png`), await adb(['exec-out', 'screencap', '-p'], { signal, encoding: 'buffer' }));
-const launch = signal => shell(signal, 'monkey', '-p', PACKAGE, '-c', 'android.intent.category.LAUNCHER', '1');
-// Watches a freshly started and connected app, without a tap, until its approval sheet was answered and
-// is gone. An app that may show none is watched until the plugin's pill is there or for a while.
-async function settleApproval(expected, signal) {
+const startApp = signal => shell(signal, 'monkey', '-p', PACKAGE, '-c', 'android.intent.category.LAUNCHER', '1');
+// Waits until the app that was just started is connected, and then watches it, without a tap, until its
+// approval sheet was answered and is gone. An app that may show none is watched until the plugin's pill
+// is there or for a while.
+async function settleApp(expected, signal) {
+  await find(menuButton, `the connected app (${app.launch})`, signal, CONNECT_MS);
   const since = clock.now();
-  const settled = () => extra.pluginApprovals.some(a => a.launch === launched && a.outcome === 'sheet-cleared');
   try {
     await watch(async read => {
       const tree = await read();
-      return settled() || (expected === 'optional' && tree && (pill(tree) || clock.now() - since >= APPROVAL_OBSERVE_MS));
+      return app.approved || (expected === 'optional' && tree && (pill(tree) || clock.now() - since >= APPROVAL_OBSERVE_MS));
     }, 'the plugin approval', signal, CONNECT_MS);
   } catch (error) {
     // The sheet that had to come did not.
     if (expected === 'required' && error instanceof WaitTimedOut) throw new PluginApprovalError(error);
     throw error;
   }
+}
+// Starts the app again. It keeps the answer it was given, so it normally asks no more.
+async function reopen(signal) {
+  app = { launch: 'reopen', approval: null, approved: false };
+  await startApp(signal);
+  await settleApp('optional', signal);
 }
 // Reach the conversation from whatever the app shows: it may reopen it, show a new chat, or leave the
 // drawer over an already selected conversation (`conversationMove`).
@@ -265,7 +276,7 @@ async function openConversation(signal) {
     const before = route;
     route = move(before, null).state;
     const step = move(before, await read());
-    if (step.kind === 'launch') await launch(attempt);
+    if (step.kind === 'launch') await reopen(attempt);
     if (step.kind === 'back') await shell(attempt, 'input', 'keyevent', 'KEYCODE_BACK');
     if (step.kind === 'tap') await press(step.node, attempt);
     route = step.state;
@@ -304,13 +315,12 @@ const checks = [
     // The device's 127.0.0.1:<port> reaches this host's daemon; the daemon sees a loopback client.
     const port = fixture.target.split(':').at(-1);
     await adb(['reverse', `tcp:${port}`, `tcp:${port}`], { signal });
-    await launch(signal);
+    await startApp(signal);
     await tap(labelled('Direct connection'), 'Direct connection', signal);
     await type('Host', '127.0.0.1', signal);
     await type('Port', port, signal);
     await tap(labelled('Connect'), 'Connect', signal);
-    await find(menuButton, 'the connected app', signal, CONNECT_MS);
-    await settleApproval(EXPECT_APPROVAL, signal);
+    await settleApp(EXPECT_APPROVAL, signal);
     await openConversation(signal);
     await shot('connected', signal);
   } },
@@ -359,11 +369,7 @@ const checks = [
     // Like the OS killing the app: its in-memory submission state is gone; the daemon's record remains.
     const requests = model.count;
     await shell(signal, 'am', 'force-stop', PACKAGE);
-    [launched, approval] = ['reopen', null];
-    await launch(signal);
-    await find(menuButton, 'the reconnected app', signal, CONNECT_MS);
-    // The app keeps the answer it was given, so it normally asks no more.
-    await settleApproval('optional', signal);
+    await reopen(signal);
     await openConversation(signal);
     await openPopover('the plugin pill after restart', signal);
     await find(lastCompaction, 'the last compaction after restart', signal);

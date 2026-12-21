@@ -145,16 +145,22 @@ test('the approval sheet is read by its test IDs, over a chat and over the drawe
   assert.deepEqual(await read('sheet'), { allow, plugin, host: 'localhost (srv_BBLsqN179e6i)' });
   assert.deepEqual(await read('sheetOverDrawer'), { allow, plugin, host: 'localhost (srv_otHUChPjen0G)' });
   for (const name of ['newChat', 'drawer', 'oldDrawer', 'conversation']) assert.equal(await read(name), null, name);
-  // Every label is changed, and the sheet is the same one.
-  const relabelled = (await dump(screens.sheet)).replaceAll(/content-desc="[^"]*"/g, 'content-desc="다른 말"').replaceAll('text="Allow"', 'text="허용"');
-  assert.equal(approvalSheet(uiTree(relabelled)).allow.resourceId, 'plugin-execution-approval-allow');
+  // Whatever the screen says, the IDs decide: every label but the plugin's and the host's is changed, or every ID is.
+  const named = [plugin, 'localhost (srv_BBLsqN179e6i)'];
+  const relabelled = (await dump(screens.sheet)).replaceAll(/(content-desc|text)="([^"]*)"/g,
+    (whole, name, value) => (named.includes(value) ? whole : `${name}="다른 말"`));
+  assert.equal(approvalStep(null, uiTree(relabelled), { subject, now: 1 }).node.resourceId, 'plugin-execution-approval-allow');
+  assert.equal(approvalSheet(uiTree((await dump(screens.sheet)).replaceAll('resource-id="plugin-', 'resource-id="other-'))), null);
 });
 
 test('the drawer is read by a test ID both apps have, whatever it says', async () => {
   for (const [name, open] of [['drawer', true], ['oldDrawer', true], ['sheetOverDrawer', true], ['newChat', false], ['sheet', false],
     ['conversation', false]]) assert.equal(drawerOpen(await screenOf(name)), open, name);
-  const relabelled = (await dump(screens.drawer)).replaceAll(/(content-desc|text)="[^"]*"/g, '$1="다른 말"');
-  assert.equal(drawerOpen(uiTree(relabelled)), true);
+  for (const name of ['drawer', 'oldDrawer']) {
+    const xml = await dump(screens[name]);
+    assert.equal(drawerOpen(uiTree(xml.replaceAll(/(content-desc|text)="[^"]*"/g, '$1="다른 말"'))), true, name);
+    assert.equal(drawerOpen(uiTree(xml.replaceAll('resource-id="sidebar-', 'resource-id="other-'))), false, name);
+  }
 });
 
 test('a sheet is allowed once, waited for until it is gone, and only then counts as cleared', async () => {
@@ -226,7 +232,9 @@ const moveOf = (state, tree, { row = newRow, now = 1000 } = {}) => {
 
 test('the conversation is opened by its own row in both drawers, not by a title that reads the same', async () => {
   // Behind the 0.21.1 drawer the conversation's header has the same title, earlier on the screen.
-  assert.equal([...allNodes(await screenOf('drawer'))].find(n => n.text === 'Auto Compact simulation').resourceId, 'workspace-header-title');
+  const drawer = await screenOf('drawer');
+  const title = nodeById(drawer, newRow).desc;
+  assert.equal([...allNodes(drawer)].find(n => [n.text, n.desc].includes(title)).resourceId, 'workspace-header-title');
   assert.equal(moveOf(null, await screenOf('drawer')).move, newRow);
   assert.equal(moveOf(null, await screenOf('oldDrawer'), { row: oldRow }).move, oldRow);
   // Another conversation's row is not taken in its place.
@@ -275,10 +283,7 @@ test('the conversation is open once its pill held over reads in a row, the drawe
 });
 
 test('the app is started again when only another app shows, and a read of nothing is waited out', async () => {
-  const launched = moveOf(null, otherApp, { now: 1000 });
-  assert.equal(launched.move, 'launch');
-  // The app gets the same time to show the conversation it reopens.
-  assert.equal(moveOf(launched.state, await screenOf('newChat'), { now: 1000 + SELECT_SETTLE_MS - 1 }).move, 'wait');
+  assert.equal(moveOf(null, otherApp).move, 'launch');
   assert.equal(moveOf(null, empty).move, 'wait');
   assert.equal(moveOf(null, null).move, 'wait');
 });

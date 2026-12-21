@@ -183,7 +183,7 @@ export function conversationMove(state, tree, { row, pill, now }) {
   const waiting = { rowTapped, selectedAt, heldSince: null };
   const nodes = tree ? [...allNodes(tree)] : [];
   if (!nodes.length) return { state: waiting, kind: 'wait' };
-  if (!ofApp(nodes)) return { state: { ...waiting, selectedAt: now }, kind: 'launch' };
+  if (!ofApp(nodes)) return { state: waiting, kind: 'launch' };
   if (drawerOpen(tree)) {
     if (!rowTapped) {
       const node = nodeById(tree, row);
