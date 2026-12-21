@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { CommandFailed } from './simulation/process-tree.mjs';
 import { TimedOut } from './simulation/scope.mjs';
-import { adbRefused, allNodes, nodeById, pillOf, uiTree } from './e2e/android-ui.mjs';
+import { adbRefused, allNodes, avdFor, nodeById, pillOf, uiTree } from './e2e/android-ui.mjs';
 import { CONTROL_IDS, PILL_TITLE } from '../client/controls.ts';
 
 // What uiautomator read from the released Paseo 0.16.2 app on an emulator: a
@@ -60,4 +60,15 @@ test('attribute values are read as XML writes them', () => {
   const [node] = [...allNodes(tree)].filter(n => n.cls === 'c');
   assert.deepEqual({ text: node.text, id: node.resourceId, desc: node.desc, x: node.x, y: node.y },
     { text: 'Skip & undo <now>', id: 'a"b', desc: 'It\'s é', x: 5, y: 10 });
+});
+
+// The run keeps its AVD between runs, so the name must say which image it has:
+// an AVD made from another image is never booted in its place.
+test('each system image has an AVD of its own, named with the characters an AVD name may hold', () => {
+  const images = ['system-images;android-34;google_apis;x86_64', 'system-images;android-35;google_apis;x86_64',
+    'system-images;android-34;google_apis_playstore;x86_64', 'system-images;android-34;google_apis;arm64-v8a'];
+  const names = images.map(avdFor);
+  assert.equal(new Set(names).size, images.length);
+  for (const name of names) assert.match(name, /^[A-Za-z0-9._-]+$/);
+  assert.equal(avdFor(images[0]), names[0]);
 });

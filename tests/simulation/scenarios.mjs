@@ -303,12 +303,12 @@ export const scenarios = [
   {
     name: 'real automatic timer compacts once in the same native session without a manual RPC',
     async run({ fixture: f, id, sessionId }) {
+      const before = boundaries(await f.timeline(id)).length;
       await f.settings({ idleMinutes: 1 });
       await scheduled(f, id);
       await waitFor(async () => (await f.row(id)).status === 'completed', 'automatic one-minute compaction', AUTOMATIC_MS, f.waits);
       assert.equal((await f.refresh(id)).persistence.sessionId, sessionId);
-      assert(boundaries(await f.timeline(id)).length > 0);
-      const before = boundaries(await f.timeline(id)).length;
+      assert.equal(boundaries(await f.timeline(id)).length, before + 1);
       // The periodic pass runs again: a second conversation's own automatic
       // compaction is the evidence that it did, and this one stays as it was.
       const second = await f.agent();
@@ -318,7 +318,7 @@ export const scenarios = [
       await f.rpc('toggle', { agentId: second, enabled: false });
       const row = await f.row(id);
       assert.equal(row.status, 'completed'); assert.equal(row.dueAt, null);
-      assert.equal(boundaries(await f.timeline(id)).length, before);
+      assert.equal(boundaries(await f.timeline(id)).length, before + 1);
     },
   },
   {

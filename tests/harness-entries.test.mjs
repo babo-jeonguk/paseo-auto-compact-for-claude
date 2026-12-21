@@ -68,6 +68,11 @@ for (const [entry, args] of [
   ['tests/simulation/lifecycle.mjs', folder => ['reload', '--report-dir', folder, '--paseo']],
   ['tests/simulation/run.mjs', folder => ['--report-dir', folder, '--tools', '--paseo', '0.16.2']],
   ['tests/e2e/run.mjs', folder => ['--report-dir', folder, '--claude', '--paseo', '0.16.2']],
+  // One that comes late, or repeats an option already given, is refused too.
+  ['tests/simulation/browser.mjs', folder => ['--playwright', 'index.mjs', '--browser', 'chromium', '--report-dir', folder, '--browser']],
+  ['tests/simulation/restart-reconnect.mjs', folder => ['--suite', 'completed', '--report-dir', folder, '--minimal-builtins', '--suite']],
+  ['tests/simulation/lifecycle.mjs', folder => ['reload', '--report-dir', folder, '--report-dir']],
+  ['tests/simulation/run.mjs', folder => ['--report-dir', folder, '--expect-claude']],
 ])
   test(`${entry} refuses ${args('<folder>').join(' ')}: an option without its value`, async (t) => {
     const scope = cleanupScope(t);
@@ -76,5 +81,22 @@ for (const [entry, args] of [
       .then(() => assert.fail(`${entry} took an option for a value`), error => error);
     assert.notEqual(failed.code, 0);
     assert.match(failed.stderr, /Missing value: --/);
+    assert.deepEqual(await readdir(folder), []);
+  });
+
+for (const [entry, args] of [
+  ['tests/simulation/browser.mjs', folder => ['--playwright', 'index.mjs', '--browser', 'chromium', '--report-dir', folder, '--brwser', 'x']],
+  ['tests/simulation/restart-reconnect.mjs', folder => ['--suite', 'completed', '--report-dir', folder, '--brwser', 'x']],
+  ['tests/simulation/lifecycle.mjs', folder => ['reload', '--report-dir', folder, '--brwser', 'x']],
+  ['tests/simulation/run.mjs', folder => ['--report-dir', folder, '--brwser', 'x']],
+  ['tests/e2e/run.mjs', folder => ['--report-dir', folder, '--brwser', 'x']],
+])
+  test(`${entry} refuses an option it does not have`, async (t) => {
+    const scope = cleanupScope(t);
+    const folder = await scope.folder('compact-entry-options-');
+    const failed = await scope.run(process.execPath, ['--no-maglev', join(plugin, entry), ...args(folder)], { timeout: 60_000 })
+      .then(() => assert.fail(`${entry} took an unknown option`), error => error);
+    assert.notEqual(failed.code, 0);
+    assert.match(failed.stderr, /Unknown option: --brwser/);
     assert.deepEqual(await readdir(folder), []);
   });
