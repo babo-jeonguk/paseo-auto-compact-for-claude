@@ -71,24 +71,49 @@ test('an app that does not respond is waited for: the dialog is answered with it
     { title: 'System UI isn\'t responding', id: 'android:id/aerr_wait', x: 540, y: 1395 });
 });
 
+test('the app under test is waited for too: not responding is no crash', async () => {
+  const { title, answer } = systemDialog(uiTree(await dump('system-ui-not-responding.xml')), 'System UI');
+  assert.deepEqual({ title, id: answer.resourceId }, { title: 'System UI isn\'t responding', id: 'android:id/aerr_wait' });
+});
+
 test('a system app that crashed offers no Wait: the dialog is answered with its Close button', async () => {
   const { title, answer } = systemDialog(uiTree(await dump('bluetooth-crashed.xml')), 'Paseo');
   assert.deepEqual({ title, id: answer.resourceId, x: answer.x, y: answer.y },
     { title: 'Bluetooth keeps stopping', id: 'android:id/aerr_close', x: 540, y: 1363 });
 });
 
+test('the dialog and its buttons are read by their IDs, whatever they say', async () => {
+  // Each label is changed in the captured dump, so a reader of the English words finds nothing.
+  const relabelled = async (name, labels) => {
+    let xml = await dump(name);
+    for (const [from, to] of Object.entries(labels)) {
+      assert.equal(xml.split(`text="${from}"`).length, 2, `one node says ${from}`);
+      xml = xml.replace(`text="${from}"`, `text="${to}"`);
+    }
+    const { title, answer } = systemDialog(uiTree(xml), 'Paseo');
+    return { title, id: answer.resourceId };
+  };
+  assert.deepEqual(await relabelled('system-ui-not-responding.xml',
+    { 'System UI isn\'t responding': '시스템 UI 응답 없음', 'Close app': '앱 닫기', Wait: '대기' }),
+  { title: '시스템 UI 응답 없음', id: 'android:id/aerr_wait' });
+  assert.deepEqual(await relabelled('bluetooth-crashed.xml',
+    { 'Bluetooth keeps stopping': '블루투스 중지됨', 'Close app': '앱 닫기' }),
+  { title: '블루투스 중지됨', id: 'android:id/aerr_close' });
+});
+
 test('a crash of the app under test is a failure, never a dialog to close', async () => {
   const tree = uiTree(await dump('paseo-crashed.xml'));
   assert.throws(() => systemDialog(tree, 'Paseo'),
     sameAs(anInstanceOf(AppCrashed, { title: 'Paseo keeps stopping' })));
-  // The name is the whole app's: an app whose name only starts the same is another one.
+  // The name is matched as a whole word, not as the start of one.
   assert.equal(systemDialog(tree, 'Pas').title, 'Paseo keeps stopping');
 });
 
 test('a screen of the app is no system dialog, whatever its text says', async () => {
   assert.equal(systemDialog(uiTree(await dump('paseo-0.16.2-conversation.xml')), 'Paseo'), null);
-  assert.equal(systemDialog(uiTree('<hierarchy><node text="Bluetooth keeps stopping" resource-id="title" class="c" ' +
-    'package="sh.paseo" content-desc="" bounds="[0,0][10,20]" /></hierarchy>'), 'Paseo'), null);
+  // The words of a real dialog, buttons included, on nodes that are not the system's.
+  for (const name of ['system-ui-not-responding.xml', 'bluetooth-crashed.xml', 'paseo-crashed.xml'])
+    assert.equal(systemDialog(uiTree((await dump(name)).replaceAll('resource-id="android:id/', 'resource-id="app-')), 'Paseo'), null);
   assert.equal(systemDialog(uiTree('ERROR: null root node returned by UiTestAutomationBridge.'), 'Paseo'), null);
 });
 
