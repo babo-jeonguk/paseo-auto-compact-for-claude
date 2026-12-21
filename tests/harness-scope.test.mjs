@@ -194,6 +194,7 @@ test('the end probes every leak target after the releases, and removes the root 
   let passedRoot;
   const passed = await start(async s => {
     passedRoot = await s.run.tempRoot('compact-run-test-');
+    scope.defer(() => removeFolder(passedRoot));
     const witness = leakWitness(s.run);
     s.add('stop', () => { witness.exit(); });
   }).done;
@@ -406,13 +407,15 @@ test('a wait or a run started without a clock throws a missing clock and starts 
 
 test('an interrupt during a release leaves that release, the later stop, the leak check and the reports running, and keeps the root', async (t) => {
   const drained = drainer();
-  const releasing = gate(cleanupScope(t));
+  const cleanup = cleanupScope(t);
+  const releasing = gate(cleanup);
   const ran = [];
   let root, witness;
   const { done, host, published } = start(async scope => {
     scope.add('daemon stop', signalState => { ran.push(['daemon stop', signalState]); });
     scope.add('browser close', async () => { await releasing.pass(); ran.push('browser closed'); });
     root = await scope.run.tempRoot('compact-run-test-');
+    cleanup.defer(() => removeFolder(root));
     witness = leakWitness(scope.run);
   });
   await releasing.reached;
@@ -426,7 +429,6 @@ test('an interrupt during a release leaves that release, the later stop, the lea
     failures: [{ phase: 'leak', error: anInstanceOf(Leaked, { kind: 'child', id: 4242 }) }] });
   assert.equal(existsSync(root), true);
   witness.exit();
-  await removeFolder(root);
   assertSame(published, [outcome]);
   assert.deepEqual(host.exits, [1]);
 });
@@ -593,7 +595,10 @@ test('evidence that comes after the reports were written goes to stderr and leav
 test('the temporary root goes after a run with no failure, and stays, named in the outcome, after a failure', async (t) => {
   const scope = cleanupScope(t);
   let passedRoot;
-  const passed = await start(async s => { passedRoot = await s.run.tempRoot('compact-run-test-'); }).done;
+  const passed = await start(async s => {
+    passedRoot = await s.run.tempRoot('compact-run-test-');
+    scope.defer(() => removeFolder(passedRoot));
+  }).done;
   assert.equal(existsSync(passedRoot), false);
   assert.equal(passed.root, undefined);
   let failedRoot;
