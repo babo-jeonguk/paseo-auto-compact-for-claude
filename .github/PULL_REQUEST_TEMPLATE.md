@@ -1,6 +1,6 @@
 <!--
 Follows the /pr skill template (Summary / Evidence / Merge Danger).
-Keep review rounds and correction history in PR comments, not in this body.
+Keep correction history in PR comments, not in this body.
 -->
 
 Closes #
@@ -28,7 +28,7 @@ If a screenshot is unavailable, explain why under Not verified.
 -->
 - **Before:**
 - **After:**
-- **Verification:** <head SHA · commands or CI run · result>
+- **Verification:** <public head SHA · focused checks/results · Check run/attempt/status · unverified coverage>
 - **Not verified:**
 
 ## Merge Danger

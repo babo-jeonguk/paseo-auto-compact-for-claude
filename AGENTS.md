@@ -4,9 +4,7 @@ A Paseo plugin that compacts large Claude conversations while their prompt cache
 
 ## Verification
 
-- During implementation, run `npm run test:focused -- <test files>` for the changed behavior and affected callers. If the scope is unclear, run `npm test`.
+- During an edit, run the focused edit checks in [development](docs/development.md#packaging-and-releases), plus `npm run test:bundle` for the changes listed in [testing](docs/testing.md#fast-feedback-and-isolated-runs).
 - After changing `server/observer-source.mjs`, run `npm run build:observer`, add the new build to `READABLE_BUILDS` in `server/observer.test.ts` (keeping the build it replaces readable), and commit the regenerated file.
-- Before handing off code or build/test configuration changes, require `npm run check`, which ends with lint, to pass after the last relevant change. Reuse a passing result until another relevant change occurs.
-- After changing `paseo-plugin.json`, an entry or what it bundles, `tsconfig.json` or the Paseo pins, run `npm run test:bundle` (it needs `npm --prefix tests/simulation ci --ignore-scripts`): every pinned Paseo's compiler must build the plugin and load its server.
-- Changes to how the plugin talks to Paseo or Claude are proven by the native simulation jobs in CI; read their logs, not only the job status.
-- Report verification commands and results, including any failures or blockers; describe incomplete verification explicitly.
+- Full lint, the full unit suite, the SDK matrix and native simulation are proven by the Check workflow in CI; follow the merge and release criteria in [testing](docs/testing.md#ci) and read job logs for native simulation or changed steps, not only the job status.
+- Report verification commands, CI run and results, including any failures, blockers or unverified coverage explicitly.
