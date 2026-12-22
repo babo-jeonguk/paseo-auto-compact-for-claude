@@ -166,12 +166,12 @@ export function approvalStep(state, tree, { subject, now }) {
 }
 
 // What is known of the app since one start of it (`launch`: 'connect' the first
-// time, 'reopen' after), which the next start replaces whole: whether it may
+// time, 'reopen' after, launched at `launchedAt`), which the next start replaces whole: whether it may
 // connect and has settled (`watch`), its approval sheet (`approvalStep`) and
 // whether one was answered, and the way taken to the conversation
 // (`conversationMove`). `expected` says whether this start must ask for approval
 // ('required') or may ('optional').
-export const started = (launch, expected) => ({ launch, expected, watch: null, approval: null, approved: false, route: null });
+export const started = (launch, expected, launchedAt) => ({ launch, expected, launchedAt, watch: null, approval: null, approved: false, route: null });
 // The start may connect from now on: by itself once reopened, at the Connect tap the first time.
 export const watching = start => ({ ...start, watch: { connectedAt: null, settled: false } });
 
@@ -191,6 +191,10 @@ export function settleStep(start, tree, { pill, now }) {
 }
 // Whether what the app shows may be acted on: not while a start that may connect has not settled.
 export const ready = start => !start.watch || start.watch.settled;
+// Whether the read `tree` may be acted on: the app's screens once the start is
+// `ready`, and a read with nothing of the app on it at any time, since all it says
+// is that the app is not in front.
+export const readable = (start, tree) => ready(start) || !ofApp([...allNodes(tree)]);
 // Whether a wait that ended now failed the approval: a sheet is up, or a required
 // one has not been answered since the app connected.
 export const approvalFailed = start => start.approval !== null ||
@@ -207,19 +211,25 @@ export const PILL_HOLD_MS = 8 * SECOND_MS;
 // How long a selected conversation may take to show its pill on the emulator
 // before the drawer is opened again.
 export const SELECT_SETTLE_MS = 30 * SECOND_MS;
+// How long a launched app may take to come to the front before it is launched
+// again: a launch adb refused may not have reached the device.
+export const LAUNCH_MS = 20 * SECOND_MS;
 
 // The next move towards the conversation whose drawer row has the test ID `row`,
 // from one read of the screen (`tree`, or null when it was no ordinary screen),
-// until its pill, described by `pill`, has held. `state` starts as null; the
-// caller keeps the returned one once the device took the move.
-export function conversationMove(state, tree, { row, pill, now }) {
+// until its pill, described by `pill`, has held; the app was last launched at
+// `launchedAt`. `state` starts as null; the caller keeps the returned one once the
+// device took the move.
+export function conversationMove(state, tree, { row, pill, now, launchedAt }) {
   const { rowTapped, selectedAt, heldSince } = state ?? { rowTapped: false, selectedAt: null, heldSince: null };
   // Any read but one that shows the pill starts the hold over.
   const waiting = { rowTapped, selectedAt, heldSince: null };
   const nodes = tree ? [...allNodes(tree)] : [];
   if (!nodes.length) return { state: waiting, kind: 'wait' };
-  // The app is started again, and that start knows nothing of this one's way.
-  if (!ofApp(nodes)) return { state: null, kind: 'launch' };
+  if (!ofApp(nodes)) {
+    // The app is started again, and that start knows nothing of this one's way.
+    return now - launchedAt >= LAUNCH_MS ? { state: null, kind: 'launch' } : { state: waiting, kind: 'wait' };
+  }
   if (drawerOpen(tree)) {
     if (!rowTapped) {
       const node = nodeById(tree, row);

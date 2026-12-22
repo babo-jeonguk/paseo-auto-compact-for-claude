@@ -20,7 +20,7 @@ import { pause } from '../simulation/scope.mjs';
 import { PluginApprovalError } from '../simulation/ui.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
-import { PACKAGE, adbRefused, allNodes, approvalFailed, approvalStep, avdFor, conversationMove, nodeById, pillOf, ready, settleStep, started, systemDialog,
+import { PACKAGE, adbRefused, allNodes, approvalFailed, approvalStep, avdFor, conversationMove, nodeById, pillOf, readable, ready, settleStep, started, systemDialog,
   uiTree, watching } from './android-ui.mjs';
 import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, PLUGIN, refusingProxy, remoteRevision, revisionOf,
   SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
@@ -157,11 +157,11 @@ async function bootEmulator(root, signal) {
 
 // ---- UI through uiautomator -------------------------------------------------------------------
 // What is known of the app since it was last started (`started`); `launch` replaces it.
-let app = started('connect', EXPECT_APPROVAL);
+let app = started('connect', EXPECT_APPROVAL, clock.now());
 // What the device shows, as uiautomator's tree, or null when that was no ordinary screen: the system's
 // own error dialog, since a busy device reports its own apps as stalled or crashed over whatever the
 // app shows, or Paseo's plugin approval sheet. Either is answered here, before anything behind it is
-// tapped. Nor is anything the app shows ordinary before its start settled (`ready`), whichever wait reads it. A dialog's title is kept in `systemDialogs` once it is answered; one whose answer the device
+// tapped. Nor is anything the app shows ordinary before its start settled (`readable`), whichever wait reads it. A dialog's title is kept in `systemDialogs` once it is answered; one whose answer the device
 // refused is read again. A crash of the Paseo app itself, or an approval that fails, fails the check.
 async function screen(signal) {
   const tree = uiTree(await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty'], { signal }));
@@ -189,7 +189,7 @@ async function screen(signal) {
   }
   if (step.kind !== 'absent' && step.kind !== 'cleared') return null;
   app = settleStep(app, tree, { pill: PILL_TITLE, now: clock.now() });
-  return ready(app) ? tree : null;
+  return readable(app, tree) ? tree : null;
 }
 // Runs `look(read, signal)` until it gives something; `read()` is one read of the screen. A wait that
 // ends while the approval is due is that approval's failure (`approvalFailed`).
@@ -246,14 +246,17 @@ async function launch(start, signal) {
 }
 // Starts the app again. It connects by itself to the host it keeps, and keeps the answer it was given, so
 // it normally asks no more.
-const reopen = signal => launch(watching(started('reopen', 'optional')), signal);
-// The app's screen once its start has settled.
-const settled = signal => find(tree => tree, `the app settled after its ${app.launch}`, signal, CONNECT_MS);
+const reopen = signal => launch(watching(started('reopen', 'optional', clock.now())), signal);
+// Waits until the app's start has settled.
+const settled = signal => watch(async read => {
+  await read();
+  return ready(app);
+}, `the app settled after its ${app.launch}`, signal, CONNECT_MS);
 // Reach the conversation from whatever the app shows: it may reopen it, show a new chat, or leave the
 // drawer over an already selected conversation (`conversationMove`).
 async function openConversation(signal) {
   app.route = null;
-  const move = (from, tree) => conversationMove(from, tree, { row: state.row, pill: PILL_TITLE, now: clock.now() });
+  const move = (from, tree) => conversationMove(from, tree, { row: state.row, pill: PILL_TITLE, now: clock.now(), launchedAt: app.launchedAt });
   await watch(async (read, attempt) => {
     // Until this read and its move succeed, it counts as one that showed no ordinary screen.
     const before = app.route;
@@ -302,7 +305,7 @@ const checks = [
     // The device's 127.0.0.1:<port> reaches this host's daemon; the daemon sees a loopback client.
     const port = fixture.target.split(':').at(-1);
     await adb(['reverse', `tcp:${port}`, `tcp:${port}`], { signal });
-    await launch(started('connect', EXPECT_APPROVAL), signal);
+    await launch(started('connect', EXPECT_APPROVAL, clock.now()), signal);
     await tap(labelled('Direct connection'), 'Direct connection', signal);
     await type('Host', '127.0.0.1', signal);
     await type('Port', port, signal);
