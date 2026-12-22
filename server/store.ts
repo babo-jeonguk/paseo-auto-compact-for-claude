@@ -76,10 +76,12 @@ export class StateWriteUnknown extends AggregateError {
 // failed on the way, if anything did.
 export type Saved = { kind: "saved" } | { kind: "saved-with-failure"; error: unknown };
 
-// The state file. Its write alone establishes whether a save landed: it
-// completes when the file holds the state, rejects with StateWriteUnknown when
-// that cannot be told, and with the write's own failure when it does not.
-// `published` runs once, as soon as the file is known to hold the state.
+// The state file. Its write alone establishes whether a save landed. It
+// completes once that is confirmed, by the rename or, after a rename that
+// failed, by the file's bytes. It rejects with StateWriteUnknown when a failed
+// rename could not be checked, and with the write's own failure when no rename
+// was asked for or the file does not hold the state.
+// `published` runs once, when the save is confirmed.
 export type StateFile = {
   read(): Promise<State>;
   write(state: State, published?: () => void): Promise<Saved>;
@@ -126,8 +128,8 @@ export function createCachedStore(
       };
       let result: Saved;
       try {
-        // The file's write says when the state is known to have landed: the
-        // cache changes as soon as the file does.
+        // The cache changes once the file's write confirms the save, which can
+        // be before the temporary file is removed.
         result = await inner.write(clone, () => {
           published = true;
           commit();

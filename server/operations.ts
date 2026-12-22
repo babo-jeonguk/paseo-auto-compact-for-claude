@@ -184,9 +184,10 @@ export function createOperationWorker(options: {
   const bound = (fault: unknown) => fault instanceof DeadlineExceeded || fault instanceof Stopped;
   // The cause each request carries toward its expiry: the fault its last run
   // ended with. The next run's cause replaces it, since only the fault that
-  // finally ends a request is reported. It is reported once, when the request
-  // expires or when this worker stops first and leaves the request to the next
-  // instance. Kept across a failed save.
+  // finally ends a request is reported; a run whose retry is not known to be
+  // saved reports its own at once and leaves this one. It is reported once, when
+  // the request expires or when this worker stops first and leaves the request
+  // to the next instance. Kept across a failed save.
   const causes = new Map<string, unknown>();
   // From its classification on, a run's cause is its request's. A stopped
   // worker carries nothing to a later expiry, so it reports it at once.
@@ -244,8 +245,12 @@ export function createOperationWorker(options: {
     const previous = retries.get(id);
     if (previous !== undefined) timers.clearTimeout(previous);
     // The delay is what is left of the saved time, so a save that took long
-    // does not push the retry back.
-    const remaining = Math.max(0, nextAttemptAt - now());
+    // does not push the retry back. No retry is saved further ahead than the
+    // longest backoff, so more than that means the wall clock stepped back: the
+    // pass this wakes finds the retry not due and arms it again. Waiting the
+    // whole difference could exceed what a timer can hold, which Node runs at
+    // once, over and over.
+    const remaining = Math.min(Math.max(0, nextAttemptAt - now()), MAX_RETRY_DELAY_MS);
     const timer = timers.setTimeout(() => {
       retries.delete(id);
       reconcile(lastConnected).catch(reportShared);
@@ -458,7 +463,8 @@ export function createOperationWorker(options: {
       // The one place an error before the dispatch marker is classified. A
       // refusal ends the attempt with nothing sent. A fault keeps the durable
       // record and is retried until the send deadline, then expires unsent;
-      // only the fault that ends it is reported. The decision is made on the
+      // only the fault that ends it is reported, and that of a run whose retry
+      // is not known to be saved. The decision is made on the
       // stored record, never on the copy taken at claim: work whose marker was
       // written during this run is not ours to expire, and is never resent.
       // The run's cause: its own fault, or the first failure its work met in
