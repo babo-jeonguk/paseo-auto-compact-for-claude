@@ -6,15 +6,11 @@ Use **Node 24+**. From this plugin's checkout, install its development dependenc
 npm ci --ignore-scripts
 ```
 
-During development, run the fast checks after each update:
+During development, run the focused edit checks in [development](development.md#packaging-and-releases) and leave the full lint, unit and platform matrix to [CI](#ci).
 
-```sh
-npm run test:update
-```
+In Windows PowerShell, `npm.cmd` works when execution policy blocks `npm.ps1`. Run with **Windows Node** to test Windows; WSL Node tests Linux. The runner records `process.platform`, architecture, OS release, Node/Claude/Paseo versions and product source hashes.
 
-In Windows PowerShell, `npm.cmd run test:update` also works when execution policy blocks `npm.ps1`. Run with **Windows Node** to test Windows; WSL Node tests Linux. The runner records `process.platform`, architecture, OS release, Node/Claude/Paseo versions and product source hashes.
-
-The update command runs observer consistency, type checks, the fast regression suite and lint. After committing, run `npm run test:release` for those checks and the full native matrix on an isolated snapshot with Paseo **0.16.2**, **0.17.6**, **0.18.2**, **0.19.3**, **0.20.3** and **0.21.1**. Install the pinned native tools once with `npm ci --prefix tests/simulation --ignore-scripts`. This needs network access and can take several minutes; later runs reuse them. Nothing is installed globally and no Claude login is required.
+For optional local bundle or native simulation runs against Paseo **0.16.2**, **0.17.6**, **0.18.2**, **0.19.3**, **0.20.3** and **0.21.1**, install the pinned native tools once with `npm ci --prefix tests/simulation --ignore-scripts`. This needs network access and can take several minutes; later runs reuse them. Nothing is installed globally and no Claude login is required.
 
 ## What is real and what is simulated
 
@@ -166,7 +162,7 @@ npm run test:simulation:0.21 -- --expect-platform linux
 
 The first command runs the stable pins in `tests/simulation/paseo-versions.mjs`: 0.16.2, 0.17.6, 0.18.2, 0.19.3, 0.20.3 and 0.21.1. 0.17.0-beta.1 stays pinned and runs through its own script. The version-specific commands accept `--claude /absolute/native/claude`, `--expect-claude <version>`, `--tools /npm/prefix`, or `--report-dir /results`. A custom tools prefix may contain the matching ordinary `@getpaseo/cli` package or the versioned aliases used by this repository. Overrides still use an isolated home and the local model server. `npm run test:simulation:0.16.2 -- --help` lists the options.
 
-To change a tested Paseo version, edit its exact alias in `tests/simulation/package.json` and its entry in `tests/simulation/paseo-versions.mjs`, regenerate the lockfile with `npm install --prefix tests/simulation --ignore-scripts` and the SDK locks with `npm run sdk-locks:generate`, and run the full suite on both OSes. CI takes its version lists from there. To change the pinned Claude Code version by hand, update `@anthropic-ai/claude-code` in `tests/simulation/package.json`, regenerate `tests/simulation/package-lock.json` with `npm install --prefix tests/simulation --ignore-scripts`, and run the simulation on both OSes. Commit both package and lockfile, and the SDK locks when a Paseo version changed. Keep the declared minimum, 0.16.2, in the matrix. Do not infer native compatibility from the unit suite alone.
+To change a tested Paseo version, edit its exact alias in `tests/simulation/package.json` and its entry in `tests/simulation/paseo-versions.mjs`, regenerate the lockfile with `npm install --prefix tests/simulation --ignore-scripts` and the SDK locks with `npm run sdk-locks:generate`, and verify the Linux and Windows CI job logs on the pull request. CI takes its version lists from there. To change the pinned Claude Code version by hand, update `@anthropic-ai/claude-code` in `tests/simulation/package.json`, regenerate `tests/simulation/package-lock.json` with `npm install --prefix tests/simulation --ignore-scripts`, and verify the Linux and Windows simulation logs in CI. Commit both package and lockfile, and the SDK locks when a Paseo version changed. Keep the declared minimum, 0.16.2, in the matrix. Do not infer native compatibility from the unit suite alone.
 
 ## CI
 
@@ -174,7 +170,7 @@ To change a tested Paseo version, edit its exact alias in `tests/simulation/pack
 
 For ordinary pull requests, use the `gate` job for the merge decision. If the only missing check is macOS and GitHub confirms that no hosted runner picked it up, [Retry unassigned macOS](../.github/workflows/retry-macos.yml) requests one rerun of failed jobs after Check finishes. This automation runs from the default branch. It skips cancelled workflows. Just before requesting a rerun, it checks that this is the latest Check run for the branch name and event. A newer run from another fork with the same branch name can suppress the retry.
 
-If the same macOS lane goes unassigned on both attempts, the gate passes with a **macOS unverified** warning. The cancelled job stays visible and the workflow can still appear failed. Record the coverage gap. Release PRs still require all jobs to pass. A test failure, a cancellation after starting, or missing evidence blocks the exception.
+If the same macOS lane goes unassigned on both attempts, the gate passes with a **macOS unverified** warning. The cancelled job stays visible and the workflow can still appear failed. Record the coverage gap. For releases (candidate `main` commit, Release PR and release merge commit), every CI job, macOS included, must actually pass; the macOS unverified warning does not apply. A test failure, a cancellation after starting, or missing evidence blocks the exception.
 
 The fast check installs each newer SDK from its own committed lock in `tests/ci/sdk-locks/`, a patch of the root package files, so the same commit is checked with the same packages every time. Changing the root dependencies can make a patch stale: the unit tests then fail, and `npm run sdk-locks:generate`, run with Node 24 and its npm as CI does, writes the patches again. It may also take newer versions of what the SDK itself depends on, so read the diff.
 
@@ -184,8 +180,8 @@ The fast check installs each newer SDK from its own committed lock in `tests/ci/
 
 `npm run test:bundle` builds the plugin (its manifest, client and server entries) with the compiler of every pinned Paseo version, the 0.17.0 beta included, and loads the server bundle with that version's bundle evaluator, as installing the plugin does; it takes seconds and needs the simulation packages (`npm --prefix tests/simulation ci --ignore-scripts`). Run it after changing the manifest, an entry or what it bundles, `tsconfig.json` or the Paseo pins; CI's `bundle` job runs it on every pull request.
 
-`npm run test:focused -- server/cache.test.ts` runs just the named test file. `npm run test:update` runs only the fast checks; it no longer starts native daemons. `npm run test:release` explicitly runs the fast checks and the full native matrix from one committed snapshot.
+`npm run test:focused -- server/cache.test.ts` runs just the named test file. `npm run test:update` (full fast checks) and `npm run test:release` (fast checks plus the full native matrix from one committed snapshot) are optional local diagnostics, not merge or release requirements.
 
 For one native version, run `npm run test:snapshot -- --suite simulation --paseo 0.16.2`. Reports include the full commit SHA in `snapshot.json` and native `report.json`, under `test-results/snapshots/<sha>-<timestamp>/`. Source edits and later pushes do not change that run. Root and simulation dependencies must be installed for the chosen lockfiles. See [development workflow](development.md#packaging-and-releases) for prerequisites and cleanup.
 
-CI separates native versions into independent Linux/Windows jobs and artifacts. An open PR no longer also starts a feature-branch push workflow; a new PR commit cancels its superseded PR run. Manual dispatch can select a feature branch if it needs validation before a PR exists. Actual automatic-timer and downtime waits remain in each native lane. No retry turns an assertion failure into a pass.
+CI separates native versions into independent Linux/Windows jobs and artifacts. Open a draft PR to trigger routine Check runs on a branch; a branch push alone starts no workflow, and a new PR commit cancels its superseded PR run. Use manual dispatch only for standalone diagnostics, not alongside a PR for the same commit. Actual automatic-timer and downtime waits remain in each native lane. No retry turns an assertion failure into a pass.
