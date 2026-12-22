@@ -4,7 +4,8 @@ import { test } from 'node:test';
 import { parse } from 'yaml';
 import { gate, retry, InvalidEvidence, runCommand } from './ci/macos.mjs';
 
-const needs = { plan: 'success', check: 'cancelled', bundle: 'success', simulation: 'success' };
+// GitHub reports a matrix whose job no runner picked up as abandoned.
+const needs = { plan: 'success', check: 'abandoned', bundle: 'success', simulation: 'success' };
 function fixture() {
   const run = { id: 42, run_attempt: 1, status: 'completed', conclusion: 'failure',
     workflow_id: 9, head_branch: 'topic/a', event: 'pull_request', path: '.github/workflows/check.yml' };
