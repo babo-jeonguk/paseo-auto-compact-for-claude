@@ -42,7 +42,7 @@ export function createDurableWrites(files: Files): DurableWrites {
       throw error;
     }
   };
-  const replace = (path: string, contents: string, published?: () => void, _renameIssued?: () => void) => run(async () => {
+  const replace = (path: string, contents: string, published?: () => void, renameIssued?: () => void) => run(async () => {
     const temporary = `${path}.${randomUUID()}.tmp`;
     let publication: { error: unknown } | null = null;
     try {
@@ -50,6 +50,7 @@ export function createDurableWrites(files: Files): DurableWrites {
       // Fence: a publication whose rename was not issued before close stays
       // unpublished, and the file keeps what the last landed write left.
       if (teardown) throw new Stopped();
+      renameIssued?.();
       await files.rename(temporary, path);
       published?.();
     } catch (error) {

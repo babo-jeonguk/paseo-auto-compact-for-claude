@@ -177,8 +177,8 @@ export function createOperationWorker(options: {
     } catch (error) { fault(error); }
   };
   // Outcomes whose terminal write failed; they are written again, never re-earned.
-  // A write that failed can still have landed. Its record then reads finished,
-  // and only what follows a saved outcome is left to do.
+  // A write whose own check could not read the file can still have landed. Its
+  // record then reads finished, and only what follows a saved outcome is left.
   const outcomes = new Map<string, Ending>();
   // A deadline or stop that ended a wait, as opposed to a failure the work met.
   const bound = (fault: unknown) => fault instanceof DeadlineExceeded || fault instanceof Stopped;
@@ -298,8 +298,14 @@ export function createOperationWorker(options: {
     const finishRun = (id: string, ending: Ending) => finish(id, ending, late, reportError);
     try {
       {
-        const at = now();
-        if (!outcomes.has(candidate.id) && at < (candidate.nextAttemptAt ?? 0) && at < deadlineOf(candidate)) return;
+        const at = now(), due = candidate.nextAttemptAt ?? 0;
+        if (!outcomes.has(candidate.id) && at < due && at < deadlineOf(candidate)) {
+          // The saved record says when the retry is due, also when no wake-up
+          // was armed for it: its save may have landed without this worker
+          // knowing, or an earlier instance may have written it.
+          armRetry(candidate.id, due);
+          return;
+        }
         // Expiry and retained local outcomes can progress even before host attach.
         if (!connected && !outcomes.has(candidate.id) && !candidate.evidence?.boundary && at < deadlineOf(candidate)) return;
       }
@@ -496,7 +502,8 @@ export function createOperationWorker(options: {
           return current.nextAttemptAt;
         }, late);
       } catch (writeError) {
-        // The classification was not saved, so nothing carries the run's cause on.
+        // The classification is not known to be saved, so nothing carries the
+        // run's cause on. If it did land, the next pass arms its wake-up.
         reportError(writeError);
         return report();
       }

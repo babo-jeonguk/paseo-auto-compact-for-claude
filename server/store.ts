@@ -116,30 +116,34 @@ export function createCachedStore(
       // The file and the cache get one copy, so a caller that changes its state
       // while the write runs cannot make them differ.
       const clone = structuredClone(state);
-      let before: State | null = null;
-      let committed = false;
-      // The rename can land and then a later step (removing the temporary file)
-      // fail: the cache changes as soon as the file does.
+      // What the cache held when the write began: a save is announced against
+      // that snapshot, even if a read filled the cache while the write ran.
+      const before = cached;
+      let published = false;
       const commit = () => {
-        before = cached;
         epoch++;
         cached = clone;
-        committed = true;
       };
+      let result: Saved;
       try {
-        await inner.write(clone, commit);
+        // The file's write says when the state is known to have landed: the
+        // cache changes as soon as the file does.
+        result = await inner.write(clone, () => {
+          published = true;
+          commit();
+        });
       } catch (error) {
-        if (!committed) {
-          // Nobody knows whether the file changed; the next read tells.
+        // Only an unknown outcome may have changed the file; the next read
+        // tells. Any other failure left the file as it was.
+        if (error instanceof StateWriteUnknown) {
           cached = null;
           epoch++;
-          throw error;
         }
-        // The file already holds the new state; only the cleanup failed.
-        reporter.report("state", error);
+        throw error;
       }
       // A write that ended well has landed, whether or not it said so.
-      if (!committed) commit();
+      if (!published) commit();
+      if (result.kind === "saved-with-failure") reporter.report("state", result.error);
       // Every committed save passes through here, so this is where the state
       // changes are noticed. It runs after the write settled and outside its
       // failure handling, so a listener's error is not taken for a file error.
@@ -173,11 +177,44 @@ export function createStore(
     },
     async write(state: State, published?: () => void) {
       StateSchema.parse(state);
-      await writes.run(async () => {
-        await files.mkdir(dirname(path), { recursive: true });
-        await writes.replace(path, JSON.stringify(state, null, 2) + "\n", published);
+      return await writes.run(async (): Promise<Saved> => {
+        const contents = JSON.stringify(state, null, 2) + "\n";
+        let wasPublished = false;
+        let renameIssued = false;
+        try {
+          await files.mkdir(dirname(path), { recursive: true });
+          await writes.replace(
+            path,
+            contents,
+            () => {
+              wasPublished = true;
+              published?.();
+            },
+            () => { renameIssued = true; }
+          );
+          return { kind: "saved" };
+        } catch (error) {
+          // Only the temporary file could not be removed.
+          if (wasPublished) return { kind: "saved-with-failure", error };
+          // Without a rename the file was never touched.
+          if (!renameIssued) throw error;
+          // A rename can fail although it replaced the file, so the file's bytes
+          // tell. Who wrote them does not matter: the plugin is the only writer,
+          // and the save asks whether the file holds this state.
+          let held: Buffer;
+          try {
+            held = await writes.run(() => files.readFile(path));
+          } catch (readError) {
+            // A missing file cannot hold what was written; any other failed read
+            // leaves the outcome unknown.
+            if (missing(readError)) throw error;
+            throw new StateWriteUnknown(path, [error, readError]);
+          }
+          if (!held.equals(Buffer.from(contents))) throw error;
+          published?.();
+          return { kind: "saved-with-failure", error };
+        }
       });
-      return { kind: "saved" };
     },
   };
 }
