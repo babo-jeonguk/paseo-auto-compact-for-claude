@@ -3,8 +3,8 @@ import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { CommandFailed } from './simulation/process-tree.mjs';
 import { TimedOut } from './simulation/scope.mjs';
-import { APPROVAL_OBSERVE_MS, APPROVAL_SETTLE_MS, ApprovalStuck, AppCrashed, PILL_HOLD_MS, SELECT_SETTLE_MS, UnexpectedApproval, adbRefused, allNodes,
-  approvalFailed, approvalSheet, approvalStep, avdFor, conversationMove, drawerOpen, nodeById, pillOf, ready, settleStep, started, systemDialog,
+import { APPROVAL_OBSERVE_MS, APPROVAL_SETTLE_MS, ApprovalStuck, AppCrashed, LAUNCH_MS, PILL_HOLD_MS, SELECT_SETTLE_MS, UnexpectedApproval, adbRefused, allNodes,
+  approvalFailed, approvalSheet, approvalStep, avdFor, conversationMove, drawerOpen, nodeById, pillOf, readable, ready, settleStep, started, systemDialog,
   uiTree, watching } from './e2e/android-ui.mjs';
 import { PluginApprovalError } from './simulation/ui.mjs';
 import { anInstanceOf, sameAs } from './support/same.ts';
@@ -226,8 +226,9 @@ test('a sheet for another plugin or another host is never allowed', async () => 
 const newRow = 'sidebar-workspace-row-srv_m323b0faaNue:wks_81643649eb3d7595';
 const oldRow = 'sidebar-workspace-row-srv_soDGYzAacNbU:wks_56928229fae3784b';
 // What the run does next, as the ID it taps or the kind of move.
-const moveOf = (state, tree, { row = newRow, now = 1000 } = {}) => {
-  const { kind, node, state: next } = conversationMove(state, tree, { row, pill: PILL_TITLE, now });
+// By default the app was last launched a minute before.
+const moveOf = (state, tree, { row = newRow, now = 1000, launchedAt = now - 60_000 } = {}) => {
+  const { kind, node, state: next } = conversationMove(state, tree, { row, pill: PILL_TITLE, now, launchedAt });
   return { move: node?.resourceId ?? kind, state: next };
 };
 
@@ -302,15 +303,15 @@ const settle = (start, reads) => reads.reduce((known, [tree, now]) => settleStep
 
 test('a start knows nothing of the one before it, and its app is acted on while it cannot connect yet', async () => {
   for (const [launch, expected] of [['connect', 'required'], ['reopen', 'optional']])
-    assert.deepEqual(started(launch, expected), { launch, expected, watch: null, approval: null, approved: false, route: null });
+    assert.deepEqual(started(launch, expected, 5), { launch, expected, launchedAt: 5, watch: null, approval: null, approved: false, route: null });
   // The first start shows the connection form, which is filled in before the app connects.
-  const first = started('connect', 'required');
+  const first = started('connect', 'required', 0);
   assert.equal(ready(first), true);
   assert.equal(ready(settle(first, [[await screenOf('newChat'), 1000]])), true);
 });
 
 test('from when it may connect, a start is not acted on until it is connected and its approval answered', async () => {
-  const start = watching(started('connect', 'required'));
+  const start = watching(started('connect', 'required', 0));
   assert.equal(ready(start), false);
   // Another app, nothing, or a screen of the app without its header: not connected yet.
   const waiting = settle(start, [[otherApp, 1000], [empty, 2000], [uiTree('<hierarchy><node class="c" package="sh.paseo" bounds="[0,0][1,1]" /></hierarchy>'), 3000]]);
@@ -323,7 +324,7 @@ test('from when it may connect, a start is not acted on until it is connected an
 });
 
 test('a start that may show no approval is acted on once the pill shows, or 30 s after it connected', async () => {
-  const start = watching(started('reopen', 'optional'));
+  const start = watching(started('reopen', 'optional', 0));
   assert.equal(ready(settle(start, [[await screenOf('conversation'), 1000]])), true);
   // Counted from the connection, not from the start.
   const connected = settle(start, [[otherApp, 1000], [await screenOf('newChat'), 50_000]]);
@@ -334,16 +335,30 @@ test('a start that may show no approval is acted on once the pill shows, or 30 s
 });
 
 test('a wait that ends while a sheet is up, or while a required sheet has not come since connecting, is a failed approval', async () => {
-  const required = watching(started('connect', 'required'));
+  const required = watching(started('connect', 'required', 0));
   const connected = settle(required, [[await screenOf('newChat'), 1000]]);
   assert.equal(approvalFailed(connected), true);
   assert.equal(approvalFailed(required), false);
-  assert.equal(approvalFailed(settle(watching(started('reopen', 'optional')), [[await screenOf('newChat'), 1000]])), false);
+  assert.equal(approvalFailed(settle(watching(started('reopen', 'optional', 0)), [[await screenOf('newChat'), 1000]])), false);
   assert.equal(approvalFailed(settle({ ...connected, approved: true }, [[await screenOf('newChat'), 2000]])), false);
-  assert.equal(approvalFailed({ ...started('reopen', 'optional'), approval: { since: 1000, allowed: true } }), true);
+  assert.equal(approvalFailed({ ...started('reopen', 'optional', 0), approval: { since: 1000, allowed: true } }), true);
+});
+
+test('another app in front is launched over once the last launch had its time to bring the app up', () => {
+  assert.equal(moveOf(null, otherApp, { launchedAt: 1000, now: 1000 + LAUNCH_MS - 1 }).move, 'wait');
+  assert.equal(moveOf(null, otherApp, { launchedAt: 1000, now: 1000 + LAUNCH_MS }).move, 'launch');
+});
+
+test('before its start settled, a read is acted on only if it has nothing of the app: it says the app is not in front', async () => {
+  const start = watching(started('reopen', 'optional', 0));
+  for (const [tree, shown] of [[await screenOf('newChat'), false], [await screenOf('drawer'), false], [otherApp, true], [empty, true]])
+    assert.equal(readable(start, tree), shown);
+  const settled = settle(start, [[await screenOf('conversation'), 1000]]);
+  for (const tree of [await screenOf('newChat'), await screenOf('drawer'), otherApp, empty]) assert.equal(readable(settled, tree), true);
 });
 
 test('the approval and navigation limits keep their agreed values', () => {
+  assert.equal(LAUNCH_MS, 20_000);
   assert.equal(APPROVAL_SETTLE_MS, 20_000);
   assert.equal(APPROVAL_OBSERVE_MS, 30_000);
   assert.equal(PILL_HOLD_MS, 8_000);
