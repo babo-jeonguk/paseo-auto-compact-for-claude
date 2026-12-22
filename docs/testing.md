@@ -10,7 +10,7 @@ During development, run the focused edit checks in [development](development.md#
 
 In Windows PowerShell, `npm.cmd` works when execution policy blocks `npm.ps1`. Run with **Windows Node** to test Windows; WSL Node tests Linux. The runner records `process.platform`, architecture, OS release, Node/Claude/Paseo versions and product source hashes.
 
-For optional local bundle or native simulation runs against Paseo **0.16.2**, **0.17.6**, **0.18.2**, **0.19.3**, **0.20.3** and **0.21.1**, install the pinned native tools once with `npm ci --prefix tests/simulation --ignore-scripts`. This needs network access and can take several minutes; later runs reuse them. Nothing is installed globally and no Claude login is required.
+Install the pinned native tools once with `npm ci --prefix tests/simulation --ignore-scripts` for Paseo **0.16.2**, **0.17.6**, **0.18.2**, **0.19.3**, **0.20.3** and **0.21.1**; `npm run test:bundle` requires them after the changes listed under [Fast feedback and isolated runs](#fast-feedback-and-isolated-runs), and optional local native simulation runs use them too. This needs network access and can take several minutes; later runs reuse them. Nothing is installed globally and no Claude login is required.
 
 ## What is real and what is simulated
 

@@ -60,7 +60,7 @@ Distribution uses the public GitHub repository and GitHub Releases. `private: tr
 
 Text files use LF line endings on every OS. Keep `.gitattributes` in the checkout: the embedded observer's source hash and generated-file check must remain identical on Windows.
 
-During an edit, lint the changed files with the local ESLint binary, type-check, and run the affected unit tests (plus `npm run test:bundle` when a bundled file or Paseo pin changed, as [testing](testing.md#fast-feedback-and-isolated-runs) describes); leave full lint, slow tests and the OS/SDK matrix to CI:
+During an edit, lint the changed files with the local ESLint binary, type-check, and run the affected unit tests (plus `npm run test:bundle` when a bundled file or Paseo pin changed, as [testing](testing.md#fast-feedback-and-isolated-runs) describes); leave full lint, unrelated tests and the OS/SDK matrix to CI:
 
 ```sh
 npx --no-install eslint --max-warnings 0 --no-warn-ignored <changed files>
