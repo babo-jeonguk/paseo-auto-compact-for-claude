@@ -8,7 +8,10 @@ import { cleanupScope } from "../tests/support/scope";
 import { drainer } from "../tests/support/drained";
 import { paseoHome, paseoHost, pluginHost, startEntry } from "../tests/support/plugin-host";
 import { testReporter } from "../tests/support/report";
-import { held } from "../tests/support/gate";
+import { held, type Gate } from "../tests/support/gate";
+import { heldFiles } from "../tests/support/files";
+import { readState } from "../tests/support/stored-files";
+import { dataLayout } from "./data-layout";
 import { anInstanceOf, assertSame } from "../tests/support/same";
 
 type Event = { agentId: string | null; revision: number };
@@ -20,12 +23,18 @@ const paseo = paseoHost({ agents: { ref: () => ({ refresh: async () => null }) }
 // host's view of its handlers. `stop()` stops it the way the host does, once.
 async function plugin(t: TestContext, prefix: string) {
   const scope = cleanupScope(t);
-  await paseoHome(scope, prefix);
+  const state = dataLayout(await paseoHome(scope, prefix)).state;
   const drained = drainer();
   const host = pluginHost();
   // What the plugin logs; a test fails on an entry it did not expect.
   const logged = testReporter(scope);
-  const stop = startEntry(scope, host.server, { log: logged.log });
+  // The state file's steps a test can hold.
+  let holdRemoval = (): Gate => { throw new Error("the entry took no files"); };
+  const stop = startEntry(scope, host.server, { log: logged.log, files: recorded => {
+    const { files, holdRemove } = heldFiles(scope, recorded);
+    holdRemoval = () => holdRemove(state);
+    return files;
+  } });
   const toggle = (agentId: string, enabled: boolean) =>
     host.handler(toggleRpc)({ agentId, enabled }, { paseo });
   // A subscriber as the host connects one: the events it pushed, in order,
@@ -42,7 +51,7 @@ async function plugin(t: TestContext, prefix: string) {
     const ended = Promise.resolve(result).then(() => null, (error: unknown) => error);
     return { events, result, ended, abort: () => controller.abort() };
   };
-  return { host, toggle, subscribe, stop, drained, logged };
+  return { host, toggle, subscribe, stop, drained, logged, state, holdRemoval: () => holdRemoval() };
 }
 
 test("a new subscription first asks its screen to read everything, and stays open until its signal aborts", async (t) => {
@@ -80,6 +89,40 @@ test("a save that changes a conversation pushes exactly one event for it; a save
   assert.deepEqual(await f.toggle("a", true), { changed: true, row: null });
   assert.deepEqual(subscriber.events.slice(2).map(event => event.agentId), ["a"]);
   assert(subscriber.events[2].revision > subscriber.events[1].revision);
+});
+
+test("a switch saved while its temporary file could not be removed answers and signals as saved, and the failure is logged once", async (t) => {
+  const f = await plugin(t, "compact-subscribe-removal-");
+  // The startup's own save is over once a switch has been answered.
+  await f.toggle("b", false);
+  const subscriber = f.subscribe();
+  const failure = new Error("EACCES: temporary file");
+  const removal = f.holdRemoval();
+  const toggling = f.toggle("a", false);
+  await removal.reached;
+  removal.fail(failure);
+  assert.deepEqual(await toggling, { changed: true, row: null });
+  assert.deepEqual(subscriber.events.slice(1).map(event => event.agentId), ["a"]);
+  f.logged.assertReports([{ subject: "state", error: failure }]);
+  assert.deepEqual((await readState(f.state)).disabled, ["b", "a"]);
+  assert.deepEqual(await f.toggle("a", false), { changed: true, row: null });
+  assert.equal(subscriber.events.length, 2, "nothing it shows changed again");
+});
+
+test("a removal that fails while the plugin stops is logged once, though two owners receive it", async (t) => {
+  const f = await plugin(t, "compact-subscribe-removal-stop-");
+  await f.toggle("b", false);
+  const failure = new Error("EACCES: temporary file");
+  const removal = f.holdRemoval();
+  const toggling = f.toggle("a", false).then(() => null, (error: unknown) => error);
+  await removal.reached;
+  const stopping = f.stop();
+  removal.fail(failure);
+  await stopping;
+  assertSame(await toggling, anInstanceOf(RequestFailed, { request: toggleRpc.name }), "the stop ends the request");
+  await f.drained();
+  f.logged.assertReports([{ subject: "shutdown", error: failure }]);
+  assert.deepEqual((await readState(f.state)).disabled, ["b", "a"], "the saved switch is kept");
 });
 
 test("a subscription narrowed to one conversation ignores the others but hears that settings changed", async (t) => {

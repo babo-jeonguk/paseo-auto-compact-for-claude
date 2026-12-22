@@ -5,6 +5,7 @@ import { JobSchema, missing, StoredOperationSchema, type State, type StateStore 
 import { finishedState } from "../shared/rpc";
 import type { DurableWrites } from "./durable";
 import type { Files } from "./files";
+import type { Reporter } from "./report";
 
 // Jobs as v1.0.2 wrote them, plus their operation link. Unknown keys are dropped,
 // just as v1.0.2 drops ours.
@@ -60,8 +61,16 @@ function decode(value: unknown): State {
   return StateSchema.parse({ ...legacy, operations });
 }
 
+// A state store that says when a write has replaced the file: `published` runs
+// once, as soon as it has, and the write can still fail after that.
+type PublicationStore = {
+  read(): Promise<State>;
+  write(state: State, published?: () => void): Promise<void>;
+};
+
 export function createCachedStore(
-  inner: StateStore,
+  inner: PublicationStore,
+  _reporter: Reporter,
   onSaved?: (before: State | null, after: State) => void
 ): StateStore {
   let cached: State | null = null;
@@ -102,7 +111,7 @@ export function createCachedStore(
 export function createStore(
   path: string,
   { files, writes }: { files: Files; writes: DurableWrites }
-): StateStore {
+): PublicationStore {
   return {
     async read() {
       try {

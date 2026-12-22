@@ -11,25 +11,33 @@ import { systemFiles, type Files } from "../../server/files";
 // yet; `holdRename(target)` holds the next rename onto `target` once it has
 // been called, as a rename the OS has not finished, and `landed()` says whether
 // the real rename has, a state no file operation waits on: `until(done)` waits
-// for it as changes() does.
+// for it as changes() does. `holdRemove(target)` holds the next removal of a
+// temporary file for `target`: its rename has landed by then, and failing the
+// hold is a removal that failed.
 // Each hold is used once and is held through the test's cleanup scope, which
 // settles it if the test ends first; holds on different targets are
 // independent, so a test can hold several files at the same time.
 export function heldFiles(scope: CleanupScope, base: Files = systemFiles) {
   const writes = new Map<string, Gate>();
   const renames = new Map<string, { held: Gate; landed: boolean }>();
+  const removals = new Map<string, Gate>();
   const signal = changes();
+  // The hold on `path` when it is a temporary file of a held target, used once.
+  const take = (holds: Map<string, Gate>, path: unknown) => {
+    const found = typeof path === "string" ? [...holds].find(([target]) => path.startsWith(target + ".")) : undefined;
+    if (found) holds.delete(found[0]);
+    return found?.[1];
+  };
   const files: Files = {
     ...base,
     writeFile: async (path, data, options) => {
       // A hold names a path; a write to anything else is never held.
-      const write = typeof path === "string" ? [...writes].find(([target]) => path.startsWith(target + ".")) : undefined;
-      if (write !== undefined) {
-        const [target, held] = write;
-        writes.delete(target);
-        await held.pass();
-      }
+      await take(writes, path)?.pass();
       return base.writeFile(path, data, options);
+    },
+    rm: async (path, options) => {
+      await take(removals, path)?.pass();
+      return base.rm(path, options);
     },
     rename: async (from, to) => {
       const hold = renames.get(String(to));
@@ -47,6 +55,11 @@ export function heldFiles(scope: CleanupScope, base: Files = systemFiles) {
     holdWrite(target: string) {
       const held = gate(scope);
       writes.set(target, held);
+      return held;
+    },
+    holdRemove(target: string) {
+      const held = gate(scope);
+      removals.set(target, held);
       return held;
     },
     holdRename(target: string) {

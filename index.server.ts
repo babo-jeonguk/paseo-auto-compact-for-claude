@@ -105,7 +105,7 @@ export default function contribute(server: ServerHost,
     const changes = createStateChanges();
     releases.push(() => changes.stop());
     const scheduler = createScheduler({
-      store: createCachedStore(createStore(dataLayout(home).state, { files, writes }), changes.saved),
+      store: createCachedStore(createStore(dataLayout(home).state, { files, writes }), reporter, changes.saved),
       now,
       timers,
       gateway: host.gateway,

@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { createDurableWrites } from "./durable";
 import { systemFiles, type Files } from "./files";
 import { createScheduler } from "./scheduler";
-import { Stopped } from "./deadline";
+import { deadlineOf, Stopped } from "./deadline";
 import { createCachedStore, createStore } from "./store";
 import type { Gateway, Observation, State } from "./model";
 import { DEFAULT_SETTINGS } from "../shared/settings";
@@ -36,7 +36,7 @@ function instance(scope: CleanupScope, path: string, files: Files = systemFiles,
   reporter: TestReporter = testReporter(scope), options: Partial<Parameters<typeof createScheduler>[0]> = {}) {
   const writes = createDurableWrites(files);
   const scheduler = createScheduler({
-    store: createCachedStore(createStore(path, { files, writes })),
+    store: createCachedStore(createStore(path, { files, writes }), reporter),
     gateway: { list: async () => {}, refresh: async () => structuredClone(agent),
       compact: async () => ({ status: "completed", reason: "completed", detail: "done" }),
       automatic: async () => ({ status: "completed", reason: "completed", detail: "done" }), ...gateway },
@@ -145,6 +145,126 @@ for (const save of ["checkpoint", "marker"] as const) for (const phase of ["issu
     }
   });
 }
+
+// A gateway that sends as the real one does: the marker is saved, the attempt
+// is asked whether it is still current, and only then the command goes out. The
+// outcome stays unproven, so later passes observe the request. `beforeMarker`
+// runs as the worker reaches the marker's save.
+function sendingGateway(beforeMarker: () => void = () => {}) {
+  const signal = changes();
+  const seen = { attempts: 0, sends: 0, marker: null as unknown };
+  const compact: Gateway["compact"] = async (_agentId, _expected, execution) => {
+    seen.attempts++;
+    beforeMarker();
+    signal.changed();
+    try {
+      await execution.dispatch({ native: { ...native, id: execution.id } }, new AbortController().signal);
+      seen.marker = "saved";
+    } catch (error) {
+      seen.marker = error;
+      throw error;
+    } finally { signal.changed(); }
+    if (execution.current(1_000_000)) seen.sends++;
+    return { status: "unknown", reason: "unconfirmed", detail: "not proven" };
+  };
+  return { gateway: { compact }, seen, until: signal.until };
+}
+const requestOf = async (path: string) => present((await stored(path)).operations.find(entry => entry.id === "op"), "the operation");
+
+test("a marker that was saved is followed by its one send even when its temporary file cannot be removed", async (t) => {
+  const scope = cleanupScope(t);
+  const drained = drainer();
+  const path = join(await scope.folder("compact-shutdown-"), "state.json");
+  const { files, holdRemove } = heldFiles(scope);
+  let removal: ReturnType<typeof holdRemove> | undefined;
+  const sending = sendingGateway(() => { removal = holdRemove(path); });
+  const reporter = testReporter(scope);
+  const old = instance(scope, path, files, sending.gateway, reporter);
+  await old.scheduler.ready;
+  await old.scheduler.compactNow("a", agent.revision, "op");
+  await sending.until(() => removal !== undefined);
+  const held = present(removal, "the marker's removal hold");
+  await held.reached;
+  await drained();
+  assert.equal(sending.seen.sends, 0, "nothing is sent while the save is unfinished");
+  const failure = new Error("EACCES: temporary file");
+  held.fail(failure);
+  await sending.until(() => sending.seen.marker !== null);
+  assert.equal(sending.seen.marker, "saved");
+  await old.scheduler.toggle("other", false);
+  await old.scheduler.tick();
+  assert.deepEqual({ attempts: sending.seen.attempts, sends: sending.seen.sends }, { attempts: 1, sends: 1 });
+  reporter.assertReports([{ subject: "state", error: failure }]);
+  await old.stop();
+  const next = instance(scope, path, undefined, sending.gateway);
+  await next.scheduler.ready;
+  await next.scheduler.tick();
+  assert.deepEqual({ attempts: sending.seen.attempts, sends: sending.seen.sends }, { attempts: 1, sends: 1 }, "never sent again");
+  const operation = await requestOf(path);
+  assert.deepEqual([operation.state, operation.evidence?.dispatchStartedAt], ["observing", 1_000_000]);
+});
+
+test("a marker whose rename replaced the file and then failed sends nothing, is observed and ends unknown", async (t) => {
+  const scope = cleanupScope(t);
+  const path = join(await scope.folder("compact-shutdown-"), "state.json");
+  const failure = new Error("EIO: rename");
+  let failRename = false, at = 1_000_000;
+  const files: Files = { ...systemFiles, rename: async (from, to) => {
+    await systemFiles.rename(from, to);
+    if (!failRename) return;
+    failRename = false;
+    throw failure;
+  } };
+  const sending = sendingGateway(() => { failRename = true; });
+  const reports = changes();
+  const reporter = testReporter(scope, reports.changed);
+  const only = instance(scope, path, files, sending.gateway, reporter, { now: () => at });
+  await only.scheduler.ready;
+  await only.scheduler.compactNow("a", agent.revision, "op");
+  await reports.until(() => reporter.reports.length > 0);
+  reporter.assertReports([{ subject: "operation op", error: failure }]);
+  // Another conversation's save starts from the file, so the marker stays.
+  await only.scheduler.toggle("other", false);
+  const observed = await requestOf(path);
+  assert.deepEqual([observed.state, observed.evidence?.dispatchStartedAt], ["observing", 1_000_000]);
+  at = deadlineOf(observed);
+  await only.scheduler.tick();
+  assert.equal((await requestOf(path)).result?.code, "unknown");
+  assert.deepEqual({ attempts: sending.seen.attempts, sends: sending.seen.sends }, { attempts: 1, sends: 0 });
+});
+
+test("a stop while a saved marker's temporary file is removed sends nothing, and the drain waits for the removal", async (t) => {
+  const scope = cleanupScope(t);
+  const drained = drainer();
+  const path = join(await scope.folder("compact-shutdown-"), "state.json");
+  const { files, holdRemove } = heldFiles(scope);
+  let removal: ReturnType<typeof holdRemove> | undefined;
+  const sending = sendingGateway(() => { removal = holdRemove(path); });
+  const reporter = testReporter(scope);
+  const old = instance(scope, path, files, sending.gateway, reporter);
+  await old.scheduler.ready;
+  await old.scheduler.compactNow("a", agent.revision, "op");
+  await sending.until(() => removal !== undefined);
+  const held = present(removal, "the marker's removal hold");
+  await held.reached;
+  let stopped = false;
+  const stopping = old.stop().then(() => { stopped = true; });
+  await sending.until(() => sending.seen.marker !== null);
+  assert.ok(sending.seen.marker instanceof Stopped, `the save's caller stops waiting, not ${String(sending.seen.marker)}`);
+  await drained();
+  assert.equal(stopped, false, "the stop waits for the write it had issued");
+  const failure = new Error("EACCES: temporary file");
+  held.fail(failure);
+  await stopping;
+  assert.deepEqual([...new Set(old.torndown)], [failure]);
+  await drained();
+  reporter.assertReports([{ subject: "state", error: failure }]);
+  const next = instance(scope, path, undefined, sending.gateway);
+  await next.scheduler.ready;
+  await next.scheduler.tick();
+  assert.deepEqual({ attempts: sending.seen.attempts, sends: sending.seen.sends }, { attempts: 1, sends: 0 });
+  assert.equal((await requestOf(path)).evidence?.dispatchStartedAt, 1_000_000);
+});
 
 test("at startup, requests an earlier instance left prepared are retired against the stored operations", async (t) => {
   const scope = cleanupScope(t);
