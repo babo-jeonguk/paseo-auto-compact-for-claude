@@ -111,3 +111,27 @@ jobs:
           name: simulation-${{ matrix.platform }}-paseo-${{ matrix.paseo }}
           path: test-results/
           if-no-files-found: error
+  gate:
+    needs: [plan, check, bundle, simulation]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Check results and report missing macOS coverage
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PLAN: ${{ needs.plan.result }}
+          CHECK: ${{ needs.check.result }}
+          BUNDLE: ${{ needs.bundle.result }}
+          SIMULATION: ${{ needs.simulation.result }}
+        run: node tests/ci/macos.mjs gate
