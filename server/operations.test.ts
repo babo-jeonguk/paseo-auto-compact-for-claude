@@ -108,7 +108,7 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
     await hold.held.pass();
   };
   // The first transaction whose change makes the state match `when` is held
-  // before it is committed, or after when `after`, or fails with `error` instead.
+  // before it is committed, or after when `after`, or fails with `error` there.
   let committing: { when: (next: State) => boolean; held?: Gate; after?: boolean; error?: Error } | null = null;
   // Each transaction is recorded as `update`, from when the worker asks for it
   // to when the worker gets its result.
@@ -119,13 +119,14 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
       const commit = committing?.when(next) ? committing : null;
       if (commit) {
         committing = null;
-        if (commit.error) throw commit.error;
+        if (commit.error && !commit.after) throw commit.error;
         if (!commit.after) await commit.held?.pass();
       }
       if (writesFail && next.operations[0].state === "succeeded") throw terminalFailure;
       retries.note(state, next);
       state = next;
       clock.changed();
+      if (commit?.after && commit.error) throw commit.error;
       if (commit?.after) await commit.held?.pass();
       await holding(false);
       return value;
@@ -230,7 +231,7 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
       return held;
     },
     // Fails the first transaction that would commit a state matching `when`.
-    failCommit(error: Error, when: (next: State) => boolean) { committing = { when, error }; },
+    failCommit(error: Error, when: (next: State) => boolean, landed = false) { committing = { when, error, after: landed }; },
     // Calls `hook` with each transaction's result as the worker gets it.
     onUpdate(hook: ((result: Promise<unknown>) => void) | null) { updated = hook; },
     recover() { recoverOperations(state, clock.now()); },
@@ -1349,12 +1350,12 @@ test("a stop that interrupts a run's expiry still reports the fault its work met
   f.reporter.assertReports([ofOperationA(late)], "no later expiry will report it, so the run does");
 });
 
-test("the fault that ends a request is still reported when the expiry's first save fails", async (t) => {
+for (const landed of [false, true]) test(`the fault that ends a request is still reported when the expiry's first save fails ${landed ? "after" : "before"} it landed`, async (t) => {
   const f = fixture(t), worker = f.make();
   const met = new Error("EACCES: request.json"), disk = new Error("EIO: state file");
   f.hook("a", async () => { f.clock.stepWall(200_000); throw met; }); // the wall time this fake spends, within one moment of the timers
   // The expiry's terminal write fails once.
-  f.failCommit(disk, expired);
+  f.failCommit(disk, expired, landed);
   await worker.reconcile();
   f.reporter.assertReports([ofOperationA(disk)], "the failed save is reported");
   await worker.reconcile();

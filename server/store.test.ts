@@ -329,14 +329,15 @@ const marked: State = { ...unsent, operations: [{ ...unsent.operations[0], state
 async function savedRequest(t: TestContext, wrap: (files: Files) => Files = files => files) {
   const scope = cleanupScope(t);
   const path = join(await scope.folder("compact-committed-"), "state.json");
-  const { files, holdRemove } = heldFiles(scope, wrap(systemFiles));
+  const { files, holdRemove, failRename } = heldFiles(scope, wrap(systemFiles));
   const reporter = testReporter(scope);
   const saves: { before: State | null; after: State }[] = [];
   const store = createCachedStore(createStore(path, diskOf(files)), reporter,
     (before, after) => saves.push({ before, after }));
   await store.write(unsent);
   assert.deepEqual(saves.splice(0), [{ before: null, after: unsent }]);
-  return { path, store, reporter, saves, holdRemove: () => holdRemove(path) };
+  return { path, store, reporter, saves, holdRemove: () => holdRemove(path),
+    failRename: (error: Error, landed: boolean) => failRename(path, error, landed) };
 }
 
 test("a save that replaced the file is kept when its temporary file cannot be removed, and the next save builds on it", async (t) => {
@@ -365,20 +366,14 @@ test("a save that replaced the file is kept when its temporary file cannot be re
 for (const landed of [false, true]) {
   test(`a save whose rename failed ${landed ? "after" : "before"} it replaced the file fails, and the next read tells what the file holds`, async (t) => {
     const failure = new Error("EIO: rename"), unreadable = new Error("EIO: state file");
-    let failRename = false, failRead = false;
+    let failRead = false;
     const f = await savedRequest(t, files => ({
       ...files,
-      rename: async (from, to) => {
-        if (!failRename) return files.rename(from, to);
-        failRename = false;
-        if (landed) await files.rename(from, to);
-        throw failure;
-      },
       readFile: new Proxy(files.readFile, {
         apply: (target, self, args) => failRead ? Promise.reject(unreadable) : Reflect.apply(target, self, args) as unknown,
       }),
     }));
-    failRename = true;
+    f.failRename(failure, landed);
     await assert.rejects(f.store.write(marked), sameAs(failure));
     assert.deepEqual(f.saves, [], "a save that failed is not announced");
     f.reporter.assertReports([]);

@@ -10,10 +10,13 @@ import { systemFiles, type Files } from "../../server/files";
 // file for `target` before it starts, so its publication has not been issued
 // yet; `holdRename(target)` holds the next rename onto `target` once it has
 // been called, as a rename the OS has not finished, and `landed()` says whether
-// the real rename has, a state no file operation waits on: `until(done)` waits
-// for it as changes() does. `holdRemove(target)` holds the next removal of a
-// temporary file for `target`: its rename has landed by then, and failing the
-// hold is a removal that failed.
+// the real rename has succeeded, a state no file operation waits on:
+// `until(done)` waits for it as changes() does. `holdRemove(target)` holds the
+// next removal of a temporary file for `target`, which a write asks for whether
+// or not its rename succeeded, so reaching it says nothing about `target`;
+// failing the hold is a removal that failed. `failRename(target, error, landed)`
+// makes the next rename onto `target` reject with `error`, after it replaced
+// `target` when `landed`, as a file system that lost its answer does.
 // Each hold is used once and is held through the test's cleanup scope, which
 // settles it if the test ends first; holds on different targets are
 // independent, so a test can hold several files at the same time.
@@ -21,6 +24,7 @@ export function heldFiles(scope: CleanupScope, base: Files = systemFiles) {
   const writes = new Map<string, Gate>();
   const renames = new Map<string, { held: Gate; landed: boolean }>();
   const removals = new Map<string, Gate>();
+  const failures = new Map<string, { error: Error; landed: boolean }>();
   const signal = changes();
   // The hold on `path` when it is a temporary file of a held target, used once.
   const take = (holds: Map<string, Gate>, path: unknown) => {
@@ -44,7 +48,17 @@ export function heldFiles(scope: CleanupScope, base: Files = systemFiles) {
       if (hold) {
         renames.delete(String(to));
         await hold.held.pass();
-        try { return await base.rename(from, to); } finally { hold.landed = true; signal.changed(); }
+        try {
+          await base.rename(from, to);
+          hold.landed = true;
+        } finally { signal.changed(); }
+        return;
+      }
+      const failure = failures.get(String(to));
+      if (failure) {
+        failures.delete(String(to));
+        if (failure.landed) await base.rename(from, to);
+        throw failure.error;
       }
       return base.rename(from, to);
     },
@@ -62,6 +76,7 @@ export function heldFiles(scope: CleanupScope, base: Files = systemFiles) {
       removals.set(target, held);
       return held;
     },
+    failRename(target: string, error: Error, landed: boolean) { failures.set(target, { error, landed }); },
     holdRename(target: string) {
       const hold = { held: gate(scope), landed: false };
       renames.set(target, hold);

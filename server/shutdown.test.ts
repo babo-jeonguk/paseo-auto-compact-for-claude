@@ -7,7 +7,7 @@ import { systemFiles, type Files } from "./files";
 import { createScheduler } from "./scheduler";
 import { deadlineOf, Stopped } from "./deadline";
 import { createCachedStore, createStore } from "./store";
-import type { Gateway, Observation, State } from "./model";
+import type { CompactOutcome, Gateway, Observation, State } from "./model";
 import { DEFAULT_SETTINGS } from "../shared/settings";
 import { HISTORY_RETENTION_MS } from "./retention";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
@@ -146,13 +146,17 @@ for (const save of ["checkpoint", "marker"] as const) for (const phase of ["issu
   });
 }
 
-// A gateway that sends as the real one does: the marker is saved, the attempt
-// is asked whether it is still current, and only then the command goes out. The
-// outcome stays unproven, so later passes observe the request. `beforeMarker`
-// runs as the worker reaches the marker's save.
-function sendingGateway(beforeMarker: () => void = () => {}) {
+// A gateway that models the send for the worker and the store: the marker is
+// saved, the attempt is asked whether it is still current, then the command
+// goes out, in the real gateway's order. Its other checks are the gateway's own
+// tests'. The outcome stays unproven, so later passes observe the request,
+// unless a test gives another. `beforeMarker` runs as the worker reaches the
+// marker's save, and `released` lists the requests the worker retired.
+function sendingGateway({ now = () => 1_000_000, beforeMarker = () => {},
+  outcome = () => ({ status: "unknown", reason: "unconfirmed", detail: "not proven" }) }:
+{ now?: () => number; beforeMarker?: () => void; outcome?: () => CompactOutcome } = {}) {
   const signal = changes();
-  const seen = { attempts: 0, sends: 0, marker: null as unknown };
+  const seen = { attempts: 0, sends: 0, marker: null as unknown, released: [] as string[] };
   const compact: Gateway["compact"] = async (_agentId, _expected, execution) => {
     seen.attempts++;
     beforeMarker();
@@ -164,10 +168,11 @@ function sendingGateway(beforeMarker: () => void = () => {}) {
       seen.marker = error;
       throw error;
     } finally { signal.changed(); }
-    if (execution.current(1_000_000)) seen.sends++;
-    return { status: "unknown", reason: "unconfirmed", detail: "not proven" };
+    if (execution.current(now())) seen.sends++;
+    return outcome();
   };
-  return { gateway: { compact }, seen, until: signal.until };
+  const release: NonNullable<Gateway["release"]> = async operation => { seen.released.push(operation.id); };
+  return { gateway: { compact, release }, seen, until: signal.until };
 }
 const requestOf = async (path: string) => present((await stored(path)).operations.find(entry => entry.id === "op"), "the operation");
 
@@ -177,7 +182,7 @@ test("a marker that was saved is followed by its one send even when its temporar
   const path = join(await scope.folder("compact-shutdown-"), "state.json");
   const { files, holdRemove } = heldFiles(scope);
   let removal: ReturnType<typeof holdRemove> | undefined;
-  const sending = sendingGateway(() => { removal = holdRemove(path); });
+  const sending = sendingGateway({ beforeMarker: () => { removal = holdRemove(path); } });
   const reporter = testReporter(scope);
   const old = instance(scope, path, files, sending.gateway, reporter);
   await old.scheduler.ready;
@@ -206,32 +211,53 @@ test("a marker that was saved is followed by its one send even when its temporar
 
 test("a marker whose rename replaced the file and then failed sends nothing, is observed and ends unknown", async (t) => {
   const scope = cleanupScope(t);
+  const clock = testClock();
   const path = join(await scope.folder("compact-shutdown-"), "state.json");
   const failure = new Error("EIO: rename");
-  let failRename = false, at = 1_000_000;
-  const files: Files = { ...systemFiles, rename: async (from, to) => {
-    await systemFiles.rename(from, to);
-    if (!failRename) return;
-    failRename = false;
-    throw failure;
-  } };
-  const sending = sendingGateway(() => { failRename = true; });
-  const reports = changes();
-  const reporter = testReporter(scope, reports.changed);
-  const only = instance(scope, path, files, sending.gateway, reporter, { now: () => at });
+  const { files, failRename } = heldFiles(scope, clock.files);
+  const sending = sendingGateway({ now: clock.now, beforeMarker: () => failRename(path, failure, true) });
+  const reporter = testReporter(scope, clock.changed);
+  const only = instance(scope, path, files, sending.gateway, reporter, { now: clock.now, timers: clock.timers });
   await only.scheduler.ready;
   await only.scheduler.compactNow("a", agent.revision, "op");
-  await reports.until(() => reporter.reports.length > 0);
+  await clock.until(() => reporter.reports.length > 0);
   reporter.assertReports([{ subject: "operation op", error: failure }]);
   // Another conversation's save starts from the file, so the marker stays.
   await only.scheduler.toggle("other", false);
   const observed = await requestOf(path);
   assert.deepEqual([observed.state, observed.evidence?.dispatchStartedAt], ["observing", 1_000_000]);
-  at = deadlineOf(observed);
+  await clock.to(clock.elapsedAt(deadlineOf(observed)));
   await only.scheduler.tick();
   assert.equal((await requestOf(path)).result?.code, "unknown");
   assert.deepEqual({ attempts: sending.seen.attempts, sends: sending.seen.sends }, { attempts: 1, sends: 0 });
 });
+
+for (const landed of [false, true]) {
+  test(`a final outcome whose rename failed ${landed ? "after" : "before"} it replaced the file is finished on the next pass, once`, async (t) => {
+    const scope = cleanupScope(t);
+    const path = join(await scope.folder("compact-shutdown-"), "state.json");
+    const failure = new Error("EIO: rename");
+    const { files, failRename } = heldFiles(scope);
+    // Armed as the attempt ends, so it is the final outcome's save that fails.
+    const sending = sendingGateway({ outcome: () => {
+      failRename(path, failure, landed);
+      return { status: "completed", reason: "completed", detail: "done" };
+    } });
+    const reports = changes();
+    const reporter = testReporter(scope, reports.changed);
+    const only = instance(scope, path, files, sending.gateway, reporter);
+    await only.scheduler.ready;
+    await only.scheduler.compactNow("a", agent.revision, "op");
+    await reports.until(() => reporter.reports.length > 0);
+    reporter.assertReports([{ subject: "operation op", error: failure }]);
+    assert.equal((await requestOf(path)).state, landed ? "succeeded" : "observing");
+    assert.deepEqual(sending.seen.released, [], "its request is retired only once its outcome is known to be saved");
+    await only.scheduler.tick();
+    await only.scheduler.tick();
+    assert.equal((await requestOf(path)).state, "succeeded");
+    assert.deepEqual(sending.seen, { attempts: 1, sends: 1, marker: "saved", released: ["op"] });
+  });
+}
 
 test("a stop while a saved marker's temporary file is removed sends nothing, and the drain waits for the removal", async (t) => {
   const scope = cleanupScope(t);
@@ -239,7 +265,7 @@ test("a stop while a saved marker's temporary file is removed sends nothing, and
   const path = join(await scope.folder("compact-shutdown-"), "state.json");
   const { files, holdRemove } = heldFiles(scope);
   let removal: ReturnType<typeof holdRemove> | undefined;
-  const sending = sendingGateway(() => { removal = holdRemove(path); });
+  const sending = sendingGateway({ beforeMarker: () => { removal = holdRemove(path); } });
   const reporter = testReporter(scope);
   const old = instance(scope, path, files, sending.gateway, reporter);
   await old.scheduler.ready;
