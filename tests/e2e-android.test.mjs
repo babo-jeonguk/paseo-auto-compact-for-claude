@@ -330,8 +330,7 @@ test('a start that may show no approval is acted on once the pill shows, or 30 s
   assert.equal(ready(settle(connected, [[await screenOf('newChat'), 79_999]])), false);
   assert.equal(ready(settle(connected, [[await screenOf('newChat'), 80_000]])), true);
   // Once acted on, a later screen does not take it back.
-  const settled = settle(connected, [[await screenOf('newChat'), 80_000], [otherApp, 80_001]]);
-  assert.equal(ready(settled), true);
+  assert.equal(ready(settle(start, [[await screenOf('conversation'), 1000], [await screenOf('newChat'), 1001], [otherApp, 1002]])), true);
 });
 
 test('a wait that ends while a sheet is up, or while a required sheet has not come since connecting, is a failed approval', async () => {

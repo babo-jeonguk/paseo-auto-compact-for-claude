@@ -165,6 +165,37 @@ export function approvalStep(state, tree, { subject, now }) {
   return { state: open, kind: 'allow', node: sheet.allow };
 }
 
+// What is known of the app since one start of it (`launch`: 'connect' the first
+// time, 'reopen' after), which the next start replaces whole: whether it may
+// connect and has settled (`watch`), its approval sheet (`approvalStep`) and
+// whether one was answered, and the way taken to the conversation
+// (`conversationMove`). `expected` says whether this start must ask for approval
+// ('required') or may ('optional').
+export const started = (launch, expected) => ({ launch, expected, watch: null, approval: null, approved: false, route: null });
+// The start may connect from now on: by itself once reopened, at the Connect tap the first time.
+export const watching = start => ({ ...start, watch: { connectedAt: null, settled: false } });
+
+// The start after an ordinary screen read at `now`. Once it may connect, it is
+// connected when its header's menu button shows, and settled when its approval
+// was answered, or, when it may ask none, when the pill `pill` shows or
+// `APPROVAL_OBSERVE_MS` passed since connecting: the sheet comes seconds after the
+// app connects, and a tap that meets it opening declines the plugin for good.
+export function settleStep(start, tree, { pill, now }) {
+  const { watch } = start;
+  if (!watch || watch.settled) return start;
+  const connectedAt = watch.connectedAt ?? (nodeById(tree, 'menu-button') ? now : null);
+  if (connectedAt === null) return start;
+  const settled = start.approved ||
+    (start.expected === 'optional' && (pillOf(tree, pill) !== null || now - connectedAt >= APPROVAL_OBSERVE_MS));
+  return { ...start, watch: { connectedAt, settled } };
+}
+// Whether what the app shows may be acted on: not while a start that may connect has not settled.
+export const ready = start => !start.watch || start.watch.settled;
+// Whether a wait that ended now failed the approval: a sheet is up, or a required
+// one has not been answered since the app connected.
+export const approvalFailed = start => start.approval !== null ||
+  (start.expected === 'required' && start.watch !== null && start.watch.connectedAt !== null && !start.watch.settled);
+
 // Whether the app's drawer is open: its button for a new workspace is there. The
 // conversation behind the drawer stays in the dump.
 export const drawerOpen = tree => nodeById(tree, 'sidebar-global-new-workspace') !== null;
