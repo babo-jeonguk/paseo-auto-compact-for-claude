@@ -332,7 +332,7 @@ const marked: State = { ...unsent, operations: [{ ...unsent.operations[0], state
 async function savedRequest(t: TestContext) {
   const scope = cleanupScope(t);
   const path = join(await scope.folder("compact-committed-"), "state.json");
-  const { files, holdRemove, holdRename, failRename, failRead } = heldFiles(scope);
+  const { files, holdWrite, holdRemove, holdRename, failRename, failRead } = heldFiles(scope);
   const recorded = recordedFiles(files);
   const writes = createDurableWrites(recorded.files);
   const reporter = testReporter(scope);
@@ -343,7 +343,7 @@ async function savedRequest(t: TestContext) {
   assert.deepEqual(saves.splice(0), [{ before: null, after: unsent }]);
   // How often the state file was read since the request was saved.
   const before = recorded.calls.length;
-  return { path, store, reporter, saves, writes, holdRemove: () => holdRemove(path), holdRename: () => holdRename(path),
+  return { path, store, reporter, saves, writes, holdWrite: () => holdWrite(path), holdRemove: () => holdRemove(path), holdRename: () => holdRename(path),
     failRename: (error: Error, landed: boolean) => failRename(path, error, landed),
     failRead: (...errors: Error[]) => failRead(path, ...errors),
     get fileReads() { return recorded.calls.slice(before).filter(name => name === "readFile").length; } };
@@ -440,12 +440,38 @@ test("a stop before a failed rename is compared starts no read, and the save sta
   assert.ok(torndown.includes(failure), "the teardown still gets the failure");
 });
 
-test("a save that a stop fenced before its rename never landed, though the file already holds the same state", async (t) => {
+test("a save that failed before it asked for its rename never landed, though the file already holds the same state", async (t) => {
   const f = await savedRequest(t);
+  const write = f.holdWrite();
+  const failure = new Error("ENOSPC: temporary file");
+  const failing = assert.rejects(f.store.write(unsent), sameAs(failure));
+  await write.reached;
+  write.fail(failure);
+  await failing;
+  const fenced = f.holdWrite();
+  const stopping = assert.rejects(f.store.write(unsent), sameAs(anInstanceOf(Stopped)));
+  await fenced.reached;
   f.writes.close(() => {});
-  await assert.rejects(f.store.write(unsent), sameAs(anInstanceOf(Stopped)));
+  fenced.release();
+  await stopping;
   assert.equal(f.fileReads, 0);
   assert.deepEqual(f.saves, []);
+  f.reporter.assertReports([]);
+});
+
+test("the state file says once that it holds the state, also when only its bytes tell", async (t) => {
+  const scope = cleanupScope(t);
+  const path = join(await scope.folder("compact-store-"), "state.json");
+  const { files, failRename } = heldFiles(scope);
+  const file = createStore(path, diskOf(files));
+  const failure = new Error("EIO: rename");
+  let published = 0;
+  assert.deepEqual(await file.write(unsent, () => { published++; }), { kind: "saved" });
+  assert.equal(published, 1);
+  failRename(path, failure, true);
+  const saved = await file.write(marked, () => { published++; });
+  assert.ok(saved.kind === "saved-with-failure" && saved.error === failure);
+  assert.equal(published, 2);
 });
 
 test("a save is compared with what was known when it began, not with a read of its own bytes", async (t) => {

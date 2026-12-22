@@ -293,7 +293,8 @@ for (const landing of ["saved", "not saved", "unknown"] as const) {
       await signal.until(() => sending.seen.released.length > 0);
       reporter.assertReports([{ subject: "state", error: save.failure }]);
     } else {
-      const expected = landing === "unknown" ? [save.failure, save.unreadable] : [save.failure];
+      // A run reports what it met beside its cause first, and its cause as it ends.
+      const expected = landing === "unknown" ? [save.unreadable, save.failure] : [save.failure];
       await signal.until(() => reporter.reports.length >= expected.length);
       reporter.assertReports(expected.map(error => ({ subject: "operation op", error })));
       assert.deepEqual(sending.seen.released, [], "its request is retired only once its outcome is known to be saved");
