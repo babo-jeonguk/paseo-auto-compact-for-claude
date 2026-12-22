@@ -2,20 +2,22 @@
 // bound (tests/simulation/scope.mjs): the run's own `port`, and the one helper
 // the harness's in-process listeners bind through.
 import assert from 'node:assert/strict';
-import { EventEmitter, once } from 'node:events';
+import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { createConnection } from 'node:net';
 import { test } from 'node:test';
 import { refusingProxy } from './e2e/common.mjs';
 import { startModel } from './simulation/model.mjs';
 import { connectionProxy } from './simulation/proxy.mjs';
-import { InconclusivePortProbe, Leaked, TimedOut, listenLoopback, runHarness } from './simulation/scope.mjs';
+import { InconclusivePortProbe, Leaked, TimedOut, WaitTimedOut, listenLoopback, runHarness } from './simulation/scope.mjs';
 import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
 import { inspect } from 'node:util';
+import { changes } from './support/changes.ts';
 import { held } from './support/gate.ts';
 import { present } from './support/present.ts';
 import { drainer } from './support/drained.ts';
 import { cleanupScope } from './support/scope.ts';
+import { Unsettled } from './support/tracked.ts';
 import { fakeHarnessClock, fakeTimers } from './support/timers.ts';
 
 // What a listener registered, in order, as the run's `port` receives it.
@@ -55,13 +57,13 @@ test('a port the run registered that still accepts at its limit is a leak', asyn
   });
   const host = Object.assign(new EventEmitter(), { exitCode: undefined, exits: [], exit(code) { host.exits.push(code); },
     stderr: { write: (text, done) => { done?.(); } }, stdout: { write: (text, done) => { done?.(); } } });
-  const clock = fakeTimers(), dials = new EventEmitter();
-  const connect = options => createConnection(options).once('close', () => { dials.emit('closed'); });
-  const firstDial = once(dials, 'closed');
+  const clock = fakeTimers(), dials = changes();
+  let closed = 0;
+  const connect = options => createConnection(options).once('close', () => { closed += 1; dials.changed(); });
   let port;
   const ending = runHarness(async root => { port = await listenLoopback(root.run, server, 'left open'); },
     { clock, process: host, connect, publish: () => {} });
-  await firstDial;
+  await dials.until(() => closed === 1);
   await clock.tick(5000);
   const outcome = await ending;
   assertSame(outcome.failures, [{ phase: 'leak', error: anInstanceOf(Leaked, { kind: 'port', id: port }) }]);
@@ -87,28 +89,34 @@ test('the simulation model registers the port it bound', async (t) => {
   assert.deepEqual(ports.ports.map(({ port }) => port), [portOf(model.url)]);
 });
 
-const port = 56758;
+const port = 56758, other = port + 7;
 const self = { localAddress: '127.0.0.1', localFamily: 'IPv4', localPort: port,
   remoteAddress: '127.0.0.1', remoteFamily: 'IPv4', remotePort: port };
 const accepted = { ...self, localPort: port + 1 };
-const refused = Object.assign(new Error(), { code: 'ECONNREFUSED' });
-const unreachable = Object.assign(new Error(), { code: 'ENETUNREACH' });
+const refused = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+const unreachable = Object.assign(new Error('connect ENETUNREACH'), { code: 'ENETUNREACH' });
+
+// A connection's endpoints as a dial of `target` has them: the tuples above are
+// written for `port`.
+const endpoints = (tuple, target) => ({ ...tuple, remotePort: tuple.remotePort && target,
+  localPort: tuple.localPort + target - port });
 
 // Dials are answered in order from `answers`, then each with `repeat`; a dial
 // neither covers fails the test. A held answer comes when the test settles it.
+// No port is dialled while an earlier dial of it is open.
 function probe(answers, { repeat, ports = [port], teardownMs } = {}) {
-  const clock = fakeTimers(), sockets = [], errors = [], reports = [];
-  const host = Object.assign(new EventEmitter(), { exit() {},
+  const clock = fakeTimers(), sockets = [], errors = [], reports = [], exits = [];
+  const host = Object.assign(new EventEmitter(), { exit(code) { exits.push(code); },
     stderr: { write(text, done) { if (text) errors.push(text); done?.(); } },
     stdout: { write(text, done) { done?.(); } } });
   function connect(options) {
     assert.equal(options.host, '127.0.0.1');
-    assert.ok(sockets.every(s => s.destroyed));
+    assert.ok(sockets.every(s => s.destroyed || s.dialled.port !== options.port));
     const answer = present(answers[sockets.length] ?? repeat, `answer for port probe attempt ${sockets.length + 1}`);
     const socket = Object.assign(new EventEmitter(), {
       dialled: { port: options.port, at: clock.now() },
       destroy() { this.destroyed = true; this.localPort = undefined; },
-      accept(tuple) { Object.assign(this, tuple); this.emit('connect'); },
+      accept(tuple) { Object.assign(this, endpoints(tuple, options.port)); this.emit('connect'); },
     });
     sockets.push(socket);
     Promise.resolve(answer).then(value => {
@@ -119,13 +127,15 @@ function probe(answers, { repeat, ports = [port], teardownMs } = {}) {
   }
   const outcome = runHarness(async root => { for (const each of ports) root.run.port(each, 'daemon start 2'); },
     { clock, process: host, connect, publish() { reports.push(clock.now()); }, ...(teardownMs ? { teardownMs } : {}) });
-  return { clock, sockets, errors, reports, host, outcome };
+  return { clock, sockets, errors, reports, exits, outcome };
 }
 
 function diagnostic(attempt, result, fields, at = 0) {
   return { what: 'daemon start 2', port, attempt, at, elapsedMs: at, result, ...fields };
 }
 const connected = (tuple, attempt) => diagnostic(attempt, tuple === self ? 'self' : 'accepted', tuple, (attempt - 1) * 150);
+// The same entry for a dial of `other`, whose probe began at `startedAt`.
+const ofOther = (entry, startedAt) => ({ ...entry, ...(entry.remotePort ? endpoints(entry, other) : {}), port: other, at: entry.at + startedAt });
 const leak = anInstanceOf(Leaked, { kind: 'port', id: port });
 const inconclusive = anInstanceOf(InconclusivePortProbe, { port });
 
@@ -180,9 +190,10 @@ for (const [name, answers, repeat, failure] of [
     await drained();
     assert.deepEqual(reports, []);
     await clock.jump(1);
+    await drained();
+    assert.deepEqual(reports, [5000]);
     const { failures, evidence } = await outcome;
     assertSame(failures, [{ phase: 'leak', error: failure }]);
-    assert.deepEqual(reports, [5000]);
     assert.deepEqual(sockets.map(s => s.dialled.at), Array.from({ length: 34 }, (_, index) => index * 150));
     assert.ok(sockets.every(s => s.destroyed));
     assert.deepEqual([...evidence.diagnostics], [
@@ -194,10 +205,15 @@ for (const [name, answers, repeat, failure] of [
 
 test('final port probe: a refusal in the last millisecond passes', async (t) => {
   const last = held(cleanupScope(t));
-  const { clock, outcome } = probe([...Array.from({ length: 33 }, () => accepted), last.promise]);
+  const drained = drainer();
+  const { clock, sockets, reports, outcome } = probe([...Array.from({ length: 33 }, () => accepted), last.promise]);
   await clock.jump(4999);
+  await drained();
+  assert.equal(sockets.length, 34);
+  assert.deepEqual(reports, []);
   last.resolve(refused);
   assertSame((await outcome).failures, []);
+  assert.deepEqual(reports, [4999]);
 });
 
 for (const [name, answers] of [['at once', []], ['after its own connection', [self]], ['after a listener', [accepted]]]) {
@@ -215,17 +231,22 @@ for (const [name, answers] of [['at once', []], ['after its own connection', [se
   });
 }
 
+// What a dial answered after the limit leaves: one diagnostic marked late, and
+// for a listener or a socket error also the late work's own failure.
+const lateAnswers = [
+  ['listener', accepted, { result: 'accepted', ...accepted }, leak],
+  ['own connection', self, { result: 'self', ...self }, null],
+  ['refusal', refused, { result: 'refused', code: refused.code }, null],
+  ['socket error', unreachable, { result: 'error', code: unreachable.code }, unreachable],
+];
+const portTimeout = anInstanceOf(WaitTimedOut, { label: `port ${port}`, timeout: 5000 });
+
 for (const before of [[], [accepted]]) {
-  for (const [name, answer, late, leaks] of [
-    ['listener', accepted, { result: 'accepted', ...accepted }, true],
-    ['own connection', self, { result: 'self', ...self }, false],
-    ['refusal', refused, { result: 'refused', code: refused.code }, false],
-    ['socket error', unreachable, { result: 'error', code: unreachable.code }, true],
-  ]) {
+  for (const [name, answer, { result, ...fields }, failure] of lateAnswers) {
     test(`final port probe: dial ${before.length + 1} unanswered at the limit times out, and a late ${name} changes nothing`, async (t) => {
       const last = held(cleanupScope(t));
       const drained = drainer();
-      const { clock, sockets, errors, reports, host, outcome } = probe([...before, last.promise]);
+      const { clock, sockets, errors, reports, exits, outcome } = probe([...before, last.promise]);
       await clock.jump(4999);
       await drained();
       assert.deepEqual(reports, []);
@@ -233,23 +254,46 @@ for (const before of [[], [accepted]]) {
       await drained();
       assert.deepEqual(reports, [5000]);
       const { failures, evidence } = await outcome;
-      const timeout = present(failures[0], 'probe timeout');
-      assert.equal(timeout.phase, 'leak');
-      assert.ok(timeout.error instanceof TimedOut);
+      // The dial is still open: it is named once beside the timeout.
+      assertSame(failures, [{ phase: 'leak', error: portTimeout }, { phase: 'unsettled', error: anInstanceOf(Unsettled) }]);
+      assert.deepEqual(failures[1].error.works.map(work => work.name), [`port ${port}`]);
       const attempt = before.length + 1;
-      assert.deepEqual(evidence.diagnostics.at(-1), diagnostic(attempt, 'deadline', { last: 'unanswered' }, 5000));
+      assert.deepEqual([...evidence.diagnostics], [...before.map((tuple, index) => connected(tuple, index + 1)),
+        diagnostic(attempt, 'deadline', { last: 'unanswered' }, 5000)]);
       last.resolve(answer);
       await drained();
       assert.equal(sockets.length, attempt, 'nothing dials after the limit');
       assert.ok(sockets.every(s => s.destroyed));
-      // Late evidence is one line; a listener or an error is also the late work's own failure.
-      const { result, ...fields } = late;
-      assert.equal(errors[0], `diagnostics: ${inspect(diagnostic(attempt, result, fields, 5000), { depth: 6 })}\n`);
-      assert.equal(errors.length, leaks ? 2 : 1);
-      assert.equal(host.exitCode, 1);
+      const late = `diagnostics: ${inspect(diagnostic(attempt, result, { ...fields, late: true }, 5000), { depth: 6 })}\n`;
+      const noted = failure === null ? [] : [failure === leak ? String(new Leaked('port', port)) : String(unreachable)];
+      assert.deepEqual([errors[0], ...errors.slice(1).map(text => text.split('\n')[0])], [late, ...noted]);
+      assert.deepEqual(exits, [1]);
       assert.deepEqual(reports, [5000]);
     });
   }
+}
+
+for (const [name, answer, { result, ...fields }, failure] of lateAnswers) {
+  test(`final port probe: a late ${name} while another port is waited for joins the report, marked late`, async (t) => {
+    const last = held(cleanupScope(t));
+    const drained = drainer();
+    const { clock, outcome, errors } = probe([last.promise, accepted], { repeat: refused, ports: [port, other] });
+    await clock.jump(5100);
+    await drained();
+    last.resolve(answer);
+    await drained();
+    await clock.jump(50);
+    const { failures, evidence } = await outcome;
+    assertSame(failures.map(({ phase, error }) => ({ phase, error })), [{ phase: 'leak', error: portTimeout },
+      ...(failure === null ? [] : [{ phase: 'tracked', error: failure }])]);
+    assert.deepEqual([...evidence.diagnostics], [
+      diagnostic(1, 'deadline', { last: 'unanswered' }, 5000),
+      ofOther(connected(accepted, 1), 5000),
+      diagnostic(1, result, { ...fields, late: true }, 5100),
+      ofOther(diagnostic(2, 'refused', { code: refused.code }, 150), 5000),
+    ]);
+    assert.deepEqual(errors, []);
+  });
 }
 
 test('a stale refusal from an earlier socket cannot hide a listener on the next dial', async () => {
@@ -262,22 +306,36 @@ test('a stale refusal from an earlier socket cannot hide a listener on the next 
 });
 
 test('each port has its own limit, counted from its first dial', async () => {
-  const other = port + 7;
+  const drained = drainer();
   const { clock, sockets, reports, outcome } = probe([accepted, refused], { repeat: accepted, ports: [port, other] });
-  await clock.jump(5150);
-  assertSame((await outcome).failures, [{ phase: 'leak', error: anInstanceOf(Leaked, { kind: 'port', id: other }) }]);
-  assert.deepEqual(sockets.slice(0, 3).map(s => s.dialled), [{ port, at: 0 }, { port, at: 150 }, { port: other, at: 150 }]);
+  await clock.jump(5149);
+  await drained();
+  assert.deepEqual(reports, []);
+  await clock.jump(1);
+  await drained();
   assert.deepEqual(reports, [5150]);
+  const { failures, evidence } = await outcome;
+  assertSame(failures, [{ phase: 'leak', error: anInstanceOf(Leaked, { kind: 'port', id: other }) }]);
+  const repeated = Array.from({ length: 34 }, (_, index) => index * 150);
+  assert.deepEqual(sockets.map(s => s.dialled), [{ port, at: 0 }, { port, at: 150 }, ...repeated.map(at => ({ port: other, at: at + 150 }))]);
+  assert.deepEqual([...evidence.diagnostics], [
+    connected(accepted, 1), diagnostic(2, 'refused', { code: refused.code }, 150),
+    ...repeated.map((_, index) => ofOther(connected(accepted, index + 1), 150)),
+    ofOther(diagnostic(34, 'deadline', { last: 'accepted' }, 5000), 150),
+  ]);
 });
 
 test('the limit of the run\'s end still ends it while a port is waited for', async () => {
-  const other = port + 7;
-  const { clock, reports, host, outcome } = probe([], { repeat: accepted, ports: [port, other], teardownMs: 6000 });
-  await clock.jump(6000);
-  assert.deepEqual(reports, [6000]);
-  assert.equal(host.exitCode, 1);
+  const drained = drainer();
+  const { clock, reports, exits, outcome } = probe([], { repeat: accepted, ports: [port, other], teardownMs: 6000 });
+  await clock.jump(5999);
+  await drained();
+  assert.deepEqual([reports, exits], [[], []]);
+  await clock.jump(1);
+  await drained();
+  assert.deepEqual([reports, exits], [[6000], [1]]);
+  // A real exit ends the process there; the fake's run goes on and publishes nothing more.
   await clock.jump(4000);
-  const { failures } = await outcome;
-  assertSame(failures.slice(0, 2), [{ phase: 'leak', error: leak }, { phase: 'teardown', error: anInstanceOf(TimedOut, { ms: 6000 }) }]);
-  assert.deepEqual(reports, [6000]);
+  assertSame((await outcome).failures, [{ phase: 'leak', error: leak }, { phase: 'teardown', error: anInstanceOf(TimedOut, { ms: 6000 }) }]);
+  assert.deepEqual([reports, exits], [[6000], [1]]);
 });
