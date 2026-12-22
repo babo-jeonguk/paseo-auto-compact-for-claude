@@ -440,6 +440,17 @@ test("a stop before a failed rename is compared starts no read, and the save sta
   assert.ok(torndown.includes(failure), "the teardown still gets the failure");
 });
 
+test("a save whose issued rename failed is saved when the file held the same bytes before", async (t) => {
+  const f = await savedRequest(t);
+  const failure = new Error("EIO: rename");
+  f.failRename(failure, false);
+  await f.store.write(unsent);
+  f.reporter.assertReports([{ subject: "state", error: failure }]);
+  assert.deepEqual(f.saves, [{ before: unsent, after: unsent }]);
+  assert.deepEqual(await f.store.read(), unsent);
+  assert.equal(f.fileReads, 1);
+});
+
 test("a save that failed before it asked for its rename never landed, though the file already holds the same state", async (t) => {
   const f = await savedRequest(t);
   const write = f.holdWrite();

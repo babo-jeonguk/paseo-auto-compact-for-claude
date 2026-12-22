@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createOperationWorker, leftoverRetirement, OwnershipExpired, recoverOperations, retryDelay, SettingsUnavailable } from "./operations";
+import { DAY_MS } from "../shared/units";
 import { createQueue } from "../shared/queue";
 import { waitAll } from "./group";
 import { dueAt } from "./policy";
@@ -582,6 +583,29 @@ test("the worker wakes itself for a retry instead of waiting for the next tick",
   await f.wakesAt(save, "send a");
   await f.until(() => f.operation.state === "succeeded");
   assert.equal(f.sends, 1);
+});
+
+test("a retry whose saved time a clock correction moved far ahead is checked again within the longest backoff, and attempted once it is due", async (t) => {
+  const f = fixture(t), worker = f.make();
+  const compact = f.own.compact;
+  f.use("compact", async () => { throw new Error("observer preparation timed out"); });
+  await worker.reconcile();
+  await f.retrySaved();
+  f.use("compact", compact);
+  // Further than a timer can wait: Node runs a longer one after a millisecond.
+  const correction = 30 * DAY_MS;
+  f.clock.stepWall(-correction);
+  await worker.reconcile();
+  for (const at of [30_000, 60_000]) {
+    assert.deepEqual(f.clock.timers.dueTimes, [at], "one wake-up, the longest backoff ahead");
+    await f.clock.to(at);
+    assert.deepEqual(f.startsOf("send a"), [0], "not due by the wall clock");
+  }
+  f.clock.stepWall(correction);
+  await f.clock.to(90_000);
+  assert.deepEqual(f.startsOf("send a"), [0, 90_000]);
+  assert.equal(f.operation.state, "succeeded");
+  assert.deepEqual(f.clock.timers.dueTimes, []);
 });
 
 test("a retry due in the send deadline's last millisecond is attempted, and the request expires at the deadline with no attempt", async (t) => {
