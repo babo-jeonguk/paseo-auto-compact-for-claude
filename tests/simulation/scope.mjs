@@ -127,6 +127,16 @@ export class Leaked extends Error {
   }
 }
 
+// Both attempts connected the probe to itself, leaving the port's status unknown.
+export class InconclusivePortProbe extends Error {
+  name = "InconclusivePortProbe";
+
+  constructor(port, message = `Port ${port} could not be told apart from its own connection`) {
+    super(message);
+    this.port = port;
+  }
+}
+
 // Text for stderr for a failure of any value.
 const textOf = error => (error instanceof Error ? error.stack ?? `${error.name}: ${error.message}` : String(error));
 
@@ -305,10 +315,11 @@ export async function listenLoopback(ports, server, what) {
 // The port's probe classifies its answer inside its work, so an answer that
 // comes after the probe's limit reaches the run as that work's own failure,
 // never as a pass.
-async function leakOf(run, proc, target) {
+async function leakOf(run, proc, target, connect) {
   if ("port" in target) {
     try {
-      await bounded(`port ${target.port}`, () => portRefuses(target.port), { ms: PORT_MS, clock: run.clock, owner: run });
+      await bounded(`port ${target.port}`, signal => portRefuses({ port: target.port, what: target.what, connect, signal,
+        clock: run.clock, diagnostics: run.evidence.diagnostics }), { ms: PORT_MS, clock: run.clock, owner: run });
       return null;
     } catch (error) {
       return error;
@@ -326,18 +337,69 @@ async function leakOf(run, proc, target) {
   return hasExited(target.child.child) ? null : new Leaked("child", target.child.pid);
 }
 
-// Resolves when nothing accepts on `port` (it refuses), and rejects with
-// Leaked when something does, or with the error when the probe could not tell.
-function portRefuses(port) {
-  return new Promise((resolve, reject) => {
-    const socket = createConnection({ port, host: "127.0.0.1" });
-    socket.once("connect", () => { socket.destroy(); reject(new Leaked("port", port)); });
-    socket.once("error", error => {
+// One dial of the port, settled by its first event only: the flat endpoint
+// sample captured before the socket is destroyed, or the socket's error.
+function dial({ port, connect }) {
+  return new Promise(resolve => {
+    const socket = connect({ port, host: "127.0.0.1" });
+    let settled = false;
+    socket.once("connect", () => {
+      if (settled) return;
+      settled = true;
+      const sample = {
+        localAddress: socket.localAddress, localFamily: socket.localFamily, localPort: socket.localPort,
+        remoteAddress: socket.remoteAddress, remoteFamily: socket.remoteFamily, remotePort: socket.remotePort,
+      };
       socket.destroy();
-      if (error.code === "ECONNREFUSED") resolve();
-      else reject(error);
+      resolve({ sample });
+    });
+    socket.once("error", error => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve({ error });
     });
   });
+}
+
+// Resolves when nothing accepts on `port` (it refuses), and rejects with
+// Leaked when something does, with InconclusivePortProbe when the target's own
+// loopback tuple is accepted twice, or with the error when the probe could not
+// tell. Only a full IPv4 loopback tuple matching the target at both ends can
+// be the port connecting to itself: that socket is destroyed and the port is
+// dialled once more within the same bounded work, unless the work's signal has
+// aborted. A connection accepted later still rejects with Leaked, so it
+// reaches the owner as that work's own failure.
+async function portRefuses({ port, what, connect, signal, clock, diagnostics }) {
+  const record = (attempt, result, details = {}) => {
+    diagnostics.push(Object.freeze({ what, port, attempt, at: clock.now(), result, ...details }));
+  };
+  for (let attempt = 1; ; attempt++) {
+    const { sample, error } = await dial({ port, connect });
+    if (error !== undefined) {
+      if (error.code === "ECONNREFUSED") {
+        if (attempt > 1) record(attempt, "refused", { code: error.code });
+        return;
+      }
+      record(attempt, "error", { code: error.code });
+      throw error;
+    }
+    const self = sample.localAddress === "127.0.0.1" && sample.localFamily === "IPv4" && sample.localPort === port
+      && sample.remoteAddress === "127.0.0.1" && sample.remoteFamily === "IPv4" && sample.remotePort === port;
+    if (!self) {
+      record(attempt, "leaked", sample);
+      throw new Leaked("port", port);
+    }
+    if (attempt > 1) {
+      record(attempt, "inconclusive", sample);
+      throw new InconclusivePortProbe(port, `Port ${port} accepted its own connection twice`);
+    }
+    if (signal?.aborted) {
+      record(attempt, "self", sample);
+      throw signal.reason;
+    }
+    record(attempt, "self", sample);
+  }
 }
 
 // Runs a whole suite: `work(root)`, then the run's end (Table B of the run's
@@ -378,7 +440,7 @@ function portRefuses(port) {
 //   the process open.
 // - `clock` is required: the run and every wait in it read time from it.
 export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drainMs = DRAIN_MS, clock,
-  process: proc = process, signals = ["SIGINT", "SIGTERM"], remove = removeTree }) {
+  process: proc = process, signals = ["SIGINT", "SIGTERM"], remove = removeTree, connect = createConnection }) {
   if (!clock) throw missingClock("the run");
   const controller = new AbortController();
   const failures = [];
@@ -478,7 +540,7 @@ export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drai
   // What is still open after the drain stays open: it is named at publication.
   await step("tracked", () => works.drain(drainMs));
   for (const target of run.leaks) {
-    const leak = await leakOf(run, proc, target);
+    const leak = await leakOf(run, proc, target, connect);
     if (leak) failures.push({ phase: "leak", error: leak });
   }
   // A work still running may still need the root.
