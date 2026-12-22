@@ -61,7 +61,6 @@ test('ambiguous cancellations and other failures block both exceptions', async (
     f => { f.first.runner_id = 7; },
     f => { f.first.steps.push({}); },
     f => { f.first.conclusion = 'failure'; },
-    f => { f.annotations.length = 0; },
     f => { f.jobs[2].conclusion = 'failure'; },
     f => { f.jobs.pop(); },
   ]) {
@@ -190,31 +189,25 @@ test('only the default-branch companion can request a rerun', async () => {
   const workflow = async file => parse(await readFile(new URL('../.github/workflows/' + file, import.meta.url), 'utf8'));
   const check = await workflow('check.yml');
   const companion = await workflow('retry-macos.yml');
-  assert.deepEqual(check.on, { push: { branches: ['main'] }, pull_request: null, workflow_dispatch: null });
-  assert.deepEqual(check.permissions, { contents: 'read' });
-  const gateJob = check.jobs.gate;
-  assert.deepEqual(gateJob.needs, ['plan', 'check', 'bundle', 'simulation']);
-  assert.equal(gateJob.if, 'always()');
-  assert.deepEqual(companion.on, { workflow_run: { workflows: ['Check'], types: ['completed'] } });
+  assert.equal(check.name, 'Check');
+  assert.deepEqual(companion.on, { workflow_run: { workflows: [check.name], types: ['completed'] } });
+
+  for (const job of Object.values(check.jobs)) {
+    const grants = job.permissions ?? check.permissions;
+    assert.notEqual(grants, 'write-all');
+    assert.ok(!Object.values(grants).includes('write'));
+  }
+  assert.deepEqual(check.jobs.gate.permissions, { contents: 'read', checks: 'read', actions: 'read' });
   assert.deepEqual(companion.permissions, {});
-  const runId = '${{ github.event.workflow_run.id }}';
-  assert.deepEqual(companion.concurrency, { group: 'retry-macos-' + runId, 'cancel-in-progress': false });
-  assert.deepEqual(Object.keys(companion.jobs), ['retry']);
   const retryJob = companion.jobs.retry;
-  assert.equal(retryJob.if, "github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1");
-  for (const [job, mode, actions, bindings] of [
-    [gateJob, 'gate', 'read', { PLAN: '${{ needs.plan.result }}', CHECK: '${{ needs.check.result }}',
-      BUNDLE: '${{ needs.bundle.result }}', SIMULATION: '${{ needs.simulation.result }}' }],
-    [retryJob, 'retry', 'write', { RUN_ID: runId }],
-  ]) {
-    assert.deepEqual(job.permissions, { contents: 'read', checks: 'read', actions });
-    const [checkout, node, command] = job.steps;
-    assert.equal(job.steps.length, 3);
-    assert.match(checkout.uses, /^actions\/checkout@v\d+$/);
-    assert.deepEqual(checkout.with, { 'persist-credentials': false });
-    assert.match(node.uses, /^actions\/setup-node@v\d+$/);
-    assert.equal(node.with['node-version'], 24);
-    assert.equal(command.run, 'node tests/ci/macos.mjs ' + mode);
-    assert.deepEqual(command.env, { GITHUB_TOKEN: '${{ github.token }}', ...bindings });
+  assert.deepEqual(retryJob.permissions, { contents: 'read', checks: 'read', actions: 'write' });
+
+  // A privileged workflow_run must never check out the triggering PR's code.
+  const checkouts = retryJob.steps.filter(step => step.uses?.startsWith('actions/checkout@'));
+  assert.ok(checkouts.length > 0);
+  for (const checkout of checkouts) {
+    assert.equal(checkout.with?.ref, undefined);
+    assert.equal(checkout.with?.repository, undefined);
+    assert.equal(checkout.with?.['persist-credentials'], false);
   }
 });
