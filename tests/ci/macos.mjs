@@ -126,7 +126,7 @@ async function missingLane(api, id, attempt) {
 function gateWithoutEvidence(needs, attempt) {
   if (needs.plan !== 'success' || needs.bundle !== 'success' || needs.simulation !== 'success') return 'fail';
   if (needs.check === 'success') return 'pass';
-  if (attempt !== 2 || !['failure', 'cancelled'].includes(needs.check)) return 'fail';
+  if (attempt !== 2 || !['failure', 'cancelled', 'abandoned'].includes(needs.check)) return 'fail';
 }
 
 const sameLane = (first, lane) => first !== undefined && first.name === lane.name && first.id !== lane.id;
