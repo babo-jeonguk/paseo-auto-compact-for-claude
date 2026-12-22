@@ -17,15 +17,16 @@ import { startModel } from '../simulation/model.mjs';
 import { hasExited, runCommand, spawnTracked, stopTree } from '../simulation/process-tree.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
 import { pause } from '../simulation/scope.mjs';
+import { PluginApprovalError } from '../simulation/ui.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
-import { adbRefused, allNodes, avdFor, nodeById, pillOf, systemDialog, uiTree } from './android-ui.mjs';
-import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, refusingProxy, remoteRevision, revisionOf,
+import { PACKAGE, adbRefused, allNodes, approvalFailed, approvalStep, avdFor, conversationMove, nodeById, pillOf, readable, ready, settleStep, started, systemDialog,
+  uiTree, watching } from './android-ui.mjs';
+import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, PLUGIN, refusingProxy, remoteRevision, revisionOf,
   SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
-const PACKAGE = 'sh.paseo';
 // The app's name, as the device's own dialogs give it.
 const APP_NAME = 'Paseo';
 const arg = parseOptions('android.mjs', [['--paseo', '0.16.2'], ['--to', 'main'], ['--apk', ''],
@@ -34,11 +35,14 @@ const arg = parseOptions('android.mjs', [['--paseo', '0.16.2'], ['--to', 'main']
   // Google's image for automated tests. The full image starts dozens of apps after a wiped boot, and on
   // two cores they stall, are killed and start again for the whole run.
   ['--system-image', 'system-images;android-34;google_atd;x86_64'], ['--avd-home', join(tmpdir(), 'auto-compact-e2e-avd')],
-  ['--port', '5584'], ['--claude', ''], ['--tools', simulation],
+  // Whether the first connection must show Paseo's plugin approval sheet (0.19 and later) or may show none.
+  ['--expect-plugin-approval', 'optional'], ['--port', '5584'], ['--claude', ''], ['--tools', simulation],
   ['--report-dir', join(resolve(here, '../..'), 'test-results', 'e2e')]],
   [['--apk', 'the Paseo Android APK of the same version, paseo-v<version>-android.apk']]);
 const [TO, SOURCE, PASEO] = [arg('--to'), arg('--source'), arg('--paseo')];
 const apk = resolve(arg('--apk')), sdk = resolve(arg('--sdk')), avdHome = resolve(arg('--avd-home'));
+const EXPECT_APPROVAL = arg('--expect-plugin-approval');
+assert(['optional', 'required'].includes(EXPECT_APPROVAL), '--expect-plugin-approval takes optional or required (see README.md)');
 const serial = `emulator-${arg('--port')}`;
 const AVD = avdFor(arg('--system-image'));
 
@@ -66,20 +70,13 @@ const EMULATOR_STOP_MS = 2 * EMULATOR_GRACE_MS;
 // How long reaching the conversation may take from whatever the app shows: its
 // start, its connection to the daemon, and the taps in between.
 const NAVIGATE_MS = 3 * MINUTE_MS;
-// How long the conversation's pill must stay on screen, with the drawer closed,
-// before the conversation counts as open: after a restart the app can show the
-// last conversation briefly and then move to a new chat.
-const PILL_HOLD_MS = 8 * SECOND_MS;
-// How long a selected conversation may take to show its pill on the emulator
-// before the drawer is opened again.
-const SELECT_SETTLE_MS = 30 * SECOND_MS;
 // How long an element of the app or the plugin may take to appear.
 const SCREEN_MS = 2 * MINUTE_MS;
 // How long a tapped pill may take to show its popover before the run taps it once
 // more. The popover shows by the first screen read after a tap that lands; a
 // later one would be closed by the second tap, which the screen wait then reports.
 const POPOVER_MS = 20 * SECOND_MS;
-// How long the app may take to connect to the daemon after it starts.
+// How long the app may take, from when it may connect, to connect to the daemon and settle (`settleStep`).
 const CONNECT_MS = 3 * MINUTE_MS;
 // How long a compaction started on the device may take to its recorded
 // outcome: a native compaction, reached through the device's slower client.
@@ -92,7 +89,7 @@ const VERSION_MS = 30 * SECOND_MS;
 // A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
 const DAEMON_READY_MS = 4 * MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
-const extra = { to: TO, source: SOURCE, apk, systemDialogs: [], pillRetaps: [], blocked: [],
+const extra = { to: TO, source: SOURCE, apk, systemDialogs: [], pluginApprovals: [], pillRetaps: [], blocked: [],
   model: 'synthetic-loopback; no paid model requests', requests: [] };
 const NOTIFICATIONS = 'android.permission.POST_NOTIFICATIONS';
 // What setup starts, which the checks use.
@@ -159,23 +156,57 @@ async function bootEmulator(root, signal) {
 }
 
 // ---- UI through uiautomator -------------------------------------------------------------------
-// What the device shows, as uiautomator's tree, or null when that was the system's own error dialog:
-// a busy device reports its own apps as stalled or crashed over whatever the app shows. The dialog is
-// answered and then its title kept in `systemDialogs`; one whose answer the device refused is read
-// again. A crash of the Paseo app itself fails the check.
+// What is known of the app since it was last started (`started`); `launch` replaces it.
+let app = started('connect', EXPECT_APPROVAL, clock.now());
+// What the device shows, as uiautomator's tree, or null when that was no ordinary screen: the system's
+// own error dialog, since a busy device reports its own apps as stalled or crashed over whatever the
+// app shows, or Paseo's plugin approval sheet. Either is answered here, before anything behind it is
+// tapped. Nor is anything the app shows ordinary before its start settled (`readable`), whichever wait reads it. A dialog's title is kept in `systemDialogs` once it is answered; one whose answer the device
+// refused is read again. A crash of the Paseo app itself, or an approval that fails, fails the check.
 async function screen(signal) {
   const tree = uiTree(await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty'], { signal }));
   const dialog = systemDialog(tree, APP_NAME);
-  if (!dialog) return tree;
-  await press(dialog.answer, signal);
-  extra.systemDialogs.push(dialog.title);
-  return null;
+  if (dialog) {
+    await press(dialog.answer, signal);
+    extra.systemDialogs.push(dialog.title);
+    return null;
+  }
+  const step = approvalStep(app.approval, tree, { subject: state.subject, now: clock.now() });
+  app.approval = step.state;
+  if (step.kind === 'allow') {
+    try {
+      await press(step.node, signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      throw new PluginApprovalError(error);
+    }
+    app.approval = { ...step.state, allowed: true };
+    extra.pluginApprovals.push({ launch: app.launch, pluginId: state.subject.plugin, serverId: state.subject.host, outcome: 'tap-accepted' });
+  }
+  if (step.kind === 'cleared') {
+    app.approved = true;
+    extra.pluginApprovals.at(-1).outcome = 'sheet-cleared';
+  }
+  if (step.kind !== 'absent' && step.kind !== 'cleared') return null;
+  app = settleStep(app, tree, { pill: PILL_TITLE, now: clock.now() });
+  return readable(app, tree) ? tree : null;
+}
+// Runs `look(read, signal)` until it gives something; `read()` is one read of the screen. A wait that
+// ends while the approval is due is that approval's failure (`approvalFailed`).
+async function watch(look, what, signal, timeout) {
+  try {
+    return await waitFor(attempt => look(() => screen(attempt.signal), attempt.signal), what, timeout,
+      { ...fixture.waits, signal, retry: adbRefused });
+  } catch (error) {
+    if (error instanceof WaitTimedOut && approvalFailed(app)) throw new PluginApprovalError(error);
+    throw error;
+  }
 }
 // The first node `pick` chooses from the screen, once one is there.
-const find = (pick, what, signal, timeout = SCREEN_MS) => waitFor(async attempt => {
-  const tree = await screen(attempt.signal);
+const find = (pick, what, signal, timeout = SCREEN_MS) => watch(async read => {
+  const tree = await read();
   return tree && pick(tree);
-}, what, timeout, { ...fixture.waits, signal, retry: adbRefused });
+}, what, signal, timeout);
 const press = (node, signal) => shell(signal, 'input', 'tap', String(node.x), String(node.y));
 const tap = async (pick, what, signal) => press(await find(pick, what, signal), signal);
 // A node by its visible text or its accessibility description: Paseo's own screens.
@@ -208,41 +239,41 @@ async function type(label, value, signal) {
 }
 const shot = async (name, signal) =>
   writeFile(join(reportDir, `${name}.png`), await adb(['exec-out', 'screencap', '-p'], { signal, encoding: 'buffer' }));
-const launch = signal => shell(signal, 'monkey', '-p', PACKAGE, '-c', 'android.intent.category.LAUNCHER', '1');
-// Reach the conversation from whatever the app shows: it may reopen it, show a new chat, or leave
-// the drawer over an already selected conversation. After a restart the app can show the last
-// conversation briefly and then move to a new chat, so require the view to hold.
-// The drawer lists "New workspace" with "Schedules"; a home screen can show "New workspace" alone.
-// Never press Back: on the home screen it leaves the app.
-const openConversation = signal => { let since = 0, tries = 0, selectedAt = 0; return waitFor(async attempt => {
-  // Only reads in a row that show the pill hold: whatever else this one ends in starts the hold over.
-  const held = since;
-  since = 0;
-  const tree = await screen(attempt.signal);
-  if (!tree) return null;
-  const list = [...allNodes(tree)];
-  if (list.length && !list.some(n => n.pkg === PACKAGE)) { await launch(attempt.signal); selectedAt = clock.now(); return null; }
-  const label = value => list.some(n => n.text === value || n.desc === value);
-  const drawer = label('New workspace') && label('Schedules');
-  if (pill(tree) && !drawer) { since = held || clock.now(); return clock.now() - since >= PILL_HOLD_MS; }
-  if (!drawer && clock.now() - selectedAt < SELECT_SETTLE_MS) return null;
-  if (drawer) {
-    const conversation = list.find(n => /^Auto Compact simulation/.test(n.desc) || n.text === 'Auto Compact simulation');
-    // Alternate: select the conversation, and if the drawer stays over it, close the drawer.
-    if (conversation && tries++ % 2 === 0) {
-      await press(conversation, attempt.signal);
-      selectedAt = clock.now();
-    } else {
-      const close = list.find(n => /^Close (menu|sidebar)$/.test(n.desc));
-      if (close) await press(close, attempt.signal);
+// Starts the app as `start`, which replaces all that is known of the app before it.
+async function launch(start, signal) {
+  app = start;
+  await shell(signal, 'monkey', '-p', PACKAGE, '-c', 'android.intent.category.LAUNCHER', '1');
+}
+// Starts the app again. It connects by itself to the host it keeps, and keeps the answer it was given, so
+// it normally asks no more.
+const reopen = signal => launch(watching(started('reopen', 'optional', clock.now())), signal);
+// Waits until the app's start has settled.
+const settled = signal => watch(async read => {
+  await read();
+  return ready(app);
+}, `the app settled after its ${app.launch}`, signal, CONNECT_MS);
+// Reach the conversation from whatever the app shows: it may reopen it, show a new chat, or leave the
+// drawer over an already selected conversation (`conversationMove`).
+async function openConversation(signal) {
+  app.route = null;
+  const move = (from, tree) => conversationMove(from, tree, { row: state.row, pill: PILL_TITLE, now: clock.now(), launchedAt: app.launchedAt });
+  await watch(async (read, attempt) => {
+    // Until this read and its move succeed, it counts as one that showed no ordinary screen.
+    const before = app.route;
+    app.route = move(before, null).state;
+    const step = move(before, await read());
+    if (step.kind === 'launch') {
+      // The new start begins its own way, and nothing is read from it before it settled.
+      await reopen(attempt);
+      return false;
     }
-    await pause(DRAWER_SETTLE_MS, { clock, signal: attempt.signal });
-  } else {
-    const menu = list.find(n => n.desc === 'Open menu');
-    if (menu) await press(menu, attempt.signal);
-  }
-  return null;
-}, 'the conversation with the plugin pill', NAVIGATE_MS, { ...fixture.waits, signal, retry: adbRefused }); };
+    if (step.kind === 'back') await shell(attempt, 'input', 'keyevent', 'KEYCODE_BACK');
+    if (step.kind === 'tap') await press(step.node, attempt);
+    app.route = step.state;
+    if (step.kind === 'back' || step.kind === 'tap') await pause(DRAWER_SETTLE_MS, { clock, signal: attempt });
+    return step.kind === 'done';
+  }, 'the conversation with the plugin pill', signal, NAVIGATE_MS);
+}
 
 // ---- checks -------------------------------------------------------------------------------------
 const state = {};
@@ -253,7 +284,9 @@ const checks = [
     extra.revision = revisionOf(info);
     const expected = await remoteRevision(harness, SOURCE, TO);
     if (expected) assert.equal(extra.revision, expected);
-    state.id = await fixture.agent();
+    state.id = await fixture.agent(undefined, { ownWorkspace: true });
+    state.row = fixture.workspaceRow(state.id);
+    state.subject = { plugin: PLUGIN, host: fixture.client.getLastServerInfoMessage().serverId };
     await fixture.turn(state.id, 'ANDROID_READY: reply without tools.');
     await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'reservation', STEP_MS, fixture.waits);
     state.sessionId = (await fixture.refresh(state.id)).persistence.sessionId;
@@ -272,12 +305,15 @@ const checks = [
     // The device's 127.0.0.1:<port> reaches this host's daemon; the daemon sees a loopback client.
     const port = fixture.target.split(':').at(-1);
     await adb(['reverse', `tcp:${port}`, `tcp:${port}`], { signal });
-    await launch(signal);
+    await launch(started('connect', EXPECT_APPROVAL, clock.now()), signal);
     await tap(labelled('Direct connection'), 'Direct connection', signal);
     await type('Host', '127.0.0.1', signal);
     await type('Port', port, signal);
-    await tap(labelled('Connect'), 'Connect', signal);
-    await find(labelled('Open menu'), 'the connected app', signal, CONNECT_MS);
+    const connect = await find(labelled('Connect'), 'Connect', signal);
+    // The app may connect from this tap on, and is not acted on again until it settled.
+    app = watching(app);
+    await press(connect, signal);
+    await settled(signal);
     await openConversation(signal);
     await shot('connected', signal);
   } },
@@ -326,8 +362,8 @@ const checks = [
     // Like the OS killing the app: its in-memory submission state is gone; the daemon's record remains.
     const requests = model.count;
     await shell(signal, 'am', 'force-stop', PACKAGE);
-    await launch(signal);
-    await find(labelled('Open menu'), 'the reconnected app', signal, CONNECT_MS);
+    await reopen(signal);
+    await settled(signal);
     await openConversation(signal);
     await openPopover('the plugin pill after restart', signal);
     await find(lastCompaction, 'the last compaction after restart', signal);

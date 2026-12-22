@@ -1,0 +1,411 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+<node class="android.widget.FrameLayout" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.widget.LinearLayout" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.widget.FrameLayout" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node resource-id="sh.paseo:id/action_bar_root" class="android.widget.LinearLayout" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node resource-id="android:id/content" class="android.widget.FrameLayout" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.widget.FrameLayout" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]" />
+<node class="android.widget.LinearLayout" package="sh.paseo" bounds="[0,0][1080,2400]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]" />
+<node resource-id="compact-shell" class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.widget.ScrollView" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.widget.ScrollView" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node resource-id="workspace-deck-entry-srv_m323b0faaNue:wks_81643649eb3d7595" class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]" />
+<node resource-id="composer-viewport" class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2085]">
+<node resource-id="composer-dock-content" class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2085]">
+<node NAF="true" class="android.view.ViewGroup" package="sh.paseo" clickable="true" bounds="[0,0][1080,2085]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2085]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2085]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2085]" />
+<node resource-id="agent-chat-scroll" class="android.widget.ScrollView" package="sh.paseo" bounds="[0,0][1080,2085]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2085]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[32,296][1049,380]">
+<node resource-id="older-history-slot" class="android.view.ViewGroup" package="sh.paseo" bounds="[32,296][1049,380]" />
+</node>
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[32,380][1049,1386]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[32,1386][1049,1801]">
+<node resource-id="user-message" class="android.view.ViewGroup" package="sh.paseo" bounds="[53,1386][1028,1611]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[242,1386][1028,1611]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[242,1386][1028,1527]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[284,1428][986,1485]">
+<node text="ANDROID_READY: reply without tools." class="android.widget.TextView" package="sh.paseo" bounds="[284,1428][986,1485]" />
+</node>
+<node resource-id="user-message-trailing-row" class="android.view.ViewGroup" package="sh.paseo" bounds="[745,1548][1028,1611]" />
+<node text="3:19 AM" resource-id="user-message-timestamp" class="android.widget.TextView" package="sh.paseo" bounds="[745,1556][876,1603]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[897,1548][960,1611]">
+<node resource-id="rewind-menu-trigger" class="android.widget.Button" package="sh.paseo" content-desc="Rewind to this message" clickable="true" bounds="[897,1548][960,1611]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[908,1559][950,1601]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[915,1566][943,1594]">
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[915,1566][924,1584]" />
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[915,1574][943,1594]" />
+</node>
+</node>
+</node>
+</node>
+<node class="android.widget.Button" package="sh.paseo" content-desc="Copy message" clickable="true" bounds="[981,1551][1028,1608]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[992,1562][1028,1599]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[995,1565][1026,1596]">
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[995,1565][1017,1587]" />
+<node class="com.horcrux.svg.RectView" package="sh.paseo" bounds="[1004,1574][1026,1596]" />
+</node>
+</node>
+</node>
+</node>
+<node resource-id="assistant-message" class="android.view.ViewGroup" package="sh.paseo" bounds="[53,1653][1028,1801]" />
+<node class="android.widget.FrameLayout" package="sh.paseo" bounds="[53,1685][1028,1801]">
+<node class="android.widget.TextView" package="sh.paseo" bounds="[53,1685][1028,1801]">
+<node text="SIMULATION_REPLY_1: synthetic summary; no tools or files changed." class="android.view.View" package="sh.paseo" content-desc="SIMULATION_REPLY_1: synthetic summary; no tools or files changed." bounds="[53,1685][1023,1801]" />
+</node>
+</node>
+</node>
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[32,1801][1049,2085]">
+<node resource-id="turn-footer" class="android.view.ViewGroup" package="sh.paseo" bounds="[32,1854][1049,2001]" />
+<node class="android.widget.Button" package="sh.paseo" content-desc="Copy turn" clickable="true" bounds="[43,1857][101,1915]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[54,1868][90,1904]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[57,1871][87,1901]">
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[57,1871][79,1893]" />
+<node class="com.horcrux.svg.RectView" package="sh.paseo" bounds="[66,1880][87,1901]" />
+</node>
+</node>
+</node>
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[121,1857][179,1915]">
+<node resource-id="assistant-fork-menu-trigger" class="android.widget.Button" package="sh.paseo" content-desc="Fork chat from here" clickable="true" bounds="[121,1857][179,1915]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[132,1868][169,1904]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[137,1872][164,1901]">
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[137,1872][151,1901]" />
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[137,1872][145,1880]" />
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[155,1872][164,1882]" />
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[156,1872][164,1880]" />
+</node>
+</node>
+</node>
+</node>
+<node resource-id="turn-metrics-trigger" class="android.widget.Button" package="sh.paseo" content-desc="Turn stats" clickable="true" bounds="[200,1857][257,1915]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[211,1868][248,1904]" />
+</node>
+<node class="android.widget.Button" package="sh.paseo" content-desc="Worked for 1s, ended 3:19 AM" clickable="true" bounds="[279,1854][1029,1917]">
+<node text="Worked for 1s" resource-id="turn-footer-timing-label" class="android.widget.TextView" package="sh.paseo" bounds="[279,1862][1029,1909]" />
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,2085][1080,2400]">
+<node resource-id="composer-viewport-content" class="android.view.ViewGroup" package="sh.paseo" bounds="[0,2085][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[42,2085][1038,2358]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[42,2085][1038,2358]">
+<node resource-id="message-input-root" class="android.view.ViewGroup" package="sh.paseo" bounds="[42,2085][1038,2358]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[42,2085][1038,2358]">
+<node text="Message, @files, /commands" class="android.widget.EditText" package="sh.paseo" content-desc="Message agent..." clickable="true" bounds="[87,2119][995,2198]" />
+<node resource-id="message-input-attach-button" class="android.widget.Button" package="sh.paseo" content-desc="Add attachment" clickable="true" bounds="[57,2240][151,2334]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[57,2240][151,2334]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[78,2261][130,2313]" />
+</node>
+</node>
+<node resource-id="agent-controls-toolbar" class="android.view.ViewGroup" package="sh.paseo" bounds="[146,2240][715,2334]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[146,2240][715,2334]">
+<node resource-id="combined-model-selector" class="android.widget.Button" package="sh.paseo" content-desc="Select model (Sonnet 4.6 1M)" clickable="true" bounds="[146,2240][603,2334]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[167,2261][220,2313]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[167,2261][220,2313]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[167,2261][219,2313]">
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[167,2261][219,2313]" />
+</node>
+</node>
+</node>
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[230,2260][488,2314]">
+<node text="Sonnet 4.6 1M" resource-id="combined-model-selector-model-label" class="android.widget.TextView" package="sh.paseo" bounds="[230,2260][488,2314]" />
+</node>
+<node text="High" resource-id="combined-model-selector-thinking-label" class="android.widget.TextView" package="sh.paseo" bounds="[498,2260][581,2314]" />
+</node>
+</node>
+</node>
+<node resource-id="context-window-meter" class="android.widget.Button" package="sh.paseo" content-desc="Context window 50% used" clickable="true" bounds="[715,2240][810,2334]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[739,2264][786,2311]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[741,2266][783,2309]">
+<node class="com.horcrux.svg.CircleView" package="sh.paseo" bounds="[741,2266][783,2308]" />
+<node class="com.horcrux.svg.CircleView" package="sh.paseo" bounds="[741,2266][783,2308]" />
+</node>
+</node>
+</node>
+<node class="android.widget.Button" package="sh.paseo" content-desc="Start dictation" clickable="true" bounds="[810,2240][904,2334]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[831,2261][883,2313]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[841,2265][872,2302]">
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[841,2282][872,2302]" />
+<node class="com.horcrux.svg.RectView" package="sh.paseo" bounds="[850,2265][863,2294]" />
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[857,2302][857,2309]" />
+</node>
+</node>
+</node>
+<node class="android.widget.Button" package="sh.paseo" content-desc="Enable Voice mode" clickable="true" bounds="[920,2240][1014,2334]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[920,2240][1014,2334]" />
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[941,2261][993,2313]" />
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,422]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[0,0][1080,422]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[0,0][1080,422]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][0,0]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][0,0]" />
+</node>
+<node class="com.horcrux.svg.RectView" package="sh.paseo" bounds="[0,0][1080,422]" />
+</node>
+</node>
+</node>
+<node resource-id="floating-header" class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,296]">
+<node resource-id="menu-button" class="android.widget.Button" package="sh.paseo" content-desc="Close menu" clickable="true" bounds="[32,165][147,280]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[69,207][111,238]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[69,207][111,211]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[69,221][111,224]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[69,235][90,238]" />
+</node>
+</node>
+<node text="Auto Compact simulation" resource-id="workspace-header-title" class="android.widget.TextView" package="sh.paseo" bounds="[169,170][682,224]" />
+<node text="Auto Compact android 한글 JewSu5" resource-id="workspace-header-subtitle" class="android.widget.TextView" package="sh.paseo" bounds="[169,224][610,275]" />
+<node text="·" class="android.widget.TextView" package="sh.paseo" bounds="[625,226][634,273]" />
+<node resource-id="host-badge-srv_m323b0faaNue" class="android.view.ViewGroup" package="sh.paseo" content-desc="localhost" bounds="[651,229][682,271]" />
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[651,234][682,265]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[653,237][679,256]">
+<node class="com.horcrux.svg.RectView" package="sh.paseo" bounds="[653,237][679,256]" />
+<node class="com.horcrux.svg.LineView" package="sh.paseo" bounds="[661,261][672,261]" />
+<node class="com.horcrux.svg.LineView" package="sh.paseo" bounds="[666,255][666,261]" />
+</node>
+</node>
+<node resource-id="workspace-tab-switcher-trigger" class="android.widget.Button" package="sh.paseo" content-desc="Switch tabs (1 open)" clickable="true" bounds="[703,165][819,280]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[740,202][782,244]" />
+<node text="1" class="android.widget.TextView" package="sh.paseo" bounds="[753,207][769,239]" />
+</node>
+<node resource-id="workspace-header-menu-trigger" class="android.widget.Button" package="sh.paseo" content-desc="Workspace actions" clickable="true" bounds="[819,165][934,280]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[851,197][904,250]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[859,221][895,226]">
+<node class="com.horcrux.svg.CircleView" package="sh.paseo" bounds="[859,221][864,226]" />
+<node class="com.horcrux.svg.CircleView" package="sh.paseo" bounds="[875,221][880,226]" />
+<node class="com.horcrux.svg.CircleView" package="sh.paseo" bounds="[890,221][895,226]" />
+</node>
+</node>
+</node>
+<node resource-id="workspace-explorer-toggle" class="android.widget.Button" package="sh.paseo" content-desc="Open Explorer sidebar" clickable="true" bounds="[934,165][1050,280]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[966,197][1018,250]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[972,204][1011,243]">
+<node class="com.horcrux.svg.RectView" package="sh.paseo" bounds="[972,204][1011,243]" />
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[998,204][998,243]" />
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+<node resource-id="leading-region-slot" class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node NAF="true" resource-id="agent-list-backdrop" class="android.view.ViewGroup" package="sh.paseo" clickable="true" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]" />
+</node>
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]" />
+<node resource-id="sidebar-floating-controls" class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][1080,2400]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,128][1080,2400]">
+<node resource-id="sidebar-project-workspace-list-scroll" class="android.widget.ScrollView" package="sh.paseo" bounds="[0,128][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,128][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,128][1080,2400]">
+<node resource-id="sidebar-phone-logo" class="android.view.ViewGroup" package="sh.paseo" bounds="[39,183][270,241]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[39,183][270,241]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[44,188][269,236]">
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[44,188][91,236]" />
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[131,195][269,232]" />
+</node>
+</node>
+</node>
+<node resource-id="sidebar-phone-top-capsule" class="android.view.ViewGroup" package="sh.paseo" bounds="[807,149][1038,275]" />
+<node resource-id="sidebar-display-preferences-menu" class="android.widget.Button" package="sh.paseo" content-desc="Display preferences" clickable="true" bounds="[818,160][923,265]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[839,181][902,244]" />
+</node>
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[923,160][1028,265]">
+<node resource-id="sidebar-hosts-trigger" class="android.widget.Button" package="sh.paseo" content-desc="Hosts" clickable="true" bounds="[923,160][1028,265]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[944,181][1007,244]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[949,186][1002,239]">
+<node class="com.horcrux.svg.RectView" package="sh.paseo" bounds="[949,186][1002,207]" />
+<node class="com.horcrux.svg.LineView" package="sh.paseo" bounds="[959,196][960,196]" />
+<node class="com.horcrux.svg.RectView" package="sh.paseo" bounds="[949,217][1002,238]" />
+<node class="com.horcrux.svg.LineView" package="sh.paseo" bounds="[959,228][960,228]" />
+</node>
+</node>
+</node>
+</node>
+<node resource-id="sidebar-workspaces-section-header" class="android.widget.Button" package="sh.paseo" content-desc="Workspaces" clickable="true" bounds="[0,280][1080,375]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[42,322][1028,364]">
+<node text="Workspaces" resource-id="sidebar-workspaces-section-header-title" class="android.widget.TextView" package="sh.paseo" bounds="[42,322][234,364]" />
+<node resource-id="sidebar-workspaces-section-header-chevron" class="android.view.ViewGroup" package="sh.paseo" bounds="[255,328][292,364]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[255,328][292,364]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[264,341][283,351]">
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[264,341][283,351]" />
+</node>
+</node>
+</node>
+</node>
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[21,375][1059,653]">
+<node resource-id="sidebar-project-list" class="android.widget.ScrollView" package="sh.paseo" bounds="[21,375][1059,653]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[21,375][1059,653]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[21,375][1059,653]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[21,375][1059,653]">
+<node class="android.view.ViewGroup" package="sh.paseo" content-desc="Auto Compact android 한글 JewSu5" bounds="[21,375][1059,653]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[21,375][1059,496]">
+<node resource-id="sidebar-project-row-host:srv_m323b0faaNue:/tmp/Auto Compact android 한글 JewSu5" class="android.widget.Button" package="sh.paseo" content-desc="A, Auto Compact android 한글 JewSu5" clickable="true" bounds="[21,375][1059,490]">
+<node resource-id="project-icon-only" class="android.view.ViewGroup" package="sh.paseo" bounds="[42,407][95,460]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[42,407][95,460]" />
+<node text="A" class="android.widget.TextView" package="sh.paseo" bounds="[60,416][76,449]" />
+<node text="Auto Compact android 한글 JewSu5" class="android.widget.TextView" package="sh.paseo" bounds="[116,412][674,454]" />
+<node resource-id="sidebar-project-chevron-host:srv_m323b0faaNue:/tmp/Auto Compact android 한글 JewSu5" class="android.view.ViewGroup" package="sh.paseo" bounds="[695,418][731,455]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[695,418][731,455]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[704,432][723,442]">
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[704,432][723,442]" />
+</node>
+</node>
+</node>
+<node resource-id="sidebar-project-new-worktree-host:srv_m323b0faaNue:/tmp/Auto Compact android 한글 JewSu5" class="android.widget.Button" package="sh.paseo" content-desc="Create a new workspace for Auto Compact android 한글 JewSu5" clickable="true" bounds="[965,375][1059,490]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[1003,413][1042,452]" />
+</node>
+</node>
+</node>
+<node resource-id="sidebar-workspace-list-host:srv_m323b0faaNue:/tmp/Auto Compact android 한글 JewSu5" class="android.view.ViewGroup" package="sh.paseo" bounds="[21,496][1059,616]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[21,496][1059,616]">
+<node resource-id="sidebar-workspace-row-srv_m323b0faaNue:wks_81643649eb3d7595" class="android.widget.Button" package="sh.paseo" content-desc="Auto Compact simulation" clickable="true" bounds="[21,496][1059,611]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[21,496][1059,611]">
+<node class="android.widget.LinearLayout" package="sh.paseo" bounds="[21,496][1059,611]" />
+</node>
+<node resource-id="workspace-status-indicator-done" class="android.view.ViewGroup" package="sh.paseo" bounds="[42,527][95,579]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[60,545][76,561]" />
+<node text="Auto Compact simulation" resource-id="sidebar-workspace-title-srv_m323b0faaNue:wks_81643649eb3d7595" class="android.widget.TextView" package="sh.paseo" bounds="[116,527][961,580]" />
+<node resource-id="sidebar-workspace-kebab-srv_m323b0faaNue:wks_81643649eb3d7595" class="android.widget.Button" package="sh.paseo" content-desc="Workspace actions" clickable="true" bounds="[981,511][1059,595]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[999,529][1046,577]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[1020,537][1024,569]">
+<node class="com.horcrux.svg.CircleView" package="sh.paseo" bounds="[1020,537][1024,541]" />
+<node class="com.horcrux.svg.CircleView" package="sh.paseo" bounds="[1020,551][1024,555]" />
+<node class="com.horcrux.svg.CircleView" package="sh.paseo" bounds="[1020,564][1024,568]" />
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,2117][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,2117][1080,2400]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[0,2117][1080,2400]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[0,2117][1080,2400]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][0,0]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[0,0][0,0]" />
+</node>
+<node class="com.horcrux.svg.RectView" package="sh.paseo" bounds="[0,2117][1080,2400]" />
+</node>
+</node>
+</node>
+</node>
+<node resource-id="floating-pill-stack" class="android.view.ViewGroup" package="sh.paseo" bounds="[243,2085][1038,2211]" />
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[42,2243][378,2369]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[42,2243][378,2369]" />
+<node resource-id="sidebar-search" class="android.widget.Button" package="sh.paseo" content-desc="Search" clickable="true" bounds="[53,2254][158,2359]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[74,2275][137,2338]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[81,2282][129,2330]">
+<node class="com.horcrux.svg.CircleView" package="sh.paseo" bounds="[81,2282][123,2324]" />
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[117,2318][129,2330]" />
+</node>
+</node>
+</node>
+<node resource-id="sidebar-settings" class="android.widget.Button" package="sh.paseo" content-desc="Settings" clickable="true" bounds="[158,2254][263,2359]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[179,2275][242,2338]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[184,2279][236,2333]">
+<node class="com.horcrux.svg.PathView" package="sh.paseo" bounds="[184,2279][236,2333]" />
+<node class="com.horcrux.svg.CircleView" package="sh.paseo" bounds="[202,2298][218,2314]" />
+</node>
+</node>
+</node>
+<node resource-id="sidebar-more" class="android.widget.Button" package="sh.paseo" content-desc="More" clickable="true" bounds="[263,2254][368,2359]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[284,2275][347,2338]">
+<node class="com.horcrux.svg.GroupView" package="sh.paseo" bounds="[294,2303][336,2309]">
+<node class="com.horcrux.svg.CircleView" package="sh.paseo" bounds="[294,2303][300,2309]" />
+<node class="com.horcrux.svg.CircleView" package="sh.paseo" bounds="[312,2303][318,2309]" />
+<node class="com.horcrux.svg.CircleView" package="sh.paseo" bounds="[331,2303][337,2309]" />
+</node>
+</node>
+</node>
+</node>
+<node resource-id="sidebar-global-new-workspace" class="android.widget.Button" package="sh.paseo" content-desc="New workspace" clickable="true" bounds="[912,2243][1038,2369]">
+<node class="android.view.ViewGroup" package="sh.paseo" bounds="[944,2275][1007,2338]">
+<node class="com.horcrux.svg.SvgView" package="sh.paseo" bounds="[944,2275][1007,2338]" />
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</node>
+</hierarchy>UI hierchary dumped to: /dev/tty
