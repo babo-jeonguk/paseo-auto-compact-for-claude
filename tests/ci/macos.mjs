@@ -88,3 +88,8 @@ if (import.meta.main) {
     }
   } else process.exitCode = 1;
 }
+
+export class InvalidEvidence extends Error {}
+export async function runCommand(_mode, _env, _api, _log, _summary) {
+  throw new InvalidEvidence('Not implemented');
+}
