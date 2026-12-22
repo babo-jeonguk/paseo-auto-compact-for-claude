@@ -1,10 +1,15 @@
 import { appendFile } from 'node:fs/promises';
 import { isRecord } from '../../shared/records.ts';
+import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
+import { realClock } from '../simulation/real-clock.mjs';
 
 // A manually cancelled queued job can also have no runner and no steps.
 // GitHub supplies the hosted capacity reason only in the check annotation.
 const notAcquired = 'The job was not acquired by Runner of type hosted even after multiple attempts';
 const maxAnnotationPages = 50;
+const REQUEST_TIMEOUT_MS = 10 * SECOND_MS;
+// All of a command's requests together, well inside its job's five minutes.
+const COMMAND_TIMEOUT_MS = MINUTE_MS;
 const macName = /^check \(macos-latest, \d+\.\d+\.\d+\)$/;
 const workflowPath = '.github/workflows/check.yml';
 
@@ -121,12 +126,14 @@ function onlyMacMissing({ jobs }, mac, attempt) {
     (job.status === 'completed' && job.conclusion === 'success'));
 }
 
+// Decides only once every page was read.
 async function wasNotAcquired(api, mac) {
+  let found = false;
   for (let page = 1; page <= maxAnnotationPages; page++) {
     const path = `check-runs/${mac.id}/annotations?per_page=100&page=${page}`;
     const notes = validateAnnotations(await api(path), path);
-    if (notes.some(note => note.level === 'failure' && note.message === notAcquired)) return true;
-    if (notes.length < 100) return false;
+    found ||= notes.some(note => note.level === 'failure' && note.message === notAcquired);
+    if (notes.length < 100) return found;
   }
   return false;
 }
@@ -193,13 +200,30 @@ class GitHubRequestFailed extends Error {
   }
 }
 
-async function github(path, method = 'GET') {
-  const { GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_TOKEN } = process.env;
-  const response = await fetch(`${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/${path}`, {
-    method, redirect: 'error', headers: { Authorization: `Bearer ${GITHUB_TOKEN}` },
-  });
-  if (!response.ok) throw new GitHubRequestFailed(path, response.status);
-  if (method === 'GET') return response.json();
+class GitHubRequestTimedOut extends Error {
+  constructor(path) {
+    super(`GitHub did not answer ${path} in time`);
+    this.path = path;
+  }
+}
+
+function githubApi(clock) {
+  const deadline = clock.now() + COMMAND_TIMEOUT_MS;
+  return async (path, method = 'GET') => {
+    const { GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_TOKEN } = process.env;
+    const stop = new AbortController();
+    const timer = clock.setTimeout(() => stop.abort(new GitHubRequestTimedOut(path)),
+      Math.min(REQUEST_TIMEOUT_MS, Math.max(0, deadline - clock.now())));
+    try {
+      const response = await fetch(`${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/${path}`, {
+        method, redirect: 'error', headers: { Authorization: `Bearer ${GITHUB_TOKEN}` }, signal: stop.signal,
+      });
+      if (!response.ok) throw new GitHubRequestFailed(path, response.status);
+      if (method === 'GET') return await response.json();
+    } finally {
+      clock.clearTimeout(timer);
+    }
+  };
 }
 
 export async function runCommand(mode, env, api, log, summary) {
@@ -226,7 +250,7 @@ export async function runCommand(mode, env, api, log, summary) {
 
 if (import.meta.main) {
   const env = process.env;
-  process.exitCode = await runCommand(process.argv[2], env, github,
+  process.exitCode = await runCommand(process.argv[2], env, githubApi(realClock),
     line => console.log(line),
     text => appendFile(env.GITHUB_STEP_SUMMARY, text));
 }
