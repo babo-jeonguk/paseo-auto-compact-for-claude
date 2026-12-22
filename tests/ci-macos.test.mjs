@@ -113,6 +113,19 @@ test('the unassigned annotation counts on a later page', async () => {
   assert.equal(await retry(api, 42), true);
 });
 
+test('annotations that cannot be read to the end are no evidence, even after a match', async () => {
+  const f = fixture();
+  const full = Array.from({ length: 100 }, () => f.annotations[0]);
+  const paged = rest => (path, method) => {
+    const page = /^check-runs\/101\/annotations\?per_page=100&page=(\d+)$/.exec(path)?.[1];
+    return page === undefined ? f.api(path, method) : page === '1' ? full : rest;
+  };
+  await assert.rejects(retry(paged([null]), 42), InvalidEvidence);
+  assert.equal(await retry(paged(full), 42), false);
+  assert.deepEqual(f.posts, []);
+  assert.equal(await retry(paged([]), 42), true);
+});
+
 test('retry needs this run among the recent ones and no newer run, in any order', async () => {
   const f = fixture();
   f.recent.unshift({ id: 41, run_number: 6 });
