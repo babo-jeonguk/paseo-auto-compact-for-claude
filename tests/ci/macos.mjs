@@ -91,31 +91,37 @@ const eligibleRun = (run, id) =>
 
 const latestIsRun = (runs, id) => runs[0]?.id === id;
 
-function missingLaneCandidate(page, attempt) {
-  const { totalCount, jobs } = page;
+// The attempt's one macOS job, when it ended without ever getting a machine.
+function unassignedLane({ totalCount, jobs }, attempt) {
   if (jobs.length !== totalCount) return;
-  if (jobs.some(job => job.runAttempt !== attempt)) return;
   const lanes = jobs.filter(job => macName.test(job.name));
-  const gateJobs = jobs.filter(job => job.name === 'gate');
-  // The gate is still running on the second attempt.
-  if (lanes.length !== 1 || gateJobs.length !== 1) return;
-  const [gateJob] = gateJobs;
-  if (attempt === 1 && (gateJob.status !== 'completed' || gateJob.conclusion !== 'failure')) return;
-  if (attempt === 2 && (gateJob.status !== 'in_progress' || gateJob.conclusion !== null)) return;
-  if (jobs.some(job => job !== gateJob && job.status !== 'completed')) return;
+  if (lanes.length !== 1) return;
   const [mac] = lanes;
-  if (jobs.some(job => job !== mac && job !== gateJob && job.conclusion !== 'success')) return;
+  if (mac.runAttempt !== attempt || mac.status !== 'completed') return;
   if (mac.conclusion !== 'cancelled' || mac.runnerId !== 0 || mac.steps.length !== 0) return;
   return mac;
 }
 
+// Whether every job but macOS passed. The gate has failed by the time the retry
+// reads the first attempt, and is still running when it reads its own.
+function onlyMacMissing({ jobs }, mac, attempt) {
+  if (jobs.some(job => job.runAttempt !== attempt)) return false;
+  const gateJobs = jobs.filter(job => job.name === 'gate');
+  if (gateJobs.length !== 1) return false;
+  const [gateJob] = gateJobs;
+  const [status, conclusion] = attempt === 1 ? ['completed', 'failure'] : ['in_progress', null];
+  if (gateJob.status !== status || gateJob.conclusion !== conclusion) return false;
+  return jobs.every(job => job === mac || job === gateJob ||
+    (job.status === 'completed' && job.conclusion === 'success'));
+}
+
 const hasNotAcquired = messages => messages.includes(notAcquired);
 
-async function missingLane(api, id, attempt) {
+async function missingLane(api, id, attempt, { othersPassed }) {
   const jobsPath = `actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`;
   const page = validateAttemptJobs(await api(jobsPath), jobsPath);
-  const mac = missingLaneCandidate(page, attempt);
-  if (!mac) return;
+  const mac = unassignedLane(page, attempt);
+  if (!mac || (othersPassed && !onlyMacMissing(page, mac, attempt))) return;
   const notesPath = `check-runs/${mac.id}/annotations?per_page=100`;
   const messages = validateAnnotations(await api(notesPath), notesPath);
   return hasNotAcquired(messages) ? mac : undefined;
@@ -126,18 +132,19 @@ async function missingLane(api, id, attempt) {
 function gateWithoutEvidence(needs, attempt) {
   if (needs.plan !== 'success' || needs.bundle !== 'success' || needs.simulation !== 'success') return 'fail';
   if (needs.check === 'success') return 'pass';
-  if (attempt !== 2 || !['failure', 'cancelled', 'abandoned'].includes(needs.check)) return 'fail';
+  if (!(attempt >= 2) || !['failure', 'cancelled', 'abandoned'].includes(needs.check)) return 'fail';
 }
 
-const sameLane = (first, lane) => first !== undefined && first.name === lane.name && first.id !== lane.id;
+const sameLane = (previous, lane) => previous !== undefined && previous.name === lane.name && previous.id !== lane.id;
 
 export async function gate(api, id, attempt, needs) {
   const decided = gateWithoutEvidence(needs, attempt);
   if (decided !== undefined) return decided;
-  const lane = await missingLane(api, id, 2);
+  const lane = await missingLane(api, id, attempt, { othersPassed: true });
   if (!lane) return 'fail';
-  const first = await missingLane(api, id, 1);
-  return sameLane(first, lane) ? 'unverified' : 'fail';
+  // Other jobs that failed on the previous attempt have passed since.
+  const previous = await missingLane(api, id, attempt - 1, { othersPassed: false });
+  return sameLane(previous, lane) ? 'unverified' : 'fail';
 }
 
 async function eligible(api, id) {
@@ -152,7 +159,7 @@ async function eligible(api, id) {
 
 export async function retry(api, id) {
   if (!await eligible(api, id)) return false;
-  const lane = await missingLane(api, id, 1);
+  const lane = await missingLane(api, id, 1, { othersPassed: true });
   // Recheck after reading annotations in case a push or manual rerun intervened.
   if (!lane || !await eligible(api, id)) return false;
   await api(`actions/runs/${id}/rerun-failed-jobs`, 'POST');
@@ -189,7 +196,7 @@ export async function runCommand(mode, env, api, log, summary) {
     log(`Check gate: ${verdict}`);
     if (verdict === 'fail') return 1;
     if (verdict === 'unverified') {
-      const warning = 'macOS unverified. GitHub assigned no hosted runner on either attempt.';
+      const warning = 'macOS unverified. GitHub assigned no hosted runner on this attempt or the one before it.';
       log(`::warning::${warning}`);
       await summary(`${warning}\n`);
     }
