@@ -1,0 +1,213 @@
+import { readFile } from 'node:fs/promises';
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { parse } from 'yaml';
+import { gate, retry, InvalidEvidence, runCommand } from './ci/macos.mjs';
+
+const needs = { plan: 'success', check: 'cancelled', bundle: 'success', simulation: 'success' };
+function fixture() {
+  const run = { id: 42, run_attempt: 1, status: 'completed', conclusion: 'failure',
+    workflow_id: 9, head_branch: 'topic/a', event: 'pull_request', path: '.github/workflows/check.yml' };
+  const mac = attempt => ({ name: 'check (macos-latest, 0.21.1)', id: attempt + 100, run_attempt: attempt, status: 'completed',
+    conclusion: 'cancelled', runner_id: 0, steps: [] });
+  const first = mac(1);
+  const second = mac(2);
+  const jobs = [first, { name: 'gate', run_attempt: 1, status: 'completed', conclusion: 'failure' },
+    { name: 'bundle', run_attempt: 1, status: 'completed', conclusion: 'success' }];
+  const annotations = [{ message: 'The job was not acquired by Runner of type hosted even after multiple attempts' }];
+  const secondNotes = structuredClone(annotations);
+  const attempts = [
+    { total_count: 3, jobs },
+    { total_count: 2, jobs: [second, { name: 'gate', run_attempt: 2, status: 'in_progress', conclusion: null }] },
+  ];
+  const recent = [run];
+  const posts = [];
+  const api = async (path, method) => {
+    if (method === 'POST') return posts.push(path);
+    switch (path) {
+      case 'actions/runs/42': return run;
+      case 'actions/workflows/9/runs?branch=topic%2Fa&event=pull_request&per_page=1': return { workflow_runs: recent };
+      case 'actions/runs/42/attempts/1/jobs?per_page=100': return attempts[0];
+      case 'actions/runs/42/attempts/2/jobs?per_page=100': return attempts[1];
+      case 'check-runs/101/annotations?per_page=100': return annotations;
+      case 'check-runs/102/annotations?per_page=100': return secondNotes;
+      default: assert.fail(path);
+    }
+  };
+  return { api, first, second, run, jobs, recent, annotations, secondNotes, attempts, posts };
+}
+
+test('only two matching unassigned attempts can leave macOS unverified', async () => {
+  const { api, second } = fixture();
+  assert.equal(await gate(api, 42, 1, { ...needs, check: 'success' }), 'pass');
+  assert.equal(await gate(api, 42, 1, needs), 'fail');
+  assert.equal(await gate(api, 42, 2, needs), 'unverified');
+  assert.equal(await gate(api, 42, 2, { ...needs, simulation: 'failure' }), 'fail');
+  second.name = 'check (macos-latest, 0.20.3)';
+  assert.equal(await gate(api, 42, 2, needs), 'fail');
+});
+
+test('retry requests failed jobs once on the latest first attempt', async () => {
+  const { api, posts, run } = fixture();
+  assert.equal(await retry(api, 42), true);
+  assert.deepEqual(posts, ['actions/runs/42/rerun-failed-jobs']);
+  run.run_attempt++;
+  assert.equal(await retry(api, 42), false);
+  assert.deepEqual(posts, ['actions/runs/42/rerun-failed-jobs']);
+});
+
+test('ambiguous cancellations and other failures block both exceptions', async () => {
+  for (const change of [
+    f => { f.first.runner_id = 7; },
+    f => { f.first.steps.push({}); },
+    f => { f.first.conclusion = 'failure'; },
+    f => { f.jobs[2].conclusion = 'failure'; },
+    f => { f.jobs.pop(); },
+  ]) {
+    const f = fixture();
+    change(f);
+    await retry(f.api, 42);
+    assert.deepEqual(f.posts, []);
+    assert.equal(await gate(f.api, 42, 2, needs), 'fail');
+  }
+});
+
+test('cancelled and superseded runs stay closed', async () => {
+  const f = fixture();
+  f.run.conclusion = 'cancelled';
+  await retry(f.api, 42);
+  f.run.conclusion = 'failure';
+  f.recent.unshift({ id: 43 });
+  await retry(f.api, 42);
+  assert.deepEqual(f.posts, []);
+});
+
+test('a gate-only rerun cannot count the previous macOS job twice', async () => {
+  const f = fixture();
+  f.second.run_attempt = 1;
+  assert.equal(await gate(f.api, 42, 2, needs), 'fail');
+  f.second.run_attempt = 2;
+  f.second.id = f.first.id;
+  assert.equal(await gate(f.api, 42, 2, needs), 'fail');
+});
+
+test('each attempt needs its own annotation, one macOS job and one gate in the expected state', async () => {
+  for (const attempt of [0, 1]) {
+    for (const change of [
+      (jobs, notes) => { notes.length = 0; },
+      (jobs, notes) => { notes[0].message = 'Cancelled by user'; },
+      jobs => jobs.shift(),
+      jobs => jobs.splice(1, 1),
+      jobs => jobs.push({ ...jobs[0], id: 999 }),
+      jobs => jobs.push({ ...jobs[1] }),
+      jobs => { jobs[1].status = attempt ? 'completed' : 'in_progress'; },
+      jobs => { jobs[1].conclusion = 'success'; },
+      jobs => { jobs[0].status = 'queued'; },
+      jobs => jobs.push({ name: 'plan', status: 'in_progress', conclusion: null, run_attempt: attempt + 1 }),
+    ]) {
+      const f = fixture();
+      const page = f.attempts[attempt];
+      change(page.jobs, attempt ? f.secondNotes : f.annotations);
+      page.total_count = page.jobs.length;
+      assert.equal(await gate(f.api, 42, 2, needs), 'fail');
+      if (!attempt) {
+        assert.equal(await retry(f.api, 42), false);
+        assert.deepEqual(f.posts, []);
+      }
+    }
+  }
+});
+
+test('a manual rerun or a newer matching branch and event during annotation lookup prevents the POST', async () => {
+  for (const intervene of [
+    f => { f.run.run_attempt++; },
+    f => f.recent.unshift({ id: 43, head_repository: { full_name: 'other/fork' } }),
+  ]) {
+    const f = fixture();
+    const api = async (path, method) => {
+      const response = await f.api(path, method);
+      if (path.startsWith('check-runs/')) intervene(f);
+      return response;
+    };
+    assert.equal(await retry(api, 42), false);
+    assert.deepEqual(f.posts, []);
+  }
+});
+
+test('malformed GitHub responses are diagnosed before granting an exception', async () => {
+  for (const [prefix, bad] of [
+    ['actions/runs/42', null], ['actions/runs/42', { ...fixture().run, head_branch: [] }],
+    ['actions/workflows/', {}], ['actions/workflows/', { workflow_runs: [null] }],
+    ['actions/runs/42/attempts/', null], ['actions/runs/42/attempts/', { jobs: [null], total_count: 1 }],
+    ['check-runs/', {}], ['check-runs/', [null]], ['check-runs/', [{ message: 42 }]],
+  ]) {
+    const f = fixture();
+    const api = (path, method) => path.startsWith(prefix) ? bad : f.api(path, method);
+    await assert.rejects(retry(api, 42), InvalidEvidence);
+    if (prefix.endsWith('attempts/') || prefix === 'check-runs/') {
+      await assert.rejects(gate(api, 42, 2, needs), InvalidEvidence);
+    }
+    assert.deepEqual(f.posts, []);
+  }
+});
+
+test('API errors propagate without another request to rerun', async () => {
+  for (const failPost of [false, true]) {
+    const f = fixture();
+    const fault = new TypeError();
+    const api = async (path, method) => {
+      const result = await f.api(path, method);
+      if ((method === 'POST') === failPost) throw fault;
+      return result;
+    };
+    await assert.rejects(retry(api, 42), error => error === fault);
+    assert.equal(f.posts.length, failPost ? 1 : 0);
+    if (!failPost) await assert.rejects(gate(api, 42, 2, needs), error => error === fault);
+  }
+});
+
+test('only a gate proceeding without coverage sends a warning and a job summary', async () => {
+  for (const [attempt, check, code, warns] of [['1', 'success', 0, false], ['1', 'cancelled', 1, false],
+    ['2', 'cancelled', 0, true]]) {
+    const env = { GITHUB_RUN_ID: '42', GITHUB_RUN_ATTEMPT: attempt, PLAN: 'success', CHECK: check,
+      SIMULATION: 'success', BUNDLE: 'success' };
+    const logs = [];
+    const summaries = [];
+    assert.equal(await runCommand('gate', env, fixture().api, line => logs.push(line),
+      async line => summaries.push(line)), code);
+    const warnings = logs.filter(line => line.startsWith('::warning::'));
+    assert.equal(warnings.length, Number(warns));
+    assert.equal(summaries.length, Number(warns));
+    if (warns) {
+      assert.match(warnings[0], /macOS unverified/);
+      assert.match(summaries[0], /macOS unverified/);
+    }
+  }
+});
+
+test('only the default-branch companion can request a rerun', async () => {
+  const workflow = async file => parse(await readFile(new URL('../.github/workflows/' + file, import.meta.url), 'utf8'));
+  const check = await workflow('check.yml');
+  const companion = await workflow('retry-macos.yml');
+  assert.equal(check.name, 'Check');
+  assert.deepEqual(companion.on, { workflow_run: { workflows: [check.name], types: ['completed'] } });
+
+  for (const job of Object.values(check.jobs)) {
+    const grants = job.permissions ?? check.permissions;
+    assert.notEqual(grants, 'write-all');
+    assert.ok(!Object.values(grants).includes('write'));
+  }
+  assert.deepEqual(check.jobs.gate.permissions, { contents: 'read', checks: 'read', actions: 'read' });
+  assert.deepEqual(companion.permissions, {});
+  const retryJob = companion.jobs.retry;
+  assert.deepEqual(retryJob.permissions, { contents: 'read', checks: 'read', actions: 'write' });
+
+  // A privileged workflow_run must never check out the triggering PR's code.
+  const checkouts = retryJob.steps.filter(step => step.uses?.startsWith('actions/checkout@'));
+  assert.ok(checkouts.length > 0);
+  for (const checkout of checkouts) {
+    assert.equal(checkout.with?.ref, undefined);
+    assert.equal(checkout.with?.repository, undefined);
+    assert.equal(checkout.with?.['persist-credentials'], false);
+  }
+});

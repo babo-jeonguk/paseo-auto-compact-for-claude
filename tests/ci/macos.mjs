@@ -1,0 +1,206 @@
+import { appendFile } from 'node:fs/promises';
+import { isRecord } from '../../shared/records.ts';
+
+// A manually cancelled queued job can also have no runner and no steps.
+// GitHub supplies the hosted capacity reason only in the check annotation.
+const notAcquired = 'The job was not acquired by Runner of type hosted even after multiple attempts';
+const macName = /^check \(macos-latest, \d+\.\d+\.\d+\)$/;
+const workflowPath = '.github/workflows/check.yml';
+
+// A response that cannot be read as GitHub's documented shape is not evidence
+// for or against macOS coverage: name the endpoint and what was malformed.
+export class InvalidEvidence extends Error {
+  constructor(path, problem) {
+    super(`Malformed GitHub response for ${path}: ${problem}`);
+    this.path = path;
+    this.problem = problem;
+  }
+}
+
+function requireRecord(value, path, what) {
+  if (!isRecord(value)) throw new InvalidEvidence(path, `${what} must be an object`);
+  return value;
+}
+
+function validateRun(data, path) {
+  const run = requireRecord(data, path, 'workflow run');
+  const { id, path: runPath, run_attempt: attempt, status, conclusion,
+    workflow_id: workflowId, head_branch: branch, event } = run;
+  if (typeof runPath !== 'string') throw new InvalidEvidence(path, 'path must be a string');
+  if (!Number.isSafeInteger(id)) throw new InvalidEvidence(path, 'id must be an integer');
+  if (!Number.isSafeInteger(attempt)) throw new InvalidEvidence(path, 'run_attempt must be an integer');
+  if (typeof status !== 'string') throw new InvalidEvidence(path, 'status must be a string');
+  if (conclusion !== null && typeof conclusion !== 'string')
+    throw new InvalidEvidence(path, 'conclusion must be a string or null');
+  if (!Number.isSafeInteger(workflowId)) throw new InvalidEvidence(path, 'workflow_id must be an integer');
+  if (typeof branch !== 'string') throw new InvalidEvidence(path, 'head_branch must be a string');
+  if (typeof event !== 'string') throw new InvalidEvidence(path, 'event must be a string');
+  return { id, path: runPath, attempt, status, conclusion, workflowId, branch, event };
+}
+
+function validateJob(data, path) {
+  const job = requireRecord(data, path, 'job');
+  const { name, run_attempt: runAttempt, status, conclusion, id, runner_id: runnerId, steps } = job;
+  if (typeof name !== 'string') throw new InvalidEvidence(path, 'job name must be a string');
+  if (!Number.isSafeInteger(runAttempt)) throw new InvalidEvidence(path, 'job run_attempt must be an integer');
+  if (typeof status !== 'string') throw new InvalidEvidence(path, 'job status must be a string');
+  if (conclusion !== null && typeof conclusion !== 'string')
+    throw new InvalidEvidence(path, 'job conclusion must be a string or null');
+  if (macName.test(name)) {
+    if (!Number.isSafeInteger(id) || id <= 0)
+      throw new InvalidEvidence(path, 'macOS job id must be a positive integer');
+    if (!Number.isSafeInteger(runnerId))
+      throw new InvalidEvidence(path, 'macOS job runner_id must be an integer');
+    if (!Array.isArray(steps)) throw new InvalidEvidence(path, 'macOS job steps must be an array');
+  }
+  return { name, runAttempt, status, conclusion, id, runnerId, steps };
+}
+
+function validateAttemptJobs(data, path) {
+  const page = requireRecord(data, path, 'attempt jobs response');
+  const { jobs, total_count: totalCount } = page;
+  if (!Array.isArray(jobs)) throw new InvalidEvidence(path, 'jobs must be an array');
+  if (!Number.isSafeInteger(totalCount) || totalCount < 0)
+    throw new InvalidEvidence(path, 'total_count must be a non-negative integer');
+  return { totalCount, jobs: jobs.map(job => validateJob(job, path)) };
+}
+
+function validateWorkflowRuns(data, path) {
+  const page = requireRecord(data, path, 'workflow runs response');
+  if (!Array.isArray(page.workflow_runs)) throw new InvalidEvidence(path, 'workflow_runs must be an array');
+  const runs = page.workflow_runs.map(run => requireRecord(run, path, 'workflow run'));
+  if (runs.length > 0 && !Number.isSafeInteger(runs[0].id))
+    throw new InvalidEvidence(path, 'latest workflow run id must be an integer');
+  return runs;
+}
+
+function validateAnnotations(data, path) {
+  if (!Array.isArray(data)) throw new InvalidEvidence(path, 'annotations must be an array');
+  return data.map(note => {
+    const annotation = requireRecord(note, path, 'annotation');
+    if (typeof annotation.message !== 'string')
+      throw new InvalidEvidence(path, 'annotation message must be a string');
+    return annotation.message;
+  });
+}
+
+const eligibleRun = (run, id) =>
+  run.id === id && run.path === workflowPath && run.attempt === 1 &&
+  run.status === 'completed' && run.conclusion === 'failure' &&
+  run.branch.length > 0 && run.event.length > 0;
+
+const latestIsRun = (runs, id) => runs[0]?.id === id;
+
+function missingLaneCandidate(page, attempt) {
+  const { totalCount, jobs } = page;
+  if (jobs.length !== totalCount) return;
+  if (jobs.some(job => job.runAttempt !== attempt)) return;
+  const lanes = jobs.filter(job => macName.test(job.name));
+  const gateJobs = jobs.filter(job => job.name === 'gate');
+  // The gate is still running on the second attempt.
+  if (lanes.length !== 1 || gateJobs.length !== 1) return;
+  const [gateJob] = gateJobs;
+  if (attempt === 1 && (gateJob.status !== 'completed' || gateJob.conclusion !== 'failure')) return;
+  if (attempt === 2 && (gateJob.status !== 'in_progress' || gateJob.conclusion !== null)) return;
+  if (jobs.some(job => job !== gateJob && job.status !== 'completed')) return;
+  const [mac] = lanes;
+  if (jobs.some(job => job !== mac && job !== gateJob && job.conclusion !== 'success')) return;
+  if (mac.conclusion !== 'cancelled' || mac.runnerId !== 0 || mac.steps.length !== 0) return;
+  return mac;
+}
+
+const hasNotAcquired = messages => messages.includes(notAcquired);
+
+async function missingLane(api, id, attempt) {
+  const jobsPath = `actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`;
+  const page = validateAttemptJobs(await api(jobsPath), jobsPath);
+  const mac = missingLaneCandidate(page, attempt);
+  if (!mac) return;
+  const notesPath = `check-runs/${mac.id}/annotations?per_page=100`;
+  const messages = validateAnnotations(await api(notesPath), notesPath);
+  return hasNotAcquired(messages) ? mac : undefined;
+}
+
+// The gate's decision when its required jobs already decide it; otherwise the
+// run evidence has to be read.
+function gateWithoutEvidence(needs, attempt) {
+  if (needs.plan !== 'success' || needs.bundle !== 'success' || needs.simulation !== 'success') return 'fail';
+  if (needs.check === 'success') return 'pass';
+  if (attempt !== 2 || !['failure', 'cancelled'].includes(needs.check)) return 'fail';
+}
+
+const sameLane = (first, lane) => first !== undefined && first.name === lane.name && first.id !== lane.id;
+
+export async function gate(api, id, attempt, needs) {
+  const decided = gateWithoutEvidence(needs, attempt);
+  if (decided !== undefined) return decided;
+  const lane = await missingLane(api, id, 2);
+  if (!lane) return 'fail';
+  const first = await missingLane(api, id, 1);
+  return sameLane(first, lane) ? 'unverified' : 'fail';
+}
+
+async function eligible(api, id) {
+  const runPath = `actions/runs/${id}`;
+  const run = validateRun(await api(runPath), runPath);
+  if (!eligibleRun(run, id)) return false;
+  const query = new URLSearchParams({ branch: run.branch, event: run.event, per_page: '1' });
+  const runsPath = `actions/workflows/${run.workflowId}/runs?${query}`;
+  const recent = validateWorkflowRuns(await api(runsPath), runsPath);
+  return latestIsRun(recent, id);
+}
+
+export async function retry(api, id) {
+  if (!await eligible(api, id)) return false;
+  const lane = await missingLane(api, id, 1);
+  // Recheck after reading annotations in case a push or manual rerun intervened.
+  if (!lane || !await eligible(api, id)) return false;
+  await api(`actions/runs/${id}/rerun-failed-jobs`, 'POST');
+  return true;
+}
+
+class GitHubRequestFailed extends Error {
+  constructor(path, status) {
+    super(`GitHub returned ${status} for ${path}`);
+    this.path = path;
+    this.status = status;
+  }
+}
+
+async function github(path, method = 'GET') {
+  const { GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_TOKEN } = process.env;
+  const response = await fetch(`${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/${path}`, {
+    method, redirect: 'error', headers: { Authorization: `Bearer ${GITHUB_TOKEN}` },
+  });
+  if (!response.ok) throw new GitHubRequestFailed(path, response.status);
+  if (method === 'GET') return response.json();
+}
+
+export async function runCommand(mode, env, api, log, summary) {
+  if (mode === 'retry') {
+    const requested = await retry(api, Number(env.RUN_ID));
+    log(requested ? 'Requested one macOS retry.' : 'Run is ineligible for automatic retry.');
+    return 0;
+  }
+  if (mode === 'gate') {
+    const verdict = await gate(api, Number(env.GITHUB_RUN_ID), Number(env.GITHUB_RUN_ATTEMPT), {
+      plan: env.PLAN, check: env.CHECK, simulation: env.SIMULATION, bundle: env.BUNDLE,
+    });
+    log(`Check gate: ${verdict}`);
+    if (verdict === 'fail') return 1;
+    if (verdict === 'unverified') {
+      const warning = 'macOS unverified. GitHub assigned no hosted runner on either attempt.';
+      log(`::warning::${warning}`);
+      await summary(`${warning}\n`);
+    }
+    return 0;
+  }
+  return 1;
+}
+
+if (import.meta.main) {
+  const env = process.env;
+  process.exitCode = await runCommand(process.argv[2], env, github,
+    line => console.log(line),
+    text => appendFile(env.GITHUB_STEP_SUMMARY, text));
+}
