@@ -12,6 +12,7 @@ import { InconclusivePortProbe, Leaked, TimedOut, listenLoopback, runHarness } f
 import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
 import { inspect } from 'node:util';
 import { held } from './support/gate.ts';
+import { present } from './support/present.ts';
 import { drainer } from './support/drained.ts';
 import { cleanupScope } from './support/scope.ts';
 import { fakeHarnessClock, fakeTimers } from './support/timers.ts';
@@ -95,8 +96,7 @@ function probe(...answers) {
   function connect(options) {
     assert.deepEqual(options, { host: '127.0.0.1', port });
     assert.ok(sockets.every(s => s.destroyed));
-    const answer = answers[sockets.length];
-    assert.ok(answer);
+    const answer = present(answers[sockets.length], `answer for port probe attempt ${sockets.length + 1}`);
     const socket = Object.assign(new EventEmitter(), {
       destroy() { this.destroyed = true; this.localPort = undefined; },
       accept(tuple) { Object.assign(this, tuple); this.emit('connect'); },
@@ -166,8 +166,9 @@ for (const retry of [false, true]) {
     await drained();
     assert.deepEqual(reports, [5000]);
     const { failures } = await outcome;
-    assert.equal(failures[0].phase, 'leak');
-    assert.ok(failures[0].error instanceof TimedOut);
+    const timeout = present(failures[0], 'probe timeout');
+    assert.equal(timeout.phase, 'leak');
+    assert.ok(timeout.error instanceof TimedOut);
     if (retry) second.resolve(accepted);
     else first.resolve(self);
     await drained();
@@ -177,7 +178,7 @@ for (const retry of [false, true]) {
     const late = retry ? diagnostic(2, 'leaked', accepted, 5000) : diagnostic(1, 'self', self, 5000);
     assert.equal(errors[0], `diagnostics: ${inspect(late, { depth: 6 })}\n`);
     assert.equal(errors.length, retry ? 2 : 1);
-    if (retry) assert.equal(errors[1].split('\n')[0], String(new Leaked('port', port)));
+    if (retry) assert.equal(present(errors[1], 'late failure').split('\n')[0], String(new Leaked('port', port)));
     assert.equal(host.exitCode, 1);
     assert.deepEqual(reports, [5000]);
   });
@@ -189,7 +190,7 @@ test('a stale refusal from the self-connected socket cannot hide a listener on r
   const { sockets, outcome } = probe(self, second.promise);
   await drained();
   assert.equal(sockets.length, 2);
-  sockets[0].emit('error', refused);
+  present(sockets[0], 'first probe socket').emit('error', refused);
   second.resolve(accepted);
   assertSame((await outcome).failures, [{ phase: 'leak', error: leak }]);
 });
