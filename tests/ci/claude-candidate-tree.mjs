@@ -10,43 +10,49 @@
 import { readFile } from 'node:fs/promises';
 
 const CLAUDE = '@anthropic-ai/claude-code';
+const HOME = `node_modules/${CLAUDE}`;
+const described = ({ location, before, after }) => `${location}: ${before ?? 'nothing'} -> ${after ?? 'nothing'}`;
 
-// `problems` lists each package that changed without being part of the candidate.
+// More than the candidate changed. Each of `problems` holds a `location` with the
+// package `before` and `after` there as `name@version`, null for none.
 export class CandidateTreeDiffers extends Error {
   name = 'CandidateTreeDiffers';
   constructor(candidate, problems) {
-    super(`Installing Claude Code ${candidate} changed more than Claude Code:\n${problems.join('\n')}`);
+    super(`Installing Claude Code ${candidate} changed more than Claude Code:\n${problems.map(described).join('\n')}`);
     this.candidate = candidate;
     this.problems = problems;
   }
 }
 
 const byLocation = inventory => new Map(inventory.filter(({ location }) => location !== '').map(item => [item.location, item]));
-// Where a Claude Code release's native packages are installed, by the exact
-// versions its own manifest names. A range there is not a pinned package.
-const nativeOf = claude => new Map(Object.entries(claude?.optionalDependencies ?? {})
-  .map(([name, version]) => [`node_modules/${name}`, version]));
+const identity = item => (item === undefined ? null : `${item.name}@${item.version}`);
 
-// Returns what changed, each as `<location>: <before> -> <after>`.
+// The locations of what belongs to the Claude Code release in a tree: its own
+// package, and the native packages installed for this platform. Those are the
+// optional packages its manifest names at the release's exact version, which
+// state the OS and CPU they are for; a helper for every platform states none.
+function releaseOf(tree) {
+  const claude = tree.get(HOME);
+  if (claude?.name !== CLAUDE) return new Set();
+  return new Set([HOME, ...Object.entries(claude.optionalDependencies ?? {}).filter(([name, spec]) => {
+    const item = tree.get(`node_modules/${name}`);
+    return item?.name === name && spec === claude.version && item.version === claude.version && item.os?.length > 0 && item.cpu?.length > 0;
+  }).map(([name]) => `node_modules/${name}`)]);
+}
+
+// Returns what changed, each as a problem is reported.
 export function checkCandidateTree(candidate, before, after) {
   const [old, installed] = [byLocation(before), byLocation(after)];
-  const home = `node_modules/${CLAUDE}`;
-  const problems = [];
-  const changes = [];
-  if (installed.get(home)?.version !== candidate)
-    problems.push(`${home}: expected ${candidate}, installed ${installed.get(home)?.version ?? 'nothing'}`);
-  const [oldNative, native] = [nativeOf(old.get(home)), nativeOf(installed.get(home))];
-  for (const location of new Set([...old.keys(), ...installed.keys()])) {
-    const from = old.get(location)?.version;
-    const to = installed.get(location)?.version;
-    if (from === to) continue;
-    const change = `${location}: ${from ?? 'nothing'} -> ${to ?? 'nothing'}`;
-    changes.push(change);
-    // What was there belonged to the old release, and what is there now to the candidate.
-    const wasClaude = from === undefined || location === home || oldNative.get(location) === from;
-    const isCandidate = to === undefined || location === home || (to === candidate && native.get(location) === candidate);
-    if (!wasClaude || !isCandidate) problems.push(change);
-  }
+  const [oldRelease, release] = [releaseOf(old), releaseOf(installed)];
+  const changes = [...new Set([...old.keys(), ...installed.keys()])]
+    .map(location => ({ location, before: identity(old.get(location)), after: identity(installed.get(location)) }))
+    .filter(change => change.before !== change.after);
+  // What was there belonged to the old release, and what is there now to the candidate.
+  const problems = changes.filter(({ location, before: was, after: is }) =>
+    (was !== null && !oldRelease.has(location)) || (is !== null && !release.has(location)));
+  const claude = identity(installed.get(HOME));
+  if (claude !== `${CLAUDE}@${candidate}` && !problems.some(({ location }) => location === HOME))
+    problems.push({ location: HOME, before: identity(old.get(HOME)), after: claude });
   if (problems.length) throw new CandidateTreeDiffers(candidate, problems);
   return changes;
 }
@@ -59,6 +65,6 @@ if (import.meta.main) {
   } else {
     const read = async path => JSON.parse(await readFile(path, 'utf8'));
     const changes = checkCandidateTree(candidate, await read(before), await read(after));
-    console.log(`Claude Code ${candidate} is the only change to the simulation tools:\n${changes.join('\n') || 'none: it is the locked release'}`);
+    console.log(`Claude Code ${candidate} is the only change to the simulation tools:\n${changes.map(described).join('\n') || 'none: it is the locked release'}`);
   }
 }

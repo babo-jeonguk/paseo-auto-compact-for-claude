@@ -23,31 +23,36 @@ import { paseoPackages, stableVersions } from '../simulation/paseo-versions.mjs'
 const plugin = fileURLToPath(new URL('../..', import.meta.url));
 const LOCKS = 'tests/ci/sdk-locks';
 const PATCH = '.patch';
+const STABLE = /^\d+\.\d+\.\d+$/;
 const INPUTS = ['package.json', 'package-lock.json'];
 export const SDK_PACKAGES = ['@getpaseo/client', '@getpaseo/plugin', '@getpaseo/protocol'];
 // The product, its tests and the SDK share these, so a lane has one copy of each.
 const SINGLE = [...SDK_PACKAGES, '@getpaseo/relay', 'react', 'zod'];
-// Printed as evidence of the tools every lane has in common.
+// The tools the check itself runs, the same in every lane.
 const TOOLS = ['eslint', 'typescript', 'typescript-eslint'];
 // How long resolving one lock may take: far more than it takes on a slow connection.
 const RESOLVE_MS = 5 * MINUTE_MS;
+// Git only reads and compares two small files here; the bound ends a hung one.
 const GIT_MS = 30 * SECOND_MS;
 const OUTPUT_BYTES = 16 * 1024 * 1024;
 
-// The files that decide the lanes disagree; `problems` lists each disagreement.
+// The files that decide the lanes disagree. Each of `problems` names the
+// `file` to change, the `item` in it and what is `wrong`.
 export class LanesDisagree extends Error {
   name = 'LanesDisagree';
   constructor(problems) {
-    super(`The Paseo pins and the SDK locks disagree:\n${problems.join('\n')}`);
+    super(`The Paseo pins and the SDK locks disagree:\n${problems.map(({ file, item, wrong }) => `${file}: ${item} ${wrong}`).join('\n')}`);
     this.problems = problems;
   }
 }
 
-// What npm installed is not what the lock holds; `problems` lists each difference.
+// What npm installed is not what the lane needs. Each of `problems` holds a
+// `location` with the version `expected` and `installed` there, null for none.
 export class InstalledTreeDiffers extends Error {
   name = 'InstalledTreeDiffers';
   constructor(problems) {
-    super(`The installed packages differ from the lock:\n${problems.join('\n')}`);
+    super(`The installed packages differ from the lock:\n${problems.map(({ location, expected, installed }) =>
+      `${location}: expected ${expected ?? 'nothing'}, installed ${installed ?? 'nothing'}`).join('\n')}`);
     this.problems = problems;
   }
 }
@@ -62,6 +67,8 @@ export class ManifestChanged extends Error {
 }
 
 const readJson = async path => JSON.parse(await readFile(path, 'utf8'));
+// Whether a file in the locks folder is one `generate` wrote for some version.
+const isLock = name => name.endsWith(PATCH) && STABLE.test(name.slice(0, -PATCH.length));
 const difference = (left, right) => [...left].filter(item => !right.has(item));
 
 // The SDK the root package pins, and the stable pins that need a patch. All
@@ -72,25 +79,26 @@ export function sdkPins({ packages, aliases, devDependencies }) {
   const expected = new Set([...packages].map(([version, alias]) => `${alias} npm:@getpaseo/cli@${version}`));
   const declared = new Set(Object.entries(aliases).filter(([, spec]) => spec.startsWith('npm:@getpaseo/cli@'))
     .map(entry => entry.join(' ')));
-  for (const pin of difference(expected, declared)) problems.push(`tests/simulation/package.json lacks ${pin}`);
-  for (const pin of difference(declared, expected)) problems.push(`tests/simulation/paseo-versions.mjs lacks ${pin}`);
+  for (const item of difference(expected, declared)) problems.push({ file: 'tests/simulation/package.json', item, wrong: 'is missing' });
+  for (const item of difference(declared, expected)) problems.push({ file: 'tests/simulation/paseo-versions.mjs', item, wrong: 'is missing' });
   const versions = stableVersions(packages.keys());
-  const roots = new Set(SDK_PACKAGES.map(name => devDependencies[name]));
-  const [minimum] = roots;
-  if (roots.size !== 1 || !versions.includes(minimum))
-    problems.push(`package.json must pin ${SDK_PACKAGES.join(', ')} to one stable tested version, not ${[...roots].join(', ')}`);
+  for (const item of versions) if (!STABLE.test(item)) problems.push({ file: 'tests/simulation/paseo-versions.mjs', item, wrong: 'is not an exact version' });
+  const minimum = devDependencies[SDK_PACKAGES[0]];
+  for (const item of SDK_PACKAGES) if (devDependencies[item] !== minimum || !versions.includes(minimum))
+    problems.push({ file: 'package.json', item, wrong: `is pinned to ${devDependencies[item]}: the SDK packages share one stable tested version` });
   if (problems.length) throw new LanesDisagree(problems);
   return { versions, minimum, newer: versions.filter(version => version !== minimum) };
 }
 
 // The Check workflow's lanes: every stable pin on Linux and Windows, and the
 // newest on macOS too, since GitHub often has no macOS runner for a job per
-// version. `patches` are the file names in tests/ci/sdk-locks/.
-export function lanes(pins, patches) {
+// version. `files` are the names in tests/ci/sdk-locks/, which holds patches only.
+export function lanes(pins, files) {
   const needed = new Set(pins.newer.map(version => version + PATCH));
-  const present = new Set(patches);
-  const problems = [...difference(needed, present).map(name => `${LOCKS}/${name} is missing: run npm run sdk-locks:generate`),
-    ...difference(present, needed).map(name => `${LOCKS}/${name} belongs to no tested version: run npm run sdk-locks:generate`)];
+  const present = new Set(files);
+  const problems = [...difference(needed, present).map(item => ({ file: LOCKS, item, wrong: 'is missing: run npm run sdk-locks:generate' })),
+    ...difference(present, needed).map(item => ({ file: LOCKS, item, wrong: isLock(item)
+      ? 'is of no tested version: run npm run sdk-locks:generate' : 'is no SDK lock: move it elsewhere' }))];
   if (problems.length) throw new LanesDisagree(problems);
   const newest = [...pins.versions].sort(new Intl.Collator('en', { numeric: true }).compare).at(-1);
   const lane = (os, version) => ({ os, 'paseo-sdk': version, patch: version === pins.minimum ? '' : `${LOCKS}/${version}${PATCH}` });
@@ -98,23 +106,27 @@ export function lanes(pins, patches) {
     lane('macos-latest', newest)];
 }
 
-// Checks that every package npm installed is the locked one, and that the
-// packages a lane must have once are there once, the SDK's at `version`.
-// Optional packages of another platform are in the lock and not installed.
-// Returns the versions worth reading in the job log.
+// Checks that every package npm installed is the locked one, that the packages
+// a lane must have once are there once, the SDK's at `version`, and that the
+// check's tools are there. Optional packages of another platform are in the
+// lock and not installed. Returns what is installed, for the job log.
 export function checkInstalled(version, lock, inventory) {
-  const installed = inventory.filter(({ location }) => location !== '');
-  const problems = installed.filter(item => lock.packages[item.location]?.version !== item.version)
-    .map(({ location, version: actual }) => `${location}: locked ${lock.packages[location]?.version ?? 'nowhere'}, installed ${actual}`);
-  for (const name of SINGLE) {
-    const copies = installed.filter(item => item.name === name);
-    if (copies.length !== 1 || copies[0].location !== `node_modules/${name}`)
-      problems.push(`${name}: expected one copy at node_modules/${name}, found ${copies.map(copy => copy.location).join(', ') || 'none'}`);
-    else if (SDK_PACKAGES.includes(name) && copies[0].version !== version)
-      problems.push(`${name}: expected ${version}, installed ${copies[0].version}`);
+  const installed = new Map(inventory.filter(({ location }) => location !== '').map(item => [item.location, item]));
+  const problems = [];
+  const expect = (location, expected) => {
+    const found = installed.get(location)?.version ?? null;
+    if (found === null || found !== expected) problems.push({ location, expected, installed: found });
+  };
+  for (const location of installed.keys()) expect(location, lock.packages[location]?.version ?? null);
+  for (const name of [...SINGLE, ...TOOLS]) {
+    const home = `node_modules/${name}`;
+    if (!installed.has(home)) expect(home, lock.packages[home]?.version ?? null);
+    else if (SDK_PACKAGES.includes(name) && lock.packages[home]?.version !== version) expect(home, version);
   }
+  for (const [location, { name, version: copy }] of installed)
+    if (SINGLE.includes(name) && location !== `node_modules/${name}`) problems.push({ location, expected: null, installed: copy });
   if (problems.length) throw new InstalledTreeDiffers(problems);
-  return [...SINGLE, ...TOOLS].map(name => `${name}@${lock.packages[`node_modules/${name}`]?.version ?? 'none'}`);
+  return [...SINGLE, ...TOOLS].map(name => `${name}@${installed.get(`node_modules/${name}`).version}`);
 }
 
 const readPins = async root => sdkPins({
@@ -122,7 +134,7 @@ const readPins = async root => sdkPins({
   aliases: (await readJson(join(root, 'tests/simulation/package.json'))).dependencies,
   devDependencies: (await readJson(join(root, 'package.json'))).devDependencies,
 });
-const patchNames = async root => (await readdir(join(root, LOCKS))).filter(name => name.endsWith(PATCH));
+const lockFiles = root => readdir(join(root, LOCKS));
 
 // One newer SDK's patch: npm resolves the lock in a folder of its own, from
 // the root package files and nothing installed, and git writes the difference.
@@ -151,13 +163,13 @@ async function resolvePatch(root, npm, version) {
 }
 
 // Rewrites the patches under `root` once every one of them is resolved, and
-// removes those of versions no longer tested.
-export async function generate(root, npm) {
+// removes those of versions no longer tested. Any other file there is not its own.
+async function generate(root, npm) {
   const { newer } = await readPins(root);
   const patches = await waitAll(newer.map(async version => [version + PATCH, await resolvePatch(root, npm, version)]));
   const kept = new Map(patches);
   for (const [name, patch] of kept) await writeFile(join(root, LOCKS, name), patch);
-  for (const name of await patchNames(root)) if (!kept.has(name)) await rm(join(root, LOCKS, name));
+  for (const name of await lockFiles(root)) if (isLock(name) && !kept.has(name)) await rm(join(root, LOCKS, name));
   return [...kept.keys()];
 }
 
@@ -165,7 +177,7 @@ const commands = {
   async matrix() {
     const pins = await readPins(plugin);
     console.log(`versions=${JSON.stringify(pins.versions)}`);
-    console.log(`checks=${JSON.stringify({ include: lanes(pins, await patchNames(plugin)) })}`);
+    console.log(`checks=${JSON.stringify({ include: lanes(pins, await lockFiles(plugin)) })}`);
   },
   async installed(version, inventory) {
     const found = checkInstalled(version, await readJson(join(plugin, 'package-lock.json')), await readJson(inventory));
