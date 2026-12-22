@@ -373,8 +373,8 @@ const isSelfConnection = (sample, port) => sample.localAddress === "127.0.0.1" &
 // where the last dial decides: Leaked when something accepted it,
 // InconclusivePortProbe when it was the probe itself, and the wait's own
 // timeout when it had no answer. Any other socket error is the probe's failure.
-// An answer after the limit cannot pass: a listener or an error reaches the
-// run as the late work's own failure.
+// An answer after the limit cannot pass: it is kept marked `late`, and a
+// listener or an error reaches the run as the late work's own failure.
 async function portRefuses(run, { port, what }, connect) {
   const { clock } = run;
   const startedAt = clock.now();
@@ -386,19 +386,20 @@ async function portRefuses(run, { port, what }, connect) {
     run.evidence.diagnostics.push(Object.freeze({ what, port, attempt, at, elapsedMs: at - startedAt, result, ...details }));
   };
   const refused = async ({ signal }) => {
+    const answered = (result, details) => { record(result, signal.aborted ? { ...details, late: true } : details); };
     attempt += 1;
     last = "unanswered";
     const { sample, error } = await dial({ port, connect });
     if (error?.code === "ECONNREFUSED") {
-      if (attempt > 1 || signal.aborted) record("refused", { code: error.code });
+      if (attempt > 1 || signal.aborted) answered("refused", { code: error.code });
       return true;
     }
     if (error !== undefined) {
-      record("error", { code: error.code });
+      answered("error", { code: error.code });
       throw error;
     }
     last = isSelfConnection(sample, port) ? "self" : "accepted";
-    record(last, sample);
+    answered(last, sample);
     if (signal.aborted && last === "accepted") throw new Leaked("port", port);
     return false;
   };
