@@ -70,11 +70,12 @@ type PublicationStore = {
 
 export function createCachedStore(
   inner: PublicationStore,
-  _reporter: Reporter,
+  reporter: Reporter,
   onSaved?: (before: State | null, after: State) => void
 ): StateStore {
   let cached: State | null = null;
-  // Advances on every write and failed read, so an older read cannot refill the cache.
+  // Advances whenever the file may hold something newer than the cache, so an
+  // older read cannot refill the cache.
   let epoch = 0;
   // The plugin is the only writer; an external edit to the file is not detected.
   return {
@@ -95,15 +96,39 @@ export function createCachedStore(
       return state;
     },
     async write(state) {
-      await inner.write(state);
-      const before = cached;
-      epoch++;
-      cached = structuredClone(state);
-      // Every save passes through here, so this is where the state changes are
-      // noticed. It runs after the cache holds the new snapshot, so a listener
-      // that reads back through this store sees what was saved; both snapshots
-      // are cache clones, which later caller mutation cannot change.
-      onSaved?.(before, cached);
+      // The file and the cache get one copy, so a caller that changes its state
+      // while the write runs cannot make them differ.
+      const clone = structuredClone(state);
+      let before: State | null = null;
+      let committed = false;
+      // The rename can land and then a later step (removing the temporary file)
+      // fail: the cache changes as soon as the file does.
+      const commit = () => {
+        before = cached;
+        epoch++;
+        cached = clone;
+        committed = true;
+      };
+      try {
+        await inner.write(clone, commit);
+      } catch (error) {
+        if (!committed) {
+          // Nobody knows whether the file changed; the next read tells.
+          cached = null;
+          epoch++;
+          throw error;
+        }
+        // The file already holds the new state; only the cleanup failed.
+        reporter.report("state", error);
+      }
+      // A write that ended well has landed, whether or not it said so.
+      if (!committed) commit();
+      // Every committed save passes through here, so this is where the state
+      // changes are noticed. It runs after the write settled and outside its
+      // failure handling, so a listener's error is not taken for a file error.
+      // A listener that reads back through this store sees what was saved; both
+      // snapshots are clones, which later caller mutation cannot change.
+      onSaved?.(before, clone);
     },
   };
 }
@@ -130,11 +155,11 @@ export function createStore(
         throw new StateUnreadable(path, error);
       }
     },
-    async write(state: State) {
+    async write(state: State, published?: () => void) {
       StateSchema.parse(state);
       await writes.run(async () => {
         await files.mkdir(dirname(path), { recursive: true });
-        await writes.replace(path, JSON.stringify(state, null, 2) + "\n");
+        await writes.replace(path, JSON.stringify(state, null, 2) + "\n", published);
       });
     },
   };
