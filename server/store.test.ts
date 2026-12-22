@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { readFile, writeFile } from "node:fs/promises";
+import { test, type TestContext } from "node:test";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { createCachedStore, createStore, StateUnreadable } from "./store";
-import type { State, StateStore } from "./model";
+import { createCachedStore, createStore, StateUnreadable, StateWriteUnknown, type Saved, type StateFile } from "./store";
+import type { State } from "./model";
 import { claudeProvider } from "./gateway";
 import { syncJobs } from "./operations";
 import { StatusSchema } from "../shared/rpc";
@@ -14,7 +14,12 @@ import { held } from "../tests/support/gate";
 import { present } from "../tests/support/present";
 import { anInstanceOf, sameAs } from "../tests/support/same";
 import { readLegacyState, readState } from "../tests/support/stored-files";
-import { diskOf } from "../tests/support/recorded-files";
+import { diskOf, recordedFiles } from "../tests/support/recorded-files";
+import { createDurableWrites } from "./durable";
+import { Stopped } from "./deadline";
+import { heldFiles } from "../tests/support/files";
+import { testReporter } from "../tests/support/report";
+import { drainer } from "../tests/support/drained";
 import { systemFiles } from "./files";
 
 const released = new URL("../tests/fixtures/state-v1.0.2.json", import.meta.url);
@@ -171,7 +176,7 @@ function countingStore(initial: State = { version: 1, disabled: ["a"], jobs: [],
   const counts = { reads: 0, writes: 0 };
   let failRead: Error | null = null, failWrite: Error | null = null;
   let gate: Promise<void> | null = null;
-  const inner: StateStore = {
+  const inner: StateFile = {
     async read() {
       counts.reads++;
       const snapshot = structuredClone(saved);
@@ -183,6 +188,7 @@ function countingStore(initial: State = { version: 1, disabled: ["a"], jobs: [],
       counts.writes++;
       if (failWrite) throw failWrite;
       saved = structuredClone(state);
+      return { kind: "saved" };
     },
   };
   return {
@@ -194,16 +200,16 @@ function countingStore(initial: State = { version: 1, disabled: ["a"], jobs: [],
   };
 }
 
-test("repeated state reads are served from memory after the first read", async () => {
+test("repeated state reads are served from memory after the first read", async (t) => {
   const file = countingStore();
-  const store = createCachedStore(file.inner);
+  const store = createCachedStore(file.inner, testReporter(cleanupScope(t)));
   for (let i = 0; i < 5; i++) assert.deepEqual((await store.read()).disabled, ["a"]);
   assert.equal(file.counts.reads, 1);
 });
 
-test("a successful write is what later reads return, without reading the file again", async () => {
+test("a successful write is what later reads return, without reading the file again", async (t) => {
   const file = countingStore();
-  const store = createCachedStore(file.inner);
+  const store = createCachedStore(file.inner, testReporter(cleanupScope(t)));
   const state = await store.read();
   state.disabled.push("b");
   await store.write(state);
@@ -213,29 +219,30 @@ test("a successful write is what later reads return, without reading the file ag
   assert.equal(file.counts.writes, 1);
 });
 
-test("a write before any read is cached too", async () => {
+test("a write before any read is cached too", async (t) => {
   const file = countingStore();
-  const store = createCachedStore(file.inner);
+  const store = createCachedStore(file.inner, testReporter(cleanupScope(t)));
   await store.write({ version: 1, disabled: ["z"], jobs: [], operations: [] });
   assert.deepEqual((await store.read()).disabled, ["z"]);
   assert.equal(file.counts.reads, 0);
 });
 
-test("a failed write leaves the last persisted snapshot readable", async () => {
+test("a write that did not land leaves the last persisted snapshot readable", async (t) => {
   const file = countingStore();
-  const store = createCachedStore(file.inner);
+  const store = createCachedStore(file.inner, testReporter(cleanupScope(t)));
   const state = await store.read();
   state.disabled = ["never-persisted"];
   const full = new Error("disk full");
   file.failWrite(full);
   await assert.rejects(store.write(state), sameAs(full));
   assert.deepEqual((await store.read()).disabled, ["a"]);
+  assert.equal(file.counts.reads, 1, "the file did not change, so what was read of it still holds");
   assert.deepEqual(file.saved.disabled, ["a"]);
 });
 
-test("callers cannot change the cached snapshot through a read or a written object", async () => {
+test("callers cannot change the cached snapshot through a read or a written object", async (t) => {
   const file = countingStore();
-  const store = createCachedStore(file.inner);
+  const store = createCachedStore(file.inner, testReporter(cleanupScope(t)));
   const first = await store.read();
   first.disabled.push("mutated-after-read");
   assert.deepEqual((await store.read()).disabled, ["a"]);
@@ -249,9 +256,9 @@ test("callers cannot change the cached snapshot through a read or a written obje
   assert.notEqual(a.disabled, b.disabled);
 });
 
-test("a read error is not cached: the next read asks the file again", async () => {
+test("a read error is not cached: the next read asks the file again", async (t) => {
   const file = countingStore();
-  const cold = createCachedStore(file.inner);
+  const cold = createCachedStore(file.inner, testReporter(cleanupScope(t)));
   const unreadable = new Error("EIO: state file");
   file.failRead(unreadable);
   await assert.rejects(cold.read(), sameAs(unreadable));
@@ -263,7 +270,7 @@ test("a read error is not cached: the next read asks the file again", async () =
 
 test("a write that lands while the first read is in flight is not replaced by that older read", async (t) => {
   const file = countingStore();
-  const store = createCachedStore(file.inner);
+  const store = createCachedStore(file.inner, testReporter(cleanupScope(t)));
   const release = file.hold(cleanupScope(t));
   const stale = store.read();
   await store.write({ version: 1, disabled: ["newer"], jobs: [], operations: [] });
@@ -275,10 +282,10 @@ test("a write that lands while the first read is in flight is not replaced by th
 test("the cached file store keeps today's unreadable-state failure and missing-file default", async (t) => {
   const root = await cleanupScope(t).folder("compact-cached-store-");
   const path = join(root, "state.json");
-  const missing = createCachedStore(createStore(path, diskOf(systemFiles)));
+  const missing = createCachedStore(createStore(path, diskOf(systemFiles)), testReporter(cleanupScope(t)));
   assert.deepEqual(await missing.read(), { version: 1, disabled: [], jobs: [], operations: [] });
   await writeFile(join(root, "corrupt.json"), "{not json");
-  const corrupt = createCachedStore(createStore(join(root, "corrupt.json"), diskOf(systemFiles)));
+  const corrupt = createCachedStore(createStore(join(root, "corrupt.json"), diskOf(systemFiles)), testReporter(cleanupScope(t)));
   const unreadable = anInstanceOf(StateUnreadable, { path: join(root, "corrupt.json"), cause: anInstanceOf(SyntaxError) });
   await assert.rejects(corrupt.read(), sameAs(unreadable));
   await assert.rejects(corrupt.read(), sameAs(unreadable));
@@ -291,16 +298,16 @@ test("a read error clears a snapshot that a concurrent read cached, so the next 
   const unreadable = new Error("EIO: state file");
   const replies: ReturnType<typeof held<State>>[] = [];
   let reads = 0;
-  const inner: StateStore = {
+  const inner: StateFile = {
     read: () => {
       reads++;
       const reply = held<State>(scope);
       replies.push(reply);
       return reply.promise;
     },
-    write: async () => {},
+    write: async () => ({ kind: "saved" }),
   };
-  const store = createCachedStore(inner);
+  const store = createCachedStore(inner, testReporter(cleanupScope(t)));
   const first = store.read(), second = store.read();
   replies[0].resolve({ version: 1, disabled: ["cached"], jobs: [], operations: [] });
   assert.deepEqual((await first).disabled, ["cached"]);
@@ -310,6 +317,251 @@ test("a read error clears a snapshot that a concurrent read cached, so the next 
   assert.equal(reads, 3, "the read after an error goes to the file again");
   replies[2].reject(unreadable);
   await assert.rejects(third, sameAs(unreadable));
+});
+
+// One conversation's request about to be sent, and the same request with its
+// dispatch marker, as the worker saves them.
+const unsent: State = { version: 1, disabled: [], jobs: [], operations: [{ id: "op", agentId: "a", revision: "rev",
+  target: { sessionId: "native-a", activityKey: null }, kind: "manual", state: "dispatching", createdAt: 1_000,
+  updatedAt: 1_000, inputFingerprint: "f", owner: "worker", attempt: 1, result: null }] };
+const marked: State = { ...unsent, operations: [{ ...unsent.operations[0], state: "observing", updatedAt: 2_000,
+  evidence: { dispatchStartedAt: 2_000 } }] };
+
+// The cached store on real files, with what it saved and reported since the
+// request was saved.
+async function savedRequest(t: TestContext) {
+  const scope = cleanupScope(t);
+  const path = join(await scope.folder("compact-committed-"), "state.json");
+  const { files, holdWrite, holdRemove, holdRename, failRename, failRead } = heldFiles(scope);
+  const recorded = recordedFiles(files);
+  const writes = createDurableWrites(recorded.files);
+  const reporter = testReporter(scope);
+  const saves: { before: State | null; after: State }[] = [];
+  const store = createCachedStore(createStore(path, { files: recorded.files, writes }), reporter,
+    (before, after) => saves.push({ before, after }));
+  await store.write(unsent);
+  assert.deepEqual(saves.splice(0), [{ before: null, after: unsent }]);
+  // How often the state file was read since the request was saved.
+  const before = recorded.calls.length;
+  return { path, store, reporter, saves, writes, holdWrite: () => holdWrite(path), holdRemove: () => holdRemove(path), holdRename: () => holdRename(path),
+    failRename: (error: Error, landed: boolean) => failRename(path, error, landed),
+    failRead: (...errors: Error[]) => failRead(path, ...errors),
+    get fileReads() { return recorded.calls.slice(before).filter(name => name === "readFile").length; } };
+}
+
+test("a save that replaced the file is kept when its temporary file cannot be removed, and the next save builds on it", async (t) => {
+  const drained = drainer();
+  const f = await savedRequest(t);
+  const removal = f.holdRemove();
+  let ended = false;
+  const saving = f.store.write(marked).finally(() => { ended = true; });
+  await removal.reached;
+  assert.deepEqual(await f.store.read(), marked, "read back as soon as the file is replaced");
+  await drained();
+  assert.equal(ended, false, "the save waits for the whole replacement");
+  assert.deepEqual(f.saves, []);
+  const failure = new Error("EACCES: temporary file");
+  removal.fail(failure);
+  await saving;
+  f.reporter.assertReports([{ subject: "state", error: failure }]);
+  assert.deepEqual(f.saves, [{ before: unsent, after: marked }], "one save is announced once");
+  const next = await f.store.read();
+  next.disabled.push("b");
+  await f.store.write(next);
+  assert.deepEqual(await readState(f.path), { ...marked, disabled: ["b"] }, "another conversation's change keeps the marker");
+  assert.deepEqual(await f.store.read(), { ...marked, disabled: ["b"] });
+  assert.equal(f.fileReads, 0, "a rename that succeeded needs no look at the file");
+});
+
+test("a save whose rename failed though the file holds what it wrote is saved, and its failures are reported once", async (t) => {
+  const f = await savedRequest(t);
+  const failure = new Error("EIO: rename"), cleanup = new Error("EACCES: temporary file");
+  f.failRename(failure, true);
+  const removal = f.holdRemove();
+  const saving = f.store.write(marked);
+  await removal.reached;
+  assert.deepEqual(await f.store.read(), unsent, "not taken for saved before the file was looked at");
+  removal.fail(cleanup);
+  await saving;
+  f.reporter.assertReports([{ subject: "state", error: failure }, { subject: "state", error: cleanup }]);
+  assert.deepEqual(f.saves, [{ before: unsent, after: marked }]);
+  assert.deepEqual(await f.store.read(), marked);
+  assert.equal(f.fileReads, 1, "the file is compared once and then served from memory");
+  assert.deepEqual(await readState(f.path), marked);
+});
+
+test("a save whose rename failed and whose bytes the file does not hold fails as the write did, and the state stays as it was", async (t) => {
+  const failure = new Error("EIO: rename");
+  const cases: [string, (path: string) => Promise<void>][] = [
+    ["the earlier state", async () => {}],
+    // The same state in another form is not what this save wrote.
+    ["the same state written otherwise", path => writeFile(path, JSON.stringify(marked))],
+    ["no file", path => rm(path)],
+  ];
+  for (const [what, arrange] of cases) {
+    const f = await savedRequest(t);
+    await arrange(f.path);
+    f.failRename(failure, false);
+    await assert.rejects(f.store.write(marked), sameAs(failure), what);
+    assert.deepEqual(f.saves, [], `${what}: a save that failed is not announced`);
+    f.reporter.assertReports([], what);
+    assert.deepEqual(await f.store.read(), unsent, what);
+    assert.equal(f.fileReads, 1, `${what}: the comparison is the only read`);
+  }
+});
+
+for (const landed of [false, true]) {
+  test(`a save whose rename failed ${landed ? "after" : "before"} it replaced a file that cannot be read is unknown, and the next reads ask the file`, async (t) => {
+    const f = await savedRequest(t);
+    const failure = new Error("EIO: rename"), compared = new Error("EIO: compared"), unreadable = new Error("EIO: state file");
+    f.failRename(failure, landed);
+    f.failRead(compared, unreadable);
+    await assert.rejects(f.store.write(marked), sameAs(anInstanceOf(StateWriteUnknown, { path: f.path, errors: [failure, compared] })));
+    assert.deepEqual(f.saves, []);
+    f.reporter.assertReports([]);
+    await assert.rejects(f.store.read(), sameAs(anInstanceOf(StateUnreadable, { path: f.path, cause: unreadable })));
+    assert.deepEqual(await f.store.read(), landed ? marked : unsent);
+  });
+}
+
+test("a stop before a failed rename is compared starts no read, and the save stays unknown", async (t) => {
+  const f = await savedRequest(t);
+  const rename = f.holdRename();
+  const failure = new Error("EIO: rename");
+  const saving = assert.rejects(f.store.write(marked), sameAs(anInstanceOf(StateWriteUnknown,
+    { path: f.path, errors: [failure, anInstanceOf(Stopped)] })));
+  await rename.reached;
+  const torndown: unknown[] = [];
+  f.writes.close(error => { torndown.push(error); });
+  rename.fail(failure);
+  await saving;
+  await f.writes.drain();
+  assert.equal(f.fileReads, 0);
+  assert.ok(torndown.includes(failure), "the teardown still gets the failure");
+});
+
+test("a save whose issued rename failed is saved when the file held the same bytes before", async (t) => {
+  const f = await savedRequest(t);
+  const failure = new Error("EIO: rename");
+  f.failRename(failure, false);
+  await f.store.write(unsent);
+  f.reporter.assertReports([{ subject: "state", error: failure }]);
+  assert.deepEqual(f.saves, [{ before: unsent, after: unsent }]);
+  assert.deepEqual(await f.store.read(), unsent);
+  assert.equal(f.fileReads, 1);
+});
+
+test("a save that failed before it asked for its rename never landed, though the file already holds the same state", async (t) => {
+  const f = await savedRequest(t);
+  const write = f.holdWrite();
+  const failure = new Error("ENOSPC: temporary file");
+  const failing = assert.rejects(f.store.write(unsent), sameAs(failure));
+  await write.reached;
+  write.fail(failure);
+  await failing;
+  const fenced = f.holdWrite();
+  const stopping = assert.rejects(f.store.write(unsent), sameAs(anInstanceOf(Stopped)));
+  await fenced.reached;
+  f.writes.close(() => {});
+  fenced.release();
+  await stopping;
+  assert.equal(f.fileReads, 0);
+  assert.deepEqual(f.saves, []);
+  f.reporter.assertReports([]);
+});
+
+test("the state file says once that it holds the state, also when only its bytes tell", async (t) => {
+  const scope = cleanupScope(t);
+  const path = join(await scope.folder("compact-store-"), "state.json");
+  const { files, failRename } = heldFiles(scope);
+  const file = createStore(path, diskOf(files));
+  const failure = new Error("EIO: rename");
+  let published = 0;
+  assert.deepEqual(await file.write(unsent, () => { published++; }), { kind: "saved" });
+  assert.equal(published, 1);
+  failRename(path, failure, true);
+  const saved = await file.write(marked, () => { published++; });
+  assert.ok(saved.kind === "saved-with-failure" && saved.error === failure);
+  assert.equal(published, 2);
+});
+
+test("a save is compared with what was known when it began, not with a read of its own bytes", async (t) => {
+  const scope = cleanupScope(t);
+  const landing = held<void>(scope);
+  const saves: (State | null)[][] = [];
+  const store = createCachedStore({
+    read: async () => structuredClone(marked),
+    write: async (_state, published): Promise<Saved> => {
+      await landing.promise;
+      published?.();
+      return { kind: "saved" };
+    },
+  }, testReporter(scope), (before, after) => saves.push([before, after]));
+  const saving = store.write(marked);
+  assert.deepEqual(await store.read(), marked, "read from the file while the write was ending");
+  landing.resolve();
+  await saving;
+  assert.deepEqual(saves, [[null, marked]], "what it replaced is not known, so everything may have changed");
+});
+
+test("what a save writes and what is read back are the state it was given, whatever its caller changes meanwhile", async (t) => {
+  const f = await savedRequest(t);
+  const given = structuredClone(marked);
+  const saving = f.store.write(given);
+  given.disabled.push("changed-meanwhile");
+  await saving;
+  assert.deepEqual(await readState(f.path), marked);
+  assert.deepEqual(await f.store.read(), marked);
+});
+
+test("reads that began before the file was replaced neither undo the save nor survive a later read failure", async (t) => {
+  const scope = cleanupScope(t);
+  const reads: ReturnType<typeof held<State>>[] = [];
+  const removal = held<Saved>(scope);
+  const reporter = testReporter(scope);
+  const saves: (State | null)[][] = [];
+  const store = createCachedStore({
+    read: () => {
+      const reply = held<State>(scope);
+      reads.push(reply);
+      return reply.promise;
+    },
+    write: (_state, published) => {
+      published?.();
+      return removal.promise;
+    },
+  }, reporter, (before, after) => saves.push([before, after]));
+  const stale = store.read(), failing = store.read();
+  const saving = store.write(marked);
+  reads[0].resolve(structuredClone(unsent));
+  assert.deepEqual(await stale, unsent, "the older read answers with what it read");
+  assert.deepEqual(await store.read(), marked);
+  assert.equal(reads.length, 2, "the saved state is served from memory");
+  const unreadable = new Error("EIO: state file"), failure = new Error("EACCES: temporary file");
+  reads[1].reject(unreadable);
+  await assert.rejects(failing, sameAs(unreadable));
+  removal.resolve({ kind: "saved-with-failure", error: failure });
+  await saving;
+  reporter.assertReports([{ subject: "state", error: failure }]);
+  assert.deepEqual(saves, [[null, marked]]);
+  const next = store.read();
+  assert.equal(reads.length, 3, "the end of the save does not put back what the failed read dropped");
+  reads[2].resolve(structuredClone(marked));
+  assert.deepEqual(await next, marked);
+});
+
+test("a read that began before a save with an unknown outcome is not kept when it ends after it", async (t) => {
+  const file = countingStore();
+  const store = createCachedStore(file.inner, testReporter(cleanupScope(t)));
+  const release = file.hold(cleanupScope(t));
+  const older = store.read();
+  const failure = new StateWriteUnknown("state.json", [new Error("EIO: rename"), new Error("EIO: state file")]);
+  file.failWrite(failure);
+  await assert.rejects(store.write({ version: 1, disabled: ["newer"], jobs: [], operations: [] }), sameAs(failure));
+  release();
+  assert.deepEqual((await older).disabled, ["a"], "the older read answers with what it read");
+  await store.read();
+  assert.equal(file.counts.reads, 2, "the next read asks the file");
 });
 
 test("a blocked reservation reads back with its reason code; records without one, or from a rollback, still load", async (t) => {

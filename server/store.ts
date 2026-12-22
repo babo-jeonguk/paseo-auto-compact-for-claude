@@ -5,6 +5,7 @@ import { JobSchema, missing, StoredOperationSchema, type State, type StateStore 
 import { finishedState } from "../shared/rpc";
 import type { DurableWrites } from "./durable";
 import type { Files } from "./files";
+import type { Reporter } from "./report";
 
 // Jobs as v1.0.2 wrote them, plus their operation link. Unknown keys are dropped,
 // just as v1.0.2 drops ours.
@@ -60,12 +61,40 @@ function decode(value: unknown): State {
   return StateSchema.parse({ ...legacy, operations });
 }
 
+// A save whose rename failed when the file could not be read afterwards: nobody
+// knows whether it landed. `errors` holds the write's failure, then the read's.
+export class StateWriteUnknown extends AggregateError {
+  override readonly name = "StateWriteUnknown";
+  readonly path: string;
+  constructor(path: string, failures: readonly unknown[]) {
+    super(failures, "Auto Compact state may or may not have been saved");
+    this.path = path;
+  }
+}
+
+// What a completed write says: the file holds the state it was given, and what
+// failed on the way, if anything did.
+export type Saved = { kind: "saved" } | { kind: "saved-with-failure"; error: unknown };
+
+// The state file. Its write alone establishes whether a save landed. It
+// completes once that is confirmed, by the rename or, after a rename that
+// failed, by the file's bytes. It rejects with StateWriteUnknown when a failed
+// rename could not be checked, and with the write's own failure when no rename
+// was asked for or the file does not hold the state.
+// `published` runs once, when the save is confirmed.
+export type StateFile = {
+  read(): Promise<State>;
+  write(state: State, published?: () => void): Promise<Saved>;
+};
+
 export function createCachedStore(
-  inner: StateStore,
+  inner: StateFile,
+  reporter: Reporter,
   onSaved?: (before: State | null, after: State) => void
 ): StateStore {
   let cached: State | null = null;
-  // Advances on every write and failed read, so an older read cannot refill the cache.
+  // Advances whenever the file may hold something newer than the cache, so an
+  // older read cannot refill the cache.
   let epoch = 0;
   // The plugin is the only writer; an external edit to the file is not detected.
   return {
@@ -86,15 +115,42 @@ export function createCachedStore(
       return state;
     },
     async write(state) {
-      await inner.write(state);
+      // The file and the cache get one copy, so a caller that changes its state
+      // while the write runs cannot make them differ.
+      const clone = structuredClone(state);
+      // What the cache held when the write began: a save is announced against
+      // that snapshot, even if a read filled the cache while the write ran.
       const before = cached;
-      epoch++;
-      cached = structuredClone(state);
-      // Every save passes through here, so this is where the state changes are
-      // noticed. It runs after the cache holds the new snapshot, so a listener
-      // that reads back through this store sees what was saved; both snapshots
-      // are cache clones, which later caller mutation cannot change.
-      onSaved?.(before, cached);
+      let published = false;
+      const commit = () => {
+        epoch++;
+        cached = clone;
+      };
+      let result: Saved;
+      try {
+        // The cache changes once the file's write confirms the save, which can
+        // be before the temporary file is removed.
+        result = await inner.write(clone, () => {
+          published = true;
+          commit();
+        });
+      } catch (error) {
+        // Only an unknown outcome may have changed the file; the next read
+        // tells. Any other failure left the file as it was.
+        if (error instanceof StateWriteUnknown) {
+          cached = null;
+          epoch++;
+        }
+        throw error;
+      }
+      // A write that ended well has landed, whether or not it said so.
+      if (!published) commit();
+      if (result.kind === "saved-with-failure") reporter.report("state", result.error);
+      // Every committed save passes through here, so this is where the state
+      // changes are noticed. It runs after the write settled and outside its
+      // failure handling, so a listener's error is not taken for a file error.
+      // Both snapshots are clones, which later caller mutation cannot change.
+      onSaved?.(before, clone);
     },
   };
 }
@@ -102,7 +158,7 @@ export function createCachedStore(
 export function createStore(
   path: string,
   { files, writes }: { files: Files; writes: DurableWrites }
-): StateStore {
+): StateFile {
   return {
     async read() {
       try {
@@ -121,11 +177,45 @@ export function createStore(
         throw new StateUnreadable(path, error);
       }
     },
-    async write(state: State) {
+    async write(state: State, published?: () => void) {
       StateSchema.parse(state);
-      await writes.run(async () => {
-        await files.mkdir(dirname(path), { recursive: true });
-        await writes.replace(path, JSON.stringify(state, null, 2) + "\n");
+      return await writes.run(async (): Promise<Saved> => {
+        const contents = JSON.stringify(state, null, 2) + "\n";
+        let wasPublished = false;
+        let renameIssued = false;
+        try {
+          await files.mkdir(dirname(path), { recursive: true });
+          await writes.replace(
+            path,
+            contents,
+            () => {
+              wasPublished = true;
+              published?.();
+            },
+            () => { renameIssued = true; }
+          );
+          return { kind: "saved" };
+        } catch (error) {
+          // Only the temporary file could not be removed.
+          if (wasPublished) return { kind: "saved-with-failure", error };
+          // Without a rename the file was never touched.
+          if (!renameIssued) throw error;
+          // A rename can fail although it replaced the file, so the file's bytes
+          // tell. Who wrote them does not matter: the plugin is the only writer,
+          // and the save asks whether the file holds this state.
+          let held: Buffer;
+          try {
+            held = await writes.run(() => files.readFile(path));
+          } catch (readError) {
+            // A missing file cannot hold what was written; any other failed read
+            // leaves the outcome unknown.
+            if (missing(readError)) throw error;
+            throw new StateWriteUnknown(path, [error, readError]);
+          }
+          if (!held.equals(Buffer.from(contents))) throw error;
+          published?.();
+          return { kind: "saved-with-failure", error };
+        }
       });
     },
   };

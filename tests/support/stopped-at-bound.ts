@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { createObserver } from "../../server/observer";
 import { createModFaultIntake } from "../../server/mod-faults";
 import { createScheduler } from "../../server/scheduler";
-import { createStore } from "../../server/store";
+import { createCachedStore, createStore } from "../../server/store";
 import { systemFiles } from "../../server/files";
 import { diskOf } from "./recorded-files";
 import { DEFAULT_SETTINGS } from "../../shared/settings";
@@ -38,7 +38,7 @@ test("holds what a unit test acquires until the runner's bound stops it", async 
   const opened = await observer.prepareSession(claudeOpenRequest(home), true, observer.beginOpen("a"));
   // The launch was set up before anything is cleaned up.
   assert.equal(opened.kind, "opened");
-  const store = createStore(join(await scope.folder("compact-bound-store-"), "state.json"), diskOf(systemFiles));
+  const store = createCachedStore(createStore(join(await scope.folder("compact-bound-store-"), "state.json"), diskOf(systemFiles)), reporter);
   const scheduler = createScheduler({
     store, now, timers: fakeTimers(), settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }),
     gateway: { list: async () => {}, refresh: async () => null, compact: async () => ({ status: "completed", reason: "completed", detail: "" }),

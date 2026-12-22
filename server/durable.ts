@@ -7,7 +7,10 @@ export type DurableWrites = {
   run<T>(work: () => Promise<T>): Promise<T>;
   // `published` runs as soon as the new contents are in place, before the
   // temporary file is removed: a replacement that then fails has still landed.
-  replace(path: string, contents: string, published?: () => void): Promise<void>;
+  // `renameIssued` runs right before the rename is asked for: a replacement
+  // that fails without it never touched the file, and one that fails after it
+  // without `published` may have.
+  replace(path: string, contents: string, published?: () => void, renameIssued?: () => void): Promise<void>;
   // Closes the writes, and hands every failure of a write still in flight to
   // `teardown` as it settles (its caller still gets it too).
   close(teardown: (error: unknown) => void): void;
@@ -39,7 +42,7 @@ export function createDurableWrites(files: Files): DurableWrites {
       throw error;
     }
   };
-  const replace = (path: string, contents: string, published?: () => void) => run(async () => {
+  const replace = (path: string, contents: string, published?: () => void, renameIssued?: () => void) => run(async () => {
     const temporary = `${path}.${randomUUID()}.tmp`;
     let publication: { error: unknown } | null = null;
     try {
@@ -47,6 +50,7 @@ export function createDurableWrites(files: Files): DurableWrites {
       // Fence: a publication whose rename was not issued before close stays
       // unpublished, and the file keeps what the last landed write left.
       if (teardown) throw new Stopped();
+      renameIssued?.();
       await files.rename(temporary, path);
       published?.();
     } catch (error) {

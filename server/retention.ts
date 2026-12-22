@@ -17,8 +17,9 @@ export interface OperationReceipts {
 }
 
 // The caller holds the scheduler's state queue throughout cleanup and commit.
-// Delete evidence first: a failed commit leaves the outcome queryable and the
-// next pass repeats an idempotent receipt removal. Pending work never qualifies.
+// Delete evidence first: a commit that did not land leaves the outcome queryable
+// and the next pass repeats an idempotent receipt removal, and one that landed
+// without anyone knowing leaves no receipt behind. Pending work never qualifies.
 // A removal that fails is collected for the caller to report, and the pass goes
 // on with the others.
 export async function pruneOperationHistory(

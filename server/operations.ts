@@ -177,14 +177,17 @@ export function createOperationWorker(options: {
     } catch (error) { fault(error); }
   };
   // Outcomes whose terminal write failed; they are written again, never re-earned.
+  // A write whose own check could not read the file can still have landed. Its
+  // record then reads finished, and only what follows a saved outcome is left.
   const outcomes = new Map<string, Ending>();
   // A deadline or stop that ended a wait, as opposed to a failure the work met.
   const bound = (fault: unknown) => fault instanceof DeadlineExceeded || fault instanceof Stopped;
   // The cause each request carries toward its expiry: the fault its last run
   // ended with. The next run's cause replaces it, since only the fault that
-  // finally ends a request is reported. It is reported once, when the request
-  // expires or when this worker stops first and leaves the request to the next
-  // instance. Kept across a failed save.
+  // finally ends a request is reported; a run whose retry is not known to be
+  // saved reports its own at once and leaves this one. It is reported once, when
+  // the request expires or when this worker stops first and leaves the request
+  // to the next instance. Kept across a failed save.
   const causes = new Map<string, unknown>();
   // From its classification on, a run's cause is its request's. A stopped
   // worker carries nothing to a later expiry, so it reports it at once.
@@ -223,8 +226,8 @@ export function createOperationWorker(options: {
     outcomes.set(id, ending);
     const finished = await update(state => {
       const operation = state.operations.find(entry => entry.id === id);
-      if (!held(operation)) return null;
-      settle(operation, ending);
+      if (held(operation)) settle(operation, ending);
+      else if (!operation || operationPending(operation)) return null;
       return structuredClone(operation);
     }, owner);
     outcomes.delete(id);
@@ -242,8 +245,12 @@ export function createOperationWorker(options: {
     const previous = retries.get(id);
     if (previous !== undefined) timers.clearTimeout(previous);
     // The delay is what is left of the saved time, so a save that took long
-    // does not push the retry back.
-    const remaining = Math.max(0, nextAttemptAt - now());
+    // does not push the retry back. No retry is saved further ahead than the
+    // longest backoff, so more than that means the wall clock stepped back: the
+    // pass this wakes finds the retry not due and arms it again. Waiting the
+    // whole difference could exceed what a timer can hold, which Node runs at
+    // once, over and over.
+    const remaining = Math.min(Math.max(0, nextAttemptAt - now()), MAX_RETRY_DELAY_MS);
     const timer = timers.setTimeout(() => {
       retries.delete(id);
       reconcile(lastConnected).catch(reportShared);
@@ -260,7 +267,7 @@ export function createOperationWorker(options: {
     // wake-up, Compact now or startup) reports it once.
     const state = await wait(begin(() => store.read()));
     const started: Promise<void>[] = [];
-    for (const candidate of state.operations.filter(operationPending)) {
+    for (const candidate of state.operations.filter(entry => operationPending(entry) || outcomes.has(entry.id))) {
       if (active.has(candidate.id)) continue;
       const task = run(candidate, connected)
         .catch(error => reportOperation(candidate.id, error))
@@ -296,8 +303,14 @@ export function createOperationWorker(options: {
     const finishRun = (id: string, ending: Ending) => finish(id, ending, late, reportError);
     try {
       {
-        const at = now();
-        if (!outcomes.has(candidate.id) && at < (candidate.nextAttemptAt ?? 0) && at < deadlineOf(candidate)) return;
+        const at = now(), due = candidate.nextAttemptAt ?? 0;
+        if (!outcomes.has(candidate.id) && at < due && at < deadlineOf(candidate)) {
+          // The saved record says when the retry is due, also when no wake-up
+          // was armed for it: its save may have landed without this worker
+          // knowing, or an earlier instance may have written it.
+          armRetry(candidate.id, due);
+          return;
+        }
         // Expiry and retained local outcomes can progress even before host attach.
         if (!connected && !outcomes.has(candidate.id) && !candidate.evidence?.boundary && at < deadlineOf(candidate)) return;
       }
@@ -305,7 +318,8 @@ export function createOperationWorker(options: {
       // worker of this process; that worker's later checkpoints then fail.
       const operation = await update(state => {
         const current = state.operations.find(entry => entry.id === candidate.id);
-        if (!current || !operationPending(current)) return null;
+        if (!current) return null;
+        if (!operationPending(current)) return outcomes.has(current.id) ? structuredClone(current) : null;
         const at = now();
         // A snapshot read before a fault must not skip the wait that fault wrote.
         if (!outcomes.has(current.id) && at < (current.nextAttemptAt ?? 0) &&
@@ -449,7 +463,8 @@ export function createOperationWorker(options: {
       // The one place an error before the dispatch marker is classified. A
       // refusal ends the attempt with nothing sent. A fault keeps the durable
       // record and is retried until the send deadline, then expires unsent;
-      // only the fault that ends it is reported. The decision is made on the
+      // only the fault that ends it is reported, and that of a run whose retry
+      // is not known to be saved. The decision is made on the
       // stored record, never on the copy taken at claim: work whose marker was
       // written during this run is not ours to expire, and is never resent.
       // The run's cause: its own fault, or the first failure its work met in
@@ -493,7 +508,8 @@ export function createOperationWorker(options: {
           return current.nextAttemptAt;
         }, late);
       } catch (writeError) {
-        // The classification was not saved, so nothing carries the run's cause on.
+        // The classification is not known to be saved, so nothing carries the
+        // run's cause on. If it did land, the next pass arms its wake-up.
         reportError(writeError);
         return report();
       }
