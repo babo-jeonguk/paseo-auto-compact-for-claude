@@ -4,7 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { CommandFailed } from './simulation/process-tree.mjs';
 import { TimedOut } from './simulation/scope.mjs';
 import { APPROVAL_OBSERVE_MS, APPROVAL_SETTLE_MS, ApprovalStuck, AppCrashed, PILL_HOLD_MS, SELECT_SETTLE_MS, UnexpectedApproval, adbRefused, allNodes,
-  approvalSheet, approvalStep, avdFor, conversationMove, drawerOpen, nodeById, pillOf, systemDialog, uiTree } from './e2e/android-ui.mjs';
+  approvalFailed, approvalSheet, approvalStep, avdFor, conversationMove, drawerOpen, nodeById, pillOf, ready, settleStep, started, systemDialog,
+  uiTree, watching } from './e2e/android-ui.mjs';
 import { PluginApprovalError } from './simulation/ui.mjs';
 import { anInstanceOf, sameAs } from './support/same.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../client/controls.ts';
@@ -294,6 +295,53 @@ test('a start of the app forgets the way taken before it: its drawer gets the ro
   assert.deepEqual(away, { move: 'launch', state: null });
   assert.equal(moveOf(away.state, await screenOf('drawer'), { now: 3000 }).move, newRow);
   assert.equal(moveOf(away.state, await screenOf('newChat'), { now: 3000 }).move, 'menu-button');
+});
+
+// A start of the app as the run reads it: `settle` gives what is known after each read in `reads`, `[tree, now]`.
+const settle = (start, reads) => reads.reduce((known, [tree, now]) => settleStep(known, tree, { pill: PILL_TITLE, now }), start);
+
+test('a start knows nothing of the one before it, and its app is acted on while it cannot connect yet', async () => {
+  for (const [launch, expected] of [['connect', 'required'], ['reopen', 'optional']])
+    assert.deepEqual(started(launch, expected), { launch, expected, watch: null, approval: null, approved: false, route: null });
+  // The first start shows the connection form, which is filled in before the app connects.
+  const first = started('connect', 'required');
+  assert.equal(ready(first), true);
+  assert.equal(ready(settle(first, [[await screenOf('newChat'), 1000]])), true);
+});
+
+test('from when it may connect, a start is not acted on until it is connected and its approval answered', async () => {
+  const start = watching(started('connect', 'required'));
+  assert.equal(ready(start), false);
+  // Another app, nothing, or a screen of the app without its header: not connected yet.
+  const waiting = settle(start, [[otherApp, 1000], [empty, 2000], [uiTree('<hierarchy><node class="c" package="sh.paseo" bounds="[0,0][1,1]" /></hierarchy>'), 3000]]);
+  assert.deepEqual(waiting.watch, { connectedAt: null, settled: false });
+  // Connected, and the pill on the screen: still not, however long, until the approval was answered.
+  const connected = settle(waiting, [[await screenOf('conversation'), 4000], [await screenOf('conversation'), 600_000]]);
+  assert.deepEqual(connected.watch, { connectedAt: 4000, settled: false });
+  assert.equal(ready(connected), false);
+  assert.equal(ready(settle({ ...connected, approved: true }, [[await screenOf('newChat'), 600_001]])), true);
+});
+
+test('a start that may show no approval is acted on once the pill shows, or 30 s after it connected', async () => {
+  const start = watching(started('reopen', 'optional'));
+  assert.equal(ready(settle(start, [[await screenOf('conversation'), 1000]])), true);
+  // Counted from the connection, not from the start.
+  const connected = settle(start, [[otherApp, 1000], [await screenOf('newChat'), 50_000]]);
+  assert.equal(ready(settle(connected, [[await screenOf('newChat'), 79_999]])), false);
+  assert.equal(ready(settle(connected, [[await screenOf('newChat'), 80_000]])), true);
+  // Once acted on, a later screen does not take it back.
+  const settled = settle(connected, [[await screenOf('newChat'), 80_000], [otherApp, 80_001]]);
+  assert.equal(ready(settled), true);
+});
+
+test('a wait that ends while a sheet is up, or while a required sheet has not come since connecting, is a failed approval', async () => {
+  const required = watching(started('connect', 'required'));
+  const connected = settle(required, [[await screenOf('newChat'), 1000]]);
+  assert.equal(approvalFailed(connected), true);
+  assert.equal(approvalFailed(required), false);
+  assert.equal(approvalFailed(settle(watching(started('reopen', 'optional')), [[await screenOf('newChat'), 1000]])), false);
+  assert.equal(approvalFailed(settle({ ...connected, approved: true }, [[await screenOf('newChat'), 2000]])), false);
+  assert.equal(approvalFailed({ ...started('reopen', 'optional'), approval: { since: 1000, allowed: true } }), true);
 });
 
 test('the approval and navigation limits keep their agreed values', () => {
