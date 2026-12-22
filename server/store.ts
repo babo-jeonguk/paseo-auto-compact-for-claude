@@ -61,15 +61,32 @@ function decode(value: unknown): State {
   return StateSchema.parse({ ...legacy, operations });
 }
 
-// A state store that says when a write has replaced the file: `published` runs
-// once, as soon as it has, and the write can still fail after that.
-type PublicationStore = {
+// A save whose rename failed when the file could not be read afterwards: nobody
+// knows whether it landed. `errors` holds the write's failure, then the read's.
+export class StateWriteUnknown extends AggregateError {
+  override readonly name = "StateWriteUnknown";
+  readonly path: string;
+  constructor(path: string, failures: readonly unknown[]) {
+    super(failures, "Auto Compact state may or may not have been saved");
+    this.path = path;
+  }
+}
+
+// What a completed write says: the file holds the state it was given, and what
+// failed on the way, if anything did.
+export type Saved = { kind: "saved" } | { kind: "saved-with-failure"; error: unknown };
+
+// The state file. Its write alone establishes whether a save landed: it
+// completes when the file holds the state, rejects with StateWriteUnknown when
+// that cannot be told, and with the write's own failure when it does not.
+// `published` runs once, as soon as the file is known to hold the state.
+export type StateFile = {
   read(): Promise<State>;
-  write(state: State, published?: () => void): Promise<void>;
+  write(state: State, published?: () => void): Promise<Saved>;
 };
 
 export function createCachedStore(
-  inner: PublicationStore,
+  inner: StateFile,
   reporter: Reporter,
   onSaved?: (before: State | null, after: State) => void
 ): StateStore {
@@ -135,7 +152,7 @@ export function createCachedStore(
 export function createStore(
   path: string,
   { files, writes }: { files: Files; writes: DurableWrites }
-): PublicationStore {
+): StateFile {
   return {
     async read() {
       try {
@@ -160,6 +177,7 @@ export function createStore(
         await files.mkdir(dirname(path), { recursive: true });
         await writes.replace(path, JSON.stringify(state, null, 2) + "\n", published);
       });
+      return { kind: "saved" };
     },
   };
 }

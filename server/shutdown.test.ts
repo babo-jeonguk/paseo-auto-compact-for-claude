@@ -209,19 +209,45 @@ test("a marker that was saved is followed by its one send even when its temporar
   assert.deepEqual([operation.state, operation.evidence?.dispatchStartedAt], ["observing", 1_000_000]);
 });
 
-test("a marker whose rename replaced the file and then failed sends nothing, is observed and ends unknown", async (t) => {
+test("a marker whose rename failed though the file holds it is followed by its one send, and never sent again", async (t) => {
+  const scope = cleanupScope(t);
+  const path = join(await scope.folder("compact-shutdown-"), "state.json");
+  const failure = new Error("EIO: rename");
+  const { files, failRename } = heldFiles(scope);
+  const sending = sendingGateway({ beforeMarker: () => failRename(path, failure, true) });
+  const reporter = testReporter(scope);
+  const old = instance(scope, path, files, sending.gateway, reporter);
+  await old.scheduler.ready;
+  await old.scheduler.compactNow("a", agent.revision, "op");
+  await sending.until(() => sending.seen.marker !== null);
+  assert.equal(sending.seen.marker, "saved");
+  await old.scheduler.toggle("other", false);
+  await old.scheduler.tick();
+  reporter.assertReports([{ subject: "state", error: failure }]);
+  await old.stop();
+  const next = instance(scope, path, undefined, sending.gateway);
+  await next.scheduler.ready;
+  await next.scheduler.tick();
+  assert.deepEqual({ attempts: sending.seen.attempts, sends: sending.seen.sends }, { attempts: 1, sends: 1 });
+  assert.equal((await requestOf(path)).evidence?.dispatchStartedAt, 1_000_000);
+});
+
+test("a marker that landed unknown to its save sends nothing, is observed and ends unknown", async (t) => {
   const scope = cleanupScope(t);
   const clock = testClock();
   const path = join(await scope.folder("compact-shutdown-"), "state.json");
-  const failure = new Error("EIO: rename");
-  const { files, failRename } = heldFiles(scope, clock.files);
-  const sending = sendingGateway({ now: clock.now, beforeMarker: () => failRename(path, failure, true) });
+  const failure = new Error("EIO: rename"), unreadable = new Error("EIO: state file");
+  const { files, failRename, failRead } = heldFiles(scope, clock.files);
+  const sending = sendingGateway({ now: clock.now, beforeMarker: () => {
+    failRename(path, failure, true);
+    failRead(path, unreadable);
+  } });
   const reporter = testReporter(scope, clock.changed);
   const only = instance(scope, path, files, sending.gateway, reporter, { now: clock.now, timers: clock.timers });
   await only.scheduler.ready;
   await only.scheduler.compactNow("a", agent.revision, "op");
-  await clock.until(() => reporter.reports.length > 0);
-  reporter.assertReports([{ subject: "operation op", error: failure }]);
+  await clock.until(() => reporter.reports.length > 1);
+  reporter.assertReports([{ subject: "operation op", error: unreadable }, { subject: "operation op", error: failure }]);
   // Another conversation's save starts from the file, so the marker stays.
   await only.scheduler.toggle("other", false);
   const observed = await requestOf(path);
@@ -232,30 +258,92 @@ test("a marker whose rename replaced the file and then failed sends nothing, is 
   assert.deepEqual({ attempts: sending.seen.attempts, sends: sending.seen.sends }, { attempts: 1, sends: 0 });
 });
 
-for (const landed of [false, true]) {
-  test(`a final outcome whose rename failed ${landed ? "after" : "before"} it replaced the file is finished on the next pass, once`, async (t) => {
+// How a save of the worker's ends when its rename fails: the file holds it, does
+// not, or holds it but could not be read when the save looked.
+type Landing = "saved" | "not saved" | "unknown";
+function failingSave(files: ReturnType<typeof heldFiles>, path: string, landing: Landing) {
+  const failure = new Error("EIO: rename"), unreadable = new Error("EIO: state file");
+  return {
+    failure, unreadable,
+    arm() {
+      files.failRename(path, failure, landing !== "not saved");
+      if (landing === "unknown") files.failRead(path, unreadable);
+    },
+  };
+}
+
+for (const landing of ["saved", "not saved", "unknown"] as const) {
+  test(`a final outcome whose rename failed (${landing}) is finished once, ${landing === "saved" ? "at once" : "on the next pass"}`, async (t) => {
     const scope = cleanupScope(t);
     const path = join(await scope.folder("compact-shutdown-"), "state.json");
-    const failure = new Error("EIO: rename");
-    const { files, failRename } = heldFiles(scope);
+    const disk = heldFiles(scope);
+    const save = failingSave(disk, path, landing);
     // Armed as the attempt ends, so it is the final outcome's save that fails.
     const sending = sendingGateway({ outcome: () => {
-      failRename(path, failure, landed);
+      save.arm();
       return { status: "completed", reason: "completed", detail: "done" };
     } });
-    const reports = changes();
-    const reporter = testReporter(scope, reports.changed);
-    const only = instance(scope, path, files, sending.gateway, reporter);
+    const signal = changes();
+    const reporter = testReporter(scope, signal.changed);
+    const release: NonNullable<Gateway["release"]> = async operation => { await sending.gateway.release(operation); signal.changed(); };
+    const only = instance(scope, path, disk.files, { ...sending.gateway, release }, reporter);
     await only.scheduler.ready;
     await only.scheduler.compactNow("a", agent.revision, "op");
-    await reports.until(() => reporter.reports.length > 0);
-    reporter.assertReports([{ subject: "operation op", error: failure }]);
-    assert.equal((await requestOf(path)).state, landed ? "succeeded" : "observing");
-    assert.deepEqual(sending.seen.released, [], "its request is retired only once its outcome is known to be saved");
+    if (landing === "saved") {
+      await signal.until(() => sending.seen.released.length > 0);
+      reporter.assertReports([{ subject: "state", error: save.failure }]);
+    } else {
+      const expected = landing === "unknown" ? [save.failure, save.unreadable] : [save.failure];
+      await signal.until(() => reporter.reports.length >= expected.length);
+      reporter.assertReports(expected.map(error => ({ subject: "operation op", error })));
+      assert.deepEqual(sending.seen.released, [], "its request is retired only once its outcome is known to be saved");
+    }
     await only.scheduler.tick();
     await only.scheduler.tick();
     assert.equal((await requestOf(path)).state, "succeeded");
     assert.deepEqual(sending.seen, { attempts: 1, sends: 1, marker: "saved", released: ["op"] });
+  });
+}
+
+for (const landing of ["saved", "unknown"] as const) {
+  test(`a retry whose save's rename failed (${landing}) wakes at its saved time${landing === "unknown" ? " once a pass has read it" : ""}`, async (t) => {
+    const scope = cleanupScope(t);
+    const clock = testClock();
+    const path = join(await scope.folder("compact-shutdown-"), "state.json");
+    const disk = heldFiles(scope, clock.files);
+    const save = failingSave(disk, path, landing);
+    const fault = new Error("EIO: before the marker");
+    const attempts: number[] = [];
+    const reporter = testReporter(scope, clock.changed);
+    const only = instance(scope, path, disk.files, { compact: async (_agentId, _expected, execution) => {
+      attempts.push(clock.now());
+      clock.changed();
+      if (attempts.length === 1) {
+        save.arm();
+        throw fault;
+      }
+      await execution.dispatch({}, new AbortController().signal);
+      return { status: "completed", reason: "completed", detail: "done" };
+    } }, reporter, { now: clock.now, timers: clock.timers });
+    await only.scheduler.ready;
+    await only.scheduler.compactNow("a", agent.revision, "op");
+    if (landing === "saved") {
+      await clock.until(() => reporter.reports.length > 0);
+      reporter.assertReports([{ subject: "state", error: save.failure }], "the attempt's own fault goes on to the retry");
+    } else {
+      await clock.until(() => reporter.reports.length > 2);
+      reporter.assertReports([save.failure, save.unreadable, fault].map(error => ({ subject: "operation op", error })));
+      // A pass before the saved time attempts nothing, and restores the wake.
+      await only.scheduler.tick();
+    }
+    const saved = present((await requestOf(path)).nextAttemptAt, "the saved retry time");
+    assert.ok(saved > clock.now(), "the retry is still ahead");
+    assert.equal(attempts.length, 1);
+    await clock.to(clock.elapsedAt(saved) - 1);
+    assert.equal(attempts.length, 1, "not before its time");
+    await clock.to(clock.elapsedAt(saved));
+    assert.deepEqual(attempts, [1_000_000, saved]);
+    assert.equal((await requestOf(path)).state, "succeeded");
   });
 }
 

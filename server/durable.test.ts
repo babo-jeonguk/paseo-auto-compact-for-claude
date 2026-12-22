@@ -174,6 +174,24 @@ test("a replacement whose publication and temporary-file removal both fail keeps
   assert.deepEqual(outcome.errors, [publication, cleanup]);
 });
 
+test("a replacement says when it asks for the rename and when that succeeded, and neither when it never got there", async (t) => {
+  const { path } = await folder(t);
+  const failure = new Error("EIO: injected");
+  const steps = async (fail: "nothing" | "writeFile" | "rename") => {
+    const said: string[] = [];
+    const files: Files = { ...systemFiles,
+      writeFile: async (...args) => { if (fail === "writeFile") throw failure; return systemFiles.writeFile(...args); },
+      rename: async (from, to) => { said.push("rename"); if (fail === "rename") throw failure; return systemFiles.rename(from, to); } };
+    const ended = await createDurableWrites(files).replace(path, "after", () => said.push("published"), () => said.push("issued"))
+      .then(() => null, (error: unknown) => error);
+    assert.equal(ended, fail === "nothing" ? null : failure);
+    return said;
+  };
+  assert.deepEqual(await steps("nothing"), ["issued", "rename", "published"]);
+  assert.deepEqual(await steps("rename"), ["issued", "rename"]);
+  assert.deepEqual(await steps("writeFile"), []);
+});
+
 test("a replacement that published but could not remove its temporary file rejects with that failure, and the file is published", async (t) => {
   const { path } = await folder(t);
   const cleanup = new Error("EACCES: rm");
