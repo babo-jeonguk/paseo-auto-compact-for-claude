@@ -159,8 +159,19 @@ for (const retry of [false, true]) {
     await drained();
     assert.equal(sockets.length, retry ? 2 : 1);
     assert.ok(sockets.every(s => s.destroyed));
-    assert.equal(errors.filter(line => line.startsWith('Leaked:')).length, retry ? 1 : 0);
+    // Late evidence writes one diagnostic. Only a listener also reports a tracked failure.
+    assert.equal(errors.length, retry ? 2 : 1);
     assert.equal(host.exitCode, 1);
     assert.equal(reports.length, 1);
   });
 }
+
+test('a stale refusal from the self-connected socket cannot hide a listener on redial', async () => {
+  const drained = drainer();
+  const { sockets, outcome } = probe(self, 'held');
+  await drained();
+  assert.equal(sockets.length, 2);
+  sockets[0].emit('error', refused);
+  sockets[1].accept(accepted);
+  assertSame((await outcome).failures, [{ phase: 'leak', error: leak }]);
+});
