@@ -2,7 +2,9 @@ import { readFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parse } from 'yaml';
-import { gate, retry, InvalidEvidence, runCommand } from './ci/macos.mjs';
+import { MINUTE_MS } from '../shared/units.ts';
+import { fakeTimers } from './support/timers.ts';
+import { gate, retry, githubApi, GitHubRequestTimedOut, InvalidEvidence, runCommand } from './ci/macos.mjs';
 
 // GitHub reports a matrix whose job no runner picked up as abandoned.
 const needs = { plan: 'success', check: 'abandoned', bundle: 'success', simulation: 'success' };
@@ -246,6 +248,18 @@ test('API errors propagate without another request to rerun', async () => {
     assert.equal(f.posts.length, failPost ? 1 : 0);
     if (!failPost) await assert.rejects(gate(api, 42, 2, needs), error => error === fault);
   }
+});
+
+test('no request starts once the time for all of them is used up', async t => {
+  const requests = t.mock.method(globalThis, 'fetch', async () => new Response('{}'));
+  const clock = fakeTimers();
+  const api = githubApi(clock);
+  await clock.tick(MINUTE_MS - 1);
+  await api('actions/runs/42/rerun-failed-jobs', 'POST');
+  assert.equal(requests.mock.callCount(), 1);
+  await clock.tick(1);
+  await assert.rejects(api('actions/runs/42/rerun-failed-jobs', 'POST'), GitHubRequestTimedOut);
+  assert.equal(requests.mock.callCount(), 1);
 });
 
 test('only a gate proceeding without coverage sends a warning and a job summary', async () => {

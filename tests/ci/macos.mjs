@@ -200,20 +200,22 @@ class GitHubRequestFailed extends Error {
   }
 }
 
-class GitHubRequestTimedOut extends Error {
+export class GitHubRequestTimedOut extends Error {
   constructor(path) {
     super(`GitHub did not answer ${path} in time`);
     this.path = path;
   }
 }
 
-function githubApi(clock) {
+export function githubApi(clock) {
   const deadline = clock.now() + COMMAND_TIMEOUT_MS;
   return async (path, method = 'GET') => {
     const { GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_TOKEN } = process.env;
+    const left = deadline - clock.now();
+    if (left <= 0) throw new GitHubRequestTimedOut(path);
     const stop = new AbortController();
     const timer = clock.setTimeout(() => stop.abort(new GitHubRequestTimedOut(path)),
-      Math.min(REQUEST_TIMEOUT_MS, Math.max(0, deadline - clock.now())));
+      Math.min(REQUEST_TIMEOUT_MS, left));
     try {
       const response = await fetch(`${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/${path}`, {
         method, redirect: 'error', headers: { Authorization: `Bearer ${GITHUB_TOKEN}` }, signal: stop.signal,
