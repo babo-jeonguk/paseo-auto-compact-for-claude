@@ -95,7 +95,14 @@ jobs:
         shell: bash
         env:
           CANDIDATE: ${{ needs.select.outputs.candidate }}
-        run: npm install --prefix tests/simulation --ignore-scripts --no-audit --no-fund --no-save --package-lock=false "@anthropic-ai/claude-code@${CANDIDATE}"
+        # The candidate is not in the lock, everything else is: the install reads
+        # the lock, and the step fails if another package changed.
+        run: |
+          npm query '*' --prefix tests/simulation --json > "$RUNNER_TEMP/claude-before.json"
+          npm install --prefix tests/simulation --ignore-scripts --no-audit --no-fund --no-save "@anthropic-ai/claude-code@${CANDIDATE}"
+          npm query '*' --prefix tests/simulation --json > "$RUNNER_TEMP/claude-after.json"
+          node tests/ci/claude-candidate-tree.mjs "$CANDIDATE" "$RUNNER_TEMP/claude-before.json" "$RUNNER_TEMP/claude-after.json"
+          git diff --exit-code -- tests/simulation/package.json tests/simulation/package-lock.json
       # The lane fails unless the native executable reports the candidate version.
       - name: Run simulation against the candidate
         shell: bash

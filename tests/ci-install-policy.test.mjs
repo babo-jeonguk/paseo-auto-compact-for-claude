@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 
 const workflows = new URL('../.github/workflows/', import.meta.url);
 // The npm commands a workflow runs that install packages. A comment is not one.
@@ -15,3 +15,8 @@ test('the Check workflow installs only what the commit locks', async () => {
   assert.ok(commands.length > 0, 'the workflow installs packages');
   assert.deepEqual(commands.filter(line => !/\bnpm ci\b/.test(line)), []);
 });
+
+for (const name of (await readdir(workflows)).filter(file => file.endsWith('.yml')))
+  test(`${name} never installs with the lock file turned off`, async () => {
+    assert.deepEqual((await installs(name)).filter(line => /--package-lock[= ]false|--no-package-lock/.test(line)), []);
+  });
