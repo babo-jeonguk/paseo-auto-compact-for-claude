@@ -725,7 +725,7 @@ export const projectRules = [
   {
     // A value a test or a suite asserts present fails, when it is not, far
     // from the cause.
-    files: [...unitTests, ...processSuites, "tests/snapshot.mjs"],
+    files: [...unitTests, ...processSuites, "tests/snapshot.mjs", "tests/ci/**"],
     rules: { "@typescript-eslint/no-non-null-assertion": "error" },
   },
   {
@@ -815,10 +815,10 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], fileSystemRules[0])] },
   },
   {
-    // The simulation and E2E suites and the snapshot runner keep the product's
+    // The simulation and E2E suites, the snapshot runner and the CI tools keep the product's
     // rules for timings, errors, waits and assertions; they hold steps through
     // tests/support/gate.ts and read real time only through the harness clock.
-    files: [...processSuites, "tests/snapshot.mjs"],
+    files: [...processSuites, "tests/snapshot.mjs", "tests/ci/**"],
     rules: { "no-restricted-syntax": ["error", ...suiteSyntax] },
   },
   {

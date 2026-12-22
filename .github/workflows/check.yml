@@ -10,17 +10,28 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # The lanes come from the pins in tests/simulation/paseo-versions.mjs, and
+  # this job fails when the pins and the committed SDK locks disagree.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      versions: ${{ steps.lanes.outputs.versions }}
+      checks: ${{ steps.lanes.outputs.checks }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - id: lanes
+        shell: bash
+        run: node tests/ci/sdk-locks.mjs matrix >> "$GITHUB_OUTPUT"
   check:
+    needs: plan
+    name: check (${{ matrix.os }}, ${{ matrix.paseo-sdk }})
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        # Keep &newest on the newest version: macOS checks only that one, because
-        # GitHub often has no macOS runner for a job per version.
-        paseo-sdk: [0.16.2, 0.17.6, 0.18.2, 0.19.3, 0.20.3, &newest 0.21.1]
-        include:
-          - os: macos-latest
-            paseo-sdk: *newest
+      matrix: ${{ fromJSON(needs.plan.outputs.checks) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -29,9 +40,26 @@ jobs:
         with:
           node-version: 24
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            tests/ci/sdk-locks/*.patch
+      # A newer SDK is installed from its own committed lock, never resolved here.
+      - if: matrix.patch != ''
+        shell: bash
+        env:
+          SDK_PATCH: ${{ matrix.patch }}
+        run: git apply -- "$SDK_PATCH"
       - run: npm ci --ignore-scripts
-      - if: matrix.paseo-sdk != '0.16.2'
-        run: npm install --ignore-scripts --no-save --package-lock=false @getpaseo/client@${{ matrix.paseo-sdk }} @getpaseo/plugin@${{ matrix.paseo-sdk }} @getpaseo/protocol@${{ matrix.paseo-sdk }}
+      - name: Check the installed packages against the lock
+        shell: bash
+        env:
+          SDK_VERSION: ${{ matrix.paseo-sdk }}
+        run: |
+          npm query '*' --json > "$RUNNER_TEMP/sdk-installed.json"
+          node tests/ci/sdk-locks.mjs installed "$SDK_VERSION" "$RUNNER_TEMP/sdk-installed.json"
+      # The tests read the committed package files; the installed SDK stays.
+      - if: matrix.patch != ''
+        run: git restore --source=HEAD -- package.json package-lock.json
       # check ends with lint, which reads the types of the SDK installed above.
       - run: npm run check
   # Every pinned Paseo's own compiler builds the plugin and its bundle
@@ -52,10 +80,11 @@ jobs:
       - run: npm ci --prefix tests/simulation --ignore-scripts --no-audit --no-fund
       - run: npm run test:bundle
   simulation:
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        paseo: [0.16.2, 0.17.6, 0.18.2, 0.19.3, 0.20.3, 0.21.1]
+        paseo: ${{ fromJSON(needs.plan.outputs.versions) }}
         os: [ubuntu-latest, windows-latest]
         include:
           - os: ubuntu-latest

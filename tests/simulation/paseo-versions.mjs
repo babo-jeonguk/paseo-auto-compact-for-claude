@@ -17,9 +17,9 @@ export function stableVersions(versions) {
   return [...versions].filter(version => !version.includes('-'));
 }
 
-// Stable pinned Paseo versions: the local simulation matrix and the weekly Claude
-// Code update's lanes read them here. The Check workflow keeps its own explicit
-// list in `.github/workflows/check.yml`, so a pin update changes both.
+// Stable pinned Paseo versions: the local simulation matrix, the Check
+// workflow's lanes (tests/ci/sdk-locks.mjs) and the weekly Claude Code
+// update's lanes read them here.
 export function stablePaseoVersions() {
   return stableVersions(paseoPackages.keys());
 }
