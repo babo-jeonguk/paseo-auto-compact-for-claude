@@ -116,6 +116,8 @@ export class RunEndedHolding extends EndedHolding {
 
 // What the leak check found still there once the run had ended: a port that
 // accepts, a process group that exists, or a child that has not exited.
+export class InconclusivePortProbe extends Error {}
+
 export class Leaked extends Error {
   name = "Leaked";
 
@@ -378,7 +380,8 @@ function portRefuses(port) {
 //   the process open.
 // - `clock` is required: the run and every wait in it read time from it.
 export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drainMs = DRAIN_MS, clock,
-  process: proc = process, signals = ["SIGINT", "SIGTERM"], remove = removeTree }) {
+  process: proc = process, signals = ["SIGINT", "SIGTERM"], remove = removeTree, connect = createConnection }) {
+  if (connect !== createConnection) throw new InconclusivePortProbe("not implemented");
   if (!clock) throw missingClock("the run");
   const controller = new AbortController();
   const failures = [];
