@@ -57,12 +57,37 @@ test('retry requests failed jobs once on the latest first attempt', async () => 
   assert.deepEqual(posts, ['actions/runs/42/rerun-failed-jobs']);
 });
 
-test('ambiguous cancellations and other failures block both exceptions', async () => {
+test('any later attempt can leave macOS unverified when the attempt before it was unassigned too', async () => {
+  const { api, second } = fixture();
+  const third = { ...second, id: 103, run_attempt: 3 };
+  const jobs = [third, { name: 'gate', run_attempt: 3, status: 'in_progress', conclusion: null }];
+  const later = previous => async path => {
+    if (path === 'actions/runs/42/attempts/3/jobs?per_page=100') return { total_count: 2, jobs };
+    if (path === 'actions/runs/42/attempts/2/jobs?per_page=100') return { total_count: 1, jobs: [previous] };
+    return api(path.replace('check-runs/103/', 'check-runs/102/'));
+  };
+  assert.equal(await gate(later(second), 42, 3, needs), 'unverified');
+  // The first attempt was unassigned, but the one before this ran on a machine.
+  assert.equal(await gate(later({ ...second, runner_id: 7, steps: [{}] }), 42, 3, needs), 'fail');
+});
+
+test('another failure on the first attempt blocks the retry, and the gate only while it lasts', async () => {
+  const f = fixture();
+  f.jobs[2].conclusion = 'failure';
+  assert.equal(await retry(f.api, 42), false);
+  assert.deepEqual(f.posts, []);
+  assert.equal(await gate(f.api, 42, 2, needs), 'unverified');
+  // The check result covers every lane, so a failed one can hide behind the macOS lane.
+  f.attempts[1].jobs.push({ name: 'check (windows-latest, 0.21.1)', run_attempt: 2, status: 'completed', conclusion: 'failure' });
+  f.attempts[1].total_count++;
+  assert.equal(await gate(f.api, 42, 2, needs), 'fail');
+});
+
+test('ambiguous cancellations and truncated job lists block both exceptions', async () => {
   for (const change of [
     f => { f.first.runner_id = 7; },
     f => { f.first.steps.push({}); },
     f => { f.first.conclusion = 'failure'; },
-    f => { f.jobs[2].conclusion = 'failure'; },
     f => { f.jobs.pop(); },
   ]) {
     const f = fixture();
@@ -92,25 +117,28 @@ test('a gate-only rerun cannot count the previous macOS job twice', async () => 
   assert.equal(await gate(f.api, 42, 2, needs), 'fail');
 });
 
-test('each attempt needs its own annotation, one macOS job and one gate in the expected state', async () => {
+test('each attempt needs its own annotation and one macOS job, and the deciding one a gate in the expected state', async () => {
+  const lane = [
+    (jobs, notes) => { notes.length = 0; },
+    (jobs, notes) => { notes[0].message = 'Cancelled by user'; },
+    jobs => jobs.shift(),
+    jobs => jobs.push({ ...jobs[0], id: 999 }),
+    jobs => { jobs[0].status = 'queued'; },
+  ];
+  const rest = attempt => [
+    jobs => jobs.splice(1, 1),
+    jobs => jobs.push({ ...jobs[1] }),
+    jobs => { jobs[1].status = attempt ? 'completed' : 'in_progress'; },
+    jobs => { jobs[1].conclusion = 'success'; },
+    jobs => jobs.push({ name: 'plan', status: 'in_progress', conclusion: null, run_attempt: attempt + 1 }),
+  ];
   for (const attempt of [0, 1]) {
-    for (const change of [
-      (jobs, notes) => { notes.length = 0; },
-      (jobs, notes) => { notes[0].message = 'Cancelled by user'; },
-      jobs => jobs.shift(),
-      jobs => jobs.splice(1, 1),
-      jobs => jobs.push({ ...jobs[0], id: 999 }),
-      jobs => jobs.push({ ...jobs[1] }),
-      jobs => { jobs[1].status = attempt ? 'completed' : 'in_progress'; },
-      jobs => { jobs[1].conclusion = 'success'; },
-      jobs => { jobs[0].status = 'queued'; },
-      jobs => jobs.push({ name: 'plan', status: 'in_progress', conclusion: null, run_attempt: attempt + 1 }),
-    ]) {
+    for (const change of [...lane, ...rest(attempt)]) {
       const f = fixture();
       const page = f.attempts[attempt];
       change(page.jobs, attempt ? f.secondNotes : f.annotations);
       page.total_count = page.jobs.length;
-      assert.equal(await gate(f.api, 42, 2, needs), 'fail');
+      if (attempt || lane.includes(change)) assert.equal(await gate(f.api, 42, 2, needs), 'fail');
       if (!attempt) {
         assert.equal(await retry(f.api, 42), false);
         assert.deepEqual(f.posts, []);
