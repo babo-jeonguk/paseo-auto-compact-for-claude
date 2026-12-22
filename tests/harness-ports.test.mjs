@@ -10,6 +10,8 @@ import { startModel } from './simulation/model.mjs';
 import { connectionProxy } from './simulation/proxy.mjs';
 import { InconclusivePortProbe, Leaked, TimedOut, listenLoopback, runHarness } from './simulation/scope.mjs';
 import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
+import { inspect } from 'node:util';
+import { held } from './support/gate.ts';
 import { drainer } from './support/drained.ts';
 import { cleanupScope } from './support/scope.ts';
 import { fakeHarnessClock, fakeTimers } from './support/timers.ts';
@@ -100,15 +102,19 @@ function probe(...answers) {
       accept(tuple) { Object.assign(this, tuple); this.emit('connect'); },
     });
     sockets.push(socket);
-    if (answer !== 'held') queueMicrotask(() => {
-      if (answer instanceof Error) socket.emit('error', answer);
-      else socket.accept(answer);
-    });
+    Promise.resolve(answer).then(value => {
+      if (value instanceof Error) socket.emit('error', value);
+      else socket.accept(value);
+    }, error => socket.emit('error', error));
     return socket;
   }
   const outcome = runHarness(async root => { root.run.port(port, 'daemon start 2'); },
-    { clock, process: host, connect, publish(report) { reports.push(report); } });
+    { clock, process: host, connect, publish() { reports.push(clock.now()); } });
   return { clock, sockets, errors, reports, host, outcome };
+}
+
+function diagnostic(attempt, result, fields, at = 0) {
+  return { what: 'daemon start 2', port, attempt, at, result, ...fields };
 }
 
 const leak = anInstanceOf(Leaked, { kind: 'port', id: port });
@@ -130,48 +136,60 @@ for (const [name, answers, failure] of [
     assertSame(failures, failure ? [{ phase: 'leak', error: failure }] : []);
     assert.equal(sockets.length, answers.length);
     assert.ok(sockets.every(s => s.destroyed));
-    if (answers[0] === self) {
-      assert.equal(evidence.diagnostics[0].localPort, port);
-      assert.equal(evidence.diagnostics[0].what, 'daemon start 2');
-      assert.equal(evidence.diagnostics[1].attempt, 2);
-    }
+    const expected = [];
+    if (answers[0] === self) expected.push(diagnostic(1, 'self', self));
+    const last = answers.at(-1);
+    if (last === unreachable) expected.push(diagnostic(answers.length, 'error', { code: unreachable.code }));
+    else if (last === refused) {
+      if (answers.length === 2) expected.push(diagnostic(2, 'refused', { code: refused.code }));
+    } else expected.push(diagnostic(answers.length, last === self ? 'inconclusive' : 'leaked', last));
+    assert.deepEqual([...evidence.diagnostics], expected);
   });
 }
 
 for (const retry of [false, true]) {
-  test(`the original deadline covers the probe and redial, late ${retry ? 'listener fails' : 'self cannot redial'}`, async () => {
+  test(`the original deadline covers the probe and redial, late ${retry ? 'listener fails' : 'self cannot redial'}`, async (t) => {
+    const scope = cleanupScope(t), first = held(scope), second = held(scope);
     const drained = drainer();
-    const { clock, sockets, errors, reports, host, outcome } = probe('held', 'held');
+    const { clock, sockets, errors, reports, host, outcome } = probe(first.promise, second.promise);
     await drained();
     await clock.tick(4999);
+    await drained();
+    assert.deepEqual(reports, []);
     if (retry) {
-      sockets[0].accept(self);
+      first.resolve(self);
       await drained();
       assert.equal(sockets.length, 2);
     }
+    assert.deepEqual(reports, []);
     await clock.tick(1);
     await drained();
-    assert.equal(reports.length, 1);
+    assert.deepEqual(reports, [5000]);
     const { failures } = await outcome;
     assert.equal(failures[0].phase, 'leak');
     assert.ok(failures[0].error instanceof TimedOut);
-    sockets.at(-1).accept(retry ? accepted : self);
+    if (retry) second.resolve(accepted);
+    else first.resolve(self);
     await drained();
     assert.equal(sockets.length, retry ? 2 : 1);
     assert.ok(sockets.every(s => s.destroyed));
     // Late evidence writes one diagnostic. Only a listener also reports a tracked failure.
+    const late = retry ? diagnostic(2, 'leaked', accepted, 5000) : diagnostic(1, 'self', self, 5000);
+    assert.equal(errors[0], `diagnostics: ${inspect(late, { depth: 6 })}\n`);
     assert.equal(errors.length, retry ? 2 : 1);
+    if (retry) assert.equal(errors[1].split('\n')[0], String(new Leaked('port', port)));
     assert.equal(host.exitCode, 1);
-    assert.equal(reports.length, 1);
+    assert.deepEqual(reports, [5000]);
   });
 }
 
-test('a stale refusal from the self-connected socket cannot hide a listener on redial', async () => {
+test('a stale refusal from the self-connected socket cannot hide a listener on redial', async (t) => {
+  const second = held(cleanupScope(t));
   const drained = drainer();
-  const { sockets, outcome } = probe(self, 'held');
+  const { sockets, outcome } = probe(self, second.promise);
   await drained();
   assert.equal(sockets.length, 2);
   sockets[0].emit('error', refused);
-  sockets[1].accept(accepted);
+  second.resolve(accepted);
   assertSame((await outcome).failures, [{ phase: 'leak', error: leak }]);
 });

@@ -127,9 +127,7 @@ export class Leaked extends Error {
   }
 }
 
-// The final port probe saw the target's own connection twice, or could not
-// redial after the probe's work had ended, so it could not tell a listener
-// from a self-connection.
+// Both attempts connected the probe to itself, leaving the port's status unknown.
 export class InconclusivePortProbe extends Error {
   name = "InconclusivePortProbe";
 
