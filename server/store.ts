@@ -126,8 +126,7 @@ export function createCachedStore(
       // Every committed save passes through here, so this is where the state
       // changes are noticed. It runs after the write settled and outside its
       // failure handling, so a listener's error is not taken for a file error.
-      // A listener that reads back through this store sees what was saved; both
-      // snapshots are clones, which later caller mutation cannot change.
+      // Both snapshots are clones, which later caller mutation cannot change.
       onSaved?.(before, clone);
     },
   };

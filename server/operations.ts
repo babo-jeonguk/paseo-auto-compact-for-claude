@@ -177,6 +177,8 @@ export function createOperationWorker(options: {
     } catch (error) { fault(error); }
   };
   // Outcomes whose terminal write failed; they are written again, never re-earned.
+  // A write that failed can still have landed. Its record then reads finished,
+  // and only what follows a saved outcome is left to do.
   const outcomes = new Map<string, Ending>();
   // A deadline or stop that ended a wait, as opposed to a failure the work met.
   const bound = (fault: unknown) => fault instanceof DeadlineExceeded || fault instanceof Stopped;
@@ -223,8 +225,8 @@ export function createOperationWorker(options: {
     outcomes.set(id, ending);
     const finished = await update(state => {
       const operation = state.operations.find(entry => entry.id === id);
-      if (!held(operation)) return null;
-      settle(operation, ending);
+      if (held(operation)) settle(operation, ending);
+      else if (!operation || operationPending(operation)) return null;
       return structuredClone(operation);
     }, owner);
     outcomes.delete(id);
@@ -260,7 +262,7 @@ export function createOperationWorker(options: {
     // wake-up, Compact now or startup) reports it once.
     const state = await wait(begin(() => store.read()));
     const started: Promise<void>[] = [];
-    for (const candidate of state.operations.filter(operationPending)) {
+    for (const candidate of state.operations.filter(entry => operationPending(entry) || outcomes.has(entry.id))) {
       if (active.has(candidate.id)) continue;
       const task = run(candidate, connected)
         .catch(error => reportOperation(candidate.id, error))
@@ -305,7 +307,8 @@ export function createOperationWorker(options: {
       // worker of this process; that worker's later checkpoints then fail.
       const operation = await update(state => {
         const current = state.operations.find(entry => entry.id === candidate.id);
-        if (!current || !operationPending(current)) return null;
+        if (!current) return null;
+        if (!operationPending(current)) return outcomes.has(current.id) ? structuredClone(current) : null;
         const at = now();
         // A snapshot read before a fault must not skip the wait that fault wrote.
         if (!outcomes.has(current.id) && at < (current.nextAttemptAt ?? 0) &&
