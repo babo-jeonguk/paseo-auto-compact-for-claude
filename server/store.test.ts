@@ -435,6 +435,20 @@ test("reads that began before the file was replaced neither undo the save nor su
   assert.deepEqual(await next, marked);
 });
 
+test("a read that began before a save with an unknown outcome is not kept when it ends after it", async (t) => {
+  const file = countingStore();
+  const store = createCachedStore(file.inner, testReporter(cleanupScope(t)));
+  const release = file.hold(cleanupScope(t));
+  const older = store.read();
+  const failure = new Error("EIO: rename");
+  file.failWrite(failure);
+  await assert.rejects(store.write({ version: 1, disabled: ["newer"], jobs: [], operations: [] }), sameAs(failure));
+  release();
+  assert.deepEqual((await older).disabled, ["a"], "the older read answers with what it read");
+  await store.read();
+  assert.equal(file.counts.reads, 2, "the next read asks the file");
+});
+
 test("a blocked reservation reads back with its reason code; records without one, or from a rollback, still load", async (t) => {
   const root = await cleanupScope(t).folder("compact-blocked-");
   const path = join(root, "state.json");
