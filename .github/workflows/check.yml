@@ -14,8 +14,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        paseo-sdk: [0.16.2, 0.17.6, 0.18.2, 0.19.3, 0.20.3, 0.21.1]
+        os: [ubuntu-latest, windows-latest]
+        # Keep &newest on the newest version: macOS checks only that one, because
+        # GitHub often has no macOS runner for a job per version.
+        paseo-sdk: [0.16.2, 0.17.6, 0.18.2, 0.19.3, 0.20.3, &newest 0.21.1]
+        include:
+          - os: macos-latest
+            paseo-sdk: *newest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
