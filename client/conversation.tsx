@@ -21,7 +21,8 @@ import { commandFailureText, commandNotice, compactCompletionNotice, compactOutc
   compactReasonText, compactReplyOutcome, controlsModel, conversationStatus, operationKey, sessionKey,
   type StatusMemory } from "./session-state";
 import { compactSubmissions } from "./compact-submission";
-import { OPERATION_LOOKUP_MS, operationPollDelay, sessionFailures, sessionPollDelay } from "./cadence";
+import { sessionFailures, sessionPollDelay } from "./cadence";
+import { createOperationLookup } from "./operation-lookup";
 import { sharedClock } from "./clock";
 import { useStateChanges } from "./state-events";
 import { useClockRender, useSurfaceActive } from "./surface";
@@ -121,31 +122,22 @@ export function ConversationControls({
   const [confirmRevision, setConfirmRevision] = useState<string | null>(null);
   const [compactOperationId, setCompactOperationId] = useState<string | null>(
     () => compactSubmissions.get(host.id, agentId)?.operationId ?? null);
-  const trackedId = compactOperationId ?? row?.activeOperation?.id ?? null;
-  const trackedSince = useRef<{ id: string | null; at: number }>({ id: trackedId, at: state.now });
-  if (trackedSince.current.id !== trackedId) trackedSince.current = { id: trackedId, at: state.now };
+  const [lookups] = useState(createOperationLookup);
+  const lookup = lookups.follow(compactOperationId, row?.activeOperation, state.now);
+  const trackedId = lookup.id;
   const operationQuery = useQuery({
     queryKey: operationKey(host.id, agentId, trackedId),
     queryFn: async () => trackedId === null ? { operation: null } : readOperation({ operationId: trackedId }),
     enabled: trackedId !== null,
-    refetchInterval: query => operationPollDelay({
-      active: state.active,
-      failures: sessionFailures(key.join(":")).count(),
-      found: !!query.state.data?.operation,
-      pending: query.state.data?.operation ? operationPending(query.state.data.operation) : true,
-      elapsed: sharedClock.now() - trackedSince.current.at,
-    }),
+    refetchInterval: query => lookup.pollDelay(query.state.data?.operation, state.active,
+      sessionFailures(key.join(":")).count(), sharedClock.now()),
     retry: false,
   });
   const tracked = operationQuery.data?.operation;
   const operation = tracked ?? row?.activeOperation ?? row?.latestOperation;
   const endedOperationId = tracked && !operationPending(tracked) ? tracked.id : null;
-  const lookupExpired = trackedId !== null && !tracked && !row?.activeOperation &&
-    state.now - trackedSince.current.at >= OPERATION_LOOKUP_MS;
-  useClockRender(at => {
-    const deadline = trackedSince.current.at + OPERATION_LOOKUP_MS;
-    return trackedId && !operationQuery.data?.operation && deadline > at ? Math.max(at, deadline) : null;
-  });
+  const lookupExpired = lookup.timing(tracked, state.now).expired;
+  useClockRender(at => lookup.timing(operationQuery.data?.operation, at).nextAt);
   useEffect(() => {
     setCompactOperationId(compactSubmissions.get(host.id, agentId)?.operationId ?? null);
   }, [host.id, agentId]);
@@ -344,7 +336,7 @@ export function ConversationControls({
       {controls.refresh ? button("Refresh status", () => {
         const refresh = controls.refresh;
         if (refresh === null) return;
-        trackedSince.current = { id: trackedId, at: sharedClock.now() };
+        lookup.restart(sharedClock.now());
         if (refresh.operation) {
           operationQuery.refetch().catch((error: unknown) => {
             report("conversation controls", error);

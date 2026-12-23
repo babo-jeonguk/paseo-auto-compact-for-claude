@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { countdownTickDelay, countdownUnitMs, directoryRefreshDelay, listPollDelay, nextRenderAt, operationPollDelay, pollFailures,
-  sessionPollDelay, surfaceActive, DIRECTORY_REFRESH_MS, OPERATION_LOOKUP_MS,
-  SESSION_BACKOFF_MS, SESSION_POLL_MS, STATUS_FRESH_MS, createSessionSignals } from "../client/cadence.ts";
+import { countdownTickDelay, countdownUnitMs, directoryRefreshDelay, listPollDelay, nextRenderAt, pollFailures,
+  sessionPollDelay, surfaceActive, DIRECTORY_REFRESH_MS, SESSION_BACKOFF_MS,
+  SESSION_POLL_MS, STATUS_FRESH_MS, createSessionSignals } from "../client/cadence.ts";
 import { fakeTimers } from "./support/timers.ts";
 
 test("cadences are the agreed values", () => {
   assert.equal(SESSION_POLL_MS, 10_000);
   assert.equal(SESSION_BACKOFF_MS, 30_000);
-  assert.equal(OPERATION_LOOKUP_MS, 30_000);
   assert.equal(DIRECTORY_REFRESH_MS, 5 * 60_000);
 });
 
@@ -29,24 +28,6 @@ test("three consecutive failures back off; a success, focus or reconnect restore
     assert.equal(pollFailures(failures, event), 0);
     assert.equal(sessionPollDelay({ active: true, failures: pollFailures(failures, event) }), 10_000);
   }
-});
-
-test("a pending operation is looked up at the status safety interval until it ends", () => {
-  const lookup = changes => operationPollDelay({ active: true, failures: 0, found: true, pending: true, elapsed: 0, ...changes });
-  // Changes arrive through the subscription; this only covers a surface without one.
-  assert.equal(lookup({}), 10_000);
-  // An accepted operation may legitimately take minutes; only a missing record is bounded.
-  assert.equal(lookup({ elapsed: 10 * 60_000 }), 10_000);
-  assert.equal(lookup({ failures: 3 }), 30_000, "it backs off with the status poll");
-  assert.equal(lookup({ pending: false }), false);
-  assert.equal(lookup({ active: false }), false);
-});
-
-test("an operation that is never found stops being looked up after 30 seconds", () => {
-  const lookup = elapsed => operationPollDelay({ active: true, failures: 0, found: false, pending: true, elapsed });
-  assert.equal(lookup(0), 10_000);
-  assert.equal(lookup(29_999), 10_000);
-  assert.equal(lookup(30_000), false);
 });
 
 test("the conversation list reads again at the safety interval only while its subscription is not live or its last read failed", () => {
