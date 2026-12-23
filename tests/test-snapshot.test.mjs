@@ -24,8 +24,10 @@ async function repository(scope) {
   await writeFile(join(repo, 'node_modules', 'keep'), 'shared dependencies');
   await copyFile(new URL('./snapshot.mjs', import.meta.url), join(repo, 'tests/snapshot.mjs'));
   await copyFile(new URL('./simulation/real-clock.mjs', import.meta.url), join(repo, 'tests/simulation/real-clock.mjs'));
+  await mkdir(join(repo, 'shared'));
+  await copyFile(new URL('../shared/units.ts', import.meta.url), join(repo, 'shared/units.ts'));
   await writeFile(join(repo, '.gitignore'), 'node_modules/\ntest-results/\n');
-  await writeFile(join(repo, 'package.json'), JSON.stringify({ scripts: { check: 'node check.mjs' } }));
+  await writeFile(join(repo, 'package.json'), JSON.stringify({ type: 'module', scripts: { check: 'node check.mjs' } }));
   for (const path of ['package-lock.json', 'tests/simulation/package-lock.json'])
     await writeFile(join(repo, path), '{}\n');
   await writeFile(join(repo, 'value'), 'before');
@@ -33,7 +35,9 @@ async function repository(scope) {
   const git = (...args) => scope.run('git', ['-C', repo, ...args], { timeout: GIT_MS });
   await git('init');
   await git('add', '.');
-  await git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'initial');
+  const commit = message => git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false',
+    'commit', '-m', message);
+  await commit('initial');
   const revision = (await git('rev-parse', 'HEAD')).stdout.trim();
   // The one report the wrapper wrote.
   const report = async () => {
@@ -43,12 +47,19 @@ async function repository(scope) {
     return JSON.parse(await readFile(join(reports, directory, 'snapshot.json'), 'utf8'));
   };
   const worktrees = async () => (await git('worktree', 'list', '--porcelain')).stdout.match(/^worktree /gm).length;
-  return { repo, git, revision, report, worktrees };
+  return { repo, git, commit, revision, report, worktrees };
 }
+
+// Runs the wrapper to its failure, with a preload in its process if one is
+// named, and gives what it printed and the temp folder it ran in.
+const failedRun = (scope, repo, preload, env = {}) => scope.run(process.execPath,
+  [...(preload ? ['--import', new URL(preload, import.meta.url).href] : []), 'tests/snapshot.mjs'],
+  { cwd: repo, timeout: WRAPPER_MS, env: { ...process.env, ...env } })
+  .then(() => assert.fail('the wrapper must fail'), error => error);
 
 test('snapshot keeps testing its recorded commit while the source advances, propagates failure and removes its worktree', async (t) => {
   const scope = cleanupScope(t);
-  const { repo, git, revision, report, worktrees } = await repository(scope);
+  const { repo, git, commit, revision, report, worktrees } = await repository(scope);
   // The wrapper makes its worktree in its temp directory, which the scope
   // removes once the wrapper and the check it started have ended.
   const child = await scope.spawn(process.execPath, ['tests/snapshot.mjs'], {
@@ -66,7 +77,7 @@ test('snapshot keeps testing its recorded commit while the source advances, prop
   assert.equal(exit, undefined, `the snapshot exited before its check started:\n${output}`);
   await writeFile(join(repo, 'value'), 'after');
   await git('add', 'value');
-  await git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'advance original');
+  await commit('advance original');
   child.stdin.end('continue\n');
   await signal.until(() => exit !== undefined);
   assert.equal(exit.code, 1, `the wrapper must fail when a snapshot check fails:\n${output}`);
@@ -88,10 +99,7 @@ test('snapshot fails, and runs no check, when a dependency folder exists but can
   const folder = join(repo, 'tests/simulation/node_modules');
   // The fault is injected into the wrapper's own process: its check of the
   // optional folder fails as it would on a folder it may not read.
-  const failed = await scope.run(process.execPath,
-    ['--import', new URL('./support/access-fault.mjs', import.meta.url).href, 'tests/snapshot.mjs'],
-    { cwd: repo, timeout: WRAPPER_MS, env: { ...process.env, COMPACT_ACCESS_FAULT: folder } })
-    .then(() => assert.fail('the wrapper must fail'), error => error);
+  const failed = await failedRun(scope, repo, './support/access-fault.mjs', { COMPACT_ACCESS_FAULT: folder });
   assert.equal(failed.code, 1, failed.stdout);
   assert.equal(failed.stdout.includes(STARTED), false, 'no check ran');
   const written = await report();
@@ -101,4 +109,33 @@ test('snapshot fails, and runs no check, when a dependency folder exists but can
   assert.ok(written.error.includes("code: 'EACCES'") && written.error.includes(folder), written.error);
   assert.equal(written.cleanupError, undefined);
   assert.equal(await worktrees(), 1);
+});
+
+test('snapshot leaves no temporary folder when its report folder cannot be made', async (t) => {
+  const scope = cleanupScope(t);
+  const { repo, git, commit, worktrees } = await repository(scope);
+  // A committed file stands where the report folder would go.
+  await writeFile(join(repo, 'test-results'), '');
+  await git('add', 'test-results');
+  await commit('a file in the way');
+  const failed = await failedRun(scope, repo);
+  assert.equal(failed.code, 1, failed.stderr);
+  assert.ok(failed.stderr.includes(join(repo, 'test-results')), failed.stderr);
+  assert.equal(failed.stdout.includes('FAILED'), false, 'no report is announced');
+  assert.deepEqual((await readdir(failed.temp)).filter(name => name.startsWith('compact-snapshot-')), []);
+  assert.equal(await worktrees(), 1);
+});
+
+test('snapshot removes the worktree of a git command that was cut before it answered', async (t) => {
+  const scope = cleanupScope(t);
+  const { repo, report, worktrees } = await repository(scope);
+  const failed = await failedRun(scope, repo, './support/git-fault.mjs', { COMPACT_GIT_CUT: '1' });
+  assert.equal(failed.code, 1, failed.stderr);
+  assert.equal(failed.stdout.includes(STARTED), false, 'no check ran');
+  const written = await report();
+  assert.equal(written.result, 'failed');
+  assert.ok(written.error.includes('killed: true'), written.error);
+  assert.equal(written.cleanupError, undefined);
+  assert.equal(await worktrees(), 1);
+  assert.deepEqual((await readdir(failed.temp)).filter(name => name.startsWith('compact-snapshot-')), []);
 });
