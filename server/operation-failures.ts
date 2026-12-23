@@ -2,22 +2,23 @@ import { LocalTimeout, waitEnded, WindowEnded } from "./deadline";
 import { Refusal } from "./model";
 import { causesOf } from "./report";
 
-// Where each failure of the worker's runs goes: to the log at once, or to its
-// request as the cause reported if the request expires. The worker decides and
-// saves what happens to the request, and says so here.
+// Where a failure a run throws, or its work meets late, goes: to the log at
+// once, or to the run's request as the cause it carries. The worker decides and
+// saves what happens to the request, and says so here. Failures of cleanup,
+// inspection and the worker's own writes it reports itself.
 
-// What the worker decided for a run that failed: `report` when no saved
-// decision carries its cause on, `refused` before it writes the refusal, and
-// `carry` once a retry or an expiry is decided and saved, before the retry is
-// armed or the expiry written.
-export type Route = "report" | "refused" | "carry";
-export type Caught = {
+// What the worker decided for a run that failed, given once the transaction
+// that classifies it returned: `report` when that failed or left the request
+// alone, `refused` before the refusal is written, and `carry` for a saved retry
+// before it is armed, or for an expiry before that is written.
+type Route = "report" | "refused" | "carry";
+type Caught = {
   // The refusal among the thrown failures, if any.
   readonly refusal: Refusal | undefined;
   // Called once. The cause is chosen now, so failures met since the catch count.
   conclude(route: Route): void;
 };
-export type AttemptFailures = {
+type AttemptFailures = {
   // Takes a failure of this run's work that no wait of it received, however
   // late: after `end` and after `stop` too.
   readonly late: (error: unknown) => void;
@@ -26,11 +27,12 @@ export type AttemptFailures = {
   // The run is over.
   end(): void;
 };
-export type OperationFailures = {
+type OperationFailures = {
   // One run of request `id`, from before its first await.
   attempt(id: string): AttemptFailures;
   // The request's final write returned, and a write that failed does not call
-  // this: its cause is kept for the next one. `expired` reports the cause.
+  // this: its cause is kept for the next one. `expired` reports the cause the
+  // request still carries, if any; `forget` drops it.
   terminalWriteReturned(id: string, disposition: "expired" | "forget"): void;
   // The worker's lifetime has ended.
   stop(): void;

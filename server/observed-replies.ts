@@ -6,11 +6,13 @@ import type { Observation, State } from "./model";
 // A finished turn to record. `seq` orders the read that saw it; a turn reported
 // without a read has none and is not ordered against reads.
 export type ObservedTurn = { agent: Observation; endedAt: number; seq?: number };
-export type ObservedReplies = {
-  // Called before a pass reads anything. The function it returns takes what the
-  // pass read, once the whole pass succeeded; a failed pass never calls it.
+type ObservedReplies = {
+  // Called before a pass reads anything. The function it returns takes the
+  // conversations the pass could read, once every read has ended, before they
+  // are saved. A pass whose listing failed never calls it.
   beginPass(): (agents: readonly Observation[]) => readonly ObservedTurn[];
-  // The same for a status read of one conversation; null when it was not found.
+  // The same for a status read of one conversation, once all its reads
+  // succeeded; null when the conversation was not found.
   beginStatus(agentId: string): (agent: Observation | null) => readonly ObservedTurn[];
   // Records the turns in `state`, which the caller read in the transaction that
   // saves it. Returns whether it changed.

@@ -4,11 +4,11 @@ import type { GatewayTimelineEvent, GatewayTimelinePage, TimelineItem } from "./
 type End = PluginHookEvents["agent.turn.after"];
 // The command's turn on one history page, and whether that page shows its
 // completed compaction.
-export type CommandPin = Readonly<{ turnId: string; boundary: boolean }>;
+type CommandPin = Readonly<{ turnId: string; boundary: boolean }>;
 // What is proved now. `epoch` counts the live views lost so far, so two equal
 // epochs mean no view was lost between them. `failed` outlives a lost view.
 type Reading = Readonly<{ epoch: number; turnId: string | null; boundary: boolean; failed: boolean }>;
-export type CommandView = {
+type CommandView = {
   // Every live event since subscribing; `armed` once the command may be sent.
   timeline(event: GatewayTimelineEvent["event"], armed: boolean): void;
   // A turn's end since the command may be sent: whether it is known as the command's.

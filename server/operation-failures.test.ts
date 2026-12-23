@@ -97,6 +97,15 @@ test("after hand-over a later failure replaces only a wait's end, and each reque
   }
 });
 
+test("a local timeout that takes a wait's end's place leaves the expiry nothing to report", () => {
+  const { failures, reports } = fixture();
+  const run = failures.attempt("a"), stuck = new LocalTimeout("state");
+  run.caught(new HostTimeout("agent")).conclude("carry");
+  run.late(stuck);
+  failures.terminalWriteReturned("a", "expired");
+  assertSame(reports, [{ id: "a", error: stuck }]);
+});
+
 test("failures met while a refusal is written are reported in order as the run ends, and later ones at once", () => {
   const { failures, reports } = fixture();
   const run = failures.attempt("a");

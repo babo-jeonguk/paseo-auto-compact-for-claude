@@ -64,12 +64,13 @@ test("a reply already recorded is still handed over, and applying it changes not
   assert.equal(replies.apply(state, again), false);
 });
 
-test("a turn reported without a read is recorded after a newer read, and outdates none", () => {
+test("a turn reported without a read is recorded after a newer read, and changes no read's order", () => {
   const replies = createObservedReplies(), state = emptyState();
   const pass = replies.beginPass();
   replies.beginStatus("b")(busy("b"));
+  const outdated = finished("b", 2);
   assert.equal(replies.apply(state, [{ agent: finished("a"), endedAt: ENDED_AT }, { agent: finished("b"), endedAt: ENDED_AT }]), true);
   assert.deepEqual(recorded(state), [["a", "launch:generation:1"], ["b", "launch:generation:1"]]);
-  assert.equal(replies.apply(state, pass([finished("a", 2)])), true);
+  assert.equal(replies.apply(state, pass([finished("a", 2), outdated])), true);
   assert.deepEqual(recorded(state), [["b", "launch:generation:1"], ["a", "launch:generation:2"]]);
 });
