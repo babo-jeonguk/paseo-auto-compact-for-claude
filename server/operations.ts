@@ -451,6 +451,7 @@ export function createOperationWorker(options: {
             current.updatedAt = at;
             return deadlineOf(current);
           }, late);
+          return observeUntil;
         },
       };
       // Before the dispatch marker the gateway throws instead; see below.

@@ -338,11 +338,11 @@ test("the dispatch marker and its save carry the one time the worker admitted it
   // Each read moves the clock on, and the admission's read is the last moment
   // of the send window: a second read would be at the send deadline itself.
   const f = fixture(t, { clockStep: 1 });
-  let saved: StoredOperation | undefined, current: boolean[] = [];
+  let saved: StoredOperation | undefined, current: boolean[] = [], deadline: number | undefined;
   const sendBy = f.operation.sendBy ?? 0, cutoff = sendBy - 1 + 180_000;
   f.hook("a", async execution => {
     f.clock.stepWall(sendBy - 1 - f.time); // the wall time this fake spends, within one moment of the timers
-    await execution.dispatch({ turnId: "turn-a" }, unabandoned);
+    deadline = await execution.dispatch({ turnId: "turn-a" }, unabandoned);
     saved = structuredClone(f.operation);
     current = [execution.current(sendBy), execution.current(cutoff - 1), execution.current(cutoff)];
     return { status: "completed", reason: "completed", detail: "matching evidence" };
@@ -352,6 +352,7 @@ test("the dispatch marker and its save carry the one time the worker admitted it
   assert.equal(saved.evidence?.dispatchStartedAt, sendBy - 1, "stamped with the time the admission read");
   assert.equal(saved.evidence?.turnId, "turn-a", "the evidence is saved with it");
   assert.equal(saved.updatedAt, sendBy - 1, "the save is stamped with the same time");
+  assert.equal(deadline, cutoff, "the attempt learns the observation deadline of the record it marked");
   assert.deepEqual(current, [true, true, false],
     "once admitted, the attempt is current past the send deadline, until the observation deadline from its marker");
 });
@@ -998,6 +999,70 @@ test("a send late in its window is observed until exactly 3 minutes after its di
     await worker.reconcile();
     assert.equal(f.operation.state, "unknown", "observation ends 3 minutes after the marker");
   }
+});
+
+test("once sent, a checkpoint is saved past the observation deadline while the worker still holds the request", async (t) => {
+  const f = fixture(t);
+  let current: boolean | undefined;
+  f.use("compact", async (_id, _expected, execution) => {
+    const deadline = await execution.dispatch({}, unabandoned);
+    f.clock.stepWall(deadline - f.time);
+    current = execution.current(f.time);
+    // The end of a verification, or the withdrawal of a boundary, already under way.
+    await execution.checkpoint({ boundary: true, turnId: "turn-a" });
+    return { status: "completed", reason: "completed", detail: "matching evidence" };
+  });
+  await f.make().reconcile();
+  assert.equal(current, false, "no new check starts at the deadline");
+  assert.equal(f.operation.state, "succeeded");
+  assert.equal(f.operation.evidence?.boundary, true);
+  f.reporter.assertReports([]);
+});
+
+test("an attempt that ends unknown once its observation deadline has come is inspected before it is closed, in the same pass", async (t) => {
+  for (const [left, evidence, expected] of [[1, true, "observing"], [0, true, "succeeded"], [-1, true, "succeeded"], [0, false, "unknown"]] as const) {
+    const f = fixture(t);
+    f.use("compact", async (_id, _expected, execution) => {
+      f.clock.stepWall(await execution.dispatch({}, unabandoned) - left - f.time);
+      return { status: "unknown", reason: "unconfirmed", detail: "live observation ended" };
+    });
+    if (evidence) f.evidence = { status: "completed", reason: "completed", detail: "matching native receipt" };
+    await f.make().reconcile();
+    const what = `${left} ms left, ${evidence ? "with" : "without"} evidence`;
+    assert.equal(f.operation.state, expected, what);
+    assert.equal(f.startsOf("inspect operation-a").length, left > 0 ? 0 : 1, what);
+    assert.equal(f.startsOf("send a").length, 1, what);
+  }
+});
+
+test("an attempt whose evidence was invalidated ends with its own reason, without another inspection", async (t) => {
+  const f = fixture(t);
+  f.use("compact", async (_id, _expected, execution) => {
+    const deadline = await execution.dispatch({}, unabandoned);
+    await execution.checkpoint({ invalidated: true });
+    f.clock.stepWall(deadline - f.time);
+    return { status: "unknown", reason: "observer_changed", detail: "observer changed" };
+  });
+  f.evidence = { status: "completed", reason: "completed", detail: "matching native receipt" };
+  await f.make().reconcile();
+  assert.equal(f.operation.state, "unknown");
+  assert.equal(f.operation.result?.reason, "observer_changed");
+  assert.equal(f.startsOf("inspect operation-a").length, 0);
+});
+
+test("sent work is inspected at its observation deadline without a host too, since Claude's refusal is a local record", async (t) => {
+  const f = fixture(t), worker = f.make();
+  f.operation.state = "observing";
+  f.operation.evidence = { dispatchStartedAt: f.time };
+  f.evidence = { status: "failed", reason: "query_restarted", detail: "Claude query restarted" };
+  await f.clock.jump(179_999);
+  await worker.reconcile(false);
+  assert.equal(f.operation.state, "observing", "until then it waits for the host");
+  assert.equal(f.startsOf("inspect operation-a").length, 0);
+  await f.clock.jump(1);
+  await worker.reconcile(false);
+  assert.equal(f.operation.result?.code, "failed_after_dispatch");
+  assert.equal(f.operation.result?.reason, "query_restarted");
 });
 
 test("observation ends unknown a fixed time after the dispatch marker", async (t) => {

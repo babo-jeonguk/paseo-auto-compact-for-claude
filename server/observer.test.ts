@@ -108,7 +108,7 @@ async function fixture(scope: CleanupScope, files: Files = systemFiles) {
 
 // The worker's admission of the dispatch marker, for an attempt whose test does
 // not look at it: admitted at once.
-const admitted = async () => {};
+const admitted = async () => Infinity;
 
 type Observer = ReturnType<typeof createObserver>;
 // An interactive open as the plugin entry makes it: the open begins, then its
@@ -2130,7 +2130,7 @@ test('a send whose marker is held across a reopen that fails, is ineligible or i
     }));
     const marker = gate(scope);
     const faults: unknown[] = [];
-    const execution: ExecutionContext = { id: 'operation', sendBy: f.now() + 10_000, dispatch: () => marker.pass(),
+    const execution: ExecutionContext = { id: 'operation', sendBy: f.now() + 10_000, dispatch: async () => { await marker.pass(); return Infinity; },
       checkpoint: async () => {}, current: () => true, fault: error => { faults.push(error); },
       cleanupFault: error => { faults.push(error); } };
     let settled = false;

@@ -78,7 +78,8 @@ export interface ExecutionContext {
   // worker no longer holds the request, the request is already marked, its
   // send deadline has passed, or `abandoned` was aborted before the
   // transaction ran.
-  dispatch(evidence: AttemptEvidence, abandoned: AbortSignal): Promise<void>;
+  // Resolves with the observation deadline of the record it marked.
+  dispatch(evidence: AttemptEvidence, abandoned: AbortSignal): Promise<number>;
   checkpoint(evidence: AttemptEvidence): Promise<void>;
   // Whether the worker that started the attempt still holds it at `at`, the
   // time of the gate that asks, so one gate decides on one time.
