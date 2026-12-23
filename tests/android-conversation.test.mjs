@@ -94,13 +94,17 @@ function setup({ expected = 'optional', row = ROW, afterConnect = 'conversation'
     await device.on[name]?.(signal);
     return '';
   };
-  const owner = trackedWorks({ note: failure => assert.fail(failure.error), clock: timers });
+  const notes = [];
+  const owner = trackedWorks({ note: failure => { notes.push(failure); }, clock: timers });
   const work = new AbortController();
-  // Moves time on until `promise` settles, and gives its failure, or null, and when that was.
+  // Moves time on until `promise` settles, and gives its failure, or null, and
+  // when that was. No failure may be left for the run to report beside it.
   const end = async (promise) => {
     let outcome;
     promise.then(() => { outcome = { failure: null, at: timers.now() }; }, (failure) => { outcome = { failure, at: timers.now() }; });
     while (!outcome) await timers.jump(NEXT_READ);
+    await timers.jump(0);
+    assert.deepEqual(notes, []);
     return outcome;
   };
   const ended = async promise => (await end(promise)).failure;
@@ -205,7 +209,9 @@ test('an Allow the device refuses fails the approval at once, and one the run cu
   const cut = setup({ afterConnect: 'sheet' });
   const interrupt = new Error('interrupt');
   cut.device.on[ALLOW] = signal => new Promise((resolve, reject) => {
-    signal.addEventListener('abort', () => { reject(refused()); });
+    signal.addEventListener('abort', () => {
+      reject(new CommandFailed('adb shell', { code: null, signal: 'SIGKILL', stdout: '', stderr: '', cause: signal.reason, cut: 'signal' }));
+    });
     cut.work.abort(interrupt);
   });
   assert.equal(await cut.ended(cut.connect()), interrupt);
