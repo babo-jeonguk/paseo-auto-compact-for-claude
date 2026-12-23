@@ -524,10 +524,11 @@ export const scenarios = [
       pendingState.operations.push({ ...structuredClone(old), id: pendingId, agentId: 'retention-pending-fixture',
         state: 'requested', result: null, evidence: undefined, sendBy: future, nextAttemptAt: future });
       await mkdir(join(receiptPath('retention-pending-fixture', pendingId), '..'), { recursive: true });
-      await writeFile(receiptPath('retention-pending-fixture', pendingId), JSON.stringify({ ...receipt, id: pendingId }));
+      // Old enough to be pruned, so only its pending record keeps it.
+      await writeFile(receiptPath('retention-pending-fixture', pendingId), JSON.stringify({ ...receipt, id: pendingId, observedAt: f.clock.wallNow() - 8 * DAY_MS }));
       await writeFile(statePath, JSON.stringify(pendingState));
       assert.equal((await f.client.enablePlugin('auto-compact-for-claude')).status, 'running');
-      assert((await f.rpc('operation', { operationId: pendingId })).operation, 'pending record must survive');
+      assert.equal((await f.rpc('operation', { operationId: pendingId })).operation?.state, 'requested', 'pending record must survive as it was');
       await access(receiptPath('retention-pending-fixture', pendingId));
       assert.equal(model.count, requests, 'pending recovery must not resend');
       // Remove only the synthetic pending record while stopped so it cannot

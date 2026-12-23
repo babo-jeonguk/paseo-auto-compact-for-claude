@@ -2006,6 +2006,7 @@ async function settle(scope: CleanupScope, path: "live" | "restart", evidence: S
   else if (state.operations[0].state === "observing") {
     await clock.to(clock.elapsedAt(deadline));
     await clock.finish(worker.reconcile(), 0);
+    assert.equal(state.operations[0].result?.code, "unknown", `${path}: evidence that settles it does so when it is read, before the deadline`);
   }
   assert.equal(host.starts("send").length, path === "live" ? 1 : 0, `${path}: sent once, never again`);
   reporter.assertReports([]);
