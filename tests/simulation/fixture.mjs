@@ -23,18 +23,6 @@ export const notYetWritten = error => error.code === 'ENOENT';
 // yet. A ledger that stays unparsable times the read out with that as its cause.
 export const torn = error => error instanceof SyntaxError;
 const TORN_MS = 5 * SECOND_MS;
-// Stage the captured package files (without node_modules or test files) so
-// Paseo compiles the plugin as a real user installation without devDependencies,
-// and the files it installs are byte for byte the ones the report hashed.
-export async function stagePlugin(packaged, target) {
-  for (const { path, bytes } of packaged) {
-    const destination = join(target, path);
-    await mkdir(dirname(destination), { recursive: true });
-    await writeFile(destination, bytes);
-  }
-  return target;
-}
-
 // How long the one connection to a daemon that accepts connections may take.
 const CONNECT_MS = 30 * SECOND_MS;
 // How long closing the fixture's client may take before the daemon is stopped anyway.
@@ -166,12 +154,12 @@ export function accepting(url, WebSocket, signal) {
 // processes and the port its daemon bound; the fixture keeps which instance is
 // running, across restarts, and every call reads that instance's endpoint when
 // it is made. The daemon listens on port 0, so no port is shared or guessed.
-// `install` replaces the default checkout install, e.g. with a GitHub install through the CLI.
-// `packaged` is the captured package files (`[{ path, bytes }]`) the run's report hashed.
+// `install(fixture)` installs the plugin once the first daemon is up; the run's
+// inventory gives it (plugin-sources.mjs).
 // `launcher({ environment, home, logPath })` gives the launch adapter that
 // replaces `paseo daemon run`, e.g. the desktop app that starts its own daemon.
-export async function startFixture({ scope, root, packaged, cliPackage, appVersion, binary, model, reportDir, webUi = false,
-  install, launcher, providerEnv: extraProviderEnv = {}, readyTimeoutMs = DAEMON_READY_MS,
+export async function startFixture({ scope, root, install, cliPackage, appVersion, binary, model, reportDir, webUi = false,
+  launcher, providerEnv: extraProviderEnv = {}, readyTimeoutMs = DAEMON_READY_MS,
   daemonEnv = {}, recoverySettings = {} }) {
   const run = scope.run;
   const requireTools = createRequire(cliPackage);
@@ -465,11 +453,7 @@ export async function startFixture({ scope, root, packaged, cliPackage, appVersi
   scope.add('fixture client', closeClient, { ms: CLOSE_MS });
   try {
     await exclusive(start);
-    if (install) await install(fixture);
-    else {
-      const staged = await stagePlugin(packaged, join(root, 'plugin'));
-      assert.equal((await client.installDirectoryPlugin(staged)).status, 'running');
-    }
+    await install(fixture);
     workspace = (await client.createWorkspace({ source: { kind: 'directory', path: root }, title: 'Auto Compact simulation' })).workspace;
     return fixture;
   } catch (error) {

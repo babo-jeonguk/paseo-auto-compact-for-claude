@@ -168,7 +168,7 @@ const checks = {
 };
 await runChecks({
   name: `lifecycle ${scenario}`, reportDir, clock, extra, rootPrefix: 'paseo-lifecycle-',
-  async setup(scope, { temp, packaged }) {
+  async setup(scope, { temp, install }) {
     // The tools are found here, inside the loop, so one that is missing is
     // this run's setup failure in its report.
     const cliPackage = require.resolve(`${cliAlias}/package.json`);
@@ -176,7 +176,7 @@ await runChecks({
     const marker = join(temp, 'cleanup');
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    const fixture = await startFixture({ scope, root: temp, packaged, cliPackage, appVersion: version, binary, model, reportDir, readyTimeoutMs: DAEMON_READY_MS,
+    const fixture = await startFixture({ scope, root: temp, install, cliPackage, appVersion: version, binary, model, reportDir, readyTimeoutMs: DAEMON_READY_MS,
       daemonEnv: scenario !== 'cleanup' ? {} : { NODE_OPTIONS: `--experimental-loader=${join(here, 'lifecycle-loader.mjs')}`, LIFECYCLE_CLEANUP_MARKER: marker } });
     await fixture.settings({ idleMinutes: 50 });
     return { fixture, model, marker };

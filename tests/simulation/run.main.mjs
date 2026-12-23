@@ -12,7 +12,7 @@ import { ToolsAbsent, acquireNativeSlot, claudeIn, requireClaudeVersion, require
 import { readOptions } from './options.mjs';
 import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
-import { paseoPackages, requiredCapabilities } from './paseo-versions.mjs';
+import { paseoPackages, requiredPaseoChecks } from './paseo-versions.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -48,8 +48,8 @@ const logCheck = {
 };
 await runChecks({
   name: 'simulation', reportDir, clock, extra, rootPrefix: 'Auto Compact simulation 한글 ',
-  required: requiredCapabilities.get(paseoRequested) ?? new Set(),
-  async setup(scope, { temp, packaged }) {
+  required: requiredPaseoChecks(paseoRequested),
+  async setup(scope, { temp, install }) {
     assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
     const expected = value('--expect-platform', process.platform);
     const expectedClaude = value('--expect-claude');
@@ -82,7 +82,7 @@ await runChecks({
     console.log(`Native ${process.platform}/${process.arch}; Node ${process.version}; Paseo ${extra.paseo}; Claude ${extra.claude}`);
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    const fixture = await startFixture({ scope, root: temp, packaged, cliPackage, appVersion: extra.paseo,
+    const fixture = await startFixture({ scope, root: temp, install, cliPackage, appVersion: extra.paseo,
       binary, model, reportDir, readyTimeoutMs: DAEMON_READY_MS });
     return { fixture, model, expectedReports: [] };
   },

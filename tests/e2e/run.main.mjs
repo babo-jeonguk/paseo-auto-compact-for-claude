@@ -12,9 +12,10 @@ import { runChecks } from '../simulation/checks.mjs';
 import { claudeIn } from '../simulation/execution.mjs';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
-import { requiredCapabilities } from '../simulation/paseo-versions.mjs';
+import { requiredPaseoChecks } from '../simulation/paseo-versions.mjs';
 import { scenarios } from '../simulation/scenarios.mjs';
 import { runCommand } from '../simulation/process-tree.mjs';
+import { pluginSources } from '../simulation/plugin-sources.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { cliPackagePath, checkPluginReports, installedPlugin, parseOptions, PLUGIN, refusingProxy,
@@ -218,9 +219,9 @@ checks.push({ name: 'the plugin log holds exactly the reports the scenarios decl
 
 // ---- run ----------------------------------------------------------------------------------------
 await runChecks({
-  name: 'e2e', reportDir, clock, extra, rootPrefix: 'Auto Compact e2e 한글 ',
-  required: requiredCapabilities.get(PASEO) ?? new Set(),
-  async setup(scope, { temp }) {
+  name: 'e2e', reportDir, clock, extra, inventory: pluginSources({ source: SOURCE, ref: FROM }), rootPrefix: 'Auto Compact e2e 한글 ',
+  required: requiredPaseoChecks(PASEO),
+  async setup(scope, { temp, install }) {
     assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
     assert.equal(process.platform, arg('--expect-platform'), 'Native OS mismatch: run this using that OS\'s Node executable');
     const tools = createRequire(join(resolve(arg('--tools')), 'package.json'));
@@ -237,9 +238,8 @@ await runChecks({
     const proxy = await scope.use('refusing proxy', () => refusingProxy(scope.run, extra.blocked), started => started.close());
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    const fixture = await startFixture({ scope, root: temp, packaged: null, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
-      readyTimeoutMs: DAEMON_READY_MS, providerEnv: proxy.env,
-      install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', FROM, '--json'); } });
+    const fixture = await startFixture({ scope, root: temp, install, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
+      readyTimeoutMs: DAEMON_READY_MS, providerEnv: proxy.env });
     return { fixture, model, expectedReports: [] };
   },
   checks,

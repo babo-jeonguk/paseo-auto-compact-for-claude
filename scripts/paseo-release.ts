@@ -189,7 +189,7 @@ ${mention(owner)}Paseo **${version}** is on npm under the \`${tag}\` tag. The na
 
 Release notes: ${notes(version)}
 
-- [ ] Prepare the plugin for ${line}: add its CLI alias to \`tests/simulation/package.json\`, a \`test:simulation:${line}\` script and the version to both CI matrices, run \`npm run check\` and its native simulation as \`docs/testing.md\` describes, and update the tested versions in the docs.
+- [ ] Prepare the plugin for ${line}: pin it as \`docs/testing.md\` describes, with a \`test:simulation:${line}\` script, run \`npm run check\` and its native simulation, and update the tested versions in the docs.
 - [ ] Open a pull request that closes this issue.
 - [ ] Recheck it against the ${line}.0 release, then merge it.
 

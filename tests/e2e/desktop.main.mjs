@@ -12,6 +12,7 @@ import { notYetWritten, startFixture, waitFor } from '../simulation/fixture.mjs'
 import { startModel } from '../simulation/model.mjs';
 import { withUiSession } from '../simulation/ui.mjs';
 import { exitedOnItsOwn, hasExited, pidAlive as alive, runCommand, stopTree } from '../simulation/process-tree.mjs';
+import { pluginSources } from '../simulation/plugin-sources.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
 import { TimedOut, bounded } from '../simulation/scope.mjs';
 import { runChecks } from '../simulation/checks.mjs';
@@ -377,8 +378,8 @@ check('the plugin log of both launches is whole and has no errors, up to the end
 
 // ---- run ----------------------------------------------------------------------------------------
 await runChecks({
-  name: 'desktop', reportDir, clock, extra, rootPrefix: 'Auto Compact desktop 한글 ',
-  async setup(scope, { temp }) {
+  name: 'desktop', reportDir, clock, extra, inventory: pluginSources({ source: SOURCE, ref: TO }), rootPrefix: 'Auto Compact desktop 한글 ',
+  async setup(scope, { temp, install }) {
     harness = scope.run; root = temp;
     assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
     assert.equal(process.platform, arg('--expect-platform'), 'Native OS mismatch: run this using that OS\'s Node executable');
@@ -405,9 +406,8 @@ await runChecks({
     model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     desktop = createDesktop(scope);
-    fixture = await startFixture({ scope, root, packaged: null, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
-      readyTimeoutMs: APP_STARTUP_TIMEOUT_MS, launcher: desktop.launcher, providerEnv: proxy.env,
-      install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', TO, '--json'); } });
+    fixture = await startFixture({ scope, root, install, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
+      readyTimeoutMs: APP_STARTUP_TIMEOUT_MS, launcher: desktop.launcher, providerEnv: proxy.env });
     return {};
   },
   checks,

@@ -279,9 +279,6 @@ async function readManifest(files: Files, parent: string): Promise<z.infer<typeo
     { inPlace: false, placeholder: false });
   return file.kind === 'value' ? file.value : null;
 }
-// An interactive open of a conversation, from beginOpen; the observer compares
-// it with the newest open of that conversation (design 2.4, table S).
-export type SessionOpen = { readonly agentId: string };
 // What preparing an open's session came to (table S): `opened` with the
 // request to answer, `failed` with the setup error, `superseded` by a newer
 // open with the request as it was (and whether its own setup failed, with that error), or
@@ -300,8 +297,9 @@ export function createObserver(options: { home: string; now: () => number; files
   const files = options.files;
   const writes = options.writes;
   // The newest interactive open of each conversation, by identity: only it
-  // authorizes its launch or records a setup failure (design 2.4, table S).
-  const newestOpen = new Map<string, SessionOpen>();
+  // authorizes its launch or records a setup failure (design 2.4, table S). An
+  // entry lives as long as the plugin, so it keeps nothing of the open's request.
+  const newestOpen = new Map<string, symbol>();
   // The observer launch this plugin instance last started for each agent.
   const launchesStartedHere = new Map<string, string>();
   // Launches whose preparation has not settled: pruning leaves them alone
@@ -557,11 +555,10 @@ export function createObserver(options: { home: string; now: () => number; files
   // (design 2.4, table S). Entries run one at a time per conversation; every
   // decision re-reads the newest open, so a delayed earlier entry can neither
   // authorize nor record a failure after a newer open began.
-  async function prepareSession(request: PluginSessionOpenRequest, eligible: boolean, open: SessionOpen):
+  async function prepareSession(request: PluginSessionOpenRequest, eligible: boolean, isNewest: (agentId: string) => boolean):
     Promise<SessionOpenOutcome> {
     const agentId = request.agentId;
     const parent = agentDirectory(agentId);
-    const isNewest = () => newestOpen.get(agentId) === open;
     // Faults met while looking for a launch to reuse; they travel back with the
     // open whatever its outcome, and never inside its setup error.
     const reuseFaults: unknown[] = [];
@@ -571,7 +568,7 @@ export function createObserver(options: { home: string; now: () => number; files
     return sessions.run(parent, async () => {
       // A newer open already decides this conversation's session: this entry
       // installs nothing and authorizes nothing.
-      if (!isNewest()) return { kind: 'superseded' as const, request, reuseFaults: [], failed: false as const };
+      if (!isNewest(agentId)) return { kind: 'superseded' as const, request, reuseFaults: [], failed: false as const };
       if (!eligible) {
         // Nothing is installed, and the failure recorded for an earlier open no
         // longer applies; the session stays unauthorized for the newer open.
@@ -717,7 +714,7 @@ export function createObserver(options: { home: string; now: () => number; files
         // Still the newest open as the entry ends: it authorizes the launch it
         // reused or published, and this instance's earlier failure no longer
         // applies. Otherwise a newer open, queued behind this entry, decides.
-        if (isNewest()) {
+        if (isNewest(agentId)) {
           launchesStartedHere.set(agentId, prepared.launchId);
           setupFailed.delete(agentId);
           return { kind: 'opened' as const, request: prepared.request, reuseFaults };
@@ -727,12 +724,12 @@ export function createObserver(options: { home: string; now: () => number; files
         // The plugin's own stop refuses the work; it is not this session's
         // observer failing to set up.
         if (error instanceof Stopped) return { kind: 'stopped' as const, reuseFaults };
-        if (isNewest()) {
+        if (isNewest(agentId)) {
           setupFailed.add(agentId);
           return { kind: 'failed' as const, error, reuseFaults };
         }
-        // The newer open decides what to record and report; this entry hands
-        // back only its own failure, with the request as it was.
+        // The newer open decides what is recorded; this entry hands back only
+        // its own failure, with the request as it was.
         return { kind: 'superseded' as const, request, reuseFaults, failed: true as const, error };
       }
     });
@@ -789,19 +786,24 @@ export function createObserver(options: { home: string; now: () => number; files
       if (failures.length) throw failureOf(failures);
     },
     // The open begins synchronously, before the open hook's first await, so a
-    // delayed send cannot reach a launch an open in progress may replace.
-    beginOpen(agentId: string): SessionOpen {
-      const open: SessionOpen = { agentId };
+    // delayed send cannot reach a launch an open in progress may replace. What
+    // it gives ends this open, by how its host config read went.
+    beginInteractiveOpen(request: PluginSessionOpenRequest) {
+      const { agentId } = request;
+      const open = Symbol();
+      const isNewest = (agentId: string) => newestOpen.get(agentId) === open;
       newestOpen.set(agentId, open);
       launchesStartedHere.delete(agentId);
-      return open;
+      return {
+        // The open's host config could not be read: only the newest open records
+        // the failure, since a newer one decides the session that follows.
+        configUnavailable(): void {
+          const { agentId } = request;
+          if (isNewest(agentId)) setupFailed.add(agentId);
+        },
+        prepare: (eligible: boolean) => prepareSession(request, eligible, isNewest),
+      };
     },
-    // The open's host config could not be read: only the newest open records
-    // the failure, since a newer one decides the session that follows.
-    failOpen(agentId: string, open: SessionOpen): void {
-      if (newestOpen.get(agentId) === open) setupFailed.add(agentId);
-    },
-    prepareSession,
     // Each conversation's launches other than its active one, removed once
     // closed or a day idle; rejects with every folder it could not read or
     // remove, once every conversation has been tried.

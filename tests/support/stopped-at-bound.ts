@@ -36,7 +36,7 @@ test("holds what a unit test acquires until the runner's bound stops it", async 
   const reporter = testReporter(scope);
   // Nor does any move of time wait on disk work, so the real files serve.
   const observer = createObserver({ home, now, ...diskOf(systemFiles), intake: createModFaultIntake({ reporter }) });
-  const opened = await observer.prepareSession(claudeOpenRequest(home), true, observer.beginOpen("a"));
+  const opened = await observer.beginInteractiveOpen(claudeOpenRequest(home)).prepare(true);
   // The launch was set up before anything is cleaned up.
   assert.equal(opened.kind, "opened");
   const store = createCachedStore(createStore(join(await scope.folder("compact-bound-store-"), "state.json"), diskOf(systemFiles)), reporter);

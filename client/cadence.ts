@@ -4,9 +4,6 @@ import { systemClockTimers, type ClockTimers } from "./clock";
 export const SESSION_POLL_MS = 10 * SECOND_MS; // safety poll while the surface is active
 export const SESSION_BACKOFF_MS = 30 * SECOND_MS; // after SESSION_BACKOFF_FAILURES consecutive failures
 export const SESSION_BACKOFF_FAILURES = 3;
-// Bound for an operation that is never found. Changes arrive through the
-// subscription; a surface without one reads at the status safety cadence.
-export const OPERATION_LOOKUP_MS = 30 * SECOND_MS;
 export const DIRECTORY_REFRESH_MS = 5 * MINUTE_MS; // directory safety refresh
 // The network delay a status read may add on top of its poll and still count as on time.
 export const POLL_JITTER_MS = 5 * SECOND_MS;
@@ -131,17 +128,6 @@ export function sessionPollDelay(input: { active: boolean; failures: number }): 
 export function listPollDelay(input: { live: boolean; active: boolean; failed: boolean }): number | false {
   if (!input.active) return false;
   return !input.live || input.failed ? SESSION_POLL_MS : false;
-}
-
-// Changes arrive through the subscription; this lookup only covers a surface
-// without one, at the status safety cadence, until a missing record is given up.
-export function operationPollDelay(input: {
-  active: boolean; failures: number; found: boolean; pending: boolean; elapsed: number;
-}): number | false {
-  if (!input.active) return false;
-  if (input.found && !input.pending) return false;
-  if (!input.found && input.elapsed >= OPERATION_LOOKUP_MS) return false;
-  return sessionPollDelay({ active: input.active, failures: input.failures });
 }
 
 // The unit a countdown of `remaining` milliseconds counts in: its label's unit

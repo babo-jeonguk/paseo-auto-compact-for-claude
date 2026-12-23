@@ -159,7 +159,7 @@ export default function contribute(server: ServerHost,
       const subject = conversationSubject(request.agentId);
       // The open begins before the hook's first await, so a send cannot reach a
       // launch an open in progress may replace.
-      const open = observer.beginOpen(request.agentId);
+      const open = observer.beginInteractiveOpen(request);
       // Plugin failures must not keep a conversation from opening; without an
       // observer the controls ask the user to reopen the session.
       await scheduler.invalidate(request.agentId).catch(reportAs(subject));
@@ -171,12 +171,12 @@ export default function contribute(server: ServerHost,
         const { config } = await paseo.config.get();
         providers = config.providers;
       } catch (error) {
-        observer.failOpen(request.agentId, open);
+        open.configUnavailable();
         reporter.report(subject, error);
         return request;
       }
       reporter.hostAnswered();
-      const outcome = await observer.prepareSession(request, claudeProvider(providers, request.provider), open);
+      const outcome = await open.prepare(claudeProvider(providers, request.provider));
       // Faults that did not stop the observer from being set up still reach
       // the user, once, under the conversation.
       if (outcome.reuseFaults.length) reporter.report(subject, failureOf(outcome.reuseFaults));
