@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { RevisionMismatch, RevisionUnresolved, checkInstalledRevision, commitsOf, githubRemote } from './e2e/revision.mjs';
 import { CommandFailed } from './simulation/process-tree.mjs';
 import { realClock } from './simulation/real-clock.mjs';
+import { isolatedEnv } from './support/isolated-env.mjs';
 import { anInstanceOf, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 import { trackedWorks } from './support/tracked.ts';
@@ -35,9 +36,13 @@ async function setup(t) {
   const scope = cleanupScope(t);
   const root = await scope.folder('compact-revision-test-');
   const folder = join(root, 'remote');
+  const home = join(root, 'home');
   await mkdir(folder);
+  await mkdir(home);
+  // Git finds its repository by its folder alone.
+  const env = isolatedEnv(home, { GIT_DIR: undefined });
   const git = async (...args) => (await scope.run('git', ['-C', folder, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
-    '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], { timeout: GIT_MS, env: { ...process.env, ...FIXED_DATES } })).stdout.trim();
+    '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], { timeout: GIT_MS, env: { ...env, ...FIXED_DATES } })).stdout.trim();
   await git('init', '--quiet', '--initial-branch=main');
   const commit = async (name) => {
     await writeFile(join(folder, 'value'), name);
@@ -70,12 +75,12 @@ async function setup(t) {
   const run = { clock: realClock, signal: controller.signal, note: failure => assert.fail(failure.error), leaks: [],
     track: works.track, start: works.start };
   // By URL, as from GitHub: a clone of a path would copy every object.
-  return { root, remote: pathToFileURL(folder).href, run, first, second, third, side, pull };
+  return { root, home, env, remote: pathToFileURL(folder).href, run, first, second, third, side, pull };
 }
 
 test('a ref names the commit Paseo installs for it: a branch, then a tag, then a short SHA', async (t) => {
-  const { root, remote, run, first, second, third, side } = await setup(t);
-  const commitOf = commitsOf(run, { remote, root, action: 'install' });
+  const { root, env, remote, run, first, second, third, side } = await setup(t);
+  const commitOf = commitsOf(run, { remote, root, env, action: 'install' });
   for (const [ref, expected] of [['main', third], ['light', first], ['v1', first], ['nested', first], ['both', second],
     ['only/here', side], [first.slice(0, 12), first], [third, third], [first, second]])
     assert.equal(await commitOf(ref), expected, ref);
@@ -85,8 +90,8 @@ test('a ref names the commit Paseo installs for it: a branch, then a tag, then a
 });
 
 test('an update takes a full SHA as the commit itself, and a ref by the whole name the remote lists', async (t) => {
-  const { root, remote, run, first, second, third, side, pull } = await setup(t);
-  const commitOf = commitsOf(run, { remote, root, action: 'update' });
+  const { root, env, remote, run, first, second, third, side, pull } = await setup(t);
+  const commitOf = commitsOf(run, { remote, root, env, action: 'update' });
   for (const [ref, expected] of [['main', third], ['nested', first], ['both', second], [first.slice(0, 12), first], [first, first],
     ['refs/heads/only/here', side], ['refs/heads/both', second], ['refs/tags/both', first], ['refs/tags/nested', first], ['refs/pull/1/head', pull],
     // Paseo falls back to an ordinary clone, which has no pull request's commits.
@@ -97,8 +102,8 @@ test('an update takes a full SHA as the commit itself, and a ref by the whole na
 });
 
 test('a lookup that fails for another reason than a missing ref is that failure, and asks nothing further', async (t) => {
-  const { root, remote, run, third } = await setup(t);
-  const commitOf = commitsOf(run, { remote, root, action: 'install' });
+  const { root, env, remote, run, third } = await setup(t);
+  const commitOf = commitsOf(run, { remote, root, env, action: 'install' });
   assert.equal(await commitOf('main'), third);
   const clone = (await readdir(root)).find(name => name.startsWith('revision-'));
   await rename(join(root, clone, '.git', 'HEAD'), join(root, clone, '.git', 'HEAD.gone'));
@@ -106,10 +111,10 @@ test('a lookup that fails for another reason than a missing ref is that failure,
 });
 
 test('the check ends verified only on the very commit, and keeps what it compared when it fails', async (t) => {
-  const { root, remote, run, first, second, third } = await setup(t);
+  const { root, env, remote, run, first, second, third } = await setup(t);
   const checks = {};
   const check = (phase, ref, actual, action = 'install') =>
-    checkInstalledRevision({ run, root, source: 'git:owner/repo', remote, ref, action, actual, phase, checks });
+    checkInstalledRevision({ run, fixture: { root, env }, source: 'git:owner/repo', remote, ref, action, actual, phase, checks });
   await check('branch', 'main', third);
   await check('sha', third, third);
   // The same name is another commit to an install and to an update.
@@ -135,14 +140,26 @@ test('the check ends verified only on the very commit, and keeps what it compare
   });
 });
 
+test('git runs in the installer\'s environment, so its configuration decides what is read', async (t) => {
+  const { root, home, env, remote, run, third } = await setup(t);
+  const elsewhere = pathToFileURL(join(root, 'nowhere')).href;
+  await writeFile(join(home, '.gitconfig'), `[url "${elsewhere}"]\n\tinsteadOf = ${remote}\n`);
+  const plain = join(root, 'plain');
+  await mkdir(plain);
+  for (const [action, what] of [['install', 'git clone'], ['update', 'git ls-remote']]) {
+    await assert.rejects(commitsOf(run, { remote, root, env, action })('main'), sameAs(anInstanceOf(CommandFailed, { what })));
+    assert.equal(await commitsOf(run, { remote, root, env: { ...env, HOME: plain, USERPROFILE: plain }, action })('main'), third);
+  }
+});
+
 test('a remote that cannot be read fails with the git command\'s failure, not as a missing ref', async (t) => {
-  const { root, run, first, second } = await setup(t);
+  const { root, env, run, first, second } = await setup(t);
   const remote = pathToFileURL(join(root, 'nowhere')).href;
-  await assert.rejects(commitsOf(run, { remote, root, action: 'install' })('main'), sameAs(anInstanceOf(CommandFailed, { what: 'git clone' })));
-  await assert.rejects(commitsOf(run, { remote, root, action: 'update' })('main'), sameAs(anInstanceOf(CommandFailed, { what: 'git ls-remote' })));
+  await assert.rejects(commitsOf(run, { remote, root, env, action: 'install' })('main'), sameAs(anInstanceOf(CommandFailed, { what: 'git clone' })));
+  await assert.rejects(commitsOf(run, { remote, root, env, action: 'update' })('main'), sameAs(anInstanceOf(CommandFailed, { what: 'git ls-remote' })));
   // An update to a full SHA needs nothing from the remote to be compared.
   const checks = {};
-  const update = { run, root, source: 'git:owner/repo', remote, action: 'update', ref: first, checks };
+  const update = { run, fixture: { root, env }, source: 'git:owner/repo', remote, action: 'update', ref: first, checks };
   await checkInstalledRevision({ ...update, actual: first, phase: 'same' });
   await assert.rejects(checkInstalledRevision({ ...update, actual: second, phase: 'other' }),
     sameAs(anInstanceOf(RevisionMismatch, { expected: first, actual: second })));
@@ -155,6 +172,6 @@ test('a source with no GitHub repository is marked unverified in the report, and
   const checks = {};
   const source = 'git:https://example.invalid/owner/repo.git';
   // No run: a git command would fail on it.
-  await checkInstalledRevision({ run: null, root: null, source, ref: 'main', action: 'install', actual: 'abc', phase: 'to', checks });
+  await checkInstalledRevision({ run: null, fixture: null, source, ref: 'main', action: 'install', actual: 'abc', phase: 'to', checks });
   assert.deepEqual(checks, { to: { source, ref: 'main', action: 'install', actual: 'abc', status: 'unverified', reason: 'unsupported-source' } });
 });

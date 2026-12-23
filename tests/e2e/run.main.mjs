@@ -54,7 +54,7 @@ const extra = { from: FROM, to: TO, source: SOURCE, revisions: {}, revisionCheck
 // Records the revision the plugin runs after `action`, which must be the commit SOURCE gives for `ref`.
 async function recordRevision({ fixture }, scope, ref, action, phase, info) {
   extra.revisions[phase] = revisionOf(info);
-  await checkInstalledRevision({ run: scope.run, root: fixture.root, source: SOURCE, ref, action, actual: extra.revisions[phase],
+  await checkInstalledRevision({ run: scope.run, fixture, source: SOURCE, ref, action, actual: extra.revisions[phase],
     phase, checks: extra.revisionChecks });
 }
 const statePath = fixture => join(fixture.home, 'plugin-data', PLUGIN, 'state.json');

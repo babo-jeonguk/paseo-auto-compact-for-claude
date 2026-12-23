@@ -48,9 +48,10 @@ const NO_SUCH_COMMIT = 1;
 //   (`refs/heads/main`); a ref the remote does not list is read as an install
 //   reads it.
 // The clone goes to a folder of its own under `root` once a ref needs it, and is
-// whole, so a lookup in it asks the remote for nothing.
-export function commitsOf(run, { remote, root, action }) {
-  const git = (name, args, cwd) => runCommand(run, name, 'git', args, { timeout: GIT_MS, signal: run.signal, cwd });
+// whole, so a lookup in it asks the remote for nothing. Git runs in `env`, the
+// installer's own, so both read the same remote under the same configuration.
+export function commitsOf(run, { remote, root, env, action }) {
+  const git = (name, args, cwd) => runCommand(run, name, 'git', args, { timeout: GIT_MS, signal: run.signal, cwd, env });
   async function listed(ref) {
     // The commit an annotated tag leads to has a row of its own, `<tag>^{}`.
     const names = [`refs/heads/${ref}`, `refs/tags/${ref}^{}`, `refs/tags/${ref}`, `${ref}^{}`, ref];
@@ -87,15 +88,15 @@ export function commitsOf(run, { remote, root, action }) {
 
 // Checks that `actual`, the revision Paseo reports after `action` (`install` or
 // `update`), is the one `source` gives for `ref`, and keeps what it found in
-// `checks[phase]` before it can fail.
-export async function checkInstalledRevision({ run, root, source, ref, action, actual, phase, checks, remote = githubRemote(source) }) {
+// `checks[phase]` before it can fail. `fixture` is the one it was installed in.
+export async function checkInstalledRevision({ run, fixture, source, ref, action, actual, phase, checks, remote = githubRemote(source) }) {
   const record = { source, ref, action, actual, status: 'failed' };
   checks[phase] = record;
   if (remote === null) {
     Object.assign(record, { status: 'unverified', reason: 'unsupported-source' });
     return;
   }
-  record.expected = await commitsOf(run, { remote, root, action })(ref);
+  record.expected = await commitsOf(run, { remote, root: fixture.root, env: fixture.env, action })(ref);
   if (actual !== record.expected) throw new RevisionMismatch(ref, record.expected, actual);
   record.status = 'verified';
 }

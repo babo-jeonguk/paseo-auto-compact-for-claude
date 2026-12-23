@@ -293,7 +293,7 @@ check(`the plugin installs from ${SOURCE} at ${TO} into the desktop daemon`, asy
   const info = await installedPlugin(fixture);
   assert.equal(info.status, 'running', JSON.stringify(info));
   extra.revision = revisionOf(info);
-  await checkInstalledRevision({ run: harness, root: fixture.root, source: SOURCE, ref: TO, action: 'install', actual: extra.revision,
+  await checkInstalledRevision({ run: harness, fixture, source: SOURCE, ref: TO, action: 'install', actual: extra.revision,
     phase: 'to', checks: extra.revisionChecks });
   // Paseo 0.16's app loads plugin client bundles when the window loads, so a plugin installed
   // through the CLI while the window is open shows no UI until it reloads. Earlier apps load it live.

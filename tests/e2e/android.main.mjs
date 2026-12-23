@@ -283,7 +283,7 @@ const checks = [
     const info = await installedPlugin(fixture);
     assert.equal(info.status, 'running', JSON.stringify(info));
     extra.revision = revisionOf(info);
-    await checkInstalledRevision({ run: harness, root: fixture.root, source: SOURCE, ref: TO, action: 'install', actual: extra.revision,
+    await checkInstalledRevision({ run: harness, fixture, source: SOURCE, ref: TO, action: 'install', actual: extra.revision,
       phase: 'to', checks: extra.revisionChecks });
     state.id = await fixture.agent(undefined, { ownWorkspace: true });
     state.row = fixture.workspaceRow(state.id);

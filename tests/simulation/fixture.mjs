@@ -323,6 +323,8 @@ export async function startFixture({ scope, root, packaged, cliPackage, appVersi
   const RECONNECT_MAX_MS = SECOND_MS;
   const fixture = {
     root, home, claude, binary, get client() { return client; },
+    // The isolated environment the daemon and the CLI run in.
+    env: environment,
     // The endpoint of the daemon that is ready, read at each call; null
     // between a stop and the next start.
     get target() { return daemon?.target ?? null; },
