@@ -75,8 +75,10 @@ const run = (args) => new Promise((done, fail) => {
   child.on('exit', (code, signal) => code === 0 ? done() : fail(new TestRunFailed(code, signal)));
 });
 const linked = [];
+let added = false;
 try {
   await git('worktree', 'add', '--detach', checkout, revision);
+  added = true;
   for (const path of ['node_modules', 'tests/simulation/node_modules']) {
     const source = join(root, path);
     // A folder that is absent is not linked; any other failure to reach it
@@ -102,10 +104,11 @@ try {
     for (const path of linked) {
       await unlink(join(checkout, path)).catch(error => { if (error.code !== 'ENOENT') throw error; });
     }
-    // The folder tells whether there is a worktree: a git that failed or was
-    // ended can leave one, and removes the folder when it undid its work. Forced
-    // twice, since git keeps a worktree it had not finished locked.
-    if (await exists(checkout)) await git('worktree', 'remove', '--force', '--force', checkout);
+    // A git that failed or was ended while adding can leave a worktree: its
+    // folder tells, since git removes that when it undoes its work. Git keeps a
+    // worktree it had not finished locked, which takes a second force.
+    if (added) await git('worktree', 'remove', '--force', checkout);
+    else if (await exists(checkout)) await git('worktree', 'remove', '--force', '--force', checkout);
     await rm(directory, { recursive: true, force: true });
   } catch (error) {
     report.cleanupError = String(error); report.result = 'failed'; process.exitCode = 1;
