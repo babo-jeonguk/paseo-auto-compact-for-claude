@@ -143,12 +143,12 @@ async function ask(run, name, request, ms) {
   }
 }
 
-// The forced end of the tree, as an outcome's `forced`.
-function force(host, pid, forceMs) {
-  if (host.platform !== "win32") {
-    const group = forceProcessGroup(host, pid);
-    return typeof group === "object" ? group.cause : group;
-  }
+// The forced end of a POSIX group and of a Windows tree, as an outcome's `forced`.
+function forceGroup(host, leaderPid) {
+  const group = forceProcessGroup(host, leaderPid);
+  return typeof group === "object" ? group.cause : group;
+}
+function forceWindowsTree(host, pid, forceMs) {
   const ended = forceRunningWindowsTree(host, pid, forceMs);
   if (typeof ended === "string") return ended;
   return ended.error ?? new CommandFailed("taskkill", { code: ended.status, signal: ended.signal, stdout: ended.stdout, stderr: ended.stderr });
@@ -166,7 +166,8 @@ export async function stopTree(run, name, tracked, { request = null, graceMs = 0
   const graceLeft = graceEnds - run.clock.now();
   outcome.graceful = hasExited(child) || (graceLeft > 0 && await exitedWithin(run, tracked, graceLeft));
   const forceEnds = run.clock.now() + forceMs;
-  if (host.platform !== "win32" || !outcome.graceful) outcome.forced = force(host, tracked.pid, forceMs);
+  if (host.platform !== "win32") outcome.forced = forceGroup(host, tracked.pid);
+  else if (!outcome.graceful) outcome.forced = forceWindowsTree(host, child.pid, forceMs);
   outcome.exited = outcome.graceful || await exitedWithin(run, tracked, Math.max(0, forceEnds - run.clock.now()));
   if (!outcome.exited) {
     // The child is let go: its pipes are destroyed and its handle unref'd, so

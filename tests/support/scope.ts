@@ -438,7 +438,7 @@ function endTree(child: ChildProcess): boolean {
   }
   if (child.exitCode !== null || child.signalCode !== null) return false;
   // Within the cleanup's limit, which taskkill's own time is part of.
-  const ended = forceRunningWindowsTree({ kill: process.kill, spawnSync }, child.pid, CLEANUP_MS);
+  const ended = forceRunningWindowsTree({ kill: (pid, signal) => process.kill(pid, signal), spawnSync }, child.pid, CLEANUP_MS);
   if (typeof ended === "string") return ended === "sent";
   throw ended.error ?? new Error(`taskkill could not end process tree ${child.pid} (exit ${ended.status}): ${ended.stderr}`);
 }

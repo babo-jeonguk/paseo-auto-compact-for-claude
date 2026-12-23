@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { access, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { SECOND_MS } from '../shared/units.ts';
 import { pluginSources } from './simulation/plugin-sources.mjs';
 import { CommandFailed } from './simulation/process-tree.mjs';
 import { realClock } from './simulation/real-clock.mjs';
@@ -15,7 +16,8 @@ import { anInstanceOf, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 import { trackedWorks } from './support/tracked.ts';
 
-const GIT_MS = 15_000;
+// How long one git command that prepares the checkout may take.
+const GIT_MS = 15 * SECOND_MS;
 const TARGET = { source: 'https://example.invalid/plugin.git', ref: 'main' };
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const PACKAGE = {
@@ -89,9 +91,9 @@ test('a file that cannot be staged leaves the report without package hashes, and
 test('an install Paseo refuses fails, and the report still names what was staged', async (t) => {
   const { checkout, temp, run, host } = await setup(t);
   const refused = new Error('refused');
-  for (const [answer, error] of [[() => Promise.reject(refused), refused], [async () => ({ status: 'failed' }), { name: 'AssertionError', actual: 'failed' }]]) {
+  for (const [answer, error] of [[() => Promise.reject(refused), refused], [async () => ({ status: 'failed' }), anInstanceOf(assert.AssertionError, { actual: 'failed', expected: 'running' })]]) {
     const { sources, install } = await pluginSources()(run, temp, checkout);
-    await assert.rejects(install(host(answer)), error);
+    await assert.rejects(install(host(answer)), sameAs(error));
     assert.deepEqual(sources, { harness: harnessHashes, package: packageHashes });
   }
 });
@@ -99,19 +101,22 @@ test('an install Paseo refuses fails, and the report still names what was staged
 test('a run that installs from a source neither needs nor names the checkout\'s package', async (t) => {
   const { checkout, temp, daemon, run, host } = await setup(t);
   await writeFile(join(checkout, 'package.json'), 'no manifest');
-  await assert.rejects(pluginSources()(run, temp, checkout), sameAs(anInstanceOf(CommandFailed, { what: 'npm pack --dry-run' })));
+  await assert.rejects(pluginSources()(run, join(temp, 'local'), checkout), sameAs(anInstanceOf(CommandFailed, { what: 'npm pack --dry-run' })));
   const { sources, install } = await pluginSources(TARGET)(run, temp, checkout);
   const asked = [];
   await install(host(async (...call) => { asked.push(call); return ''; }));
   assert.deepEqual(asked, [['cli', ['plugin', 'install', TARGET.source, '--ref', TARGET.ref, '--json']]]);
   const refused = new Error('refused');
-  await assert.rejects(install(host(() => Promise.reject(refused))), refused);
+  await assert.rejects(install(host(() => Promise.reject(refused))), sameAs(refused));
   assert.deepEqual(sources, { harness: harnessHashes });
   assert.deepEqual(await readdir(daemon), [], 'nothing is staged');
+  await assert.rejects(access(join(temp, 'npm-cache')), { code: 'ENOENT' }, 'npm is not asked');
 });
 
 test('a checkout git cannot list is no inventory', async (t) => {
   const { temp, daemon, run } = await setup(t);
+  // A broken link to a repository: git looks no further up for one.
+  await writeFile(join(daemon, '.git'), 'gitdir: missing\n');
   await assert.rejects(pluginSources(TARGET)(run, temp, daemon), sameAs(anInstanceOf(CommandFailed, { what: 'git ls-files' })));
   await assert.rejects(access(join(temp, 'npm-cache')), { code: 'ENOENT' });
 });

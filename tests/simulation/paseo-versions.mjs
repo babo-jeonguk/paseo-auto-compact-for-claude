@@ -26,7 +26,7 @@ export function stablePaseoVersions() {
 
 export const timelineRewind = 'timeline rewind';
 export const providerSwitching = 'provider switching';
-// The first stable Paseo that has both.
+// The stable Paseo from which on a run must exercise both.
 const BOTH_SINCE = '0.19.0';
 
 // Whether `version` names one stable release: no range, tag or prerelease.

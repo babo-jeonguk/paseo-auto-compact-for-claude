@@ -27,10 +27,10 @@ export function forceProcessGroup(host: KillHost, leaderPid: number): "sent" | "
 // Windows: taskkill over the tree of `pid`, a child whose exit Node has not
 // reported. Synchronous, so Node keeps the child's handle open throughout and
 // its PID cannot pass to another process before taskkill looks it up;
-// `timeoutMs` bounds a taskkill that hangs. "sent" when it ended the tree,
-// "gone" when the child had exited on its own before taskkill reached it, and
-// otherwise taskkill's failed reply. One that could not start or timed out is
-// a failure either way.
+// `timeoutMs` bounds a taskkill that hangs. "sent" when taskkill reported
+// success, "gone" when it failed and the child was no longer there right after,
+// and otherwise its failed reply. One that could not start or timed out is a
+// failure either way.
 export function forceRunningWindowsTree(host: WindowsHost, pid: number, timeoutMs: number): "sent" | "gone" | TaskkillReply {
   const reply = host.spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, encoding: "utf8", timeout: timeoutMs });
   if (reply.status === 0) return "sent";

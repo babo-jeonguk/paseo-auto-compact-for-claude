@@ -44,8 +44,13 @@ const results = report => report.checks.map(({ name, result }) => [name, result]
 
 test('each check runs in order in its own scope, its detail and evidence are kept, and the report names every check', async (t) => {
   const released = [];
+  const install = async () => assert.fail('no check installs here');
   const { report, junit, lines, host } = await loop(t, {
-    setup: async root => ({ fixture: 'up', root }),
+    inventory: async () => ({ sources: { harness: HARNESS }, install }),
+    setup: async (root, given) => {
+      assert.equal(given.install, install);
+      return { fixture: 'up', root };
+    },
     checks: [
       { name: 'first', run: async (context, { scope, evidence }) => {
         assert.equal(context.fixture, 'up');
