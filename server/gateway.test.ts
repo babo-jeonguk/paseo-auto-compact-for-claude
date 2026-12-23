@@ -2791,7 +2791,7 @@ test("recovery verifies a completed receipt against history fetched after readin
 async function realObserverFixture(scope: CleanupScope, now: () => number, clock: TestClock) {
   const home = await scope.folder("compact-gateway-restart-");
   const native = createObserver({ home, now, ...diskOf(clock.files), intake: createModFaultIntake({ reporter: testReporter(scope) }) });
-  const opened = await native.prepareSession(claudeOpenRequest(home), true, native.beginOpen("a"));
+  const opened = await native.beginInteractiveOpen(claudeOpenRequest(home)).prepare(true);
   assert.equal(opened.kind, "opened");
   return { native, ...await observerFiles(home, now) };
 }

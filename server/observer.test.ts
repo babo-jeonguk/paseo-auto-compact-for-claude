@@ -114,7 +114,7 @@ type Observer = ReturnType<typeof createObserver>;
 // An interactive open as the plugin entry makes it: the open begins, then its
 // session is prepared (design 2.4, table S).
 const openSession = (observer: Observer, request: PluginSessionOpenRequest, eligible = true) =>
-  observer.prepareSession(request, eligible, observer.beginOpen(request.agentId));
+  observer.beginInteractiveOpen(request).prepare(eligible);
 // The same open, which the test requires to set the observer up.
 async function setUp(observer: Observer, request: PluginSessionOpenRequest) {
   const outcome = await openSession(observer, request);
@@ -1972,35 +1972,36 @@ test('S1: an open revokes the conversation\'s authorization at once, before any 
   const f = await fixture(cleanupScope(t));
   const { request: other } = await setUp(f.observer, { ...f.request, agentId: 'b' });
   assert.equal(f.observer.startedHere('a', f.manifest.launchId), true);
-  f.observer.beginOpen('a');
+  f.observer.beginInteractiveOpen(f.request);
   assert.equal(f.observer.startedHere('a', f.manifest.launchId), false);
   assert.equal(f.observer.startedHere('b', launchOf(other.env)), true, 'another conversation keeps its own');
 });
 
 test('S2 and S3: a failed config read records a setup failure only for the newest open', async (t) => {
   const f = await fixture(cleanupScope(t));
-  const older = f.observer.beginOpen('a');
-  const newer = f.observer.beginOpen('a');
-  f.observer.failOpen('a', older);
+  const older = f.observer.beginInteractiveOpen(f.request);
+  const newer = f.observer.beginInteractiveOpen(f.request);
+  older.configUnavailable();
   assert.equal(await kindOf(f.observer), 'ledger', 'S3: an open a newer one followed records nothing');
-  f.observer.failOpen('a', newer);
+  newer.configUnavailable();
   assert.equal(await kindOf(f.observer), 'setup', 'S2');
 });
 
 test('S4: an open a newer one followed does nothing once its turn comes', async (t) => {
   const f = await fixture(cleanupScope(t));
   const manifest = await readFile(join(f.parent, 'current.json'), 'utf8');
-  const older = f.observer.beginOpen('a');
-  f.observer.beginOpen('a');
-  assert.deepEqual(await f.observer.prepareSession(f.request, true, older),
-    { kind: 'superseded', request: f.request, reuseFaults: [], failed: false });
+  // Each open answers for its own request.
+  const request = { ...f.request, labels: { open: 'older' } };
+  const older = f.observer.beginInteractiveOpen(request);
+  f.observer.beginInteractiveOpen({ ...f.request, labels: { open: 'newer' } });
+  assert.deepEqual(await older.prepare(true), { kind: 'superseded', request, reuseFaults: [], failed: false });
   assert.equal(await readFile(join(f.parent, 'current.json'), 'utf8'), manifest, 'nothing was published');
 });
 
 test('S5: an ineligible newest open installs nothing, leaves the session unauthorized and clears a setup failure', async (t) => {
   const f = await fixture(cleanupScope(t));
   const manifest = await readFile(join(f.parent, 'current.json'), 'utf8');
-  f.observer.failOpen('a', f.observer.beginOpen('a'));
+  f.observer.beginInteractiveOpen(f.request).configUnavailable();
   assert.deepEqual(await openSession(f.observer, f.request, false), { kind: 'opened', request: f.request, reuseFaults: [] });
   assert.equal(await kindOf(f.observer), 'ledger', 'the setup failure is cleared');
   assert.equal(f.observer.startedHere('a', f.manifest.launchId), false);
@@ -2009,7 +2010,7 @@ test('S5: an ineligible newest open installs nothing, leaves the session unautho
 
 test('S6: the newest open authorizes the launch it reused or published and clears a setup failure', async (t) => {
   const f = await fixture(cleanupScope(t));
-  f.observer.failOpen('a', f.observer.beginOpen('a'));
+  f.observer.beginInteractiveOpen(f.request).configUnavailable();
   const reused = await setUp(f.observer, f.request);
   assert.equal(launchOf(reused.request.env), f.manifest.launchId);
   assert.equal(f.observer.startedHere('a', f.manifest.launchId), true);
@@ -2029,12 +2030,12 @@ test('S7: an open a newer one followed while it published leaves the authorizati
   const held = holdRename(manifestPath);
   const earlier = openSession(f.observer, f.request);
   await held.reached;
-  const newer = f.observer.beginOpen('a');
+  const newer = f.observer.beginInteractiveOpen(f.request);
   held.release();
   assert.deepEqual(await earlier, { kind: 'superseded', request: f.request, reuseFaults: [], failed: false });
   assert.equal(f.observer.startedHere('a', f.manifest.launchId), false, 'the reused launch is not authorized');
   // The newer open then fails: the session stays unauthorized and shows it.
-  f.observer.failOpen('a', newer);
+  newer.configUnavailable();
   assert.equal(await kindOf(f.observer), 'setup');
 });
 
@@ -2065,7 +2066,7 @@ test('S9: the setup failure of an open a newer one followed is returned, not rec
   const held = holdWrite(manifestPath);
   const earlier = openSession(f.observer, f.request);
   await held.reached;
-  f.observer.beginOpen('a');
+  f.observer.beginInteractiveOpen(f.request);
   held.release();
   assertSame(await earlier, { kind: 'superseded', request: f.request,
     reuseFaults: [anInstanceOf(ObserverFileFault, { path: manifestPath })],
@@ -2088,7 +2089,7 @@ test('S10: the plugin\'s stop ends an open with nothing more', async (t) => {
 
 test('a send whose marker is held across a reopen that fails, is ineligible or is superseded is never sent and ends unknown', async (t) => {
   const reopens: [string, (f: Awaited<ReturnType<typeof fixture>>) => Promise<unknown>][] = [
-    ['the config read fails', async f => { f.observer.failOpen('a', f.observer.beginOpen('a')); }],
+    ['the config read fails', async f => { f.observer.beginInteractiveOpen(f.request).configUnavailable(); }],
     ['the setup fails', async f => {
       await rm(join(f.parent, 'receipts'), { recursive: true });
       await writeFile(join(f.parent, 'receipts'), 'not a folder');
@@ -2096,22 +2097,22 @@ test('a send whose marker is held across a reopen that fails, is ineligible or i
     }],
     ['the session is not eligible', async f => { await openSession(f.observer, f.request, false); }],
     ['a newer open is still pending', async f => {
-      const older = f.observer.beginOpen('a');
-      f.observer.beginOpen('a');
-      assert.equal((await f.observer.prepareSession(f.request, true, older)).kind, 'superseded');
+      const older = f.observer.beginInteractiveOpen(f.request);
+      f.observer.beginInteractiveOpen(f.request);
+      assert.equal((await older.prepare(true)).kind, 'superseded');
     }],
     ['a newer open fails', async f => {
-      const older = f.observer.beginOpen('a');
-      const newer = f.observer.beginOpen('a');
-      assert.equal((await f.observer.prepareSession(f.request, true, older)).kind, 'superseded');
-      f.observer.failOpen('a', newer);
+      const older = f.observer.beginInteractiveOpen(f.request);
+      const newer = f.observer.beginInteractiveOpen(f.request);
+      assert.equal((await older.prepare(true)).kind, 'superseded');
+      newer.configUnavailable();
     }],
     ['a newer open publishes another launch', async f => {
-      const older = f.observer.beginOpen('a');
-      const newer = f.observer.beginOpen('a');
-      assert.equal((await f.observer.prepareSession(f.request, true, older)).kind, 'superseded');
+      const older = f.observer.beginInteractiveOpen(f.request);
+      const newer = f.observer.beginInteractiveOpen(f.request);
+      assert.equal((await older.prepare(true)).kind, 'superseded');
       await writeFile(join(f.directory, 'ledger.json'), JSON.stringify({ ...f.ledger, checkedUnknown: true }));
-      const outcome = await f.observer.prepareSession(f.request, true, newer);
+      const outcome = await newer.prepare(true);
       assert.ok(outcome.kind === 'opened' && launchOf(outcome.request.env) !== f.manifest.launchId);
     }],
   ];
