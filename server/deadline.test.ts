@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { bounded, createLifetime, DeadlineExceeded, pause, Stopped } from "./deadline";
+import { bounded, capped, createLifetime, DeadlineExceeded, host, HostTimeout, INSPECT_TIMEOUT_MS, local, LocalTimeout, mapped, pause,
+  pending, staged, Stopped, waitEnded, waitWindow, watch, WindowEnded, type HostStep, type LocalStep } from "./deadline";
 import { fakeTimers, reusedHandleTimers, undefinedHandleTimers } from "../tests/support/timers";
 import { changes } from "../tests/support/changes";
 import { held } from "../tests/support/gate";
 import { cleanupScope } from "../tests/support/scope";
+import { anInstanceOf, sameAs } from "../tests/support/same";
 
 // The owner of a wait's work, for a rejection that arrives after the wait has
 // ended; `handed()` resolves with the first one it is given.
@@ -183,4 +185,115 @@ test("a pause ends at its time, or at once with Stopped when its caller stops, a
   assert.equal(timers.pending, 0, "stopping clears its timer");
   await assert.rejects(pause(1_000, timers, attempt.signal), Stopped);
   assert.equal(timers.pending, 0, "a pause after the stop arms nothing");
+});
+
+const never = () => new Promise<never>(() => {});
+const hostTimeout = (step: HostStep) => sameAs(anInstanceOf(HostTimeout, { step }));
+const localTimeout = (step: LocalStep) => sameAs(anInstanceOf(LocalTimeout, { step }));
+const windowEnded = sameAs(anInstanceOf(WindowEnded));
+
+test("a watched wait that reaches its limit fails with the part of the work it was waiting on", async () => {
+  const timers = fakeTimers();
+  const onHost = watch(pending(host("agent"), never()), 5_000, timers, owner().late);
+  const onDisk = watch(pending(local("settings"), never()), 5_000, timers, owner().late);
+  await timers.tick(4_999);
+  assert.equal(timers.pending, 2, "neither ends before its limit");
+  await timers.tick(1);
+  await assert.rejects(onHost, hostTimeout("agent"));
+  await assert.rejects(onDisk, localTimeout("settings"));
+  assert.equal(timers.pending, 0);
+});
+
+test("a work of several parts names the one running at the limit, and gets no fresh limit for a later part", async (t) => {
+  const timers = fakeTimers();
+  const scope = cleanupScope(t);
+  const agents = [held<string>(scope), held<string>(scope)];
+  // Two runs of the same work, one held at its host part, one at its file.
+  const reads = agents.map(agent => staged(host("agent"), async at => {
+    await agent.promise;
+    at(local("observer"));
+    return await never();
+  }));
+  const [onHost, onDisk] = reads.map(read => watch(read, 5_000, timers, owner().late));
+  await timers.tick(4_900);
+  agents[1].resolve("answered");
+  await timers.tick(100);
+  await assert.rejects(onHost, hostTimeout("agent"));
+  await assert.rejects(onDisk, localTimeout("observer"));
+});
+
+test("a part the work reaches after its wait ended does not change what the wait said", async (t) => {
+  const timers = fakeTimers();
+  const agent = held<string>(cleanupScope(t));
+  const work = owner();
+  const late = new Error("EACCES: ledger");
+  const read = staged(host("agent"), async at => { await agent.promise; at(local("observer")); throw late; });
+  const waiting = watch(read, 5_000, timers, work.late);
+  await timers.tick(5_000);
+  await assert.rejects(waiting, hostTimeout("agent"));
+  agent.resolve("answered");
+  assert.equal(await work.handed(), late, "its own failure goes to its owner unchanged");
+});
+
+test("a work passed on through a change keeps its part, its value and its own failure", async () => {
+  const timers = fakeTimers();
+  const doubled = mapped(pending(local("state"), Promise.resolve(2)), value => value * 2);
+  assert.equal(await watch(doubled, 5_000, timers, owner().late), 4);
+  const failure = new Error("EIO");
+  await assert.rejects(watch(mapped(pending(local("state"), Promise.reject<number>(failure)), value => value), 5_000, timers, owner().late),
+    sameAs(failure));
+  const waiting = watch(mapped(pending(local("state"), never()), value => value), 5_000, timers, owner().late);
+  await timers.tick(5_000);
+  await assert.rejects(waiting, localTimeout("state"));
+});
+
+test("a window that ends says nothing about the work", async () => {
+  const timers = fakeTimers();
+  const waiting = waitWindow(never(), 1_000, timers, owner().late);
+  await timers.tick(1_000);
+  await assert.rejects(waiting, windowEnded);
+});
+
+test("a capped wait names the work only when it had at least one read's limit", async () => {
+  // The cap, what is left of the caller's time, when the wait ends and how.
+  for (const { cap, remaining, ends, how } of [
+    { cap: INSPECT_TIMEOUT_MS, remaining: 60_000, ends: INSPECT_TIMEOUT_MS, how: localTimeout("state") },
+    { cap: INSPECT_TIMEOUT_MS, remaining: INSPECT_TIMEOUT_MS, ends: INSPECT_TIMEOUT_MS, how: localTimeout("state") },
+    { cap: INSPECT_TIMEOUT_MS, remaining: INSPECT_TIMEOUT_MS - 1, ends: INSPECT_TIMEOUT_MS - 1, how: windowEnded },
+    { cap: Infinity, remaining: 60_000, ends: 60_000, how: localTimeout("state") },
+    { cap: Infinity, remaining: 1_000, ends: 1_000, how: windowEnded },
+    { cap: INSPECT_TIMEOUT_MS, remaining: 0, ends: 0, how: windowEnded },
+    { cap: INSPECT_TIMEOUT_MS, remaining: -1, ends: 0, how: windowEnded },
+  ]) {
+    const timers = fakeTimers();
+    const waiting = capped(pending(local("state"), never()), cap, remaining, timers, owner().late);
+    if (ends > 0) {
+      await timers.tick(ends - 1);
+      assert.equal(timers.pending, 1, `cap ${cap}, ${remaining} left: not before ${ends}`);
+    }
+    await timers.tick(ends > 0 ? 1 : 0);
+    await assert.rejects(waiting, how, `cap ${cap}, ${remaining} left`);
+  }
+});
+
+test("a watched wait and a window end at once with Stopped, and hand a later failure to the work's owner", async (t) => {
+  const timers = fakeTimers();
+  for (const start of [
+    (work: Promise<never>, late: (error: unknown) => void, stop: AbortSignal) => watch(pending(local("marker"), work), 5_000, timers, late, stop),
+    (work: Promise<never>, late: (error: unknown) => void, stop: AbortSignal) => waitWindow(work, 5_000, timers, late, stop),
+  ]) {
+    const work = owner(), attempt = new AbortController(), fail = held<never>(cleanupScope(t));
+    const waiting = start(fail.promise, work.late, attempt.signal);
+    attempt.abort();
+    await assert.rejects(waiting, Stopped);
+    assert.equal(timers.pending, 0);
+    const late = new Error("late");
+    fail.reject(late);
+    assert.equal(await work.handed(), late);
+  }
+});
+
+test("only local work that did not finish is a failure of its own; every other end of a wait is just that", () => {
+  for (const ended of [new HostTimeout("agent"), new WindowEnded(), new Stopped()]) assert.equal(waitEnded(ended), true, ended.name);
+  for (const failure of [new LocalTimeout("state"), new Error("EIO"), "text"]) assert.equal(waitEnded(failure), false, String(failure));
 });
