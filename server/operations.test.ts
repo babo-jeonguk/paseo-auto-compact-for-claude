@@ -13,9 +13,11 @@ import { testReporter } from "../tests/support/report";
 import { anInstanceOf, assertSame } from "../tests/support/same";
 import { drainer } from "../tests/support/drained";
 import { gate, held, type Gate } from "../tests/support/gate";
+import { listOf, refreshOf, type RefreshFake } from "../tests/support/pending";
 import { present } from "../tests/support/present";
 import { DEFAULT_SETTINGS, type Settings } from "../shared/settings";
-import { DeadlineExceeded, Stopped } from "./deadline";
+import { HostTimeout, LocalTimeout, Stopped, WindowEnded } from "./deadline";
+import { createReporter, type Reporter } from "./report";
 import { ObserverFileFault, Refusal, refusalReason, REFUSAL_CODES, type CompactOutcome, type ExecutionContext, type Gateway, type Observation,
   type State, type StoredOperation } from "./model";
 
@@ -73,7 +75,7 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
   const reporter = testReporter(scope, clock.changed);
   // Each retry the worker saves, noted as the state it lands commits.
   const retries = retrySaves(clock, recorded);
-  const refresh: Gateway["refresh"] = async id => observations[id] ?? null;
+  const refresh = async (id: string): Promise<Observation | null> => observations[id] ?? null;
   const compact: Gateway["compact"] = async (id, _expected, execution) => {
       calls.push(id);
       note(`${id}:send`);
@@ -89,8 +91,8 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
   };
   const inspect: NonNullable<Gateway["inspect"]> = async operation => typeof evidence === "function" ? evidence(operation) : evidence;
   const gateway: Gateway = {
-    list: async (observe) => Object.values(observations).forEach(observation => observe(observation.agentId, Promise.resolve(observation))),
-    refresh: record.per("refresh", refresh),
+    list: listOf(async observe => Object.values(observations).forEach(observation => observe(observation.agentId, Promise.resolve(observation)))),
+    refresh: refreshOf(record.per, refresh),
     compact: record.per("send", compact),
     // Automatic work is sent as a manual request is; a test that needs the
     // dispatch guard asked replaces it (`automatic(f)`).
@@ -120,8 +122,8 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
       const commit = committing?.when(next) ? committing : null;
       if (commit) {
         committing = null;
-        if (commit.error && !commit.after) throw commit.error;
         if (!commit.after) await commit.held?.pass();
+        if (commit.error && !commit.after) throw commit.error;
       }
       if (writesFail && next.operations[0].state === "succeeded") throw terminalFailure;
       retries.note(state, next);
@@ -142,9 +144,10 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
   let updated: ((result: Promise<unknown>) => void) | null = null;
   // The next state read waits for its release before it reads.
   let readHold: ReturnType<typeof gate> | null = null;
+  let readVia: ((read: () => Promise<State>) => Promise<State>) | null = null;
   // Each worker a test makes stops when the test ends, however it ends, so no
   // timer it armed runs on into the next test.
-  const make = (settings = async (): Promise<Settings | null> => ({ ...DEFAULT_SETTINGS })) => {
+  const make = (settings = async (): Promise<Settings | null> => ({ ...DEFAULT_SETTINGS }), log: Reporter = reporter) => {
     // Registered first, so a test body still running after its test ended
     // cannot start a worker the scope would not stop.
     let worker: ReturnType<typeof createOperationWorker> | undefined;
@@ -156,10 +159,11 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
         if (hold) await hold.pass();
         if (readsFail > 0) { readsFail--; throw readFailure; }
         if (stale) { const value = stale; stale = null; return structuredClone(value); }
-        return structuredClone(state);
+        const own = async () => structuredClone(state);
+        return readVia ? readVia(own) : own();
       }), write: record("write", async (next: State) => { retries.note(state, next); state = next; clock.changed(); }) },
     update, settings: record("settings", settings),
-    now: () => { const at = clock.now(); clock.stepWall(clockStep); return at; }, timers: clock.timers, reporter });
+    now: () => { const at = clock.now(); clock.stepWall(clockStep); return at; }, timers: clock.timers, reporter: log });
     return worker;
   };
   return { scope, make, get errors() { return reporter.errors; }, reporter, calls, events,
@@ -168,9 +172,9 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
     // Puts `fake` in place of the gateway's `name`, recorded as the fixture's
     // own fakes are; only the function given is wrapped, so an optional
     // capability is present exactly when the fixture or a test supplies it.
-    use<K extends Replaceable>(name: K, fake: NonNullable<Gateway[K]>) {
+    use<K extends Replaceable>(name: K, fake: K extends "refresh" ? RefreshFake : NonNullable<Gateway[K]>) {
       const replaced: Partial<Gateway> = name === "compact" ? { compact: record.per("send", fake as Gateway["compact"]) }
-        : name === "refresh" ? { refresh: record.per("refresh", fake as Gateway["refresh"]) }
+        : name === "refresh" ? { refresh: refreshOf(record.per, fake as RefreshFake) }
         : name === "inspect" ? { inspect: (operation, read) =>
           record(`inspect ${operation.id}`, fake as NonNullable<Gateway["inspect"]>)(operation, read) }
         : name === "release" ? { release: operation =>
@@ -222,13 +226,16 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
       holdUpdate = { skip, queued, held };
       return held;
     },
+    // Passes every state read through `via`.
+    useRead(via: (read: () => Promise<State>) => Promise<State>) { readVia = via; },
     // Holds the next state read before it reads.
     holdRead(): Held { readHold = gate(scope); return readHold; },
     // Holds the first transaction that would commit a state matching `when`,
     // before it commits, or once it has when `after`; `reached` resolves then.
-    holdCommit(when: (next: State) => boolean, after = false): Held {
+    // With `error`, one held before it commits fails with it once released.
+    holdCommit(when: (next: State) => boolean, after = false, error?: Error): Held {
       const held = gate(scope);
-      committing = { when, held, after };
+      committing = { when, held, after, error };
       return held;
     },
     // Fails the first transaction that would commit a state matching `when`.
@@ -360,7 +367,7 @@ test("the dispatch marker and its save carry the one time the worker admitted it
 test("a dispatch marker abandoned while its admission waits in the queue is refused as a wait its caller ended", async (t) => {
   const f = fixture(t), worker = f.make();
   // The deadline that ended the gateway's wait on the admission.
-  const reason = new DeadlineExceeded();
+  const reason = new HostTimeout("agent");
   let refused: unknown;
   f.hook("a", async execution => {
     const queued = f.holdNextUpdate(0, true), abandon = new AbortController();
@@ -1397,7 +1404,7 @@ test("a fault an attempt's work met explains the run's fault in place of the dea
   f.hook("a", async execution => {
     // The wait on the work ended at its deadline; the work then failed.
     execution.fault(late);
-    throw new DeadlineExceeded();
+    throw new HostTimeout("agent");
   });
   await worker.reconcile();
   assert.equal(f.operation.state, "requested", "a fault before the marker is retried");
@@ -1415,7 +1422,7 @@ test("a fault an attempt's work met explains the run's fault in place of the dea
 test("a fault an attempt's work hands over while the run classifies its own fault is kept with it", async (t) => {
   const f = fixture(t), worker = f.make();
   let execution: ExecutionContext | undefined;
-  f.hook("a", async current => { execution = current; throw new DeadlineExceeded(); });
+  f.hook("a", async current => { execution = current; throw new HostTimeout("agent"); });
   // Held as the classification saves the retry.
   const classifying = f.holdCommit(retrying);
   const run = worker.reconcile();
@@ -1444,7 +1451,7 @@ test("a fault an attempt's work hands over while its expiry is saved still takes
     execution = current;
     // The wait ended at the send deadline, so the request expires.
     f.clock.stepWall(200_000); // the wall time this fake spends, within one moment of the timers
-    throw new DeadlineExceeded();
+    throw new HostTimeout("agent");
   });
   // Held as the expiry's terminal write saves it.
   const expiring = f.holdCommit(expired);
@@ -1466,7 +1473,7 @@ test("a stop that interrupts a run's expiry still reports the fault its work met
   f.hook("a", async execution => {
     execution.fault(late);
     f.clock.stepWall(200_000); // the wall time this fake spends, within one moment of the timers
-    throw new DeadlineExceeded();
+    throw new HostTimeout("agent");
   });
   const expiring = f.holdCommit(expired);
   const run = worker.reconcile();
@@ -1580,7 +1587,7 @@ test("a failure the work meets while the expiry is saved is the cause, whatever 
     execution = current;
     // The wait ended at the send deadline, so this run expires the request.
     f.clock.stepWall(200_000); // the wall time this fake spends, within one moment of the timers
-    throw new DeadlineExceeded();
+    throw new HostTimeout("agent");
   });
   // The retry wakes itself when due; held as its expiry's terminal write saves it.
   const expiring = f.holdCommit(expired);
@@ -1607,7 +1614,7 @@ test("a group of failures counts as its separate failures: one is the cause, the
   assert.equal(f.operation.state, "requested", "the fault is retried");
   f.reporter.assertReports([ofOperationA(removal)], "the failure beside the cause is reported at once");
   // The retry's own cause replaces it: only the fault that finally ends the request is reported.
-  const deadline = new DeadlineExceeded();
+  const deadline = new HostTimeout("agent");
   f.hook("a", async () => { throw deadline; });
   await f.clock.jump(2_000);
   await worker.reconcile();
@@ -1618,7 +1625,7 @@ test("a group of failures counts as its separate failures: one is the cause, the
 
 test("a cleanup failure of a retried run is reported once, whatever a later retry carries", async (t) => {
   const f = fixture(t), worker = f.make();
-  const cleanup = new Error("EACCES: retiring the request"), deadline = new DeadlineExceeded(), busy = new Error("EBUSY");
+  const cleanup = new Error("EACCES: retiring the request"), deadline = new HostTimeout("agent"), busy = new Error("EBUSY");
   f.hook("a", async execution => { execution.cleanupFault(cleanup); throw busy; });
   await worker.reconcile();
   f.hook("a", async () => { throw deadline; });
@@ -1750,7 +1757,7 @@ test("a dispatch read that fulfills with an observer fault after its bound still
   await f.until(() => f.errors.includes(eacces));
   f.reporter.assertReports([ofOperationA(eacces)], "the late fault is the work's own failure, handed over as it arrives");
   worker.stop();
-  f.reporter.assertReports([ofOperationA(eacces), ofOperationA(anInstanceOf(DeadlineExceeded))],
+  f.reporter.assertReports([ofOperationA(eacces), ofOperationA(anInstanceOf(HostTimeout, { step: "agent" }))],
     "the run's own cause, its read's deadline, is reported when the worker stops");
 });
 
@@ -1768,9 +1775,14 @@ for (const heldRead of ["refresh a", "settings"] as const) for (const left of [3
     await step.reached;
     const readAt = await f.started(heldRead);
     await f.clock.endsAt(run, readAt + (left === 3_000 ? 3_000 : 5_000), `the run, at the ${heldRead} read's bound`);
+    // Cut short by the send deadline, the read's end says nothing about it. At
+    // its own limit, the plugin's own part is reported as it ends, and the
+    // host's is the request's cause, reported as the worker stops.
+    const settingsTimeout = ofOperationA(anInstanceOf(LocalTimeout, { step: "settings" }));
+    f.reporter.assertReports(left === 60_000 && heldRead === "settings" ? [settingsTimeout] : [], "as the run ends");
     worker.stop();
-    f.reporter.assertReports([ofOperationA(anInstanceOf(DeadlineExceeded))],
-      "the read's timeout is the request's cause, reported as the worker stops");
+    f.reporter.assertReports(left === 3_000 ? [] : heldRead === "settings" ? [settingsTimeout]
+      : [ofOperationA(anInstanceOf(HostTimeout, { step: "agent" }))], "once the worker stopped");
   });
 }
 
@@ -1829,4 +1841,220 @@ test("every refusal code gives one public reason", () => {
   };
   assert.deepEqual([...new Set(REFUSAL_CODES)].sort(), Object.keys(expected).sort());
   for (const code of REFUSAL_CODES) assert.equal(refusalReason(code), expected[code], code);
+});
+
+// Local work that did not end within its limit is a failure of its own: a stuck
+// disk can hold everything after it, the save of the retry included.
+const timedOut = (step: LocalTimeout["step"]) => ofOperationA(anInstanceOf(LocalTimeout, { step }));
+
+test("local work that timed out is reported before the retry it leads to is saved, and not again", async (t) => {
+  const f = fixture(t), worker = f.make();
+  const marker = new LocalTimeout("marker");
+  f.hook("a", async () => { throw marker; });
+  // The same stuck disk holds the classification's own save.
+  const classifying = f.holdCommit(retrying);
+  const run = worker.reconcile();
+  await classifying.reached;
+  f.reporter.assertReports([ofOperationA(marker)], "reported while the save is still held");
+  classifying.release();
+  await run;
+  assert.equal(f.operation.state, "requested", "retried like any fault before the marker");
+  worker.stop();
+  f.reporter.assertReports([ofOperationA(marker)], "the stop has no cause left to report");
+});
+
+test("local work that timed out is reported although a later attempt succeeds", async (t) => {
+  const f = fixture(t), worker = f.make();
+  const state = new LocalTimeout("state");
+  f.hook("a", async () => { throw state; });
+  await worker.reconcile();
+  f.hook("a", null);
+  await f.clock.jump(2_000);
+  await f.until(() => f.operation.state === "succeeded");
+  await f.clock.drained();
+  f.reporter.assertReports([ofOperationA(state)]);
+});
+
+test("a settings file that never answers is logged once for its request, through its retries and its expiry", async (t) => {
+  const f = fixture(t);
+  const lines: { subject: string; error: unknown }[] = [];
+  const reporter = createReporter((subject, error) => lines.push({ subject, error }), { now: f.clock.timers.now });
+  const worker = f.make(() => new Promise<never>(() => {}), reporter);
+  const run = f.clock.watch(worker.reconcile());
+  await f.clock.endsAt(run, await f.started("settings") + 5_000, "the first attempt, at its settings read's bound");
+  assertSame(lines, [timedOut("settings")], "logged at the first timeout");
+  // The host answers all the while, which ends no failure of the plugin's own.
+  reporter.hostAnswered();
+  await f.clock.jump(200_000);
+  assert.equal(f.operation.state, "expired", "the request expires as before");
+  assert.ok(f.startsOf("settings").length > 2, "after several more attempts");
+  reporter.dispose();
+  worker.stop();
+  assertSame(lines, [timedOut("settings")], "one line for the request");
+});
+
+for (const stuck of ["settings", "state"] as const)
+  test(`the policy check's ${stuck} read that times out before the send is reported by name`, async (t) => {
+    const f = fixture(t);
+    f.operation.kind = "automatic";
+    f.operation.reservationEndedAt = f.time - 55 * 60_000;
+    f.operation.deliveryExpiresAt = f.time + 180_000;
+    // The run reads both once before it asks the policy, which reads them again.
+    const reads = { settings: 0, state: 0 };
+    const holding = gate(f.scope);
+    const second = async (read: keyof typeof reads) => { if (++reads[read] === 2 && read === stuck) await holding.pass(); };
+    const worker = f.make(async () => { await second("settings"); return DEFAULT_SETTINGS; });
+    f.useRead(async read => { await second("state"); return read(); });
+    const run = f.clock.watch(worker.reconcile());
+    await holding.reached;
+    const readAt = present(f.startsOf(stuck === "state" ? "read" : "settings")[1], "the policy's read");
+    await f.clock.endsAt(run, readAt + 5_000, "the run, at the read's bound");
+    f.reporter.assertReports([timedOut(stuck)]);
+    assert.equal(f.operation.state, "requested");
+  });
+
+test("an attempt that only ran out of time leaves the fault an earlier attempt carries", async (t) => {
+  const f = fixture(t), worker = f.make();
+  const busy = new Error("EBUSY");
+  f.hook("a", async () => { throw busy; });
+  await worker.reconcile();
+  f.hook("a", async () => { f.clock.stepWall(200_000); throw new WindowEnded(); });
+  await f.clock.jump(2_000);
+  await f.until(() => f.operation.state === "expired");
+  await f.clock.drained();
+  f.reporter.assertReports([ofOperationA(busy)], "the fault explains the expiry; running out of time does not");
+});
+
+// Whatever this run's own failure is and whenever it arrives, it takes the
+// place of the fault an earlier run left, which only stood in for it.
+for (const when of ["before the run is classified", "while its expiry is saved"] as const)
+  for (const [name, own] of [["a failure", new Error("EIO: ledger")], ["a local timeout", new LocalTimeout("observer")]] as const)
+    for (const ending of ["expiry", "stop"] as const)
+      test(`${name} met ${when} by an attempt that ran out of time replaces an earlier attempt's fault, reported by the ${ending}`, async (t) => {
+        const f = fixture(t), worker = f.make();
+        f.hook("a", async () => { throw new Error("EBUSY: the earlier attempt's"); });
+        await worker.reconcile();
+        let execution: ExecutionContext | undefined;
+        f.hook("a", async current => {
+          execution = current;
+          if (when === "before the run is classified") current.fault(own);
+          f.clock.stepWall(200_000); // the wall time this fake spends, within one moment of the timers
+          throw new WindowEnded();
+        });
+        const expiring = f.holdCommit(expired);
+        await f.clock.jump(2_000);
+        await expiring.reached;
+        if (when === "while its expiry is saved") present(execution, "the run handed the gateway its execution").fault(own);
+        f.reporter.assertReports(own instanceof LocalTimeout ? [ofOperationA(own)] : [],
+          "a local timeout is logged at once; any other failure waits for the request to end");
+        if (ending === "stop") worker.stop();
+        expiring.release();
+        await f.clock.drained();
+        worker.stop();
+        f.reporter.assertReports([ofOperationA(own)], "once, and never the earlier attempt's");
+      });
+
+test("a request that only ran out of time expires without a report", async (t) => {
+  const f = fixture(t), worker = f.make();
+  f.hook("a", async () => { f.clock.stepWall(200_000); throw new WindowEnded(); });
+  await worker.reconcile();
+  assert.equal(f.operation.state, "expired");
+  f.reporter.assertReports([]);
+});
+
+test("a local timeout met while the retry is saved is reported at once, and a later failure becomes the request's cause", async (t) => {
+  const f = fixture(t), worker = f.make();
+  const state = new LocalTimeout("state"), late = new Error("EIO: state");
+  let execution: ExecutionContext | undefined;
+  f.hook("a", async current => { execution = current; throw new HostTimeout("agent"); });
+  const classifying = f.holdCommit(retrying);
+  const run = worker.reconcile();
+  await classifying.reached;
+  const { fault } = present(execution, "the run handed the gateway its execution");
+  fault(state);
+  fault(late);
+  f.reporter.assertReports([ofOperationA(state)], "the later failure is this run's cause, carried as any other");
+  classifying.release();
+  await run;
+  worker.stop();
+  f.reporter.assertReports([ofOperationA(state), ofOperationA(late)], "neither again, nor the host timeout they replaced");
+});
+
+// A read that outlives its limit can still fail. Its failure is the request's
+// cause like any other, on whichever side of the hand-over the two arrive.
+for (const [when, early] of [["before the run is classified", 2], ["on either side of the hand-over", 1], ["while its expiry is saved", 0]] as const)
+  for (const ending of ["expiry", "stop", "expiry written again"] as const)
+    test(`a local timeout is logged at once and the failure after it by the ${ending}, when they arrive ${when}`, async (t) => {
+      const f = fixture(t), worker = f.make();
+      const own = [new LocalTimeout("observer"), new Error("EIO: ledger")], disk = new Error("EIO: state file");
+      let execution: ExecutionContext | undefined;
+      f.hook("a", async current => {
+        execution = current;
+        for (const failure of own.slice(0, early)) current.fault(failure);
+        f.clock.stepWall(200_000); // the wall time this fake spends, within one moment of the timers
+        throw new HostTimeout("agent");
+      });
+      const failing = ending === "expiry written again";
+      const expiring = f.holdCommit(expired, false, failing ? disk : undefined);
+      const run = worker.reconcile();
+      await expiring.reached;
+      const { fault } = present(execution, "the run handed the gateway its execution");
+      for (const failure of own.slice(early)) fault(failure);
+      const [timeout, failure] = own.map(ofOperationA);
+      f.reporter.assertReports([timeout], "only the timeout, while the expiry is saved");
+      if (ending === "stop") worker.stop();
+      expiring.release();
+      await run;
+      if (failing) {
+        f.reporter.assertReports([timeout, ofOperationA(disk)], "the failure is kept for the expiry written again");
+        await worker.reconcile();
+      }
+      worker.stop();
+      f.reporter.assertReports([timeout, ...failing ? [ofOperationA(disk)] : [], failure], "each once");
+    });
+
+for (const [name, failure, reported] of [
+  ["a failure", new Error("EIO: settings"), (own: unknown, disk: unknown) => [disk, own]],
+  ["a local timeout", new LocalTimeout("settings"), (own: unknown, disk: unknown) => [own, disk]],
+] as const) test(`an attempt that ended with ${name} and whose retry was not saved leaves the fault an earlier attempt carries`, async (t) => {
+  const f = fixture(t), worker = f.make();
+  const earlier = new Error("EBUSY"), disk = new Error("EIO: state file");
+  f.hook("a", async () => { throw earlier; });
+  await worker.reconcile();
+  f.hook("a", async () => { throw failure; });
+  f.failCommit(disk, retrying);
+  await f.clock.jump(2_000);
+  await f.clock.drained();
+  const own = reported(failure, disk).map(ofOperationA);
+  f.reporter.assertReports(own, "the attempt's own failure and the failed save");
+  worker.stop();
+  f.reporter.assertReports([...own, ofOperationA(earlier)], "the earlier fault is still the request's");
+});
+
+test("a local timeout beside another failure is reported once, and the failure stays the request's cause", async (t) => {
+  const f = fixture(t), worker = f.make();
+  const state = new LocalTimeout("state"), denied = new Error("EACCES: settings");
+  f.hook("a", async () => { throw new AggregateError([state, denied], "two reads failed"); });
+  await worker.reconcile();
+  f.reporter.assertReports([ofOperationA(state)], "the failure is carried as before");
+  worker.stop();
+  f.reporter.assertReports([ofOperationA(state), ofOperationA(denied)]);
+});
+
+test("a local timeout met after the send is reported while observation goes on", async (t) => {
+  const f = fixture(t), worker = f.make();
+  const receipt = new LocalTimeout("receipt"), observing = gate(f.scope);
+  f.hook("a", async execution => {
+    await execution.dispatch({}, unabandoned);
+    execution.fault(receipt);
+    await observing.pass();
+    return { status: "completed", reason: "completed", detail: "matching evidence" };
+  });
+  const run = worker.reconcile();
+  await observing.reached;
+  f.reporter.assertReports([ofOperationA(receipt)], "while the attempt runs");
+  observing.release();
+  await run;
+  assert.equal(f.operation.state, "succeeded");
+  f.reporter.assertReports([ofOperationA(receipt)]);
 });

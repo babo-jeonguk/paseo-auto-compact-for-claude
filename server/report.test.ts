@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
-import { DeadlineExceeded, Stopped } from "./deadline";
+import { HostTimeout, LocalTimeout, Stopped, WindowEnded } from "./deadline";
 import { ObserverFileFault } from "./model";
 import { assertSame } from "../tests/support/same";
 import { createReporter, REPORT_GRACE_MS, REPORT_REPEAT_MS, SubjectFailure, conversationSubject, operationSubject } from "./report";
@@ -30,9 +30,9 @@ test("a host outage is measured from the one time each report reads", () => {
   let time = 0;
   const lines: unknown[] = [];
   const r = createReporter((_subject, error) => lines.push(error), { now: () => time++, graceMs: 1 });
-  r.report("tick", new DeadlineExceeded());
+  r.report("tick", new HostTimeout("agent"));
   assertSame(lines, [], "the outage's first failure has lasted no time at all");
-  const lasting = new DeadlineExceeded();
+  const lasting = new HostTimeout("agent");
   r.report("tick", lasting);
   assertSame(lines, [lasting], "the next report, a moment later, finds it lasted the grace period");
 });
@@ -53,7 +53,7 @@ test("a cause that recurs for one subject is logged once in each repeat window",
     { subject: "conversation a", error: changed }];
   assertSame(lines, logged, "another subject's cause is its own, and a different cause is logged when it first appears");
   r.report("conversation a", new Stopped());
-  r.report("conversation a", new DeadlineExceeded());
+  r.report("conversation a", new HostTimeout("agent"));
   r.report("conversation a", eacces());
   assertSame(lines, logged, "within the window, a cause the subject already logged stays quiet, whatever came in between");
   advance(REPORT_REPEAT_MS - 1);
@@ -127,25 +127,25 @@ test("a group is logged cause by cause, each under the subject it belongs to", (
 
 test("the host being unavailable is logged once it has stayed unavailable for the grace period", () => {
   const { reporter: r, lines, advance } = reporter();
-  r.report("tick", new DeadlineExceeded());
+  r.report("tick", new HostTimeout("agent"));
   advance(REPORT_GRACE_MS - 1);
   r.report("tick", new Error("Daemon client closed"));
   assertSame(lines, [], "an outage shorter than the grace period is silent");
   r.hostAnswered();
   advance(REPORT_GRACE_MS);
-  r.report("tick", new DeadlineExceeded());
+  r.report("tick", new HostTimeout("agent"));
   assertSame(lines, [], "a host answer starts the measure again");
   advance(REPORT_GRACE_MS);
-  const lasting = new DeadlineExceeded();
+  const lasting = new HostTimeout("agent");
   r.report("observation", lasting);
   assertSame(lines, [{ subject: "observation", error: lasting }], "a long outage is logged");
   advance(1);
-  r.report("tick", new DeadlineExceeded());
+  r.report("tick", new HostTimeout("agent"));
   assertSame(lines, [{ subject: "observation", error: lasting }], "once");
   r.hostAnswered();
-  r.report("tick", new DeadlineExceeded());
+  r.report("tick", new HostTimeout("agent"));
   advance(REPORT_GRACE_MS);
-  const next = new DeadlineExceeded();
+  const next = new HostTimeout("agent");
   r.report("tick", next);
   assertSame(lines, [{ subject: "observation", error: lasting }, { subject: "tick", error: next }],
     "a new outage after the host answered is logged again");
@@ -167,7 +167,7 @@ test("the Paseo client's lost connection and request timeout are the host not an
 test("the plugin's own stop is never logged, and neither is the host closing at shutdown", () => {
   const { reporter: r, lines, advance } = reporter();
   r.report("tick", new Stopped());
-  r.report("tick", new DeadlineExceeded());
+  r.report("tick", new HostTimeout("agent"));
   r.dispose();
   advance(REPORT_GRACE_MS);
   r.report("tick", new Error("Daemon client closed"));
@@ -204,4 +204,60 @@ test("after shutdown began, a group is still taken apart by subject, so a stop i
   r.report("observation", new AggregateError([new SubjectFailure(conversationSubject("a"), new Stopped()),
     new SubjectFailure(conversationSubject("b"), defect)]));
   assertSame(lines, [{ subject: "conversation b", error: defect }]);
+});
+
+test("local work that did not finish in time is logged at once and is no part of a host outage", () => {
+  const { reporter: r, lines, advance } = reporter();
+  const settings = new LocalTimeout("settings"), marker = new LocalTimeout("marker"), outage = new HostTimeout("agent");
+  r.report("tick", settings);
+  assertSame(lines, [{ subject: "tick", error: settings }], "logged at once");
+  advance(REPORT_GRACE_MS - 1);
+  r.report("observation", new HostTimeout("list"));
+  advance(1);
+  r.report("observation", new HostTimeout("list"));
+  assertSame(lines, [{ subject: "tick", error: settings }], "the outage is measured from the host's own first failure");
+  // Met during the outage, it neither joins nor restarts it.
+  r.report("operation a", marker);
+  advance(REPORT_GRACE_MS - 1);
+  r.report("observation", outage);
+  assertSame(lines, [{ subject: "tick", error: settings }, { subject: "operation a", error: marker }, { subject: "observation", error: outage }]);
+});
+
+test("a host that answers does not hide local work that did not finish in time", () => {
+  const { reporter: r, lines } = reporter();
+  const state = new LocalTimeout("state");
+  r.hostAnswered();
+  r.report("operation a", state);
+  r.hostAnswered();
+  assertSame(lines, [{ subject: "operation a", error: state }]);
+});
+
+test("a recurring local timeout is logged once an hour for each part of the work", () => {
+  const { reporter: r, lines, advance } = reporter();
+  const first = new LocalTimeout("settings"), other = new LocalTimeout("state"), again = new LocalTimeout("settings");
+  r.report("tick", first);
+  r.report("tick", new LocalTimeout("settings"));
+  r.report("tick", other);
+  advance(REPORT_REPEAT_MS);
+  r.report("tick", again);
+  assertSame(lines.map(line => line.error), [first, other, again]);
+});
+
+test("after shutdown began a local timeout is still logged, and the host not answering is not", () => {
+  const { reporter: r, lines } = reporter();
+  const state = new LocalTimeout("state");
+  r.dispose();
+  r.report("operation a", new HostTimeout("agent"));
+  r.report("operation a", state);
+  assertSame(lines, [{ subject: "operation a", error: state }]);
+});
+
+test("a caller that ran out of time is never logged and opens no outage", () => {
+  const { reporter: r, lines, advance } = reporter();
+  r.report("list", new WindowEnded());
+  advance(REPORT_GRACE_MS);
+  r.report("list", new WindowEnded());
+  r.report("tick", new HostTimeout("agent"));
+  r.teardown(new WindowEnded());
+  assertSame(lines, []);
 });

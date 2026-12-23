@@ -3,8 +3,9 @@ import type { GatewayPaseo, TimelineItem } from "./host";
 import { Refusal, readable, targetOf, unchanged, type AttemptEvidence, type CompactOutcome, type Gateway, type Observation, type DispatchGuard,
   type ExecutionContext, type LeftoverDecision, type StoredOperation } from "./model";
 import { claudeWorking, type createObserver, type ObserverReading } from "./observer";
-import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVATION_MS, MARKER_SAVE_TIMEOUT_MS, observationEndBy,
-  pause, readWithin, SEND_TIMEOUT_MS, Stopped, type Timers } from "./deadline";
+import { capped, CLEANUP_TIMEOUT_MS, deadlineOf, host, INSPECT_TIMEOUT_MS, LIVE_OBSERVATION_MS, local, LocalTimeout,
+  mapped, MARKER_SAVE_TIMEOUT_MS, observationEndBy, pause, pending, readWithin, SEND_TIMEOUT_MS, staged, Stopped,
+  waitEnded, waitWindow, watch, type Pending, type Step, type Timers } from "./deadline";
 import { compactionEligible } from "../shared/eligibility";
 import { claudeProvider } from "../shared/providers";
 import { SESSION_RESUME_REQUIRED } from "../shared/rpc";
@@ -126,8 +127,15 @@ export function createGateway(options: {
   // request ID, splitting native completion from the durable operation.
   const staleLaunch = (agentId: string, launchId: string) =>
     !observer.startedHere(agentId, launchId);
-  async function observation(agent: Agent, providers?: Record<string, unknown>): Promise<Observation> {
-    providers ??= (await answered(requireApi().config.get())).config.providers;
+  // The parts a conversation's observation reads: the configuration unless the
+  // caller already read it, then the observer's files when the agent is eligible.
+  async function observation(agent: Agent, providers: Record<string, unknown> | undefined,
+    at: (step: Step) => void): Promise<Observation> {
+    if (providers === undefined) {
+      at(host("config"));
+      providers = (await answered(requireApi().config.get())).config.providers;
+    }
+    at(local("observer"));
     const tokens = agent.lastUsage?.contextWindowUsedTokens;
     const eligible = compactionEligible(agent, providers);
     // What reading the observer found; a read that fails travels on the
@@ -174,16 +182,18 @@ export function createGateway(options: {
           page: { limit: 200, ...(cursor ? { cursor } : {}) } }));
         // Observations run while later pages are listed. The caller handles
         // each one from the moment it is handed over (the Gateway.list contract).
+        // The listing read the configuration, so each row starts at the observer.
         for (const { agent } of page.entries) {
-          observe(agent.id, observation(agent, config.providers));
+          observe(agent.id, staged(local("observer"), async at =>
+            observation(agent, config.providers, at)));
         }
         cursor = page.pageInfo.hasMore ? page.pageInfo.nextCursor ?? undefined : undefined;
       } while (cursor);
     },
-    async refresh(id) {
+    refresh: id => staged(host("agent"), async at => {
       const current = await answered(requireApi().agents.ref(id).refresh());
-      return current ? observation(current.agent) : null;
-    },
+      return current ? observation(current.agent, undefined, at) : null;
+    }),
     automatic: (expected: Observation, guard: DispatchGuard | undefined, execution: ExecutionContext) =>
       compact(expected.agentId, expected, true, guard, execution),
     readiness: (expected: Observation, dueAt?: number) => observer.readiness(expected, dueAt),
@@ -261,23 +271,24 @@ export function createGateway(options: {
     // transaction computed it.
     let observeBy: number;
     const remaining = () => liveUntil === null ? sendBy - now() : liveUntil - timers.now();
-    const wait = <T>(work: Promise<T>) => bounded(work, remaining(), timers, execution.fault, stopping.signal);
-    const read = <T>(work: Promise<T>) => readWithin(work, remaining(), timers, execution.fault, stopping.signal);
+    const read = <T>(work: Pending<T>) => readWithin(work, remaining(), timers, execution.fault, stopping.signal);
     const currentWorker = () => {
       const at = now();
       return !stopped && execution.current(at) && remaining() > 0;
     };
     // The attempt's last fault from a report it could not read. It proves nothing
     // about the outcome, but the attempt's owner hears it once at the end. A
-    // wait's own deadline or stop is that wait's end, not a fault.
+    // wait's own end is not a fault; local work that did not finish is reported
+    // at once instead.
     let lastFault: { error: unknown } | undefined;
     const keep = (error: unknown) => {
-      if (error instanceof DeadlineExceeded || error instanceof Stopped) return;
+      if (waitEnded(error)) return;
+      if (error instanceof LocalTimeout) { execution.fault(error); return; }
       lastFault = { error };
     };
     // A failed evidence read other than a stop is not decisive; its fault is kept and the
     // next check reads again.
-    const observe = async <T>(work: Promise<T>) => {
+    const observe = async <T>(work: Pending<T>) => {
       try { return await read(work); }
       catch (error) {
         if (error instanceof Stopped) throw error;
@@ -338,14 +349,15 @@ export function createGateway(options: {
       if (!force && JSON.stringify(value) === saved && timers.now() - lastCheckpoint < CHECKPOINT_INTERVAL_MS) return;
       // A write can still land after its wait ends.
       if (value.boundary) boundaryCheckpointIssued = true;
-      await wait(execution.checkpoint(value));
+      await capped(pending(local("state"), execution.checkpoint(value)), Infinity, remaining(), timers,
+        execution.fault, stopping.signal);
       if (!value.boundary) boundaryCheckpointIssued = false;
       recordSaved(value);
     }
     try {
       turn = turns.hold(agentId);
-      await read(turn.ready);
-      const before = await read(gateway.refresh(agentId).then(readable));
+      await read(pending(local("turn"), turn.ready));
+      const before = await read(mapped(gateway.refresh(agentId), readable));
       // Each condition is its own refusal code; the message is one log text for all.
       const unusable = "Claude session unavailable, busy or changed";
       if (!before) throw new Refusal(unusable, "session_unavailable");
@@ -359,7 +371,7 @@ export function createGateway(options: {
       // for as long as it can still be observed.
       const startBy = Math.min(guard?.expiresAt ?? Infinity, sendBy);
       preparation = observer.prepare(before, automatic, observationEndBy(sendBy), id);
-      const operation = await read(preparation.ready);
+      const operation = await read(pending(local("preparation"), preparation.ready));
       const { launchId, generation, sessionId, revision } = operation;
       // The preparation names this exact request, so a receipt from another
       // preparation of the same operation cannot settle it.
@@ -389,11 +401,11 @@ export function createGateway(options: {
       // The Paseo client also rejects readiness it never reached when this
       // attempt's cleanup releases the subscription: a rejection that arrives
       // then is that release's result, not another fault.
-      await readWithin(answered(subscription.ready), remaining(), timers,
+      await readWithin(pending(host("subscription"), answered(subscription.ready)), remaining(), timers,
         error => { if (!releasing) execution.fault(error); }, stopping.signal);
       viewReady = true;
       if (failedEarly) execution.fault(failedEarly);
-      const current = await read(gateway.refresh(agentId).then(readable));
+      const current = await read(mapped(gateway.refresh(agentId), readable));
       // Running out of time is a fault the worker retries until the send
       // deadline; before then, a worker that is no longer current has stopped.
       const at = now();
@@ -404,7 +416,8 @@ export function createGateway(options: {
       if (!current.idle) throw new Refusal(beforeSend, "session_busy");
       if (!unchanged({ revision: before.revision, target: targetOf(before) }, current))
         throw new Refusal(beforeSend, "session_changed");
-      if (guard && !await read(guard.allowed())) throw new Refusal(beforeSend, "reservation_cancelled");
+      if (guard && !await waitWindow(guard.allowed(), Math.min(INSPECT_TIMEOUT_MS, remaining()), timers,
+        execution.fault, stopping.signal)) throw new Refusal(beforeSend, "reservation_cancelled");
       if (current.resumeRequired) throw new Refusal(SESSION_RESUME_REQUIRED, "resume_required");
       // The worker admits the durable marker, stamped in its own state
       // transaction, before the external side effect. Recovery never resends
@@ -413,7 +426,7 @@ export function createGateway(options: {
       const value = attemptEvidence();
       const admission = new AbortController();
       try {
-        observeBy = await bounded(execution.dispatch(value, admission.signal), MARKER_SAVE_TIMEOUT_MS, timers,
+        observeBy = await watch(pending(local("marker"), execution.dispatch(value, admission.signal)), MARKER_SAVE_TIMEOUT_MS, timers,
           execution.fault, stopping.signal);
       } finally {
         admission.abort();
@@ -438,17 +451,17 @@ export function createGateway(options: {
       const send = answered(ref.send("/compact", { messageId: id }));
       // A rejection/timeout may still mean delivery. Inspect evidence until the
       // original deadline; a rejection after the send's own wait ended goes to
-      // the attempt's owner through bounded().
-      await bounded(send, Math.min(options.dispatchTimeoutMs ?? SEND_TIMEOUT_MS, remaining()), timers, execution.fault,
-        stopping.signal)
+      // the attempt's owner.
+      await capped(pending(host("send"), send), options.dispatchTimeoutMs ?? SEND_TIMEOUT_MS, remaining(), timers,
+        execution.fault, stopping.signal)
         .catch(keep);
       while (currentWorker()) {
         await checkpoint();
         // A receipt carries its time, and one recorded too late is not replaced
         // by the ledger, which carries none: a ledger result is as old as its read.
-        const receipt = await observe(observer.receipt(agentId, nativeEvidence));
+        const receipt = await observe(pending(local("receipt"), observer.receipt(agentId, nativeEvidence)));
         const native = receipt ? inTime(receipt, receipt.observedAt, observeBy)
-          : inTime(await observe(observer.result(agentId, operation)), now(), observeBy);
+          : inTime(await observe(pending(local("result"), observer.result(agentId, operation))), now(), observeBy);
         const known = failureOf(native, turnFailed(), "unknown");
         if (known) return known;
         const refetchAt = timers.now();
@@ -456,7 +469,7 @@ export function createGateway(options: {
           lastRefetch = refetchAt;
           const at = losses;
           let session: SessionState = "unknown";
-          const page = await observe(history(agentId, id, sessionId));
+          const page = await observe(pending(host("history"), history(agentId, id, sessionId)));
           if (page) {
             // The request ID identifies its turn even on a page superseded during the read.
             if (page.command) commandTurns.add(page.command.turnId);
@@ -474,12 +487,12 @@ export function createGateway(options: {
           const at = losses;
           // An observer fault in this check says nothing about the session, but
           // it is still the attempt's fault, and the wait must not hide it.
-          const refreshed = gateway.refresh(agentId).then(observation => {
+          const refreshed = mapped(gateway.refresh(agentId), observation => {
             const reading = observation?.observer;
             if (reading?.kind === "fault") execution.fault(reading.error);
             return observation;
           });
-          const after = await wait(refreshed);
+          const after = await capped(refreshed, Infinity, remaining(), timers, execution.fault, stopping.signal);
           const session = sessionOf(after?.sessionId, sessionId);
           const verified = failureOf(native, turnFailed(), session);
           if (verified) return verified;
@@ -505,7 +518,7 @@ export function createGateway(options: {
       // The marker exists, so the outcome is at least unknown; the failure is
       // still the attempt's fault unless it is a wait's own end.
       if (sent) {
-        if (!(error instanceof DeadlineExceeded || error instanceof Stopped)) execution.fault(error);
+        if (!waitEnded(error)) execution.fault(error);
         return turnFailed() ? TURN_FAILED : UNCONFIRMED;
       }
       // Before sending, refusals and faults alike are the worker's to classify.
@@ -526,12 +539,12 @@ export function createGateway(options: {
       const retirement = preparation && !(sent && stopped) ? preparation.retire(sent) : undefined;
       turn?.release(preparation?.settled());
       // The cleanup wait's own deadline or the stop is expected: the work goes
-      // on and a later failure reaches the attempt's owner through bounded().
-      // Any other failure goes to that owner without changing the outcome.
+      // on and a later failure reaches the attempt's owner. Any other failure
+      // goes to that owner without changing the outcome.
       const cleanup = async (work: Promise<unknown>) => {
-        try { await bounded(work, cleanupMs, timers, execution.cleanupFault, stopping.signal); }
+        try { await waitWindow(work, cleanupMs, timers, execution.cleanupFault, stopping.signal); }
         catch (error) {
-          if (!(error instanceof DeadlineExceeded || error instanceof Stopped)) execution.cleanupFault(error);
+          if (!waitEnded(error)) execution.cleanupFault(error);
         }
       };
       await waitAll([

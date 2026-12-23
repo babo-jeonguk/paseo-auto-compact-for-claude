@@ -8,12 +8,13 @@ import {
 } from "../shared/settings";
 import { createScheduler, FULL_SCAN_INTERVAL_MS, TICK_INTERVAL_MS } from "./scheduler";
 import { waitAll } from "./group";
-import { DeadlineExceeded, Stopped, type Timers } from "./deadline";
+import { host, HostTimeout, local, LocalTimeout, staged, Stopped, WindowEnded, type Timers } from "./deadline";
 import { dueAt } from "./policy";
-import { causesOf as everyCause, SubjectFailure } from "./report";
+import { causesOf as everyCause } from "./report";
 import { HISTORY_RETENTION_MS, type OperationReceipts } from "./retention";
-import { failuresBySubject, failuresOf } from "../tests/support/failures";
-import { anInstanceOf, assertSame, sameAs } from "../tests/support/same";
+import { failuresOf } from "../tests/support/failures";
+import { listOf, refreshOf, type ListFake, type RefreshFake } from "../tests/support/pending";
+import { anInstanceOf, assertSame } from "../tests/support/same";
 import { undefinedHandleTimers } from "../tests/support/timers";
 import { drainer } from "../tests/support/drained";
 import { recorder, testClock, type Call } from "../tests/support/test-clock";
@@ -21,7 +22,7 @@ import { retrySaves, type RetrySave } from "../tests/support/retry-saves";
 import { gate, held, type Gate } from "../tests/support/gate";
 import { present } from "../tests/support/present";
 import { cleanupScope, type ScopeContext } from "../tests/support/scope";
-import { testReporter } from "../tests/support/report";
+import { testReporter, type Report } from "../tests/support/report";
 import { type Blocked, type CommandResult, type CompactTarget } from "../shared/rpc";
 import { Refusal, type DispatchGuard, type ExecutionContext, type Gateway, type Observation, type State,
   type StateStore } from "./model";
@@ -141,7 +142,7 @@ function fixture(t: ScopeContext) {
   // very error the observer met.
   const observed = (agent: Observation): Observation =>
     ({ ...structuredClone(agent), ...(agent.observer ? { observer: agent.observer } : {}) });
-  const refresh: Gateway["refresh"] = async (id) => {
+  const refresh = async (id: string): Promise<Observation | null> => {
     counts.refreshes.push(id);
     hostCalls.push(`read ${id}`);
     clock.changed();
@@ -153,7 +154,7 @@ function fixture(t: ScopeContext) {
       hostCalls.push(`read ${id} ended`);
     }
   };
-  const list: Gateway["list"] = async (observe) => {
+  const list: ListFake = async (observe) => {
       counts.lists++;
       peakLists = Math.max(peakLists, ++activeLists);
       try {
@@ -180,14 +181,14 @@ function fixture(t: ScopeContext) {
       }
   };
   // Records a listing, and each conversation it hands over as it does.
-  const recordList = (fake: Gateway["list"]): Gateway["list"] =>
+  const recordList = (fake: ListFake): Gateway["list"] =>
     record("list", (observe: Parameters<Gateway["list"]>[0]) =>
-      fake((agentId, observation) => { record.event(`handover ${agentId}`); observe(agentId, observation); }));
+      listOf(fake)((agentId, observation) => { record.event(`handover ${agentId}`); observe(agentId, observation); }));
   const ownAutomatic: Gateway["automatic"] = async (expected, _guard, execution) =>
     compact(expected.agentId, expected, execution);
   const gateway: Gateway = {
     list: recordList(list),
-    refresh: record.per("refresh", refresh),
+    refresh: refreshOf(record.per, refresh),
     compact: record.per("send", compact),
     automatic: (expected: Observation, guard: DispatchGuard | undefined, execution: ExecutionContext) =>
       record(`automatic ${expected.agentId}`, ownAutomatic)(expected, guard, execution),
@@ -261,10 +262,11 @@ function fixture(t: ScopeContext) {
     // recorded as the fixture's own fakes are; only the function given is
     // wrapped, so an optional capability stays present or absent as before.
     use<K extends Replaceable | StoreFunction>(name: K,
-      fake: K extends StoreFunction ? StateStore[K] : NonNullable<Gateway[K & Replaceable]>) {
+      fake: K extends StoreFunction ? StateStore[K] : K extends "refresh" ? RefreshFake : K extends "list" ? ListFake
+        : NonNullable<Gateway[K & Replaceable]>) {
       if (name === "read" || name === "write") { Object.assign(storeInUse, { [name]: fake }); return; }
-      const replaced: Partial<Gateway> = name === "list" ? { list: recordList(fake as Gateway["list"]) }
-        : name === "refresh" ? { refresh: record.per("refresh", fake as Gateway["refresh"]) }
+      const replaced: Partial<Gateway> = name === "list" ? { list: recordList(fake as ListFake) }
+        : name === "refresh" ? { refresh: refreshOf(record.per, fake as RefreshFake) }
         : name === "compact" ? { compact: record.per("send", fake as Gateway["compact"]) }
         : { automatic: (expected, guard, execution) =>
           record(`automatic ${expected.agentId}`, fake as NonNullable<Gateway["automatic"]>)(expected, guard, execution) };
@@ -1626,10 +1628,10 @@ const readsOf = (f: ReturnType<typeof fixture>, id: string) => f.counts.refreshe
 // only after another ended, including in the moment after a held one is released.
 const firstAfter = (f: ReturnType<typeof fixture>, from: number, ...calls: string[]) =>
   f.hostCalls.slice(from).filter((call, index, all) => calls.includes(call) && all.indexOf(call) === index);
-// A pass's rejection when conversation `agentId`'s read ran out of time: the
-// timeout, handed over as that conversation's.
-const timedOutRead = (agentId: string) =>
-  sameAs(anInstanceOf(SubjectFailure, { subject: `conversation ${agentId}`, cause: anInstanceOf(DeadlineExceeded) }));
+// What a wait fails with when the host has not answered the conversation's or
+// the listing's call, and when the plugin's own part of a read has not ended.
+const hostTimeout = anInstanceOf(HostTimeout, { step: "agent" }), listTimeout = anInstanceOf(HostTimeout, { step: "list" });
+const localTimeout = (step: LocalTimeout["step"]) => anInstanceOf(LocalTimeout, { step });
 test("a turn-ended event observes only that conversation, without listing every agent", async (t) => {
   const f = fixture(t);
   f.agents.splice(0, 1, nativeAgent(f, "a"), nativeAgent(f, "b"), nativeAgent(f, "c"));
@@ -1710,8 +1712,8 @@ test("a wall clock stepping back does not hold the next pass behind a listing th
   const listedAt = await f.started("list");
   // A clock correction steps the wall clock back an hour.
   f.clock.stepWall(-60 * 60_000);
-  await assert.rejects(f.clock.endsAt(first, listedAt + 5_000, "the scan, at its listing's bound"),
-    sameAs(anInstanceOf(DeadlineExceeded)));
+  await f.clock.endsAt(first, listedAt + 5_000, "the scan, at its listing's bound");
+  f.reporter.assertReports([{ subject: "observation", error: listTimeout }]);
   const next = s.observe({ kind: "agent", agentId: "a" });
   await f.clock.endsAt(f.nextStart("refresh a"), listedAt + 60_000, "the next read, a minute of elapsed time after the scan started");
   await next;
@@ -1837,8 +1839,8 @@ test("an attention pass applies one conversation's newer reply although another'
   f.agents[1] = nativeAgent(f, "b", "2");
   const pass = f.clock.watch(s.observe({ kind: "periodic" }));
   const readAt = await f.started("refresh a");
-  await assert.rejects(f.clock.endsAt(pass, readAt + 5_000, "the pass, at a's read bound"), timedOutRead("a"),
-    "a's timeout is still reported");
+  await f.clock.endsAt(pass, readAt + 5_000, "the pass, at a's read bound");
+  f.reporter.assertReports([{ subject: "conversation a", error: hostTimeout }], "a's timeout is still reported");
   assert.equal(f.state.jobs.find(job => job.agentId === "b")?.activityKey, "launch:b:2",
     "b's newer reply is applied in the same pass");
   assert.equal(f.counts.lists, 1, "the attention pass lists nothing");
@@ -1866,7 +1868,8 @@ test("an attention read that never ends stops blocking observation after a minut
   const pass = f.clock.watch(s.observe({ kind: "periodic" }));
   const readAt = await f.started("refresh a");
   assert.equal(readAt, passAt, "the pass reads a as it starts");
-  await assert.rejects(f.clock.endsAt(pass, readAt + 5_000, "the pass, at a's read bound"), timedOutRead("a"));
+  await f.clock.endsAt(pass, readAt + 5_000, "the pass, at a's read bound");
+  f.reporter.assertReports([{ subject: "conversation a", error: hostTimeout }]);
   f.addAgent("b");
   // Only the end of a's read or the single-flight bound starts b's read. The
   // bound counts from when the pass started, not from when its read timed out.
@@ -1882,10 +1885,10 @@ test("a full scan reserves one listed conversation's finished reply although ano
   f.holdListed("a", a.pass);
   const s = f.make();
   await s.ready;
-  const scan = f.clock.watch(failureOf(s.observe({ kind: "full" })));
+  const scan = f.clock.watch(s.observe({ kind: "full" }));
   const handedAt = await f.started("handover a");
-  assertSame(failuresOf(await f.clock.endsAt(scan, handedAt + 5_000, "the scan, at a's read bound")),
-    [["conversation a", anInstanceOf(DeadlineExceeded)]], "a's timeout is still reported");
+  await f.clock.endsAt(scan, handedAt + 5_000, "the scan, at a's read bound");
+  f.reporter.assertReports([{ subject: "conversation a", error: localTimeout("observer") }], "a's timeout is still reported");
   assert.deepEqual(reserved(f), ["b"], "b's reservation is created by the scan");
   // a's observation is not cancelled: the next observation waits for it.
   const from = f.hostCalls.length;
@@ -2063,8 +2066,8 @@ test("a scan that times out keeps observation single-flight until its listing ac
   const first = f.clock.watch(s.observe({ kind: "full" }));
   await f.listingHeld();
   const listedAt = await f.started("list");
-  await assert.rejects(f.clock.endsAt(first, listedAt + 5_000, "the scan, at its listing's bound"),
-    sameAs(anInstanceOf(DeadlineExceeded)));
+  await f.clock.endsAt(first, listedAt + 5_000, "the scan, at its listing's bound");
+  f.reporter.assertReports([{ subject: "observation", error: listTimeout }]);
   const second = s.observe({ kind: "full" });
   await f.drained();
   assert.equal(f.counts.lists, 1, "no second listing while the first is still running");
@@ -2082,8 +2085,8 @@ test("a listing that never ends stops blocking observation after a minute", asyn
   const first = f.clock.watch(s.observe({ kind: "full" }));
   await f.listingHeld();
   const listedAt = await f.started("list");
-  await assert.rejects(f.clock.endsAt(first, listedAt + 5_000, "the scan, at its listing's bound"),
-    sameAs(anInstanceOf(DeadlineExceeded)));
+  await f.clock.endsAt(first, listedAt + 5_000, "the scan, at its listing's bound");
+  f.reporter.assertReports([{ subject: "observation", error: listTimeout }]);
   // The single-flight bound counts from when the scan started: a pass asked
   // for after the scan gave up waits for the rest of the minute.
   const next = s.observe({ kind: "agent", agentId: "a" });
@@ -2101,8 +2104,8 @@ test("a pass asked for in the hold's last millisecond waits for its end; one ask
     const first = f.clock.watch(s.observe({ kind: "full" }));
     await f.listingHeld();
     const listedAt = await f.started("list");
-    await assert.rejects(f.clock.endsAt(first, listedAt + 5_000, "the scan, at its listing's bound"),
-      sameAs(anInstanceOf(DeadlineExceeded)));
+    await f.clock.endsAt(first, listedAt + 5_000, "the scan, at its listing's bound");
+    f.reporter.assertReports([{ subject: "observation", error: listTimeout }]);
     await f.clock.to(listedAt + askedAfter);
     const next = s.observe({ kind: "agent", agentId: "a" });
     // What the pass starts at this time, without moving the clock.
@@ -2145,9 +2148,9 @@ test("a refresh that fails does not end single-flight while a sibling refresh is
   await full;
   // a fails at once; the merged pass reports it when b's read times out.
   const readAt = await f.started("refresh b");
-  const error = await f.clock.endsAt(f.clock.watch(failureOf(merged[0])), readAt + 5_000, "the merged pass, at b's read bound");
-  assertSame(failuresOf(error), [["conversation a", hostFailure], ["conversation b", anInstanceOf(DeadlineExceeded)]],
-    "a's failure and b's timeout are both delivered");
+  await f.clock.endsAt(f.clock.watch(merged[0]), readAt + 5_000, "the merged pass, at b's read bound");
+  f.reporter.assertReports([{ subject: "conversation a", error: hostFailure }, { subject: "conversation b", error: hostTimeout }],
+    "a's failure and b's timeout are both reported");
   const from = f.hostCalls.length;
   const again = s.observe({ kind: "agent", agentId: "b" });
   await f.drained();
@@ -2467,8 +2470,8 @@ test("one conversation's failed refresh does not drop another conversation's fin
   const merged = [s.observe({ kind: "agent", agentId: "a" }), s.observe({ kind: "agent", agentId: "b" })];
   release();
   await full;
-  const error = await failureOf(merged[1]);
-  assertSame(failuresOf(error), [["conversation a", hostFailure]], "the failure is still delivered");
+  await merged[1];
+  f.reporter.assertReports([{ subject: "conversation a", error: hostFailure }], "the failure is still reported");
   assert.deepEqual(reserved(f), ["b"], "b's finished reply is reserved without waiting for a full scan");
 });
 
@@ -2489,8 +2492,8 @@ test("a refresh that hangs past the deadline does not drop another conversation'
   release();
   await full;
   const readAt = await f.started("refresh a");
-  await assert.rejects(f.clock.endsAt(f.clock.watch(merged[1]), readAt + 5_000, "the merged pass, at a's read bound"),
-    timedOutRead("a"), "a's timeout is still reported to the pass b's reply joined");
+  await f.clock.endsAt(f.clock.watch(merged[1]), readAt + 5_000, "the merged pass, at a's read bound");
+  f.reporter.assertReports([{ subject: "conversation a", error: hostTimeout }], "a's timeout is still reported");
   assert.deepEqual(reserved(f), ["b"], "b's finished reply is reserved although a's read is still running");
   const from = f.hostCalls.length;
   const again = s.observe({ kind: "agent", agentId: "b" });
@@ -2851,7 +2854,7 @@ for (const [at, stopAt] of Object.entries(schedulerStopPoints)) {
 }
 
 // An opaque `Timers` may return no handle; clearing by what setTimeout returned
-// still clears the timer, as `bounded()` does.
+// still clears the timer, as every wait does.
 test("with timers that return no handle, the scheduler clears every timer it arms, the single-flight one too", async (t) => {
   const f = fixture(t);
   const opaque = undefinedHandleTimers();
@@ -2895,34 +2898,35 @@ test("a stopped scheduler starts no read, write, host call or timer for a call m
   f.reporter.assertReports([]);
 });
 
-// What a pass delivers: every failure it met by the time it completes, each
-// conversation's under that conversation, and each later one to the error
-// owner as it arrives.
+// Reports ordered by subject, for failures that end together and so arrive in
+// either order.
+const bySubject = (all: Report[]) => all.toSorted((left, right) => left.subject.localeCompare(right.subject));
+// What a pass reports: every failure its reads met once they have ended, each
+// conversation's under that conversation, and each later one as it arrives.
 const failureOf = (outcome: Promise<unknown>) => outcome.then(() => null, (error: unknown) => error);
 
-test("an observation pass delivers every failure it met, not only the first", async (t) => {
+test("an observation pass reports every failure it met, not only the first", async (t) => {
   const f = fixture(t);
   const s = f.make();
   await s.ready;
   const first = new Error("EIO: a"), second = new Error("EIO: b");
   f.use("list", async observe => { observe("a", Promise.reject(first)); observe("b", Promise.reject(second)); });
-  const failure = await failureOf(s.observe({ kind: "full" }));
-  assertSame(failuresBySubject(failure), [["conversation a", first], ["conversation b", second]],
+  await s.observe({ kind: "full" });
+  f.reporter.assertReports([{ subject: "conversation a", error: first }, { subject: "conversation b", error: second }],
     "each once, under the conversation it belongs to");
-  f.reporter.assertReports([], "on-time failures go to the caller, not also to the owner");
 });
 
-test("a pass with an observation that times out and one that fails delivers both", async (t) => {
+test("a pass with an observation that times out and one that fails reports both", async (t) => {
   const f = fixture(t);
   const s = f.make();
   await s.ready;
   const fault = new Error("EACCES: ledger");
   f.use("list", async observe => { observe("a", new Promise<never>(() => {})); observe("b", Promise.reject(fault)); });
-  const outcome = f.clock.watch(failureOf(s.observe({ kind: "full" })));
+  const outcome = f.clock.watch(s.observe({ kind: "full" }));
   const handedAt = await f.started("handover a");
-  assertSame(failuresOf(await f.clock.endsAt(outcome, handedAt + 5_000, "the pass, at a's read bound")),
-    [["conversation b", fault], ["conversation a", anInstanceOf(DeadlineExceeded)]],
-    "the real fault and the timeout beside it are both delivered");
+  await f.clock.endsAt(outcome, handedAt + 5_000, "the pass, at a's read bound");
+  f.reporter.assertReports([{ subject: "conversation b", error: fault }, { subject: "conversation a", error: localTimeout("observer") }],
+    "the real fault and the timeout beside it are both reported");
 });
 
 test("a listing or observation that fails after the pass stopped waiting on it reaches the error owner", async (t) => {
@@ -2936,18 +2940,18 @@ test("a listing or observation that fails after the pass stopped waiting on it r
   });
   // Each wait's own time is checked where it ends alone; here, that both
   // ended within their bound and what arrives later.
-  const outcome = failureOf(s.observe({ kind: "full" }));
-  assertSame(failuresBySubject(await f.clock.finish(outcome, 5_000)),
-    [["conversation a", anInstanceOf(DeadlineExceeded)], [null, anInstanceOf(DeadlineExceeded)]], "both waits timed out");
-  f.reporter.assertReports([]);
+  await f.clock.finish(s.observe({ kind: "full" }), 5_000);
+  const timeouts = [{ subject: "conversation a", error: localTimeout("observer") }, { subject: "observation", error: listTimeout }];
+  f.reporter.assertReported(bySubject, timeouts, "both waits timed out");
+  const later = (all: Report[]) => all.slice(timeouts.length);
   const listing = new Error("EIO: listing page"), read = new Error("EIO: ledger read");
   // Each late failure is handed to the owner as it arrives.
   listingStep.reject(listing);
   await f.drained();
-  f.reporter.assertReports([{ subject: "observation", error: listing }], "the listing's, under the observation");
+  f.reporter.assertReported(later, [{ subject: "observation", error: listing }], "the listing's, under the observation");
   readStep.reject(read);
   await f.drained();
-  f.reporter.assertReports([{ subject: "observation", error: listing }, { subject: "conversation a", error: read }],
+  f.reporter.assertReported(later, [{ subject: "observation", error: listing }, { subject: "conversation a", error: read }],
     "then the read's, under its conversation");
 });
 
@@ -2959,17 +2963,17 @@ test("an observation that starts and fails after its pass completed reaches the 
   const page = gate(scope);
   const late = new Error("EIO: ledger read on a later page");
   f.use("list", async observe => { await page.pass(); observe("b", Promise.reject(late)); });
-  const outcome = f.clock.watch(failureOf(s.observe({ kind: "full" })));
+  const outcome = f.clock.watch(s.observe({ kind: "full" }));
   await page.reached;
   const listedAt = await f.started("list");
-  assertSame(failuresOf(await f.clock.endsAt(outcome, listedAt + 5_000, "the pass, at its listing's bound")),
-    [[null, anInstanceOf(DeadlineExceeded)]], "the listing timed out");
+  await f.clock.endsAt(outcome, listedAt + 5_000, "the pass, at its listing's bound");
+  f.reporter.assertReports([{ subject: "observation", error: listTimeout }], "the listing timed out");
   page.release();
   await f.drained();
-  f.reporter.assertReports([{ subject: "conversation b", error: late }]);
+  f.reporter.assertReports([{ subject: "observation", error: listTimeout }, { subject: "conversation b", error: late }]);
 });
 
-test("a full scan whose listing page fails records nothing, and still delivers the failures of reads already started", async (t) => {
+test("a full scan whose listing page fails records nothing, and still reports the failures of reads already started", async (t) => {
   const f = fixture(t);
   f.agents.splice(0, 1, nativeAgent(f, "a"));
   const s = f.make();
@@ -2980,9 +2984,10 @@ test("a full scan whose listing page fails records nothing, and still delivers t
     observe("b", Promise.reject(read));
     throw page;
   });
-  const failure = await failureOf(s.observe({ kind: "full" }));
+  await s.observe({ kind: "full" });
   // In whichever order the page's and the read's failures arrived.
-  assertSame(failuresBySubject(failure), [["conversation b", read], [null, page]], "each failure is delivered once, and neither hides the other");
+  f.reporter.assertReported(bySubject,
+    [{ subject: "conversation b", error: read }, { subject: "observation", error: page }], "each failure is reported once, and neither hides the other");
   assert.deepEqual(reserved(f), [], "a partial full scan records nothing");
 });
 
@@ -3030,7 +3035,7 @@ test("a settings list whose conversation read outlasts its one deadline fails at
   // The page ends at once, so the list's end is the conversation read's bound alone.
   page.release();
   assertSame(failuresOf(await f.clock.endsAt(outcome, listedAt + 5_000, "the list, at its conversation read's bound")),
-    [["conversation b", anInstanceOf(DeadlineExceeded)]], "the conversation's read reaches the list's deadline, so the screen offers Retry");
+    [["conversation b", localTimeout("observer")]], "the conversation's read reaches the list's deadline, so the screen offers Retry");
   failing.reject(observation);
   await f.drained();
   f.reporter.assertReports([{ subject: "conversation b", error: observation }],
@@ -3048,7 +3053,7 @@ test("a settings list whose listing page outlasts its one deadline fails at it",
   await page.reached;
   const listedAt = await f.started("list");
   assertSame(failuresOf(await f.clock.endsAt(outcome, listedAt + 5_000, "the list, at its listing page's bound")),
-    [[null, anInstanceOf(DeadlineExceeded)]], "the listing reaches the list's deadline, so the screen offers Retry");
+    [[null, listTimeout]], "the listing reaches the list's deadline, so the screen offers Retry");
   page.release();
 });
 
@@ -3065,7 +3070,7 @@ test("an incomplete settings list fails at its state read's bound when that read
   const readAt = await f.started("read", reads);
   // The list waits for every read it combined, the held state read to its bound.
   const error = await f.clock.endsAt(outcome, readAt + 5_000, "the list, at its state read's bound");
-  assertSame(failuresOf(error), [[null, anInstanceOf(DeadlineExceeded)], ["conversation b", observation]],
+  assertSame(failuresOf(error), [[null, localTimeout("state")], ["conversation b", observation]],
     "the held state read ends at its bound, and the conversation's failure is delivered beside it, so the screen offers Retry");
   f.reporter.assertReports([]);
   read.release();
@@ -3119,27 +3124,60 @@ test("a status, list, undo, switch or Compact now request delivers every read th
   }
 });
 
-test("a tick delivers its reconcile's failure while its reservation pass still sends what is due", async (t) => {
+test("a tick reports its reconcile's failure while its reservation pass still sends what is due", async (t) => {
   const f = fixture(t);
-  const s = f.make();
+  const s = f.make({ launches: true });
   await s.ready;
+  // Due an hour after startup, when the tick prunes launches again too.
+  await f.clock.to(5 * 60_000);
   await s.observedTurn(f.agents[0]);
   await f.clock.jump(55 * 60_000);
+  const pruning = f.holdLaunchPrune();
   // The reconcile's state read is the tick's first; it fails.
   const read = f.own.read;
   const failure = new Error("EBUSY: state");
   let failed = false;
   f.use("read", async () => { if (!failed) { failed = true; throw failure; } return read(); });
-  const outcome = failureOf(s.tick());
-  assert.equal(await outcome, failure, "the tick rejects with the reconcile's failure, which is no longer lost");
+  const tick = s.tick();
+  await pruning.reached;
   await waitForStatus(f, "completed");
   assert.deepEqual(f.sent, ["a"], "the reservation pass ran beside it");
-  f.reporter.assertReports([], "the reconcile reports nothing itself; the tick's caller does");
+  const expected = [{ subject: "tick", error: failure }];
+  f.reporter.assertReports(expected, "logged while the pruning is still held");
+  pruning.release();
+  await tick;
+  f.reporter.assertReports(expected, "and not again when the tick ends");
+});
+
+test("a worker pass that cannot read the state is reported while another conversation is still inspected", async (t) => {
+  const f = fixture(t);
+  f.agents.splice(0, 1, nativeAgent(f, "a"), nativeAgent(f, "b"));
+  const s = f.make();
+  await s.ready;
+  for (const agent of f.agents) await s.observedTurn(agent);
+  await f.clock.jump(55 * 60_000);
+  const b = gate(f.scope);
+  f.holdRefresh("b", b.pass);
+  // The first read after a's reservation is saved is its own worker pass's scan.
+  const read = f.own.read, failure = new Error("EBUSY: state");
+  let failed = false;
+  f.use("read", async () => {
+    if (!failed && f.state.operations.length > 0) { failed = true; throw failure; }
+    return read();
+  });
+  const tick = s.tick();
+  await b.reached;
+  await f.drained();
+  const expected = [{ subject: "tick", error: failure }];
+  f.reporter.assertReports(expected, "logged while b's inspection is still held");
+  b.release();
+  await tick;
+  f.reporter.assertReports(expected, "and not again when the tick ends");
 });
 
 test("a startup settings read that fails for a reason other than the host is reported, and recovery goes on", async (t) => {
   for (const [kind, failure] of [["defect", new TypeError("settings parse broke")],
-    ["host not answering", new DeadlineExceeded()]] as const) {
+    ["host not answering", new HostTimeout("agent")]] as const) {
     const f = fixture(t);
     // A reservation already past its due time, which unreadable settings leave alone.
     await f.store.write({ version: 1, disabled: [], operations: [], jobs: [{ agentId: "a", revision: f.agents[0].revision,
@@ -3174,7 +3212,7 @@ test("the settings list ends at one deadline, however late a listing page hands 
   page.release();
   assert.equal(await f.started("handover b"), listedAt + 4_999, "b is handed over a millisecond before the deadline");
   const error = await f.clock.endsAt(outcome, listedAt + 5_000, "the list, at its one deadline");
-  assertSame(failuresOf(error), [["conversation b", anInstanceOf(DeadlineExceeded)]],
+  assertSame(failuresOf(error), [["conversation b", anInstanceOf(WindowEnded)]],
     "a conversation handed over late waits only for what is left of that one deadline");
 });
 
@@ -3200,7 +3238,7 @@ test("the settings list's one deadline is elapsed time, so a wall clock stepping
   page.release();
   assert.equal(await f.started("handover b"), listedAt + 4_999, "b is handed over a millisecond before the deadline");
   const error = await f.clock.endsAt(outcome, listedAt + 5_000, "the list, five elapsed seconds after it started");
-  assertSame(failuresOf(error), [["conversation b", anInstanceOf(DeadlineExceeded)]],
+  assertSame(failuresOf(error), [["conversation b", anInstanceOf(WindowEnded)]],
     "the conversation handed over late ends at that one deadline");
 });
 
@@ -3325,7 +3363,7 @@ test("a session read whose observer fault arrives after the read's bound still r
   await held.reached;
   const readAt = await f.started("refresh a");
   assertSame(failuresOf(await f.clock.endsAt(status, readAt + 5_000, "the status read, at its host read's bound")),
-    [[null, anInstanceOf(DeadlineExceeded)]], "the read timed out");
+    [[null, hostTimeout]], "the read timed out");
   const fault = new Error("EACCES: ledger");
   faulty(f, fault);
   held.release();
@@ -3397,7 +3435,7 @@ test("a status read whose settings read fails after the read's bound reports it 
   await held.reached;
   const readAt = await f.started("settings", settingsReads);
   await f.clock.endsAt(status, readAt + 5_000, "the status read, at its settings read's bound");
-  assertSame(failuresOf(await status.outcome), [[null, anInstanceOf(DeadlineExceeded)]], "the read timed out");
+  assertSame(failuresOf(await status.outcome), [[null, localTimeout("settings")]], "the read timed out");
   held.release();
   await f.until(() => f.reporter.reports.length > 0);
   f.reporter.assertReports([{ subject: "settings", error: failure }], "the late failure names the read it concerns");
@@ -3413,7 +3451,7 @@ test("a status read whose host read fails after the read's bound reports it unde
   await held.reached;
   const readAt = await f.started("refresh a");
   await f.clock.endsAt(status, readAt + 5_000, "the status read, at its host read's bound");
-  assertSame(failuresOf(await status.outcome), [[null, anInstanceOf(DeadlineExceeded)]], "the read timed out");
+  assertSame(failuresOf(await status.outcome), [[null, hostTimeout]], "the read timed out");
   held.release();
   await f.until(() => f.reporter.reports.length > 0);
   f.reporter.assertReports([{ subject: "conversation a", error: failure }], "the late failure names the conversation it concerns");
@@ -3482,4 +3520,94 @@ test("a skipped row names its cause only while it shows as skipped", async (t) =
   const row = await sessionOf(s, "a");
   assert.deepEqual([row.status, row.blockedReason, row.skipCause], ["blocked", "observer_fault", undefined]);
   assertReportsOf(f, [["conversation a", fault]]);
+});
+
+// A conversation's read is host calls and then the observer's files, waited on
+// as one: the one still running at the limit is what timed out.
+test("a pass whose reads time out names the part each was waiting on", async (t) => {
+  const f = fixture(t);
+  f.agents.splice(0, 1, nativeAgent(f, "a"), nativeAgent(f, "b"));
+  const s = f.make();
+  await s.ready;
+  const never = () => new Promise<never>(() => {});
+  f.use("list", async observe => {
+    observe("a", staged(host("config"), never));
+    observe("b", staged(host("config"), async at => { at(local("observer")); return await never(); }));
+  });
+  const outcome = f.clock.watch(s.observe({ kind: "full" }));
+  const handedAt = await f.started("handover b");
+  await f.clock.endsAt(outcome, handedAt + 5_000, "the pass, at its reads' bound");
+  f.reporter.assertReports([{ subject: "conversation a", error: anInstanceOf(HostTimeout, { step: "config" }) },
+    { subject: "conversation b", error: localTimeout("observer") }]);
+});
+
+// A stuck disk can hold a save, or a run's, for as long as it is stuck.
+test("a pass reports the reads that timed out before it saves what the others found", async (t) => {
+  const f = fixture(t);
+  f.agents.splice(0, 1, nativeAgent(f, "a"), nativeAgent(f, "b"));
+  f.holdListed("a", () => new Promise<void>(() => {}));
+  const s = f.make();
+  await s.ready;
+  const saving = f.holdWrite();
+  const pass = f.clock.watch(s.observe({ kind: "full" }));
+  await f.clock.to(await f.started("handover a") + 5_000);
+  await saving.reached;
+  const expected = [{ subject: "conversation a", error: localTimeout("observer") }];
+  f.reporter.assertReports(expected, "logged while the save is still held");
+  saving.release();
+  await pass.outcome;
+  assert.deepEqual(reserved(f), ["b"]);
+  f.reporter.assertReports(expected, "and not again when the pass ends");
+});
+
+test("a tick reports settings it could not read in time while the work beside it still runs", async (t) => {
+  const f = fixture(t);
+  const s = f.make({ launches: true });
+  await s.ready;
+  // An hour after startup's, the tick prunes too.
+  await f.clock.to(3_600_000);
+  const pruning = f.holdLaunchPrune();
+  const earlier = f.startsOf("settings").length;
+  f.holdSettings(0, () => new Promise<void>(() => {}));
+  const tick = f.clock.watch(s.tick());
+  await pruning.reached;
+  await f.clock.to(await f.started("settings", earlier) + 5_000);
+  const expected = [{ subject: "tick", error: localTimeout("settings") }];
+  f.reporter.assertReports(expected, "logged while the pruning is still held");
+  pruning.release();
+  await tick.outcome;
+  f.reporter.assertReports(expected, "and not again when the tick ends");
+});
+
+test("a status read that reaches its observer files late still ends at its one bound, naming them", async (t) => {
+  const f = fixture(t);
+  const s = f.make();
+  await s.ready;
+  const answered = gate(f.scope);
+  f.use("refresh", () => staged(host("agent"), async at => {
+    await answered.pass();
+    at(local("observer"));
+    return await new Promise<never>(() => {});
+  }));
+  const status = f.clock.watch(failureOf(s.session("a")));
+  await answered.reached;
+  const readAt = await f.started("refresh a");
+  await f.clock.to(readAt + 4_900);
+  answered.release();
+  assertSame(failuresOf(await f.clock.endsAt(status, readAt + 5_000, "the status read, with no fresh limit for its files")),
+    [[null, localTimeout("observer")]]);
+});
+
+test("a startup settings read that never ends is reported as local work, once, and recovery goes on without it", async (t) => {
+  const f = fixture(t);
+  await f.store.write({ version: 1, disabled: [], operations: [], jobs: [{ agentId: "a", revision: f.agents[0].revision,
+    endedAt: f.time - 60 * 60_000, status: "scheduled", detail: "due", activityKey: "k", sessionId: "native-a" }] });
+  const reading = gate(f.scope);
+  f.holdSettings(0, reading.pass);
+  const s = f.make();
+  const ready = f.clock.watch(s.ready);
+  await reading.reached;
+  await f.clock.endsAt(ready, await f.started("settings") + 5_000, "startup, at its settings read's bound");
+  assert.equal(f.state.jobs[0].status, "scheduled", "recovery went on as if the settings were not ready");
+  f.reporter.assertReports([{ subject: "recovery", error: localTimeout("settings") }]);
 });

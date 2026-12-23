@@ -1,5 +1,5 @@
 import { formatWithOptions } from "node:util";
-import { DeadlineExceeded, Stopped } from "./deadline";
+import { HostTimeout, Stopped, WindowEnded } from "./deadline";
 import { CLIENT_DEFECT_LIMITS, type ClientDefectEntry } from "../shared/rpc";
 import { causeChain } from "../shared/causes";
 import { describe } from "../shared/describe";
@@ -54,15 +54,15 @@ export const clientDefect = (chain: readonly ClientDefectEntry[]): ClientDefect 
 // The subject a client defect is logged under: the client and the work it came from.
 export const clientSubject = (work: string): string => `client ${work}`;
 
-// The host not answering: a read that timed out, the Paseo client losing its
-// connection, or the client closing. Work that meets it is retried from
+// The host not answering: a host call that timed out, the Paseo client losing
+// its connection, or the client closing. Work that meets it is retried from
 // durable state, so it is a condition.
 export const hostUnavailable = (error: unknown) =>
   // A client error that carries a host connection code or the closed-client
   // message is a client defect being reported, not this server's host
   // connection, so it is logged at once and opens no outage.
   error instanceof ClientDefect ? false :
-  error instanceof DeadlineExceeded || hostDisconnected(error);
+  error instanceof HostTimeout || hostDisconnected(error);
 
 // Every cause of a group, recursively; anything else is its own single cause.
 // The one rule for taking a group apart, for the reporter and the worker.
@@ -185,7 +185,8 @@ export function createReporter(log: (subject: string, error: unknown) => void,
 
   // The one way a failure is logged, before and after shutdown. A group is
   // taken apart cause by cause, and a failure inside it may name the subject it
-  // belongs to, which is the label it is logged under. A stop is never logged.
+  // belongs to, which is the label it is logged under. A stop or an ended wait
+  // is never logged: neither is a failure.
   // Once shutdown has begun, the host closing is expected; before, the host not
   // answering goes to the outage. Any other cause is logged unless, within the
   // repeat window, any label logged the same error object, so one failure
@@ -193,7 +194,7 @@ export function createReporter(log: (subject: string, error: unknown) => void,
   // label logged the same signature, including twice in one call.
   const handle = (subject: string, failure: unknown, shuttingDown: boolean, at: number) => {
     for (const [label, cause] of attributedCauses(subject, failure)) {
-      if (cause instanceof Stopped) continue;
+      if (cause instanceof Stopped || cause instanceof WindowEnded) continue;
       if (hostUnavailable(cause)) {
         if (!shuttingDown) outage(label, cause, at);
         continue;

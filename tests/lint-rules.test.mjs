@@ -349,7 +349,7 @@ test('server code waits on time only through injected timers', () => {
       'clock.setTimeout(fire, Math.max(0, at - now));',
       'timers.clearTimeout(handle);',
       'clearTimeout(handle);',
-      'bounded(work, INSPECT_TIMEOUT_MS, timers);',
+      'waitWindow(work, INSPECT_TIMEOUT_MS, timers, late);',
       'signal.timeout(REGISTRY_TIMEOUT_MS);',
       "process.getBuiltinModule('node:path');",
       "export { systemTimers } from './deadline';",
@@ -982,7 +982,14 @@ test('product and suite timer and deadline arguments are named constants', () =>
       'timers.setTimeout(fire, 50);',
       'timers.setTimeout(fire, options.pollMs ?? 50);',
       'clock.setTimeout(fire, 2000);',
-      'bounded(work, 5_000);',
+      'watch(read, 5_000, timers, late);',
+      'waitWindow(work, 500, timers, late);',
+      'capped(read, 5_000, remaining, timers, late);',
+      'capped(read, SEND_TIMEOUT_MS, 123, timers, late);',
+      'readWithin(read, 123, timers, late);',
+      'window(work, 123, owner);',
+      'lifetime.watch(read, 5_000);',
+      'lifetime.window(work, 500);',
       'await $.clock.every(5_000, save);',
       'clock.every(500, read);',
       '$.clock.after(10_000, cutoff);',
@@ -991,7 +998,12 @@ test('product and suite timer and deadline arguments are named constants', () =>
       'timers.setTimeout(fire, POLL_MS);',
       'timers.setTimeout(fire, 0);',
       '$.clock.after(CONFIRMATION_WINDOW_MS, cutoff);',
-      'bounded(work, Math.min(INSPECT_TIMEOUT_MS, deadline - now));',
+      'watch(read, INSPECT_TIMEOUT_MS, timers, late);',
+      'capped(read, Infinity, remaining, timers, late);',
+      'readWithin(read, sendBy - now(), timers, late);',
+      'window(work, startedAt + FULL_SCAN_INTERVAL_MS - elapsed());',
+      'lifetime.watch(read, INSPECT_TIMEOUT_MS);',
+      'waitWindow(work, Math.min(INSPECT_TIMEOUT_MS, deadline - now), timers, late);',
       'clock.every(HEARTBEAT_MS, save);',
       'items.every(item => item.size > 2000);',
       'items.every(hasAtLeast(2000));',
@@ -1004,7 +1016,7 @@ test('product and suite timer and deadline arguments are named constants', () =>
       'globalThis.setTimeout(fire, 5 * 30_000);',
       'setTimeout(fire, options.pollMs ?? 50);',
       'clock.setTimeout(fire, 2000);',
-      'bounded(work, 5_000);',
+      'waitWindow(work, 500, timers, late);',
       'await $.clock.every(5_000, save);',
       'AbortSignal.timeout(15_000);',
       'setTimeout(fire, .5);',
@@ -1014,7 +1026,7 @@ test('product and suite timer and deadline arguments are named constants', () =>
       'setTimeout(fire, POLL_MS);',
       'setTimeout(fire, Math.max(0, at - now));',
       'setTimeout(fire, 0);',
-      'bounded(work, Math.min(INSPECT_TIMEOUT_MS, deadline - now));',
+      'waitWindow(work, Math.min(INSPECT_TIMEOUT_MS, deadline - now), timers, late);',
       'clock.every(HEARTBEAT_MS, save);',
       'items.every(item => item.size > 2000);',
       'items.every(hasAtLeast(2000));',
@@ -1030,7 +1042,7 @@ test('product and suite timer and deadline arguments are named constants', () =>
       'clock.setTimeout(fire, 5 * 30_000);',
       'clock.setTimeout(fire, options.pollMs ?? 50);',
       'clock.setTimeout(fire, 2000);',
-      'bounded(work, 5_000);',
+      'waitWindow(work, 500, timers, late);',
       'await $.clock.every(5_000, save);',
       'clock.setTimeout(fire, .5);',
       'clock.every(500, read);',
@@ -1039,7 +1051,7 @@ test('product and suite timer and deadline arguments are named constants', () =>
       'clock.setTimeout(fire, POLL_MS);',
       'clock.setTimeout(fire, Math.max(0, at - now));',
       'clock.setTimeout(fire, 0);',
-      'bounded(work, Math.min(INSPECT_TIMEOUT_MS, deadline - now));',
+      'waitWindow(work, Math.min(INSPECT_TIMEOUT_MS, deadline - now), timers, late);',
       'clock.every(HEARTBEAT_MS, save);',
       'items.every(item => item.size > 2000);',
       'items.every(hasAtLeast(2000));',
@@ -1235,7 +1247,7 @@ test('server code and the suites reject the same ways of reaching real time', ()
 
 test('the timing rule leaves unit tests alone', () => {
   for (const file of ['server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts'])
-    passes(file, 'bounded(work, 5_000);');
+    passes(file, 'waitWindow(work, 500, timers, late);');
 });
 
 // The one real Timers implementation is a boundary in the lint configuration:

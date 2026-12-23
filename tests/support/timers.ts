@@ -112,7 +112,7 @@ export function fakeHarnessClock(wallStart = 1_800_000_000_000) {
   return Object.assign(timers, { wallNow: () => wallStart + timers.now() });
 }
 
-// Timers whose handles take the forms `bounded()` must still clear by: an
+// Timers whose handles take the forms a wait must still clear by: an
 // opaque `Timers` may return no handle at all, or reuse a retired one. The
 // handles `fakeTimers()` returns are distinct objects, so it cannot show
 // either. Neither moves time, so each reads a time that stays at 0; a test

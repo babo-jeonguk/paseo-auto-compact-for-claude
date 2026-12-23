@@ -144,7 +144,7 @@ test('a wall clock stepped back moves what now() reads, not when a pending timer
   assert.deepEqual(ran, [700, 750], 'a jump moves both on together');
 });
 
-test('the handle fakes keep the forms bounded() must clear by: no handle, and a reused number', () => {
+test('the handle fakes keep the forms a wait must clear by: no handle, and a reused number', () => {
   const none = undefinedHandleTimers();
   assert.equal(none.setTimeout(() => {}, 10), undefined);
   none.clearTimeout(undefined);

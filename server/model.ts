@@ -3,6 +3,7 @@ import { z } from "zod";
 import { BLOCKED_REASONS, CompactOperationSchema, StatusSchema, type Blocked, type CompactReason, type CompactTarget,
   type Row } from "../shared/rpc";
 import type { CacheWindow } from './cache';
+import type { Pending } from "./deadline";
 import type { ObserverReading } from './observer';
 import type { ModFault } from "../shared/observer";
 
@@ -308,12 +309,12 @@ export interface DispatchGuard {
 // wrong, anything else when it could not be checked.
 export interface Gateway {
   // Pages the host's agent listing and hands each listed agent's observation to
-  // `observe` synchronously, as soon as that observation starts. Resolves once
-  // every page is read; rejects if the config read or a listing page fails. Each
-  // observation settles on its own, so one slow or failing read does not hide
-  // the others.
-  list(observe: (agentId: string, observation: Promise<Observation>) => void): Promise<void>;
-  refresh(agentId: string): Promise<Observation | null>;
+  // `observe` synchronously, as soon as that observation starts. Each
+  // observation names the part it is reading. Resolves once every page is
+  // read; rejects if the config read or a listing page fails. Each observation
+  // settles on its own, so one slow or failing read does not hide the others.
+  list(observe: (agentId: string, observation: Pending<Observation>) => void): Promise<void>;
+  refresh(agentId: string): Pending<Observation | null>;
   compact(
     agentId: string,
     expected: Observation | undefined,

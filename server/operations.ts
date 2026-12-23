@@ -6,8 +6,8 @@ import { Refusal, readable, refusalReason, samePreparation, unchanged, type Atte
   type OperationEvidence, type State, type StateStore, type StoredOperation } from "./model";
 import type { Settings } from "../shared/settings";
 import { SECOND_MS } from "../shared/units";
-import { createLifetime, DeadlineExceeded, deadlineOf, INSPECT_TIMEOUT_MS, readWithin, sendByOf, Stopped,
-  type Timers } from "./deadline";
+import { createLifetime, deadlineOf, INSPECT_TIMEOUT_MS, local, LocalTimeout, mapped, pending, readWithin,
+  sendByOf, Stopped, waitEnded, WindowEnded, type Pending, type Timers } from "./deadline";
 import { waitAll } from "./group";
 import { automaticBlock } from "./policy";
 import { causesOf, operationSubject, type Reporter } from "./report";
@@ -166,13 +166,13 @@ export function createOperationWorker(options: {
   // and a send, which the gateway asks `current()` about) is fenced while it
   // lasts; a report is not, since a fault of work already issued still matters.
   const lifetime = createLifetime(timers, reportShared);
-  const { live, wait, begin } = lifetime;
+  const { live, wait, begin, window } = lifetime;
   // State writes: a stopped worker's transaction changes nothing and fails,
   // checked when it runs, since the queue can hold it past stop(); the caller's
   // wait on it also ends at once. A run passes its own owner for a rejection
   // that arrives after that wait ended.
   const update = <T>(change: (state: State) => T, owner: (error: unknown) => void = reportShared) =>
-    wait(options.update(state => { if (!live()) throw new Stopped(); return change(state); }), Infinity, owner);
+    wait(options.update(state => { if (!live()) throw new Stopped(); return change(state); }), owner);
   // Retiring a finished operation's native request. A stopped worker starts no
   // retirement, because its durable writes have closed (the plugin's stop closes
   // them first); a request left prepared is retired by the next instance's
@@ -183,10 +183,10 @@ export function createOperationWorker(options: {
   const release = async (operation: StoredOperation, report: (error: unknown) => void) => {
     if (!live() || !operation.evidence?.native || !gateway.release) return;
     const fault = (error: unknown) => {
-      if (!(error instanceof DeadlineExceeded || error instanceof Stopped)) report(error);
+      if (!waitEnded(error)) report(error);
     };
     try {
-      await wait(gateway.release(operation), INSPECT_TIMEOUT_MS, fault);
+      await window(gateway.release(operation), INSPECT_TIMEOUT_MS, fault);
     } catch (error) { fault(error); }
   };
   // Outcomes whose terminal write failed; they are written again, never re-earned.
@@ -197,26 +197,35 @@ export function createOperationWorker(options: {
   // save can still wait in the queue, or fail, so sent work is reconciled with
   // it: a boundary the attempt withdrew proves nothing, whatever is stored.
   const found = new Map<string, AttemptEvidence>();
-  // A deadline or stop that ended a wait, as opposed to a failure the work met.
-  const bound = (fault: unknown) => fault instanceof DeadlineExceeded || fault instanceof Stopped;
   // The cause each request carries toward its expiry: the fault its last run
   // ended with. The next run's cause replaces it, since only the fault that
   // finally ends a request is reported; a run whose retry is not known to be
-  // saved reports its own at once and leaves this one. It is reported once, when
-  // the request expires or when this worker stops first and leaves the request
-  // to the next instance. Kept across a failed save.
-  const causes = new Map<string, unknown>();
+  // saved reports its own at once and leaves this one. It is reported once,
+  // when the request expires or when this worker stops first and leaves the
+  // request to the next instance. Kept across a failed save. `cause` is null
+  // when what the run met is already in the log. `provisional` while the last
+  // run may still meet a failure that takes its place: nothing is left to
+  // report, it only marks a wait's end, or it is an earlier run's, kept because
+  // this one only ran out of time.
+  type Cause = { error: unknown } | null;
+  const causes = new Map<string, { cause: Cause; provisional: boolean }>();
   // From its classification on, a run's cause is its request's. A stopped
   // worker carries nothing to a later expiry, so it reports it at once.
-  const handOver = (id: string, cause: unknown) => {
-    if (live()) causes.set(id, cause);
-    else reportOperation(id, cause);
+  const handOver = (id: string, cause: Cause) => {
+    const earlier = causes.get(id);
+    if (cause?.error instanceof WindowEnded && earlier) causes.set(id, { cause: earlier.cause, provisional: true });
+    else if (live()) causes.set(id, { cause, provisional: cause === null || waitEnded(cause.error) });
+    else if (cause) reportOperation(id, cause.error);
   };
-  // A failure the work met takes the place of a carried deadline or stop; any
-  // other fault can no longer become the cause, and is reported at once.
+  // A failure the run's work met takes the place of a provisional cause; any
+  // other can no longer become the cause, and is reported at once. Local work
+  // that did not finish is always reported at once, so it leaves nothing to
+  // report in the place it takes, which a later failure can still take.
   const carry = (id: string, error: unknown) => {
-    if (causes.has(id) && bound(causes.get(id)) && !bound(error)) causes.set(id, error);
-    else reportOperation(id, error);
+    const timedOut = error instanceof LocalTimeout;
+    const replaces = causes.get(id)?.provisional === true && !waitEnded(error);
+    if (replaces) causes.set(id, timedOut ? { cause: null, provisional: true } : { cause: { error }, provisional: false });
+    if (!replaces || timedOut) reportOperation(id, error);
   };
   let lastConnected = true;
   // Runs this worker has in flight, keyed by operation, so a second reconcile
@@ -250,9 +259,9 @@ export function createOperationWorker(options: {
     outcomes.delete(id);
     found.delete(id);
     // Read once the terminal write has landed, so a fault met during it counts.
-    const carried = causes.has(id), cause = causes.get(id);
+    const cause = causes.get(id)?.cause;
     causes.delete(id);
-    if (finished && ending === "expired" && carried) reportOperation(id, cause);
+    if (finished && ending === "expired" && cause) reportOperation(id, cause.error);
     if (finished) await release(finished, fault);
   }
   // One owner of this worker's retry wake-ups. A retry saved by a worker that
@@ -307,11 +316,23 @@ export function createOperationWorker(options: {
     // reported when it happens.
     let ended = false;
     let handed: string | null = null;
+    let sawLocal = false;
     const joined: unknown[] = [];
+    // Local work that did not finish is reported as it arrives: a stuck disk can
+    // hold every later save of this run too.
+    const noteLocal = (failure: LocalTimeout) => {
+      reportError(failure);
+      sawLocal = true;
+    };
     // A group of failures counts as its separate failures.
     const late = (error: unknown) => {
       for (const failure of causesOf(error)) {
         if (failure instanceof Refusal) continue;
+        if (failure instanceof LocalTimeout) {
+          if (ended || handed === null) noteLocal(failure);
+          else carry(handed, failure);
+          continue;
+        }
         if (ended) reportError(failure);
         else if (handed !== null) carry(handed, failure);
         else joined.push(failure);
@@ -335,15 +356,15 @@ export function createOperationWorker(options: {
         const read: InspectionRead = async work => {
           if (timeLeft() <= 0) return null;
           try {
-            const value = await wait(begin(work), timeLeft(), late);
+            const value = await window(begin(work), timeLeft(), late);
             return timeLeft() > 0 ? value : null;
           } catch (error) {
-            if (!bound(error)) reportError(error);
+            if (!waitEnded(error)) reportError(error);
             return null;
           }
         };
         try {
-          result = await wait(begin(() => inspect(operation, read)), Infinity, late);
+          result = await wait(begin(() => inspect(operation, read)), late);
         } catch (error) { reportError(error); }
         if (!live()) return;
       }
@@ -394,14 +415,21 @@ export function createOperationWorker(options: {
       const sendBy = sendByOf(operation);
       const at = now();
       if (expiredUnsent(operation, at)) return await finishRun(operation.id, "expired");
-      const read = <T>(work: () => Promise<T>) => readWithin(begin(work), sendBy - now(), timers, late, lifetime.signal);
+      const read = <T>(work: () => Pending<T>) =>
+        readWithin(lifetime.read(work), sendBy - now(), timers, late, lifetime.signal);
       // Reading nothing is not evidence of change: an unreadable host, observer
       // or setting is thrown as a fault and retried; only a reading that shows a
       // change ends the attempt.
-      const [agent, config] = await waitAll([read(() => gateway.refresh(operation.agentId).then(readable)), read(() => settings())]);
+      const [agent, config] = await waitAll([
+        read(() => mapped(gateway.refresh(operation.agentId), readable)),
+        read(() => pending(local("settings"), settings())),
+      ]);
       if (!config) throw new SettingsUnavailable();
       const allowed = async () => {
-        const [latest, state] = await waitAll([read(() => settings()), read(() => store.read())]);
+        const [latest, state] = await waitAll([
+          read(() => pending(local("settings"), settings())),
+          read(() => pending(local("state"), store.read())),
+        ]);
         if (!latest) throw new SettingsUnavailable();
         const at = now();
         return !!agent && operation.reservationEndedAt !== undefined &&
@@ -473,9 +501,9 @@ export function createOperationWorker(options: {
         },
       };
       // Before the dispatch marker the gateway throws instead; see below.
-      const outcome = await wait(send(agent, execution), Infinity, late);
+      const outcome = await wait(send(agent, execution), late);
       if (outcome.status === "unknown") {
-        const saved = (await wait(begin(() => store.read()), Infinity, late)).operations.find(entry => entry.id === operation.id);
+        const saved = (await wait(begin(() => store.read()), late)).operations.find(entry => entry.id === operation.id);
         if (saved?.evidence?.dispatchStartedAt !== undefined && !saved.evidence.invalidated) {
           // Ambiguous delivery continues through evidence reconciliation.
           if (now() < deadlineOf(saved)) return;
@@ -491,24 +519,34 @@ export function createOperationWorker(options: {
       // is not known to be saved. The decision is made on the
       // stored record, never on the copy taken at claim: work whose marker was
       // written during this run is not ours to expire, and is never resent.
+      // Local work that did not finish is reported as soon as it is met,
+      // before this run's classification can be held by the same work.
+      for (const failure of causesOf(error)) {
+        if (failure instanceof LocalTimeout) noteLocal(failure);
+      }
       // The run's cause: its own fault, or the first failure its work met in
-      // place of a deadline or stop that ended a wait, which then only marks
-      // the wait's end. A refusal is a condition, never a cause. Every other
-      // failure the run met can no longer become a cause, so it is reported
-      // now, as is the cause of a run that does not hand it to its request:
-      // dropping either would hide a defect.
+      // place of a wait's own end, which then only marks the wait's end. A
+      // refusal is a condition, never a cause. Local work that did not finish
+      // is already reported and leaves nothing (null) to hand over. Every
+      // other failure the run met can no longer become a cause, so it is
+      // reported now, as is the cause of a run that does not hand it to its
+      // request: dropping either would hide a defect.
       // A combined read can group a refusal with other failures; the refusal
       // still decides the attempt, and those failures still reach their owner.
       const refusal = causesOf(error).find((cause): cause is Refusal => cause instanceof Refusal);
-      const settle = () => {
-        const met = [...causesOf(error).filter(failure => !(failure instanceof Refusal)), ...joined.splice(0)];
-        const at = Math.max(0, met.findIndex(fault => !bound(fault)));
-        met.forEach((fault, index) => { if (index !== at && !bound(fault)) reportError(fault); });
-        return met.length ? { cause: met[at] } : null;
+      const settle = (): Cause => {
+        const met = [...causesOf(error).filter(failure => !(failure instanceof Refusal) && !(failure instanceof LocalTimeout)),
+          ...joined.splice(0)];
+        const at = met.findIndex(fault => !waitEnded(fault));
+        if (at >= 0) {
+          met.forEach((fault, index) => { if (index !== at && !waitEnded(fault)) reportError(fault); });
+          return { error: met[at] };
+        }
+        return !sawLocal && met.length ? { error: met[0] } : null;
       };
       const report = () => {
         const settled = settle();
-        if (settled) reportError(settled.cause);
+        if (settled) reportError(settled.error);
       };
       if (!claimed || outcomes.has(claimed.id)) return report();
       const id = claimed.id;
@@ -543,14 +581,13 @@ export function createOperationWorker(options: {
         // cause handed over, every other failure is reported as the run ends.
         if (next instanceof Refusal) {
           const settled = settle();
-          if (settled && !bound(settled.cause)) reportError(settled.cause);
+          if (settled && !waitEnded(settled.error)) reportError(settled.error);
           return await finishRun(id, { status: "failed", reason: refusalReason(next.code), detail: next.message });
         }
         // Handed over before the terminal write, so a failed save keeps it for
         // the expiry written again later. It is reported if the request
         // expires, and never again by this run.
-        const settled = settle();
-        if (settled) handOver(id, settled.cause);
+        handOver(id, settle());
         handed = id;
         if (next === "expired") return await finishRun(id, "expired");
         // This operation wakes itself for its retry; other conversations keep running.
@@ -567,7 +604,7 @@ export function createOperationWorker(options: {
     retries.clear();
     // Requests waiting here go on in the next instance, which never sees the
     // causes they carry, so they are reported now under their operations.
-    for (const [id, cause] of causes) reportOperation(id, cause);
+    for (const [id, { cause }] of causes) if (cause) reportOperation(id, cause.error);
     causes.clear();
   },
   // Resolves once the runs in flight now have ended, including those a stopped

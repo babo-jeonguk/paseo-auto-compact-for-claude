@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createGroup, failureOf, waitAll } from "./group";
-import { DeadlineExceeded, Stopped } from "./deadline";
+import { HostTimeout, LocalTimeout, Stopped, WindowEnded } from "./deadline";
 import { Refusal } from "./model";
 import { gate, held } from "../tests/support/gate";
 import { assertSame } from "../tests/support/same";
@@ -85,7 +85,7 @@ test("waitAll resolves with every work's value in the order given", async (t) =>
 
 test("waitAll delivers a single failure as itself, whatever its type", async (t) => {
   const scope = cleanupScope(t);
-  for (const failure of [new Refusal("refused", "session_changed"), new Stopped(), new DeadlineExceeded(), new TypeError("defect")]) {
+  for (const failure of [new Refusal("refused", "session_changed"), new Stopped(), new HostTimeout("agent"), new LocalTimeout("state"), new WindowEnded(), new TypeError("defect")]) {
     const passing = held<string>(scope);
     const all = rejection(waitAll([passing.promise, Promise.reject(failure)]));
     passing.resolve("value");

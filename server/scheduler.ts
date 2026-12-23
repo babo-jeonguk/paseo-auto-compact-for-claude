@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { createLifetime, DeadlineExceeded, INSPECT_TIMEOUT_MS, SEND_DEADLINE_MS, Stopped,
-  type Timers } from "./deadline";
+import { createLifetime, host, INSPECT_TIMEOUT_MS, local, mapped, pending, readWithin, SEND_DEADLINE_MS, Stopped,
+  waitEnded, type Pending, type Timers } from "./deadline";
 import type { Settings } from "../shared/settings";
 import { knownBlockedReason, knownSkipCause, operationPending, operationRowStatus, SESSION_RESUME_REQUIRED, type Blocked,
   type BlockedReason, type CommandResult, type CompactReason, type CompactResult, type CompactTarget, type Row } from "../shared/rpc";
@@ -134,43 +134,43 @@ export function createScheduler(options: {
   const reportAs = (subject: string) => (error: unknown) => report(subject, error);
   // An observation's observer reading is the scheduler's to report as soon as
   // the raw read lands, even after a bounded wait on it ended.
-  const intake = (observation: Promise<Observation | null>) =>
-    observation.then(agent => {
+  const intake = (observation: Pending<Observation | null>): Pending<Observation | null> =>
+    mapped(observation, agent => {
       if (agent?.observer?.kind === "fault")
         report(conversationSubject(agent.agentId), agent.observer.error);
       return agent;
     });
   const lifetime = createLifetime(timers, reportAs("scheduler"));
-  const { live, wait, begin } = lifetime;
+  const { live, wait, begin, read, watch, window } = lifetime;
   // Every write passes through syncJobs, the only writer of jobs' attempt fields.
   // A stopped scheduler cannot write: it would put back state that a newer
   // instance has replaced since this one read it. A write in progress is not
   // cut short: its transaction holds the queue until the write itself ends, so
   // the next writer waits for it, while the transaction's caller stops waiting.
   const store: StateStore = {
-    read: () => wait(begin(() => options.store.read()), Infinity, error => report("state", error)),
+    read: () => wait(begin(() => options.store.read()), error => report("state", error)),
     write: async state => {
       if (!live()) throw new Stopped();
       await options.store.write(syncJobs(state));
     },
   };
   const settings = async () => {
-    return wait(begin(() => options.settings()), INSPECT_TIMEOUT_MS,
+    return watch(pending(local("settings"), begin(() => options.settings())), INSPECT_TIMEOUT_MS,
       error => report("settings", error));
   };
   // A rejection that arrives after the read's bound is reported under the
   // conversation it concerns.
   const refresh = (id: string) => {
     const subject = conversationSubject(id);
-    return wait(intake(begin(() => gateway.refresh(id))), INSPECT_TIMEOUT_MS,
+    return watch(intake(read(() => gateway.refresh(id))), INSPECT_TIMEOUT_MS,
       error => report(subject, error));
   };
   const now = options.now;
   const receiptFiles = options.receipts;
   const receipts: OperationReceipts | undefined = receiptFiles && {
-    remove: (agentId, operationId) => wait(begin(() => receiptFiles.remove(agentId, operationId)), Infinity,
+    remove: (agentId, operationId) => wait(begin(() => receiptFiles.remove(agentId, operationId)),
       reportAs("cleanup")),
-    sweep: (retained, cutoff) => wait(begin(() => receiptFiles.sweep(retained, cutoff)), Infinity, reportAs("cleanup")),
+    sweep: (retained, cutoff) => wait(begin(() => receiptFiles.sweep(retained, cutoff)), reportAs("cleanup")),
   };
   const queue = createQueue();
   // The history sweep's next run, in elapsed time: a wall-clock step moves it
@@ -186,7 +186,7 @@ export function createScheduler(options: {
     const at = elapsed();
     if (at < nextLaunchPruneAt) return;
     nextLaunchPruneAt = at + HISTORY_SWEEP_INTERVAL_MS;
-    await wait(begin(() => prune()), Infinity, reportAs("launch pruning"));
+    await wait(begin(() => prune()), reportAs("launch pruning"));
   };
   // The state queue. A transaction's caller waits on the lifetime, so one
   // queued behind a held transaction ends at once on stop; the queue itself
@@ -196,7 +196,7 @@ export function createScheduler(options: {
   // reads a status or list request combines each end within it, so the request
   // fails within it too. The read itself still holds the queue until it ends.
   const readState = async () => {
-    return wait(queue.run(() => store.read()), INSPECT_TIMEOUT_MS,
+    return watch(pending(local("state"), queue.run(() => store.read())), INSPECT_TIMEOUT_MS,
       error => report("state", error));
   };
   let nextFullScanAt = -Infinity;
@@ -216,11 +216,13 @@ export function createScheduler(options: {
   const fence = (agentId: string, seq: number) => {
     if (seq > (latestRead.get(agentId) ?? 0)) latestRead.set(agentId, seq);
   };
+  // What a pass's own failures are logged under.
+  const OBSERVATION = "observation";
   type Plan = { full: boolean; attention: boolean; agentIds: Set<string> };
   const newPlan = (): Plan => ({ full: false, attention: false, agentIds: new Set() });
   type Flight = { group: ReturnType<typeof createGroup>; startedAt: number };
   let flight: Flight | null = null;
-  let pending: { plan: Plan; promise: Promise<void> } | null = null;
+  let queuedPass: { plan: Plan; promise: Promise<void> } | null = null;
   const observedTurns = (entries: ReadonlyArray<{ agent: Observation; endedAt: number; seq?: number }>) =>
     serialize(async () => {
       const state = await store.read();
@@ -271,15 +273,15 @@ export function createScheduler(options: {
       else failures.push(error);
     };
     return {
-      observe(agentId: string, observation: Promise<Observation | null>) {
+      observe(agentId: string, observation: Pending<Observation | null>) {
         const subject = conversationSubject(agentId);
-        reads.push(wait(intake(observation), boundOf(), error => fail(subject, error))
+        reads.push(readWithin(intake(observation), boundOf(), timers, error => fail(subject, error), lifetime.signal)
           .catch((error: unknown) => { fail(subject, error); return null; }));
       },
       // Whether the listing itself completed.
       async listing(work: Promise<void>) {
         try {
-          await wait(work, boundOf(), failListing);
+          await watch(pending(host("list"), work), boundOf(), failListing);
           return true;
         } catch (error) {
           failListing(error);
@@ -299,16 +301,16 @@ export function createScheduler(options: {
     const seq = ++reads;
     // Each conversation's read is bounded on its own, so one conversation's
     // timeout does not hide another's result.
-    const collection = collector(() => INSPECT_TIMEOUT_MS, "observation");
+    const collection = collector(() => INSPECT_TIMEOUT_MS, OBSERVATION);
     // Each observation is handled at handover: its bounded wait keeps the raw
     // read in the group until it ends, and its failure joins this pass.
-    const observe = (agentId: string, observation: Promise<Observation | null>) =>
-      collection.observe(agentId, group.track(observation));
+    const observe = (agentId: string, observation: Pending<Observation | null>) =>
+      collection.observe(agentId, { result: group.track(observation.result), step: observation.step });
     let listed = true;
     if (plan.full) {
       // A listing page that fails or times out records nothing of this scan, but
       // observations it already handed over still deliver their failures.
-      listed = await collection.listing(group.track(begin(() => gateway.list(observe))));
+      listed = await collection.listing(group.track(begin(() => gateway.list((agentId, observation) => observe(agentId, observation)))));
     } else {
       const ids = new Set(plan.agentIds);
       if (plan.attention) {
@@ -322,21 +324,20 @@ export function createScheduler(options: {
       if (ids.size === 0) return;
       // Paseo cannot list agents by ID, so conversations that need attention
       // are read one by one instead of paging the whole directory.
-      for (const id of ids) observe(id, begin(() => gateway.refresh(id)));
+      for (const id of ids) observe(id, read(() => gateway.refresh(id)));
     }
     const { agents, failures } = await collection.complete();
+    // What the reads met is logged before the save, which a stuck disk can hold
+    // for as long as it is stuck. The pass itself fails only with its own state
+    // work.
+    for (const failure of failures) report(OBSERVATION, failure);
     // Only a successful listing records anything.
-    if (listed) {
-      for (const agent of agents) fence(agent.agentId, seq);
-      const entries = agents.flatMap(agent =>
-        agent.activityKey && agent.observedEndedAt != null
-          ? [{ agent, endedAt: agent.observedEndedAt, seq }] : []);
-      // A failed save does not hide the pass's read failures either.
-      try { if (entries.length) await observedTurns(entries); }
-      catch (error) { failures.push(error); }
-    }
-    if (failures.length === 0) return;
-    throw delivered(failures);
+    if (!listed) return;
+    for (const agent of agents) fence(agent.agentId, seq);
+    const entries = agents.flatMap(agent =>
+      agent.activityKey && agent.observedEndedAt != null
+        ? [{ agent, endedAt: agent.observedEndedAt, seq }] : []);
+    if (entries.length) await observedTurns(entries);
   }
   // One pass holds the conversation reads it started, and any raw host work
   // they left behind, until it ends or a full scan interval of elapsed time
@@ -351,16 +352,16 @@ export function createScheduler(options: {
     elapsed() < flight.startedAt + FULL_SCAN_INTERVAL_MS;
   async function landed(last: Flight) {
     try {
-      await wait(last.group.idle(), last.startedAt + FULL_SCAN_INTERVAL_MS - elapsed());
+      await window(last.group.idle(), last.startedAt + FULL_SCAN_INTERVAL_MS - elapsed());
     } catch (error) {
       // The bound's own end is the expected end of the hold; anything else is a
       // defect of the pass.
-      if (!(error instanceof DeadlineExceeded || error instanceof Stopped)) throw error;
+      if (!waitEnded(error)) throw error;
     }
   }
   const observe = (scope: ObservationScope): Promise<void> => {
     const plan = planFor(scope);
-    if (pending) { mergePlan(pending.plan, plan); return pending.promise; }
+    if (queuedPass) { mergePlan(queuedPass.plan, plan); return queuedPass.promise; }
     const last = flying() ? flight : null;
     if (!last) return start(plan);
     // The entry exists before the async body can read its plan after the wait.
@@ -368,10 +369,10 @@ export function createScheduler(options: {
     entry.promise = (async () => {
       // Whatever ends the hold, the next call starts or queues a pass of its own.
       try { await landed(last); }
-      finally { pending = null; }
+      finally { queuedPass = null; }
       await start(entry.plan);
     })();
-    pending = entry;
+    queuedPass = entry;
     return entry.promise;
   };
   const due = (job: Job, config: Settings) => dueAt(job.endedAt, config);
@@ -397,7 +398,8 @@ export function createScheduler(options: {
   async function recover() {
     const state = await store.read();
     // A stop ends recovery; the host not answering means the settings are not
-    // ready; any other failure is reported once and recovery goes on without them.
+    // ready; any other failure, a local settings timeout included, is reported
+    // once and recovery goes on without them.
     let config: Settings | null;
     try {
       config = await settings();
@@ -472,7 +474,7 @@ export function createScheduler(options: {
     const recovery = reportAs("recovery");
     wait(begin(() => recoverPrepared(
       request => leftoverRetirement(request, state.operations.find(operation => operation.id === request.id)))),
-    Infinity, recovery).catch(recovery);
+    recovery).catch(recovery);
   });
 
   async function view(
@@ -600,6 +602,9 @@ export function createScheduler(options: {
   // other conversations. `inspecting` lets a later tick leave those in flight
   // alone while it handles every other due conversation.
   const inspecting = new Set<string>();
+  // The parts of a tick each report their own failure when it is met: the work
+  // beside them, or a save of it on a stuck disk, can last long after it.
+  const reconciled = (connected: boolean) => worker.reconcile(connected).catch(reportAs("tick"));
   async function reserveDue(connected: boolean): Promise<void> {
     // Unreadable settings keep every reservation for the next tick.
     const config = await settings();
@@ -749,7 +754,7 @@ export function createScheduler(options: {
       }
       // A reservation starts its own worker pass at once, without waiting for
       // another conversation's inspection to finish.
-      if (reserved) await worker.reconcile(connected);
+      if (reserved) await reconciled(connected);
     }));
   }
   const existingResult = (operation: StoredOperation) => ({
@@ -814,7 +819,7 @@ export function createScheduler(options: {
       const deadline = elapsed() + INSPECT_TIMEOUT_MS;
       const collection = collector(() => deadline - elapsed(), "list");
       const collected = (async () => {
-        await collection.listing(begin(() => gateway.list(collection.observe)));
+        await collection.listing(begin(() => gateway.list((agentId, observation) => collection.observe(agentId, observation))));
         const { agents, failures } = await collection.complete();
         // The list fails with its conversations' causes, which the caller logs.
         if (failures.length) throw delivered(failures);
@@ -911,8 +916,8 @@ export function createScheduler(options: {
           ? existingResult(prior)
           : { status: "blocked" as const, detail: "Operation ID was already used with different input",
               operationId: null, operation: null, code: "idempotency_conflict" as const };
-        const pending = pendingOf(state, agentId);
-        return pending ? existingResult(pending) : null;
+        const existing = pendingOf(state, agentId);
+        return existing ? existingResult(existing) : null;
       };
       const early = await serialize(async () => storedAnswer(await store.read()));
       if (early) return early;
@@ -1013,9 +1018,8 @@ export function createScheduler(options: {
       // failure is reported under its own subject, so it is never unhandled.
       const pruning = pruneLaunches().catch(reportAs("launch pruning"));
       await serialize(cleanup);
-      // Reconcile and the reservation pass run side by side, each rejecting
-      // with its own failure.
-      await waitAll([worker.reconcile(connected), reserveDue(connected), pruning]);
+      // Reconcile and the reservation pass run side by side.
+      await waitAll([reconciled(connected), reserveDue(connected).catch(reportAs("tick")), pruning]);
     },
   };
 }

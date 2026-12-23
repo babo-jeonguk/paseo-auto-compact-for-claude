@@ -1,4 +1,4 @@
-import { DeadlineExceeded, Stopped, bounded, type Timers } from "../../server/deadline";
+import { Stopped, waitWindow, WindowEnded, type Timers } from "../../server/deadline";
 import { createGroup } from "../../server/group";
 
 // The clock a wait, a join, a drain and the list of open works read: elapsed
@@ -100,9 +100,9 @@ export function trackedWorks({ note, clock }: { note: (failure: TrackedNote) => 
     deadline: unknown): Promise<{ result: Result } | { ended: unknown }> => {
     try {
       // The outcome never rejects, so nothing arrives late.
-      return { result: await bounded(outcome, ms, waitClock, () => {}, signal) };
+      return { result: await waitWindow(outcome, ms, waitClock, () => {}, signal) };
     } catch (error) {
-      if (error instanceof DeadlineExceeded) return { ended: deadline };
+      if (error instanceof WindowEnded) return { ended: deadline };
       if (error instanceof Stopped && signal) return { ended: signal.reason };
       throw error;
     }

@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { host, pending } from "../../server/deadline";
 import { createObserver } from "../../server/observer";
 import { createModFaultIntake } from "../../server/mod-faults";
 import { createScheduler } from "../../server/scheduler";
@@ -41,7 +42,7 @@ test("holds what a unit test acquires until the runner's bound stops it", async 
   const store = createCachedStore(createStore(join(await scope.folder("compact-bound-store-"), "state.json"), diskOf(systemFiles)), reporter);
   const scheduler = createScheduler({
     store, now, timers: fakeTimers(), settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }),
-    gateway: { list: async () => {}, refresh: async () => null, compact: async () => ({ status: "completed", reason: "completed", detail: "" }),
+    gateway: { list: async () => {}, refresh: () => pending(host("agent"), Promise.resolve(null)), compact: async () => ({ status: "completed", reason: "completed", detail: "" }),
       automatic: async () => ({ status: "completed", reason: "completed", detail: "" }) },
     reporter,
   });
