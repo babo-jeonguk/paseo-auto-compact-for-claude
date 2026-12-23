@@ -1,4 +1,4 @@
-import { Stopped } from "../../server/deadline";
+import { Stopped, WindowEnded } from "../../server/deadline";
 import { attributedCauses, type Reporter } from "../../server/report";
 import { causeChain } from "../../shared/causes";
 import { TestEndedHolding, type CleanupScope } from "./scope";
@@ -8,8 +8,8 @@ export type Report = { subject: string; error: unknown };
 
 // The reporter a unit test gives the code under test. It records every cause
 // reported to it under the subject it belongs to, taking a group apart as the
-// plugin's reporter does (server/report.ts); the plugin's own stop is never a
-// report. `reports` and `errors` show what was reported so far, for a wait or
+// plugin's reporter does (server/report.ts); the plugin's own stop and a wait's
+// time running out are never a report. `reports` and `errors` show what was reported so far, for a wait or
 // a computation, and acknowledge nothing. A test acknowledges reports only by
 // asserting every one reported so far, each with its subject (`assertReports`,
 // or `assertReported` through a view that states what it leaves out); when the
@@ -28,7 +28,7 @@ export function testReporter(scope: CleanupScope, changed: () => void = () => {}
   const endOfTest = (cause: unknown) => causeChain(cause).some(link => link instanceof TestEndedHolding);
   const record = (subject: string, error: unknown) => {
     for (const [label, cause] of attributedCauses(subject, error))
-      if (!(cause instanceof Stopped) && !endOfTest(cause)) reports.push({ subject: label, error: cause });
+      if (!(cause instanceof Stopped || cause instanceof WindowEnded) && !endOfTest(cause)) reports.push({ subject: label, error: cause });
   };
 
   scope.defer(() => {

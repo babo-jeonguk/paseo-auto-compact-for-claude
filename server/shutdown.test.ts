@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { createDurableWrites } from "./durable";
 import { systemFiles, type Files } from "./files";
 import { createScheduler } from "./scheduler";
-import { deadlineOf, Stopped } from "./deadline";
+import { deadlineOf, host, pending, Stopped } from "./deadline";
 import { createCachedStore, createStore } from "./store";
 import type { CompactOutcome, Gateway, Observation, State } from "./model";
 import { DEFAULT_SETTINGS } from "../shared/settings";
@@ -37,7 +37,7 @@ function instance(scope: CleanupScope, path: string, files: Files = systemFiles,
   const writes = createDurableWrites(files);
   const scheduler = createScheduler({
     store: createCachedStore(createStore(path, { files, writes }), reporter),
-    gateway: { list: async () => {}, refresh: async () => structuredClone(agent),
+    gateway: { list: async () => {}, refresh: () => pending(host("agent"), Promise.resolve(structuredClone(agent))),
       compact: async () => ({ status: "completed", reason: "completed", detail: "done" }),
       automatic: async () => ({ status: "completed", reason: "completed", detail: "done" }), ...gateway },
     settings: async () => ({ ...DEFAULT_SETTINGS }),

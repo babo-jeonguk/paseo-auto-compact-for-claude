@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
-import { DeadlineExceeded, Stopped } from '../server/deadline.ts';
+import { HostTimeout, LocalTimeout, Stopped, WindowEnded } from '../server/deadline.ts';
 import { Interrupted, Leaked, MissingDependency, RunEnded, RunEndedHolding, TimedOut, bounded, pause, reported, runHarness, waitFor } from './simulation/scope.mjs';
 import { EndedHolding } from './support/gate.ts';
 import { TrackedAfterRelease, Unsettled, trackedWorks } from './support/tracked.ts';
@@ -293,7 +293,7 @@ test('work left behind at a deadline is not followed: its own failure is noted, 
 test('work that fails in time reaches its caller alone, also when it fails with another wait\'s deadline', async () => {
   const timers = fakeTimers();
   // The plugin's own deadline and stop errors are what the wait underneath ends with, so they are the ones to tell apart.
-  for (const inner of [new TimedOut('inner', 5), new DeadlineExceeded(), new Stopped()]) {
+  for (const inner of [new TimedOut('inner', 5), new HostTimeout('agent'), new LocalTimeout('state'), new WindowEnded(), new Stopped()]) {
     const owner = trackedWorks({ note: () => assert.fail('nothing is left behind'), clock: timers });
     await assert.rejects(bounded('outer', async () => { throw inner; }, { ms: 1000, clock: timers, owner }),
       sameAs(inner));

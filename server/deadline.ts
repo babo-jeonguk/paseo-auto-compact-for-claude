@@ -220,6 +220,8 @@ export function capped<T>(work: Pending<T>, cap: number, remaining: number, time
     : watch(work, Math.min(cap, remaining), timers, late, stop);
 }
 
+class NotImplemented extends Error {}
+
 // A component's one lifetime, which `end()` ends. Every await of the
 // component goes through `wait`: bounded by its own deadline where it has one
 // and by the lifetime where it has none, so ending the lifetime ends them all
@@ -238,6 +240,10 @@ export function createLifetime(timers: Timers, late: (error: unknown) => void) {
     live,
     wait,
     begin: <T>(work: () => Promise<T>): Promise<T> => live() ? work() : Promise.reject(new Stopped()),
+    // A read that names its parts, started only while the lifetime lasts.
+    read: <T>(_work: () => Pending<T>): Pending<T> => { throw new NotImplemented(); },
+    watch: <T>(_work: Pending<T>, _milliseconds: number, _owner = late): Promise<T> => Promise.reject(new NotImplemented()),
+    window: <T>(_work: Promise<T>, _milliseconds: number, _owner = late): Promise<T> => Promise.reject(new NotImplemented()),
     end: () => controller.abort(),
   };
 }

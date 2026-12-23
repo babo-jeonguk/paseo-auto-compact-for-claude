@@ -162,7 +162,7 @@ export function createScheduler(options: {
   // conversation it concerns.
   const refresh = (id: string) => {
     const subject = conversationSubject(id);
-    return wait(intake(begin(() => gateway.refresh(id))), INSPECT_TIMEOUT_MS,
+    return wait(intake(begin(() => gateway.refresh(id).result)), INSPECT_TIMEOUT_MS,
       error => report(subject, error));
   };
   const now = options.now;
@@ -308,7 +308,7 @@ export function createScheduler(options: {
     if (plan.full) {
       // A listing page that fails or times out records nothing of this scan, but
       // observations it already handed over still deliver their failures.
-      listed = await collection.listing(group.track(begin(() => gateway.list(observe))));
+      listed = await collection.listing(group.track(begin(() => gateway.list((agentId, observation) => observe(agentId, observation.result)))));
     } else {
       const ids = new Set(plan.agentIds);
       if (plan.attention) {
@@ -322,7 +322,7 @@ export function createScheduler(options: {
       if (ids.size === 0) return;
       // Paseo cannot list agents by ID, so conversations that need attention
       // are read one by one instead of paging the whole directory.
-      for (const id of ids) observe(id, begin(() => gateway.refresh(id)));
+      for (const id of ids) observe(id, begin(() => gateway.refresh(id).result));
     }
     const { agents, failures } = await collection.complete();
     // Only a successful listing records anything.
@@ -814,7 +814,7 @@ export function createScheduler(options: {
       const deadline = elapsed() + INSPECT_TIMEOUT_MS;
       const collection = collector(() => deadline - elapsed(), "list");
       const collected = (async () => {
-        await collection.listing(begin(() => gateway.list(collection.observe)));
+        await collection.listing(begin(() => gateway.list((agentId, observation) => collection.observe(agentId, observation.result))));
         const { agents, failures } = await collection.complete();
         // The list fails with its conversations' causes, which the caller logs.
         if (failures.length) throw delivered(failures);

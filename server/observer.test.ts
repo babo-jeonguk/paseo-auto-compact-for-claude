@@ -967,7 +967,7 @@ test('after a reload the gateway sends nothing to the running launch until this 
   const faults: unknown[] = [];
   const execution = (id: string): ExecutionContext => ({ id, sendBy: f.now() + 10_000, dispatch: admitted, checkpoint: async () => {},
     current: () => true, fault: error => { faults.push(error); }, cleanupFault: error => { faults.push(error); } });
-  assert.equal((await host.gateway.refresh('a'))?.resumeRequired, true);
+  assert.equal((await host.gateway.refresh('a').result)?.resumeRequired, true);
   await assert.rejects(host.gateway.compact('a', undefined, execution('stale')),
     sameAs(anInstanceOf(Refusal, { code: 'resume_required' })));
   // An ordinary message has Paseo open the session again, which keeps the
@@ -975,7 +975,7 @@ test('after a reload the gateway sends nothing to the running launch until this 
   const { request: reopened } = await setUp(next, f.request);
   const launchId = launchOf(reopened.env);
   assert.equal(launchId, f.manifest.launchId);
-  assert.equal(present(await host.gateway.refresh('a'), "a's observation").resumeRequired, undefined);
+  assert.equal(present(await host.gateway.refresh('a').result, "a's observation").resumeRequired, undefined);
   assert.equal(sends, 0);
   // The next request then goes to that launch.
   const compacting = host.gateway.compact('a', undefined, execution('fresh'));
@@ -1623,7 +1623,7 @@ test('while Paseo has not started this instance\'s newer launch, the gateway sen
   // The plugin updated and this instance prepared a new launch, but Paseo kept
   // the running process.
   await openAfterUpdate(f);
-  assert.equal((await host.gateway.refresh('a'))?.resumeRequired, true);
+  assert.equal((await host.gateway.refresh('a').result)?.resumeRequired, true);
   await assert.rejects(host.gateway.compact('a', undefined, execution),
     sameAs(anInstanceOf(Refusal, { code: 'resume_required' })));
   assert.equal(sends, 0);

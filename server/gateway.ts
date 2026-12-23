@@ -3,7 +3,7 @@ import type { GatewayPaseo, TimelineItem } from "./host";
 import { Refusal, readable, targetOf, unchanged, type AttemptEvidence, type CompactOutcome, type Gateway, type Observation, type DispatchGuard,
   type ExecutionContext, type LeftoverDecision, type StoredOperation } from "./model";
 import { claudeWorking, type createObserver, type ObserverReading } from "./observer";
-import { bounded, CLEANUP_TIMEOUT_MS, deadlineOf, DeadlineExceeded, LIVE_OBSERVATION_MS, MARKER_SAVE_TIMEOUT_MS, observationEndBy,
+import { bounded, CLEANUP_TIMEOUT_MS, host, pending, deadlineOf, DeadlineExceeded, LIVE_OBSERVATION_MS, MARKER_SAVE_TIMEOUT_MS, observationEndBy,
   pause, readWithin, SEND_TIMEOUT_MS, Stopped, type Timers } from "./deadline";
 import { compactionEligible } from "../shared/eligibility";
 import { claudeProvider } from "../shared/providers";
@@ -175,15 +175,15 @@ export function createGateway(options: {
         // Observations run while later pages are listed. The caller handles
         // each one from the moment it is handed over (the Gateway.list contract).
         for (const { agent } of page.entries) {
-          observe(agent.id, observation(agent, config.providers));
+          observe(agent.id, pending(host("agent"), observation(agent, config.providers)));
         }
         cursor = page.pageInfo.hasMore ? page.pageInfo.nextCursor ?? undefined : undefined;
       } while (cursor);
     },
-    async refresh(id) {
+    refresh: id => pending(host("agent"), (async () => {
       const current = await answered(requireApi().agents.ref(id).refresh());
       return current ? observation(current.agent) : null;
-    },
+    })()),
     automatic: (expected: Observation, guard: DispatchGuard | undefined, execution: ExecutionContext) =>
       compact(expected.agentId, expected, true, guard, execution),
     readiness: (expected: Observation, dueAt?: number) => observer.readiness(expected, dueAt),
@@ -345,7 +345,7 @@ export function createGateway(options: {
     try {
       turn = turns.hold(agentId);
       await read(turn.ready);
-      const before = await read(gateway.refresh(agentId).then(readable));
+      const before = await read(gateway.refresh(agentId).result.then(readable));
       // Each condition is its own refusal code; the message is one log text for all.
       const unusable = "Claude session unavailable, busy or changed";
       if (!before) throw new Refusal(unusable, "session_unavailable");
@@ -393,7 +393,7 @@ export function createGateway(options: {
         error => { if (!releasing) execution.fault(error); }, stopping.signal);
       viewReady = true;
       if (failedEarly) execution.fault(failedEarly);
-      const current = await read(gateway.refresh(agentId).then(readable));
+      const current = await read(gateway.refresh(agentId).result.then(readable));
       // Running out of time is a fault the worker retries until the send
       // deadline; before then, a worker that is no longer current has stopped.
       const at = now();
@@ -474,7 +474,7 @@ export function createGateway(options: {
           const at = losses;
           // An observer fault in this check says nothing about the session, but
           // it is still the attempt's fault, and the wait must not hide it.
-          const refreshed = gateway.refresh(agentId).then(observation => {
+          const refreshed = gateway.refresh(agentId).result.then(observation => {
             const reading = observation?.observer;
             if (reading?.kind === "fault") execution.fault(reading.error);
             return observation;

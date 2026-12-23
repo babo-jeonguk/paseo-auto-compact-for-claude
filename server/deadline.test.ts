@@ -124,15 +124,17 @@ test("ending a lifetime ends every wait on it at once, and a wait after it arms 
   const timers = fakeTimers();
   const lifetime = createLifetime(timers, owner().late);
   const unbounded = lifetime.wait(new Promise<never>(() => {}));
-  const bounded = lifetime.wait(new Promise<never>(() => {}), 5_000);
-  assert.equal(timers.pending, 1, "only the wait with a deadline arms a timer");
+  const watched = lifetime.watch(pending(local("state"), new Promise<never>(() => {})), 5_000);
+  const windowed = lifetime.window(new Promise<never>(() => {}), 5_000);
+  assert.equal(timers.pending, 2, "only a wait with a limit arms a timer");
   assert.equal(lifetime.live(), true);
   lifetime.end();
   assert.equal(lifetime.live(), false);
   assert.equal(timers.pending, 0);
   await assert.rejects(unbounded, Stopped);
-  await assert.rejects(bounded, Stopped);
-  await assert.rejects(lifetime.wait(Promise.resolve("late"), 5_000), Stopped);
+  await assert.rejects(watched, Stopped);
+  await assert.rejects(windowed, Stopped);
+  await assert.rejects(lifetime.window(Promise.resolve("late"), 5_000), Stopped);
   assert.equal(timers.pending, 0);
 });
 
@@ -141,8 +143,10 @@ test("a lifetime begins work only while it lasts", async () => {
   const lifetime = createLifetime(timers, owner().late);
   const begun: string[] = [];
   assert.equal(await lifetime.begin(async () => { begun.push("live"); return "read"; }), "read");
+  assert.equal(await lifetime.watch(lifetime.read(() => pending(local("state"), Promise.resolve("state"))), 5_000), "state");
   lifetime.end();
   await assert.rejects(lifetime.begin(async () => { begun.push("ended"); return "read"; }), Stopped);
+  await assert.rejects(lifetime.watch(lifetime.read(() => pending(local("state"), (async () => { begun.push("ended"); })())), 5_000), Stopped);
   assert.deepEqual(begun, ["live"]);
   assert.equal(timers.pending, 0);
 });
@@ -155,7 +159,7 @@ test("a lifetime hands a rejection after it ended to its owner, or to the owner 
   const failComponent = held<never>(scope), failAttempt = held<never>(scope);
   const waits = [
     lifetime.wait(failComponent.promise),
-    lifetime.wait(failAttempt.promise, 5_000, attempt.late),
+    lifetime.window(failAttempt.promise, 5_000, attempt.late),
   ];
   lifetime.end();
   for (const waiting of waits) await assert.rejects(waiting, Stopped);
