@@ -1844,7 +1844,7 @@ test("every refusal code gives one public reason", () => {
 
 // Local work that did not end within its limit is a failure of its own: a stuck
 // disk can hold everything after it, the save of the retry included.
-const stuck = (step: LocalTimeout["step"]) => ofOperationA(anInstanceOf(LocalTimeout, { step }));
+const timedOut = (step: LocalTimeout["step"]) => ofOperationA(anInstanceOf(LocalTimeout, { step }));
 
 test("local work that timed out is reported before the retry it leads to is saved, and not again", async (t) => {
   const f = fixture(t), worker = f.make();
@@ -1881,7 +1881,7 @@ test("a settings file that never answers is logged once for its request, through
   const worker = f.make(() => new Promise<never>(() => {}), reporter);
   const run = f.clock.watch(worker.reconcile());
   await f.clock.endsAt(run, await f.started("settings") + 5_000, "the first attempt, at its settings read's bound");
-  assertSame(lines, [stuck("settings")], "logged at the first timeout");
+  assertSame(lines, [timedOut("settings")], "logged at the first timeout");
   // The host answers all the while, which ends no failure of the plugin's own.
   reporter.hostAnswered();
   await f.clock.jump(200_000);
@@ -1889,25 +1889,28 @@ test("a settings file that never answers is logged once for its request, through
   assert.ok(f.startsOf("settings").length > 2, "after several more attempts");
   reporter.dispose();
   worker.stop();
-  assertSame(lines, [stuck("settings")], "one line for the request");
+  assertSame(lines, [timedOut("settings")], "one line for the request");
 });
 
-test("each pre-send read of the plugin's own that times out is reported by name", async (t) => {
-  const f = fixture(t);
-  f.operation.kind = "automatic";
-  f.operation.reservationEndedAt = f.time - 55 * 60_000;
-  f.operation.deliveryExpiresAt = f.time + 180_000;
-  const worker = f.make();
-  // The pass reads the state once; the automatic policy reads it again.
-  let reads = 0;
-  const holding = gate(f.scope);
-  f.useRead(async read => { if (++reads === 2) await holding.pass(); return read(); });
-  const run = f.clock.watch(worker.reconcile());
-  await holding.reached;
-  await f.clock.endsAt(run, present(f.startsOf("read")[1], "the policy's state read") + 5_000, "the run, at the state read's bound");
-  f.reporter.assertReports([stuck("state")]);
-  assert.equal(f.operation.state, "requested");
-});
+for (const stuck of ["settings", "state"] as const)
+  test(`the policy check's ${stuck} read that times out before the send is reported by name`, async (t) => {
+    const f = fixture(t);
+    f.operation.kind = "automatic";
+    f.operation.reservationEndedAt = f.time - 55 * 60_000;
+    f.operation.deliveryExpiresAt = f.time + 180_000;
+    // The run reads both once before it asks the policy, which reads them again.
+    const reads = { settings: 0, state: 0 };
+    const holding = gate(f.scope);
+    const second = async (read: keyof typeof reads) => { if (++reads[read] === 2 && read === stuck) await holding.pass(); };
+    const worker = f.make(async () => { await second("settings"); return DEFAULT_SETTINGS; });
+    f.useRead(async read => { await second("state"); return read(); });
+    const run = f.clock.watch(worker.reconcile());
+    await holding.reached;
+    const readAt = present(f.startsOf(stuck === "state" ? "read" : "settings")[1], "the policy's read");
+    await f.clock.endsAt(run, readAt + 5_000, "the run, at the read's bound");
+    f.reporter.assertReports([timedOut(stuck)]);
+    assert.equal(f.operation.state, "requested");
+  });
 
 test("an attempt that only ran out of time leaves the fault an earlier attempt carries", async (t) => {
   const f = fixture(t), worker = f.make();
