@@ -8,8 +8,8 @@ import type { Observation, State } from "./model";
 export type ObservedTurn = { agent: Observation; endedAt: number; seq?: number };
 type ObservedReplies = {
   // Called before a pass reads anything. The function it returns takes the
-  // conversations the pass could read, once every read has ended, before they
-  // are saved. A pass whose listing failed never calls it.
+  // conversations the pass could read, once its wait on each read has ended,
+  // before they are saved. A pass whose listing failed never calls it.
   beginPass(): (agents: readonly Observation[]) => readonly ObservedTurn[];
   // The same for a status read of one conversation, once all its reads
   // succeeded; null when the conversation was not found.

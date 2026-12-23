@@ -2,15 +2,14 @@ import { LocalTimeout, waitEnded, WindowEnded } from "./deadline";
 import { Refusal } from "./model";
 import { causesOf } from "./report";
 
-// Where a failure a run throws, or its work meets late, goes: to the log at
-// once, or to the run's request as the cause it carries. The worker decides and
-// saves what happens to the request, and says so here. Failures of cleanup,
-// inspection and the worker's own writes it reports itself.
+// Where a failure a run throws, or its work meets late, goes: to the log, or to
+// the run's request as the cause it carries. The worker decides and saves what
+// happens to the request, and says so here.
 
-// What the worker decided for a run that failed, given once the transaction
-// that classifies it returned: `report` when that failed or left the request
-// alone, `refused` before the refusal is written, and `carry` for a saved retry
-// before it is armed, or for an expiry before that is written.
+// What the worker decided for a run that failed: `report` when no decision of
+// this run is known to be saved, `refused` before the refusal is written, and
+// `carry` for a saved retry before it is armed, or for an expiry before that is
+// written.
 type Route = "report" | "refused" | "carry";
 type Caught = {
   // The refusal among the thrown failures, if any.
