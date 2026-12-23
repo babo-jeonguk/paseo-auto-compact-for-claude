@@ -301,3 +301,14 @@ test("only local work that did not finish is a failure of its own; every other e
   for (const ended of [new HostTimeout("agent"), new WindowEnded(), new Stopped()]) assert.equal(waitEnded(ended), true, ended.name);
   for (const failure of [new LocalTimeout("state"), new Error("EIO"), "text"]) assert.equal(waitEnded(failure), false, String(failure));
 });
+
+// The code tells one part from another whatever the message says.
+test("a timeout carries a code of its own for each part of the work", () => {
+  const hosts: Record<HostStep, string> = { agent: "HOST_TIMEOUT_AGENT", config: "HOST_TIMEOUT_CONFIG", list: "HOST_TIMEOUT_LIST",
+    subscription: "HOST_TIMEOUT_SUBSCRIPTION", history: "HOST_TIMEOUT_HISTORY", send: "HOST_TIMEOUT_SEND" };
+  const locals: Record<LocalStep, string> = { settings: "LOCAL_TIMEOUT_SETTINGS", state: "LOCAL_TIMEOUT_STATE",
+    observer: "LOCAL_TIMEOUT_OBSERVER", turn: "LOCAL_TIMEOUT_TURN", preparation: "LOCAL_TIMEOUT_PREPARATION",
+    marker: "LOCAL_TIMEOUT_MARKER", receipt: "LOCAL_TIMEOUT_RECEIPT", result: "LOCAL_TIMEOUT_RESULT" };
+  assert.deepEqual(Object.keys(hosts).map(step => new HostTimeout(step as HostStep).code), Object.values(hosts));
+  assert.deepEqual(Object.keys(locals).map(step => new LocalTimeout(step as LocalStep).code), Object.values(locals));
+});

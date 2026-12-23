@@ -325,9 +325,11 @@ const turnWaitRules = [
 ];
 const namedTimingRules = [{
   selector: [
-    literal(`CallExpression:matches([callee.name=${timer}], [callee.property.name=${timer}], [callee.name='bounded'], ` +
-      "[callee.name=/^(watch|waitWindow|capped)$/])", 2),
-    // A component's waits on its lifetime (server/deadline.ts).
+    literal(`CallExpression:matches([callee.name=${timer}], [callee.property.name=${timer}])`, 2),
+    // The waits and a component's waits on its lifetime (server/deadline.ts):
+    // a limit, and what is left of the caller's time.
+    literal("CallExpression[callee.name=/^(watch|waitWindow|window|capped|readWithin)$/]", 2),
+    literal("CallExpression[callee.name='capped']", 3),
     literal("CallExpression[callee.property.name=/^(watch|window)$/]", 2),
     literal("CallExpression[callee.property.name=/^(every|after)$/]:matches([callee.object.name='clock'], " +
       "[callee.object.property.name='clock'])", 1),

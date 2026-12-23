@@ -1921,6 +1921,33 @@ test("an attempt that only ran out of time leaves the fault an earlier attempt c
   f.reporter.assertReports([ofOperationA(busy)], "the fault explains the expiry; running out of time does not");
 });
 
+// Whatever this run's own failure is and whenever it arrives, it takes the
+// place of the fault an earlier run left, which only stood in for it.
+for (const when of ["before the run is classified", "while its expiry is saved"] as const)
+  for (const [name, own] of [["a failure", new Error("EIO: ledger")], ["a local timeout", new LocalTimeout("observer")]] as const)
+    for (const ending of ["expiry", "stop"] as const)
+      test(`${name} met ${when} by an attempt that ran out of time replaces an earlier attempt's fault, reported by the ${ending}`, async (t) => {
+        const f = fixture(t), worker = f.make();
+        f.hook("a", async () => { throw new Error("EBUSY: the earlier attempt's"); });
+        await worker.reconcile();
+        let execution: ExecutionContext | undefined;
+        f.hook("a", async current => {
+          execution = current;
+          if (when === "before the run is classified") current.fault(own);
+          f.clock.stepWall(200_000); // the wall time this fake spends, within one moment of the timers
+          throw new WindowEnded();
+        });
+        const expiring = f.holdCommit(expired);
+        await f.clock.jump(2_000);
+        await expiring.reached;
+        if (when === "while its expiry is saved") present(execution, "the run handed the gateway its execution").fault(own);
+        if (ending === "stop") worker.stop();
+        expiring.release();
+        await f.clock.drained();
+        worker.stop();
+        f.reporter.assertReports([ofOperationA(own)], "once, and never the earlier attempt's");
+      });
+
 test("a request that only ran out of time expires without a report", async (t) => {
   const f = fixture(t), worker = f.make();
   f.hook("a", async () => { f.clock.stepWall(200_000); throw new WindowEnded(); });

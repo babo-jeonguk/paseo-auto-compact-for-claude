@@ -25,7 +25,6 @@ import { recorder, testClock, type Call, type TestClock, type Watched } from "..
 import { diskOf } from "../tests/support/recorded-files";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
-import { SubjectFailure } from "./report";
 import { gate, held } from "../tests/support/gate";
 import { hostAgent, paseoHome, paseoHost, pluginHost, startEntry } from "../tests/support/plugin-host";
 import { readManifest, readRequest as readStoredRequest, readState } from "../tests/support/stored-files";
@@ -1518,6 +1517,7 @@ function directoryScheduler(scope: CleanupScope, dir: ReturnType<typeof director
   let state: import("./model").State = { version: 1, disabled: [], jobs: [], operations: [] };
   let listing: Promise<void> | undefined;
   const timers = fakeTimers();
+  const reporter = testReporter(scope);
   const scheduler = createScheduler({
     store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
     // The scheduler handles each observation as it is handed over; recording a
@@ -1528,10 +1528,10 @@ function directoryScheduler(scope: CleanupScope, dir: ReturnType<typeof director
     settings: async () => ({ ...DEFAULT_SETTINGS }),
     now: () => 1_000_000,
     timers,
-    reporter: testReporter(scope),
+    reporter,
   });
   scope.defer(() => scheduler.stop());
-  return { scheduler, timers, drained, listing: () => listing,
+  return { scheduler, timers, drained, reporter, listing: () => listing,
     reserved: () => state.jobs.filter(job => job.status === "scheduled").map(job => job.agentId).sort() };
 }
 
@@ -1544,10 +1544,10 @@ test("a scan whose later listing page fails stays single-flight until reads star
     holdRead: id => id === "a" ? readA.promise : undefined,
     holdPage: start => { if (start === 1) { pageFailed = true; throw pageFailure; } },
   });
-  const { scheduler, drained } = directoryScheduler(scope, dir);
+  const { scheduler, drained, reporter } = directoryScheduler(scope, dir);
   await scheduler.ready;
-  // The failed scan still delivers what a's read, started on the first page, meets.
-  const scan = scheduler.observe({ kind: "full" }).then(() => null, (error: unknown) => error);
+  // The failed scan still waits for a's read, started on the first page.
+  const scan = scheduler.observe({ kind: "full" });
   await drained();
   // The race this test decides: the page has already failed while a's read,
   // started on the first page, is still held.
@@ -1557,9 +1557,8 @@ test("a scan whose later listing page fails stays single-flight until reads star
   await drained();
   assert.deepEqual(dir.calls.slice(from), [], "b is not read while a's read from the failed scan still runs");
   readA.resolve();
-  const failed = await scan;
-  // The listing page's failure is the pass's only one, so it arrives as itself.
-  assert.equal(failed, pageFailure, "the scan fails with its listing page");
+  await scan;
+  reporter.assertReports([{ subject: "observation", error: pageFailure }], "the scan reports its listing page's failure");
   await next;
   // The gateway asks the host for b as the scheduler starts b's read, so a
   // start in the moment after the release is recorded before a's observation.
@@ -1578,7 +1577,7 @@ test("a listed conversation's read is bounded from when it starts, not from when
     holdRead: id => { if (id === "a") { readingA = true; seen.changed(); return new Promise<never>(() => {}); } },
     holdPage: start => start === 1 ? page.promise : undefined,
   });
-  const { scheduler, timers, listing, reserved, drained } = directoryScheduler(scope, dir);
+  const { scheduler, timers, listing, reserved, drained, reporter } = directoryScheduler(scope, dir);
   await scheduler.ready;
   // How the scan ended and when, on the timers' own clock.
   let settled: { error: unknown } | "resolved" | "pending" = "pending", settledAt: number | null = null;
@@ -1602,7 +1601,8 @@ test("a listed conversation's read is bounded from when it starts, not from when
   assert.equal(outcome(), "pending", "a's read has not timed out a millisecond before five seconds from its start");
   await timers.tick(1);
   await drained();
-  assertSame(outcome(), { error: anInstanceOf(SubjectFailure, { subject: "conversation a", cause: anInstanceOf(LocalTimeout, { step: "observer" }) }) },
+  assert.equal(outcome(), "resolved");
+  reporter.assertReports([{ subject: "conversation a", error: anInstanceOf(LocalTimeout, { step: "observer" }) }],
     "a's read timed out five seconds after it started, and the scan with it");
   await ended;
   assert.equal(settledAt, readAt + 5_000, "the scan saw the read time out five seconds after it started");
@@ -3437,24 +3437,36 @@ for (const [held, expected, ms] of [
   assert.deepEqual(host.faults, [], "the attempt fails with it, so it is not handed over as well");
 });
 
-test("a receipt that cannot be read in time is handed over at once, and the ledger still completes the attempt", async (t) => {
-  const scope = cleanupScope(t);
-  const native = observer({ status: "completed", reason: "completed", detail: "Native PostCompact" });
-  let receipts = 0;
-  const receipt = native.receipt;
-  native.receipt = (...args) => ++receipts === 1 ? new Promise<never>(() => {}) : receipt(...args);
-  native.result = async () => null;
-  const host = fixture(scope, [{ type: "compaction", status: "completed", trigger: "manual" }], undefined, false, undefined,
-    { observer: native, timeoutMs: 60_000 });
-  const attempt = host.clock.watch(host.gateway.compact("a"));
-  const readAt = await host.startOf("receipt");
-  await host.clock.to(readAt + 4_999);
-  assertSame(host.faults, []);
-  await host.clock.to(readAt + 5_000);
-  assertSame(host.faults, [anInstanceOf(LocalTimeout, { step: "receipt" })]);
-  assert.equal((await host.clock.finish(attempt.outcome, 1_000)).status, "completed", "the next check completes it");
-  assertSame(host.faults, [anInstanceOf(LocalTimeout, { step: "receipt" })], "not again at the end");
-});
+for (const [stuck, proof] of [["receipt", "the ledger in the same check"], ["receipt", "a later receipt"], ["result", "a later receipt"]] as const)
+  test(`a ${stuck} that cannot be read in time is handed over at once, and ${proof} still completes the attempt`, async (t) => {
+    const scope = cleanupScope(t);
+    const native = observer({ status: "completed", reason: "completed", detail: "Native PostCompact" });
+    const never = () => new Promise<never>(() => {});
+    const { receipt, result } = native;
+    const reads = { receipt: 0, result: 0 };
+    native.receipt = async (...args) => {
+      const first = ++reads.receipt === 1;
+      if (first && stuck === "receipt") return await never();
+      return first || proof !== "a later receipt" ? null : await receipt(...args);
+    };
+    native.result = async (...args) => {
+      if (++reads.result === 1 && stuck === "result") return await never();
+      return proof === "a later receipt" ? null : await result(...args);
+    };
+    const host = fixture(scope, [{ type: "compaction", status: "completed", trigger: "manual" }], undefined, false, undefined,
+      { observer: native, timeoutMs: 60_000 });
+    const attempt = host.clock.watch(host.gateway.compact("a"));
+    const readAt = await host.startOf(stuck);
+    await host.clock.to(readAt + 4_999);
+    assertSame(host.faults, []);
+    await host.clock.to(readAt + 5_000);
+    const timeout = [anInstanceOf(LocalTimeout, { step: stuck })];
+    assertSame(host.faults, timeout);
+    assert.equal((await host.clock.finish(attempt.outcome, 1_000)).status, "completed");
+    assert.deepEqual(reads, { receipt: proof === "a later receipt" ? 2 : 1, result: 1 }, "which read proved it");
+    assert.equal(host.sendCount(), 1);
+    assertSame(host.faults, timeout, "not again at the end");
+  });
 
 test("evidence reads cut short by the end of observation, and a history the host does not answer, stay quiet", async (t) => {
   const scope = cleanupScope(t);
