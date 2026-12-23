@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { inspect, promisify } from 'node:util';
 import { access, mkdir, mkdtemp, readFile, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { MINUTE_MS } from '../shared/units.ts';
@@ -74,6 +74,10 @@ const run = (args) => new Promise((done, fail) => {
   child.on('error', fail);
   child.on('exit', (code, signal) => code === 0 ? done() : fail(new TestRunFailed(code, signal)));
 });
+// Whether git lists this run's worktree. The temporary folder's random name
+// tells it, since git may write the path before it another way.
+const registered = async () => (await git('worktree', 'list', '--porcelain')).split('\n')
+  .some(line => line.startsWith('worktree ') && line.endsWith(`/${basename(directory)}/checkout`));
 const linked = [];
 let added = false;
 try {
@@ -104,11 +108,11 @@ try {
     for (const path of linked) {
       await unlink(join(checkout, path)).catch(error => { if (error.code !== 'ENOENT') throw error; });
     }
-    // A git that failed or was ended while adding can leave a worktree: its
-    // folder tells, since git removes that when it undoes its work. Git keeps a
-    // worktree it had not finished locked, which takes a second force.
+    // A git that failed or was ended while adding can leave the worktree
+    // registered, with or without its folder. Git keeps one it had not finished
+    // locked, which takes a second force.
     if (added) await git('worktree', 'remove', '--force', checkout);
-    else if (await exists(checkout)) await git('worktree', 'remove', '--force', '--force', checkout);
+    else if (await registered()) await git('worktree', 'remove', '--force', '--force', checkout);
     await rm(directory, { recursive: true, force: true });
   } catch (error) {
     report.cleanupError = String(error); report.result = 'failed'; process.exitCode = 1;
