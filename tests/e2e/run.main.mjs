@@ -17,8 +17,9 @@ import { scenarios } from '../simulation/scenarios.mjs';
 import { runCommand } from '../simulation/process-tree.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
-import { cliPackagePath, checkPluginReports, installedPlugin, parseOptions, PLUGIN, refusingProxy, remoteRevision,
+import { cliPackagePath, checkPluginReports, installedPlugin, parseOptions, PLUGIN, refusingProxy,
   revisionOf, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
+import { checkInstalledRevision } from './revision.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
@@ -46,14 +47,19 @@ const VERSION_MS = 30 * SECOND_MS;
 // A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
 const DAEMON_READY_MS = 4 * MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
-const extra = { from: FROM, to: TO, source: SOURCE, revisions: {}, paseo: null, claude: null, git: null, blocked: [],
+const extra = { from: FROM, to: TO, source: SOURCE, revisions: {}, revisionChecks: {}, paseo: null, claude: null, git: null, blocked: [],
   model: 'synthetic-loopback; no paid model requests', requests: [] };
 
 // ---- helpers --------------------------------------------------------------------------------------
+// Records the revision the plugin runs, which must be the commit SOURCE gives for `ref`.
+async function recordRevision({ fixture }, scope, ref, phase, info) {
+  extra.revisions[phase] = revisionOf(info);
+  await checkInstalledRevision({ run: scope.run, root: fixture.root, source: SOURCE, ref, actual: extra.revisions[phase],
+    phase, checks: extra.revisionChecks });
+}
 const statePath = fixture => join(fixture.home, 'plugin-data', PLUGIN, 'state.json');
 const readState = async fixture => JSON.parse(await readFile(statePath(fixture), 'utf8'));
-// Moves the installed plugin to `ref` and records the revision it runs, which
-// must be the one GitHub resolves `ref` to.
+// Moves the installed plugin to `ref` and records the revision it then runs.
 async function moveTo({ fixture }, scope, ref, key) {
   const before = revisionOf(await installedPlugin(fixture));
   const output = await fixture.paseo('plugin', 'update', PLUGIN, '--ref', ref, '--yes');
@@ -61,9 +67,7 @@ async function moveTo({ fixture }, scope, ref, key) {
     const current = await installedPlugin(fixture);
     return current.status === 'running' && revisionOf(current) !== before ? current : null;
   }, `plugin running at ${ref}`, UPDATE_MS, fixture.waits);
-  extra.revisions[key] = revisionOf(info);
-  const expected = await remoteRevision(scope.run, SOURCE, ref);
-  if (expected) assert.equal(extra.revisions[key], expected, `installed revision for ${ref}`);
+  await recordRevision({ fixture }, scope, ref, key, info);
   return output;
 }
 
@@ -71,12 +75,10 @@ async function moveTo({ fixture }, scope, ref, key) {
 const checks = [];
 // What the older release wrote, which the later checks find again.
 const legacy = {};
-checks.push({ name: `install ${FROM} from GitHub with paseo plugin install`, async run({ fixture }, { scope }) {
+checks.push({ name: `install ${FROM} from ${SOURCE} with paseo plugin install`, async run({ fixture }, { scope }) {
   const info = await installedPlugin(fixture);
   assert.equal(info.status, 'running', JSON.stringify(info));
-  extra.revisions.from = revisionOf(info);
-  const expected = await remoteRevision(scope.run, SOURCE, FROM);
-  if (expected) assert.equal(extra.revisions.from, expected, `installed revision for ${FROM}`);
+  await recordRevision({ fixture }, scope, FROM, 'from', info);
   assert.deepEqual((await fixture.rpc('list')).rows, []);
   assert.equal((await fixture.settings()).enabled, true);
 } });

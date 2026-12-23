@@ -22,8 +22,9 @@ import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
 import { PACKAGE, adbRefused, allNodes, approvalFailed, approvalStep, avdFor, conversationMove, nodeById, pillOf, readable, ready, settleStep, started, systemDialog,
   uiTree, watching } from './android-ui.mjs';
-import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, PLUGIN, refusingProxy, remoteRevision, revisionOf,
+import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, PLUGIN, refusingProxy, revisionOf,
   SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
+import { checkInstalledRevision } from './revision.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
@@ -89,7 +90,7 @@ const VERSION_MS = 30 * SECOND_MS;
 // A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
 const DAEMON_READY_MS = 4 * MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
-const extra = { to: TO, source: SOURCE, apk, systemDialogs: [], pluginApprovals: [], pillRetaps: [], blocked: [],
+const extra = { to: TO, source: SOURCE, apk, revisionChecks: {}, systemDialogs: [], pluginApprovals: [], pillRetaps: [], blocked: [],
   model: 'synthetic-loopback; no paid model requests', requests: [] };
 const NOTIFICATIONS = 'android.permission.POST_NOTIFICATIONS';
 // What setup starts, which the checks use.
@@ -278,12 +279,12 @@ async function openConversation(signal) {
 // ---- checks -------------------------------------------------------------------------------------
 const state = {};
 const checks = [
-  { name: `the plugin installs from GitHub at ${TO} and a conversation earns a 55-minute reservation`, async run() {
+  { name: `the plugin installs from ${SOURCE} at ${TO} and a conversation earns a 55-minute reservation`, async run() {
     const info = await installedPlugin(fixture);
     assert.equal(info.status, 'running', JSON.stringify(info));
     extra.revision = revisionOf(info);
-    const expected = await remoteRevision(harness, SOURCE, TO);
-    if (expected) assert.equal(extra.revision, expected);
+    await checkInstalledRevision({ run: harness, root: fixture.root, source: SOURCE, ref: TO, actual: extra.revision,
+      phase: 'to', checks: extra.revisionChecks });
     state.id = await fixture.agent(undefined, { ownWorkspace: true });
     state.row = fixture.workspaceRow(state.id);
     state.subject = { plugin: PLUGIN, host: fixture.client.getLastServerInfoMessage().serverId };

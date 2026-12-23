@@ -797,6 +797,29 @@ test('the default files seam reads the real log: a missing log is empty, and a r
   assert.equal((await logFiles.read(path, 7)).toString('utf8'), 'after\n');
 });
 
+test('an adapter that reads its own log is read through it, by the start and by its stop, and a read it refuses fails either', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40191, 'accept');
+  const lost = new Error('the log is another file');
+  let refusing = false;
+  const reads = [];
+  const adapter = f.adapter({
+    logOrigin: () => 100,
+    readLog: async (path, from) => {
+      if (refusing) throw lost;
+      reads.push([path, from]);
+      return Buffer.from(reads.length === 1 ? listening(40191) : '');
+    },
+  });
+  const instance = await f.owner.start(adapter, { readyMs: 10_000 });
+  assert.equal(instance.port, 40191);
+  const read = 100 + Buffer.byteLength(listening(40191));
+  assert.deepEqual(reads.slice(0, 2), [[f.log, 100], [f.log, read]]);
+  refusing = true;
+  await assert.rejects(instance.stop(), sameAs(lost));
+  await assert.rejects(f.owner.start(adapter, { readyMs: 10_000 }), error => error === lost || error.errors?.includes(lost));
+});
+
 test('S2: a start reads from where its adapter says its new lines start, so a log reused from an earlier run and emptied by the launch is read whole', async (t) => {
   const f = await setup(t);
   f.files.append(f.log, `${'{"msg":"an earlier run"}\n'.repeat(200)}${listening(40201)}`);

@@ -9,7 +9,6 @@ import { closeSync, openSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { notYetWritten, startFixture, waitFor } from '../simulation/fixture.mjs';
-import { logFiles } from '../simulation/daemon.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { withUiSession } from '../simulation/ui.mjs';
 import { exitedOnItsOwn, hasExited, pidAlive as alive, runCommand, stopTree } from '../simulation/process-tree.mjs';
@@ -20,8 +19,11 @@ import { claudeIn } from '../simulation/execution.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
-import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, pluginStderr as stderrOf, refusingProxy,
-  remoteRevision, revisionOf, SOURCE as DEFAULT_SOURCE } from './common.mjs';
+import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, PLUGIN, refusingProxy, revisionOf,
+  SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
+import { desktopLog } from './desktop-log.mjs';
+import { awaitDesktopReady, desktopScreen } from './desktop-start.mjs';
+import { checkInstalledRevision } from './revision.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
@@ -53,12 +55,12 @@ const RUNTIME_QUERY_MS = MINUTE_MS;
 // How long a tool may take to print its version.
 const VERSION_MS = 30 * SECOND_MS;
 // The runner's own report fields, filled as the run learns them.
-const extra = { to: TO, source: SOURCE, app: appDir, appStartupRetries: [], blocked: [], appBlocked: [],
+const extra = { to: TO, source: SOURCE, app: appDir, revisionChecks: {}, appStartupRetries: [], blocked: [], appBlocked: [],
   model: 'synthetic-loopback; no paid model requests', requests: [] };
 const checks = [];
 const check = (name, fn) => checks.push({ name, run: fn });
 // What setup starts, which the checks use: the run, its temporary root, and the app's parts.
-let harness, root, fixture, model, appProxy, playwright, desktop;
+let harness, root, fixture, model, appProxy, playwright, desktop, pluginLog;
 
 // ---- desktop app ----------------------------------------------------------------------------------
 const pidFile = () => join(fixture?.home ?? join(root, 'paseo'), 'paseo.pid');
@@ -112,18 +114,8 @@ async function ownDaemon(pid, signal) {
 }
 // Slow isolated hosts can take several minutes to boot Electron and its daemon.
 const APP_STARTUP_TIMEOUT_MS = 4 * MINUTE_MS;
-// How many times the startup error's Retry is clicked before the start fails.
+// How many times a start clicks the startup error's Retry.
 const APP_STARTUP_RETRIES = 3;
-
-// The app showed its startup error after every retry.
-class AppNotReady extends Error {
-  name = 'AppNotReady';
-
-  constructor(retries) {
-    super(`The desktop app did not become ready after ${retries} retries`);
-    this.retries = retries;
-  }
-}
 
 // The desktop app as the fixture's launcher: each start is one app launch,
 // whose daemon the daemon module (tests/simulation/daemon.mjs) owns by the
@@ -140,33 +132,21 @@ function createDesktop(scope) {
   const ui = { owner: scope.run, evidence: scope.run.evidence.approvals };
   // The app that is running, and whether its window closed it by itself.
   let current = null;
-  // The app waits 30 seconds for the daemon it starts, then shows a startup error with Retry while
-  // that daemon is still starting. A slow host reaches it; retry as a user would, and record it.
-  // Nothing is clicked once `signal` has aborted: the start is failing.
-  async function appReady(activePage, signal) {
-    for (let attempt = 1; attempt <= APP_STARTUP_RETRIES; attempt++) {
-      const ready = activePage.getByText('New workspace', { exact: true }).first();
-      const error = activePage.getByText(/did not return a server id|Failed to start|failed to start/i).first();
-      // One combined wait: two separate waits would leave the losing one polling in the
-      // background, where it races with Playwright's addLocatorHandler checkpoint on later actions.
-      await ready.or(error).first().waitFor({ timeout: APP_STARTUP_TIMEOUT_MS });
-      if (await ready.isVisible()) return;
+  // A slow host reaches the app's startup error while its daemon is still
+  // starting; the run retries as a user would, and records it.
+  const appReady = (activePage, signal) => awaitDesktopReady(desktopScreen(activePage), {
+    launch: launches, retries: APP_STARTUP_RETRIES, errors: extra.appStartupRetries, signal,
+    // The start's own limit ends the wait, through `signal`.
+    until: read => waitFor(read, 'desktop app ready or a new startup error', Infinity, { clock, signal, owner: scope.run }),
+    async diagnose(error, { launch, attempt }) {
+      const at = new Date(clock.wallNow()).toISOString();
       const message = (await activePage.locator('body').innerText()).split('\n').find(line => /server id|start/i.test(line));
-      const retry = { launch: launches, attempt, message, at: new Date(clock.wallNow()).toISOString() };
-      extra.appStartupRetries.push(retry);
-      // The screenshot explains the retry; without one the retry still goes ahead.
-      try { await activePage.screenshot({ path: join(reportDir, `startup-error-${launches}-${attempt}.png`) }); }
-      catch (screenshotError) { retry.screenshotError = String(screenshotError); }
-      signal.throwIfAborted();
-      await activePage.getByText('Retry', { exact: true }).click();
-      // The old error stays rendered for a moment; without this the next round
-      // counts it again and the three retries are spent within a second. An error
-      // still shown after the wait is counted by the next round.
-      try { await error.waitFor({ state: 'hidden', timeout: UI_MS }); }
-      catch (waitError) { if (!(waitError instanceof playwright.errors.TimeoutError)) throw waitError; }
-    }
-    throw new AppNotReady(APP_STARTUP_RETRIES);
-  }
+      // The screenshot explains the error; without one the start still goes on.
+      try { await activePage.screenshot({ path: join(reportDir, `startup-error-${launch}-${attempt}.png`) }); }
+      catch (screenshotError) { return { at, message, screenshotError: String(screenshotError) }; }
+      return { at, message };
+    },
+  });
   // Closes the window the way a user does, so the app runs its own quit lifecycle, and says
   // whether the app quit by itself. The daemon module stops whatever it did not end.
   async function closeWindow() {
@@ -206,11 +186,13 @@ function createDesktop(scope) {
     launcher: ({ environment, logPath }) => {
       const launch = { app: null, graceful: false };
       const daemonLog = join(environment.PASEO_HOME, 'daemon.log');
+      pluginLog ??= desktopLog(daemonLog);
       return {
         name: 'desktop app', log: daemonLog,
         // The app keeps one daemon log across its launches, so this launch's
         // lines start where the log ends before it.
-        logOrigin: () => logFiles.size(daemonLog),
+        logOrigin: pluginLog.open,
+        readLog: pluginLog.read,
         async launch(ctx) {
           current = launch;
           // The app reads PATH from an interactive login shell. Ubuntu's update-motd.sh then runs an
@@ -291,7 +273,8 @@ const openConversation = async (page) => {
   if (await skip.isVisible()) await skip.click();
   await page.getByTestId(fixture.workspaceRow(state.id)).click({ timeout: UI_MS });
 };
-const pluginStderr = () => stderrOf(join(fixture.home, 'daemon.log'));
+// The running daemon's plugin log, kept just before the app that owns it closes.
+const witnessLog = async () => pluginLog.witness(await fixture.client.getPluginLogs(PLUGIN));
 
 // ---- checks -------------------------------------------------------------------------------------
 const state = {};
@@ -305,12 +288,12 @@ check('the desktop app starts its own daemon on its Electron runtime in an isola
   extra.daemonVersion = JSON.stringify(status).match(/"daemonVersion":"([^"]+)"/)?.[1] ?? null;
   assert.equal(extra.daemonVersion, PASEO, 'the desktop app must match the requested Paseo version');
 });
-check(`the plugin installs from GitHub at ${TO} into the desktop daemon`, async () => {
+check(`the plugin installs from ${SOURCE} at ${TO} into the desktop daemon`, async () => {
   const info = await installedPlugin(fixture);
   assert.equal(info.status, 'running', JSON.stringify(info));
   extra.revision = revisionOf(info);
-  const expected = await remoteRevision(harness, SOURCE, TO);
-  if (expected) assert.equal(extra.revision, expected);
+  await checkInstalledRevision({ run: harness, root: fixture.root, source: SOURCE, ref: TO, actual: extra.revision,
+    phase: 'to', checks: extra.revisionChecks });
   // Paseo 0.16's app loads plugin client bundles when the window loads, so a plugin installed
   // through the CLI while the window is open shows no UI until it reloads. Earlier apps load it live.
   await desktop.run(page => page.reload());
@@ -361,10 +344,11 @@ check('the desktop window shows the last compaction after reload', () => desktop
 }));
 check('closing the window quits the app and its daemon; reopening restores the last result without resending', async () => {
   const before = await daemonInstance(), requests = model.count;
+  await witnessLog();
   assert(await desktop.closeApp(), 'the app quits when its window closes');
   // Default desktop setting: a desktop-managed daemon stops with the app (keepRunningAfterQuit off).
   await waitFor(() => !alive(before.pid), 'desktop daemon stopping with the app', APP_QUIT_MS, fixture.waits);
-  await fixture.restart();
+  await fixture.restart({ onStopped: () => pluginLog.seal() });
   const after = await daemonInstance();
   assert.notEqual(after.pid, before.pid); assert.equal(after.desktopManaged, true);
   await desktop.run(page => lastResultVisible(page, 'after-app-restart'));
@@ -381,8 +365,11 @@ check('the app downloaded no update of itself', async () => {
   extra.appUpdateFiles = entries.filter(name => /getpaseodesktop-updater/.test(name) && /\.(exe|AppImage|deb|rpm|zip)$/i.test(name));
   assert.deepEqual(extra.appUpdateFiles, []);
 });
-check('daemon log has no plugin errors', async () => {
-  checkPluginReports(await pluginStderr(), [], extra);
+check('the plugin log of both launches is whole and has no errors, up to the end of each daemon', async () => {
+  await witnessLog();
+  await fixture.close();
+  await pluginLog.seal();
+  checkPluginReports(stderrOf(pluginLog.entries()), [], extra);
 });
 
 // ---- run ----------------------------------------------------------------------------------------
