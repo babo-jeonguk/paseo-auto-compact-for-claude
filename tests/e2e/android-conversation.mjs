@@ -129,8 +129,8 @@ function conversationMove(state, tree, { row, now, launchedAt }) {
   const nodes = tree ? [...allNodes(tree)] : [];
   if (!nodes.length) return { state: waiting, kind: 'wait' };
   if (!ofApp(nodes)) {
-    // The app is started again, and that start knows nothing of this one's way.
-    return now - launchedAt >= LAUNCH_MS ? { state: null, kind: 'launch' } : { state: waiting, kind: 'wait' };
+    // A new start knows nothing of this one's way, so there is no state to keep.
+    return now - launchedAt >= LAUNCH_MS ? { kind: 'launch' } : { state: waiting, kind: 'wait' };
   }
   if (drawerOpen(tree)) {
     if (!rowTapped) {
@@ -256,7 +256,6 @@ export async function connectAndroidConversation({ adb, waits, subject, row, por
   // Reaches the conversation from whatever the app shows: it may reopen it, show
   // a new chat, or leave the drawer over an already selected conversation.
   async function openConversation(signal) {
-    app.route = null;
     const move = (from, tree) => conversationMove(from, tree, { row, now: clock.now(), launchedAt: app.launchedAt });
     await watch(async (read, attempt) => {
       // Until this read and its move succeed, it counts as one that showed no ordinary screen.

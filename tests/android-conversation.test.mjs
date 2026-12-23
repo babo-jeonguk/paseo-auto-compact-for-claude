@@ -284,14 +284,14 @@ test('a move adb refuses is made again: only one the device took counts', async 
   assert.deepEqual(f.names(), ['launch', `tap ${ROW}`, `tap ${ROW}`, 'back', 'back', `tap ${ROW}`]);
 });
 
-test('without the drawer the menu is opened, after a selected conversation had 30 seconds to show', async () => {
-  let menus = 0;
+test('without the drawer the menu is opened, after a selected conversation had 30 seconds to show, and its drawer gets the row again', async () => {
+  let rows = 0;
   const f = await reopen({}, 'newChat', f => ({
-    'tap menu-button': () => { f.device.screen = ++menus === 1 ? 'drawer' : 'conversation'; },
-    [`tap ${ROW}`]: () => { f.device.screen = 'newChat'; },
+    'tap menu-button': () => { f.device.screen = 'drawer'; },
+    [`tap ${ROW}`]: () => { f.device.screen = ++rows === 1 ? 'newChat' : 'conversation'; },
   }));
   assert.equal(await f.ended(f.reopening), null);
-  assert.deepEqual(f.names(), ['launch', 'tap menu-button', `tap ${ROW}`, 'tap menu-button']);
+  assert.deepEqual(f.names(), ['launch', 'tap menu-button', `tap ${ROW}`, 'tap menu-button', `tap ${ROW}`]);
   passed(f.sent[2][0], f.sent[3][0], 30 * S);
 });
 
@@ -321,7 +321,7 @@ test('another app in front is launched over every 20 seconds, also when a launch
   } }));
   const { failure, at } = await f.end(f.reopening);
   assertSame(failure, anInstanceOf(WaitTimedOut, { label: 'the conversation with the plugin pill', timeout: 180 * S }));
-  assert.deepEqual(new Set(f.names()), new Set(['launch']));
+  assert.deepEqual(f.names(), Array(9).fill('launch'));
   for (const [i, [sentAt]] of f.sent.entries()) if (i > 0) passed(f.sent[i - 1][0], sentAt, 20 * S);
   passed(f.sent[0][0], at, 180 * S);
 });
