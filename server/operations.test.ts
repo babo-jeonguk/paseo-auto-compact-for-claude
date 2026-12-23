@@ -1944,6 +1944,8 @@ for (const when of ["before the run is classified", "while its expiry is saved"]
         await f.clock.jump(2_000);
         await expiring.reached;
         if (when === "while its expiry is saved") present(execution, "the run handed the gateway its execution").fault(own);
+        f.reporter.assertReports(own instanceof LocalTimeout ? [ofOperationA(own)] : [],
+          "a local timeout is logged at once; any other failure waits for the request to end");
         if (ending === "stop") worker.stop();
         expiring.release();
         await f.clock.drained();
