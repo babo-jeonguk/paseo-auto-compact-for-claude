@@ -4,6 +4,7 @@ import { compactionEligible } from "../shared/eligibility";
 import { createQueue } from "../shared/queue";
 import { directoryRefreshDelay, type DirectoryTrigger, type SessionSignals } from "./cadence";
 import type { ClockTimers } from "./clock";
+import { directoryRead, type DirectoryRead, type DirectorySelection } from "./directory-read";
 import type { ClientReport } from "./report";
 
 type Paseo = PluginClientContext["paseo"];
@@ -22,11 +23,6 @@ type Failure = SdkFailure | { kind: "local-failure"; error: unknown };
 type Ready = { kind: "ready" };
 type Superseded = { kind: "superseded" };
 type RefreshOutcome = { kind: "committed" } | Failure | Superseded;
-
-interface DirectoryEvidence {
-  agents: Map<string, DiscoveredAgent>;
-  complete: boolean;
-}
 
 function sdkFailure(error: unknown): SdkFailure {
   return { kind: "sdk-failure", error, disconnected: hostDisconnected(error) };
@@ -194,7 +190,7 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
 
   async function readDirectory(
     attempt: Stream | null,
-    directory: DirectoryEvidence,
+    directory: DirectoryRead,
     snapshot: AgentPage | undefined,
     initial: boolean,
   ): Promise<Ready | Failure | Superseded> {
@@ -205,7 +201,6 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
     }
     if (!current(attempt)) return { kind: "superseded" };
 
-    const { agents } = directory;
     let page = snapshot;
     let cursor: string | undefined;
     do {
@@ -214,7 +209,7 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
         if (answer.kind === "sdk-failure") return answer;
         if (!current(attempt)) return { kind: "superseded" };
         page = answer.value;
-        for (const { agent } of page.entries) agents.set(agent.id, agent);
+        directory.addPage(page.entries);
       }
       const { hasMore, nextCursor } = page.pageInfo;
       if (hasMore && nextCursor === null)
@@ -222,20 +217,15 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
       cursor = hasMore ? nextCursor ?? undefined : undefined;
       page = undefined;
     } while (cursor !== undefined);
-    directory.complete = true;
     return { kind: "ready" };
   }
 
-  function commitDirectory(attempt: Stream | null, agents: ReadonlyMap<string, DiscoveredAgent>): RefreshOutcome {
+  function commitDirectory(attempt: Stream | null, selection: DirectorySelection): RefreshOutcome {
     if (!current(attempt)) return { kind: "superseded" };
     try {
-      // Updates received while pagination was waiting run next in delivery order.
-      // Skip those IDs here so the read cannot temporarily undo their changes.
-      for (const agentId of registrations.keys()) {
-        if (!agents.has(agentId) && !attempt?.updates.has(agentId)) remove(agentId);
-      }
-      for (const [agentId, agent] of agents) {
-        if (!attempt?.updates.has(agentId)) reconcile(agent);
+      for (const change of selection.pillChanges(registrations.keys())) {
+        if (change.kind === "remove") remove(change.agentId);
+        else reconcile(change.agent);
       }
       return { kind: "committed" };
     } catch (error) {
@@ -244,20 +234,16 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
   }
 
   async function refreshDirectory(attempt: Stream | null, snapshot?: AgentPage, initial = false) {
-    const directory: DirectoryEvidence = { agents: new Map(), complete: false };
-    for (const { agent } of snapshot?.entries ?? []) directory.agents.set(agent.id, agent);
-    const read = await readDirectory(attempt, directory, snapshot, initial);
-    const outcome = read.kind === "ready" ? commitDirectory(attempt, directory.agents) : read;
+    const read = directoryRead(snapshot?.entries, attempt?.updates);
+    const result = await readDirectory(attempt, read, snapshot, initial);
+    const selection = read.finish(result.kind === "ready" ? "complete" : "partial");
+    const outcome = result.kind === "ready" ? commitDirectory(attempt, selection) : result;
     settleRefresh(attempt, outcome);
     if (!attempt || !snapshot || !current(attempt)) return;
 
     const source = attempt.lifetime.signal;
-    // A partial snapshot can tell us about agents we saw, even when a later
-    // failed read prevents us from proving omissions or announcing recovery.
-    for (const agentId of [...listeners.keys()]) {
-      if ((directory.complete || directory.agents.has(agentId)) && !attempt.updates.has(agentId)) notify(agentId, source);
-    }
-    if (directory.complete && current(attempt)) options.signals.hostReconnected(source);
+    for (const agentId of selection.statusIds(listeners.keys())) notify(agentId, source);
+    if (selection.confirmsHost && current(attempt)) options.signals.hostReconnected(source);
   }
 
   function receiveUpdate(attempt: Stream, update: PaseoAgentUpdate) {
