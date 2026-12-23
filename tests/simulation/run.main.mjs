@@ -12,7 +12,7 @@ import { ToolsAbsent, acquireNativeSlot, claudeIn, requireClaudeVersion, require
 import { readOptions } from './options.mjs';
 import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
-import { paseoPackages, requiredCapabilities } from './paseo-versions.mjs';
+import { paseoPackages, requiredPaseoChecks } from './paseo-versions.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -48,7 +48,7 @@ const logCheck = {
 };
 await runChecks({
   name: 'simulation', reportDir, clock, extra, rootPrefix: 'Auto Compact simulation 한글 ',
-  required: requiredCapabilities.get(paseoRequested) ?? new Set(),
+  required: requiredPaseoChecks(paseoRequested),
   async setup(scope, { temp, packaged }) {
     assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
     const expected = value('--expect-platform', process.platform);

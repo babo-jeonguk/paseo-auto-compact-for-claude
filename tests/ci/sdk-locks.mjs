@@ -18,12 +18,11 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { waitAll } from '../../shared/wait-all.ts';
-import { paseoPackages, stableVersions } from '../simulation/paseo-versions.mjs';
+import { compareStableVersions, isExactStableVersion, paseoPackages, stableVersions } from '../simulation/paseo-versions.mjs';
 
 const plugin = fileURLToPath(new URL('../..', import.meta.url));
 const LOCKS = 'tests/ci/sdk-locks';
 const PATCH = '.patch';
-const STABLE = /^\d+\.\d+\.\d+$/;
 const INPUTS = ['package.json', 'package-lock.json'];
 export const SDK_PACKAGES = ['@getpaseo/client', '@getpaseo/plugin', '@getpaseo/protocol'];
 // The product, its tests and the SDK share these, so a lane has one copy of each.
@@ -68,7 +67,7 @@ export class ManifestChanged extends Error {
 
 const readJson = async path => JSON.parse(await readFile(path, 'utf8'));
 // Whether a file in the locks folder is one `generate` wrote for some version.
-const isLock = name => name.endsWith(PATCH) && STABLE.test(name.slice(0, -PATCH.length));
+const isLock = name => name.endsWith(PATCH) && isExactStableVersion(name.slice(0, -PATCH.length));
 const difference = (left, right) => [...left].filter(item => !right.has(item));
 
 // The SDK the root package pins, and the stable pins that need a patch. All
@@ -82,7 +81,7 @@ export function sdkPins({ packages, aliases, devDependencies }) {
   for (const item of difference(expected, declared)) problems.push({ file: 'tests/simulation/package.json', item, wrong: 'is missing' });
   for (const item of difference(declared, expected)) problems.push({ file: 'tests/simulation/paseo-versions.mjs', item, wrong: 'is missing' });
   const versions = stableVersions(packages.keys());
-  for (const item of versions) if (!STABLE.test(item)) problems.push({ file: 'tests/simulation/paseo-versions.mjs', item, wrong: 'is not an exact version' });
+  for (const item of versions) if (!isExactStableVersion(item)) problems.push({ file: 'tests/simulation/paseo-versions.mjs', item, wrong: 'is not an exact version' });
   const minimum = devDependencies[SDK_PACKAGES[0]];
   for (const item of SDK_PACKAGES) if (devDependencies[item] !== minimum || !versions.includes(minimum))
     problems.push({ file: 'package.json', item, wrong: `is pinned to ${devDependencies[item]}: the SDK packages share one stable tested version` });
@@ -100,7 +99,7 @@ export function lanes(pins, files) {
     ...difference(present, needed).map(item => ({ file: LOCKS, item, wrong: isLock(item)
       ? 'is of no tested version: run npm run sdk-locks:generate' : 'is no SDK lock: move it elsewhere' }))];
   if (problems.length) throw new LanesDisagree(problems);
-  const newest = [...pins.versions].sort(new Intl.Collator('en', { numeric: true }).compare).at(-1);
+  const newest = [...pins.versions].sort(compareStableVersions).at(-1);
   const lane = (os, version) => ({ os, 'paseo-sdk': version, patch: version === pins.minimum ? '' : `${LOCKS}/${version}${PATCH}` });
   return [...pins.versions.flatMap(version => [lane('ubuntu-latest', version), lane('windows-latest', version)]),
     lane('macos-latest', newest)];

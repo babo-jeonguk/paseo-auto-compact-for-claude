@@ -12,7 +12,7 @@ import { runChecks } from '../simulation/checks.mjs';
 import { claudeIn } from '../simulation/execution.mjs';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
-import { requiredCapabilities } from '../simulation/paseo-versions.mjs';
+import { requiredPaseoChecks } from '../simulation/paseo-versions.mjs';
 import { scenarios } from '../simulation/scenarios.mjs';
 import { runCommand } from '../simulation/process-tree.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
@@ -219,7 +219,7 @@ checks.push({ name: 'the plugin log holds exactly the reports the scenarios decl
 // ---- run ----------------------------------------------------------------------------------------
 await runChecks({
   name: 'e2e', reportDir, clock, extra, rootPrefix: 'Auto Compact e2e 한글 ',
-  required: requiredCapabilities.get(PASEO) ?? new Set(),
+  required: requiredPaseoChecks(PASEO),
   async setup(scope, { temp }) {
     assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
     assert.equal(process.platform, arg('--expect-platform'), 'Native OS mismatch: run this using that OS\'s Node executable');
