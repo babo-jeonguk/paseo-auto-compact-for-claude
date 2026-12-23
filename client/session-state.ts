@@ -184,6 +184,25 @@ export function pendingPresentation(previous: Presentation | null, elapsed: numb
   };
 }
 
+export type StatusMemory = Readonly<{ previous: Presentation | null; pendingSince: number | null }>;
+type StatusRead = Readonly<{ data?: { row: Row | null } | undefined; dataUpdatedAt: number; isError: boolean }>;
+type StatusSettings = Readonly<{ status: "ready"; values: Settings } | { status: "loading" | "invalid" | "error" }>;
+export type ConversationStatus = Readonly<{
+  row: Row | null;
+  ready: boolean;
+  presentation: Presentation | null;
+  description: string;
+  loading: boolean;
+  memory: StatusMemory;
+  nextAt(at: number, live: StatusMemory): number | null;
+}>;
+class NotImplemented extends Error {}
+
+export function conversationStatus(query: StatusRead, settings: StatusSettings, mutating: boolean,
+  before: StatusMemory, now: number): ConversationStatus {
+  throw new NotImplemented(`${query.dataUpdatedAt} ${settings.status} ${mutating} ${before.pendingSince} ${now}`);
+}
+
 // The fixed text for one of COMPACT_REASONS; the generic text for any other code.
 export function compactReasonText(reason: string | undefined): string {
   switch (knownCompactReason(reason)) {
