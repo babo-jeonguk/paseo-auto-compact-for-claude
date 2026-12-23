@@ -520,13 +520,15 @@ export const scenarios = [
       await f.client.disablePlugin('auto-compact-for-claude');
       const pendingState = JSON.parse(await readFile(statePath, 'utf8'));
       const pendingId = randomUUID(), future = f.clock.wallNow() + HOUR_MS;
+      // Work not sent yet, so its retry time keeps it untouched for this check.
       pendingState.operations.push({ ...structuredClone(old), id: pendingId, agentId: 'retention-pending-fixture',
-        state: 'requested', result: null, sendBy: future, nextAttemptAt: future });
+        state: 'requested', result: null, evidence: undefined, sendBy: future, nextAttemptAt: future });
       await mkdir(join(receiptPath('retention-pending-fixture', pendingId), '..'), { recursive: true });
-      await writeFile(receiptPath('retention-pending-fixture', pendingId), JSON.stringify({ ...receipt, id: pendingId }));
+      // Old enough to be pruned, so only its pending record keeps it.
+      await writeFile(receiptPath('retention-pending-fixture', pendingId), JSON.stringify({ ...receipt, id: pendingId, observedAt: f.clock.wallNow() - 8 * DAY_MS }));
       await writeFile(statePath, JSON.stringify(pendingState));
       assert.equal((await f.client.enablePlugin('auto-compact-for-claude')).status, 'running');
-      assert((await f.rpc('operation', { operationId: pendingId })).operation, 'pending record must survive');
+      assert.equal((await f.rpc('operation', { operationId: pendingId })).operation?.state, 'requested', 'pending record must survive as it was');
       await access(receiptPath('retention-pending-fixture', pendingId));
       assert.equal(model.count, requests, 'pending recovery must not resend');
       // Remove only the synthetic pending record while stopped so it cannot

@@ -35,7 +35,14 @@ export const StateSchema = LegacyStateSchema.extend({
 });
 
 function decode(value: unknown): State {
-  if ((value as { operations?: unknown })?.operations !== undefined) return StateSchema.parse(value);
+  if ((value as { operations?: unknown })?.operations !== undefined) {
+    const state = StateSchema.parse(value);
+    // Earlier releases left the unsent work's retry time on work they sent.
+    for (const operation of state.operations) {
+      if (operation.evidence?.dispatchStartedAt !== undefined) delete operation.nextAttemptAt;
+    }
+    return state;
+  }
   const legacy = LegacyStateSchema.parse(value);
   const operations: State["operations"] = [];
   for (const job of legacy.jobs) {

@@ -126,6 +126,19 @@ export function recoverOperations(state: State, now: number) {
   }
 }
 
+// A record's evidence with what an attempt found: the stored evidence, then the
+// attempt's, with invalidation either already holds. The dispatch marker's
+// time is never what an attempt brings: the stored one is kept, or its
+// absence, and only dispatch's own transaction ever sets it.
+function merge(stored: StoredOperation["evidence"], incoming: AttemptEvidence): OperationEvidence {
+  const merged: OperationEvidence = { ...stored, ...incoming,
+    invalidated: !!stored?.invalidated || !!incoming.invalidated };
+  if (incoming.boundary === false && incoming.turnId === undefined) delete merged.turnId;
+  if (stored?.dispatchStartedAt === undefined) delete merged.dispatchStartedAt;
+  else merged.dispatchStartedAt = stored.dispatchStartedAt;
+  return merged;
+}
+
 // This module owns execution/recovery; the scheduler supplies its one state
 // transaction queue, so claims, checkpoints and completions of concurrent
 // conversations cannot race.
@@ -180,6 +193,10 @@ export function createOperationWorker(options: {
   // A write whose own check could not read the file can still have landed. Its
   // record then reads finished, and only what follows a saved outcome is left.
   const outcomes = new Map<string, Ending>();
+  // The evidence this worker's attempt at each request last asked to save. That
+  // save can still wait in the queue, or fail, so sent work is reconciled with
+  // it: a boundary the attempt withdrew proves nothing, whatever is stored.
+  const found = new Map<string, AttemptEvidence>();
   // A deadline or stop that ended a wait, as opposed to a failure the work met.
   const bound = (fault: unknown) => fault instanceof DeadlineExceeded || fault instanceof Stopped;
   // The cause each request carries toward its expiry: the fault its last run
@@ -231,6 +248,7 @@ export function createOperationWorker(options: {
       return structuredClone(operation);
     }, owner);
     outcomes.delete(id);
+    found.delete(id);
     // Read once the terminal write has landed, so a fault met during it counts.
     const carried = causes.has(id), cause = causes.get(id);
     causes.delete(id);
@@ -301,6 +319,38 @@ export function createOperationWorker(options: {
     };
     // Every finish of this run reports through `late`.
     const finishRun = (id: string, ending: Ending) => finish(id, ending, late, reportError);
+    // Marked work: one inspection, then its result. Without one, only an
+    // inspection that began once the observation deadline had come closes it.
+    // Claimed marked work and a live attempt that ended unknown at its deadline
+    // both settle through here.
+    async function reconcileMarked(stored: StoredOperation) {
+      const attempt = found.get(stored.id);
+      const operation = attempt ? { ...stored, evidence: merge(stored.evidence, attempt) } : stored;
+      const last = now() >= deadlineOf(operation);
+      let result: CompactOutcome | null = null;
+      const inspect = gateway.inspect;
+      if (inspect && (connected || operation.evidence?.boundary || last)) {
+        const inspectUntil = timers.now() + INSPECT_TIMEOUT_MS;
+        const timeLeft = () => inspectUntil - timers.now();
+        const read: InspectionRead = async work => {
+          if (timeLeft() <= 0) return null;
+          try {
+            const value = await wait(begin(work), timeLeft(), late);
+            return timeLeft() > 0 ? value : null;
+          } catch (error) {
+            if (!bound(error)) reportError(error);
+            return null;
+          }
+        };
+        try {
+          result = await wait(begin(() => inspect(operation, read)), Infinity, late);
+        } catch (error) { reportError(error); }
+        if (!live()) return;
+      }
+      if (result) return await finishRun(operation.id, result);
+      if (last) return await finishRun(operation.id,
+        { status: "unknown", reason: "unconfirmed", detail: "Compaction deadline passed without matching completion evidence; no automatic retry" });
+    }
     try {
       {
         const at = now(), due = candidate.nextAttemptAt ?? 0;
@@ -337,29 +387,7 @@ export function createOperationWorker(options: {
       const remembered = outcomes.get(operation.id);
       if (remembered) return await finishRun(operation.id, remembered);
       if (operation.evidence?.dispatchStartedAt !== undefined) {
-        let result: CompactOutcome | null = null;
-        const inspect = gateway.inspect;
-        if (inspect && (connected || operation.evidence?.boundary)) {
-          const inspectUntil = timers.now() + INSPECT_TIMEOUT_MS;
-          const timeLeft = () => inspectUntil - timers.now();
-          const read: InspectionRead = async work => {
-            if (timeLeft() <= 0) return null;
-            try {
-              const value = await wait(begin(work), timeLeft(), late);
-              return timeLeft() > 0 ? value : null;
-            } catch (error) {
-              if (!bound(error)) reportError(error);
-              return null;
-            }
-          };
-          try {
-            result = await wait(begin(() => inspect(operation, read)), Infinity, late);
-          } catch (error) { reportError(error); }
-          if (!live()) return;
-        }
-        if (result) return await finishRun(operation.id, result);
-        if (now() >= deadlineOf(operation)) return await finishRun(operation.id,
-          { status: "unknown", reason: "unconfirmed", detail: "Compaction deadline passed without matching completion evidence; no automatic retry" });
+        await reconcileMarked(operation);
         return;
       }
       // Sending must start by this time; observation then has its own deadline.
@@ -400,25 +428,15 @@ export function createOperationWorker(options: {
         return await finishRun(operation.id,
           { status: "failed", reason: "automation_changed", detail: "Session, activity or policy changed before dispatch" });
       let observeUntil: number | null = null;
-      // What both saves write: the stored evidence, then what this attempt
-      // found, with invalidation either already holds. The dispatch marker's
-      // time is never what an attempt brings: a save keeps the stored one, or
-      // its absence, and only dispatch's own transaction ever sets it.
-      const merge = (stored: StoredOperation["evidence"], incoming: AttemptEvidence): OperationEvidence => {
-        const merged: OperationEvidence = { ...stored, ...incoming,
-          invalidated: !!stored?.invalidated || !!incoming.invalidated };
-        if (incoming.boundary === false && incoming.turnId === undefined) delete merged.turnId;
-        if (stored?.dispatchStartedAt === undefined) delete merged.dispatchStartedAt;
-        else merged.dispatchStartedAt = stored.dispatchStartedAt;
-        return merged;
-      };
       const checkpoint = async (evidence: AttemptEvidence) => {
+          found.set(operation.id, evidence);
           await update(state => {
             const current = state.operations.find(entry => entry.id === operation.id);
             const at = now();
-            // The deadline of the phase the stored operation is in now: its
-            // send deadline before the marker, its observation deadline after.
-            if (!held(current) || at >= deadlineOf(current))
+            // The time fence protects unsent work only: once marked, holding
+            // the request is enough to save a revocation or final verification.
+            if (!held(current) ||
+                (current.evidence?.dispatchStartedAt === undefined && at >= sendByOf(current)))
               throw new OwnershipExpired(operation.id);
             current.evidence = merge(current.evidence, evidence);
             current.updatedAt = at;
@@ -446,17 +464,23 @@ export function createOperationWorker(options: {
               throw new OwnershipExpired(operation.id);
             current.evidence = { ...merge(current.evidence, evidence), dispatchStartedAt: at };
             current.state = "observing";
+            // Retry timing belongs to unsent work.
+            delete current.nextAttemptAt;
             current.updatedAt = at;
             return deadlineOf(current);
           }, late);
+          return observeUntil;
         },
       };
       // Before the dispatch marker the gateway throws instead; see below.
       const outcome = await wait(send(agent, execution), Infinity, late);
       if (outcome.status === "unknown") {
         const saved = (await wait(begin(() => store.read()), Infinity, late)).operations.find(entry => entry.id === operation.id);
-        if (saved?.evidence?.dispatchStartedAt !== undefined && !saved.evidence.invalidated && now() < deadlineOf(saved))
-          return; // Ambiguous delivery continues through evidence reconciliation.
+        if (saved?.evidence?.dispatchStartedAt !== undefined && !saved.evidence.invalidated) {
+          // Ambiguous delivery continues through evidence reconciliation.
+          if (now() < deadlineOf(saved)) return;
+          return await reconcileMarked(saved);
+        }
       }
       await finishRun(operation.id, outcome);
     } catch (error) {
