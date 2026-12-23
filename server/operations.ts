@@ -200,33 +200,29 @@ export function createOperationWorker(options: {
   // The cause each request carries toward its expiry: the fault its last run
   // ended with. The next run's cause replaces it, since only the fault that
   // finally ends a request is reported; a run whose retry is not known to be
-  // saved reports its own at once and leaves this one. Local work that did not
-  // finish is reported when it arrives and clears a carried wait's own end
-  // instead of becoming one; a run that only ran out of time leaves an earlier
-  // cause in place, and takes the slot only when it is empty. It is reported
-  // once, when the request expires or when this worker stops first and leaves
-  // the request to the next instance. Kept across a failed save.
-  const causes = new Map<string, unknown>();
+  // saved reports its own at once and leaves this one. It is reported once,
+  // when the request expires or when this worker stops first and leaves the
+  // request to the next instance. Kept across a failed save. `provisional`
+  // while the last run may still meet a failure that takes its place: it only
+  // marks a wait's end, or it is an earlier run's, kept because this one only
+  // ran out of time.
+  const causes = new Map<string, { error: unknown; provisional: boolean }>();
   // From its classification on, a run's cause is its request's. A stopped
-  // worker carries nothing to a later expiry, so it reports it at once. A run
-  // that only ran out of time leaves an earlier cause in place, and takes the
-  // slot only when it is empty.
-  const handOver = (id: string, cause: unknown) => {
-    if (cause instanceof WindowEnded && causes.has(id)) return;
-    if (live()) causes.set(id, cause);
-    else reportOperation(id, cause);
+  // worker carries nothing to a later expiry, so it reports it at once.
+  const handOver = (id: string, error: unknown) => {
+    const earlier = causes.get(id);
+    if (error instanceof WindowEnded && earlier) causes.set(id, { error: earlier.error, provisional: true });
+    else if (live()) causes.set(id, { error, provisional: waitEnded(error) });
+    else reportOperation(id, error);
   };
-  // A failure the work met takes the place of a carried wait's own end; any
-  // other fault can no longer become the cause, and is reported at once. Local
-  // work that did not finish is reported as it arrives, and clears a carried
-  // cause that only marks a wait's end.
+  // A failure the run's work met takes the place of a provisional cause; any
+  // other can no longer become the cause, and is reported at once. Local work
+  // that did not finish is always reported at once, and leaves no cause to
+  // carry in the place it takes.
   const carry = (id: string, error: unknown) => {
-    if (error instanceof LocalTimeout) {
-      reportOperation(id, error);
-      if (causes.has(id) && waitEnded(causes.get(id))) causes.delete(id);
-      return;
-    }
-    if (causes.has(id) && waitEnded(causes.get(id)) && !waitEnded(error)) causes.set(id, error);
+    const replaces = causes.get(id)?.provisional === true && !waitEnded(error);
+    if (replaces) causes.delete(id);
+    if (replaces && !(error instanceof LocalTimeout)) causes.set(id, { error, provisional: false });
     else reportOperation(id, error);
   };
   let lastConnected = true;
@@ -261,9 +257,9 @@ export function createOperationWorker(options: {
     outcomes.delete(id);
     found.delete(id);
     // Read once the terminal write has landed, so a fault met during it counts.
-    const carried = causes.has(id), cause = causes.get(id);
+    const cause = causes.get(id);
     causes.delete(id);
-    if (finished && ending === "expired" && carried) reportOperation(id, cause);
+    if (finished && ending === "expired" && cause) reportOperation(id, cause.error);
     if (finished) await release(finished, fault);
   }
   // One owner of this worker's retry wake-ups. A retry saved by a worker that
@@ -609,7 +605,7 @@ export function createOperationWorker(options: {
     retries.clear();
     // Requests waiting here go on in the next instance, which never sees the
     // causes they carry, so they are reported now under their operations.
-    for (const [id, cause] of causes) reportOperation(id, cause);
+    for (const [id, cause] of causes) reportOperation(id, cause.error);
     causes.clear();
   },
   // Resolves once the runs in flight now have ended, including those a stopped

@@ -216,6 +216,8 @@ export function createScheduler(options: {
   const fence = (agentId: string, seq: number) => {
     if (seq > (latestRead.get(agentId) ?? 0)) latestRead.set(agentId, seq);
   };
+  // What a pass's own failures are logged under.
+  const OBSERVATION = "observation";
   type Plan = { full: boolean; attention: boolean; agentIds: Set<string> };
   const newPlan = (): Plan => ({ full: false, attention: false, agentIds: new Set() });
   type Flight = { group: ReturnType<typeof createGroup>; startedAt: number };
@@ -299,7 +301,7 @@ export function createScheduler(options: {
     const seq = ++reads;
     // Each conversation's read is bounded on its own, so one conversation's
     // timeout does not hide another's result.
-    const collection = collector(() => INSPECT_TIMEOUT_MS, "observation");
+    const collection = collector(() => INSPECT_TIMEOUT_MS, OBSERVATION);
     // Each observation is handled at handover: its bounded wait keeps the raw
     // read in the group until it ends, and its failure joins this pass.
     const observe = (agentId: string, observation: Pending<Observation | null>) =>
@@ -325,18 +327,17 @@ export function createScheduler(options: {
       for (const id of ids) observe(id, read(() => gateway.refresh(id)));
     }
     const { agents, failures } = await collection.complete();
+    // What the reads met is logged before the save, which a stuck disk can hold
+    // for as long as it is stuck. The pass itself fails only with its own state
+    // work.
+    for (const failure of failures) report(OBSERVATION, failure);
     // Only a successful listing records anything.
-    if (listed) {
-      for (const agent of agents) fence(agent.agentId, seq);
-      const entries = agents.flatMap(agent =>
-        agent.activityKey && agent.observedEndedAt != null
-          ? [{ agent, endedAt: agent.observedEndedAt, seq }] : []);
-      // A failed save does not hide the pass's read failures either.
-      try { if (entries.length) await observedTurns(entries); }
-      catch (error) { failures.push(error); }
-    }
-    if (failures.length === 0) return;
-    throw delivered(failures);
+    if (!listed) return;
+    for (const agent of agents) fence(agent.agentId, seq);
+    const entries = agents.flatMap(agent =>
+      agent.activityKey && agent.observedEndedAt != null
+        ? [{ agent, endedAt: agent.observedEndedAt, seq }] : []);
+    if (entries.length) await observedTurns(entries);
   }
   // One pass holds the conversation reads it started, and any raw host work
   // they left behind, until it ends or a full scan interval of elapsed time
@@ -1014,9 +1015,10 @@ export function createScheduler(options: {
       // failure is reported under its own subject, so it is never unhandled.
       const pruning = pruneLaunches().catch(reportAs("launch pruning"));
       await serialize(cleanup);
-      // Reconcile and the reservation pass run side by side, each rejecting
-      // with its own failure.
-      await waitAll([worker.reconcile(connected), reserveDue(connected), pruning]);
+      // Reconcile and the reservation pass run side by side. The reservation
+      // pass's failure is reported when it is met: reconcile's runs, or a save
+      // of theirs on a stuck disk, can last long after it.
+      await waitAll([worker.reconcile(connected), reserveDue(connected).catch(reportAs("tick")), pruning]);
     },
   };
 }
