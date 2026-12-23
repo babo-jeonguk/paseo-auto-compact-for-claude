@@ -2857,7 +2857,7 @@ for (const [at, stopAt] of Object.entries(schedulerStopPoints)) {
 }
 
 // An opaque `Timers` may return no handle; clearing by what setTimeout returned
-// still clears the timer, as `bounded()` does.
+// still clears the timer, as every wait does.
 test("with timers that return no handle, the scheduler clears every timer it arms, the single-flight one too", async (t) => {
   const f = fixture(t);
   const opaque = undefinedHandleTimers();
