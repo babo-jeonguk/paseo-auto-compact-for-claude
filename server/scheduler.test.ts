@@ -3124,22 +3124,55 @@ test("a status, list, undo, switch or Compact now request delivers every read th
   }
 });
 
-test("a tick delivers its reconcile's failure while its reservation pass still sends what is due", async (t) => {
+test("a tick reports its reconcile's failure while its reservation pass still sends what is due", async (t) => {
   const f = fixture(t);
-  const s = f.make();
+  const s = f.make({ launches: true });
   await s.ready;
+  // Due an hour after startup, when the tick prunes launches again too.
+  await f.clock.to(5 * 60_000);
   await s.observedTurn(f.agents[0]);
   await f.clock.jump(55 * 60_000);
+  const pruning = f.holdLaunchPrune();
   // The reconcile's state read is the tick's first; it fails.
   const read = f.own.read;
   const failure = new Error("EBUSY: state");
   let failed = false;
   f.use("read", async () => { if (!failed) { failed = true; throw failure; } return read(); });
-  const outcome = failureOf(s.tick());
-  assert.equal(await outcome, failure, "the tick rejects with the reconcile's failure, which is no longer lost");
+  const tick = s.tick();
+  await pruning.reached;
   await waitForStatus(f, "completed");
   assert.deepEqual(f.sent, ["a"], "the reservation pass ran beside it");
-  f.reporter.assertReports([], "the reconcile reports nothing itself; the tick's caller does");
+  const expected = [{ subject: "tick", error: failure }];
+  f.reporter.assertReports(expected, "logged while the pruning is still held");
+  pruning.release();
+  await tick;
+  f.reporter.assertReports(expected, "and not again when the tick ends");
+});
+
+test("a worker pass that cannot read the state is reported while another conversation is still inspected", async (t) => {
+  const f = fixture(t);
+  f.agents.splice(0, 1, nativeAgent(f, "a"), nativeAgent(f, "b"));
+  const s = f.make();
+  await s.ready;
+  for (const agent of f.agents) await s.observedTurn(agent);
+  await f.clock.jump(55 * 60_000);
+  const b = gate(f.scope);
+  f.holdRefresh("b", b.pass);
+  // The first read after a's reservation is saved is its own worker pass's scan.
+  const read = f.own.read, failure = new Error("EBUSY: state");
+  let failed = false;
+  f.use("read", async () => {
+    if (!failed && f.state.operations.length > 0) { failed = true; throw failure; }
+    return read();
+  });
+  const tick = s.tick();
+  await b.reached;
+  await f.drained();
+  const expected = [{ subject: "tick", error: failure }];
+  f.reporter.assertReports(expected, "logged while b's inspection is still held");
+  b.release();
+  await tick;
+  f.reporter.assertReports(expected, "and not again when the tick ends");
 });
 
 test("a startup settings read that fails for a reason other than the host is reported, and recovery goes on", async (t) => {

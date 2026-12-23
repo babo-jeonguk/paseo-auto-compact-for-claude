@@ -122,8 +122,8 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
       const commit = committing?.when(next) ? committing : null;
       if (commit) {
         committing = null;
-        if (commit.error && !commit.after) throw commit.error;
         if (!commit.after) await commit.held?.pass();
+        if (commit.error && !commit.after) throw commit.error;
       }
       if (writesFail && next.operations[0].state === "succeeded") throw terminalFailure;
       retries.note(state, next);
@@ -232,9 +232,10 @@ function fixture(t: ScopeContext, options: { agents?: string[]; clockStep?: numb
     holdRead(): Held { readHold = gate(scope); return readHold; },
     // Holds the first transaction that would commit a state matching `when`,
     // before it commits, or once it has when `after`; `reached` resolves then.
-    holdCommit(when: (next: State) => boolean, after = false): Held {
+    // With `error`, one held before it commits fails with it once released.
+    holdCommit(when: (next: State) => boolean, after = false, error?: Error): Held {
       const held = gate(scope);
-      committing = { when, held, after };
+      committing = { when, held, after, error };
       return held;
     },
     // Fails the first transaction that would commit a state matching `when`.
@@ -1979,27 +1980,38 @@ test("a local timeout met while the retry is saved is reported at once, and a la
   f.reporter.assertReports([ofOperationA(state), ofOperationA(late)], "neither again, nor the host timeout they replaced");
 });
 
-test("a local timeout met while the expiry is saved takes the host timeout's place, and is reported once", async (t) => {
-  const f = fixture(t), worker = f.make();
-  const state = new LocalTimeout("state"), late = new Error("EIO: state");
-  let execution: ExecutionContext | undefined;
-  f.hook("a", async current => {
-    execution = current;
-    f.clock.stepWall(200_000); // the wall time this fake spends, within one moment of the timers
-    throw new HostTimeout("agent");
-  });
-  const expiring = f.holdCommit(expired);
-  const run = worker.reconcile();
-  await expiring.reached;
-  const { fault } = present(execution, "the run handed the gateway its execution");
-  fault(state);
-  fault(late);
-  f.reporter.assertReports([ofOperationA(state), ofOperationA(late)], "no cause is left for the later failure to replace");
-  expiring.release();
-  await run;
-  worker.stop();
-  f.reporter.assertReports([ofOperationA(state), ofOperationA(late)], "the expiry has nothing left to report");
-});
+// A read that outlives its limit can still fail. Its failure is the request's
+// cause like any other, on whichever side of the hand-over the two arrive.
+for (const [when, early] of [["before the run is classified", 2], ["on either side of the hand-over", 1], ["while its expiry is saved", 0]] as const)
+  for (const ending of ["expiry", "stop", "expiry written again"] as const)
+    test(`a local timeout is logged at once and the failure after it by the ${ending}, when they arrive ${when}`, async (t) => {
+      const f = fixture(t), worker = f.make();
+      const own = [new LocalTimeout("observer"), new Error("EIO: ledger")], disk = new Error("EIO: state file");
+      let execution: ExecutionContext | undefined;
+      f.hook("a", async current => {
+        execution = current;
+        for (const failure of own.slice(0, early)) current.fault(failure);
+        f.clock.stepWall(200_000); // the wall time this fake spends, within one moment of the timers
+        throw new HostTimeout("agent");
+      });
+      const failing = ending === "expiry written again";
+      const expiring = f.holdCommit(expired, false, failing ? disk : undefined);
+      const run = worker.reconcile();
+      await expiring.reached;
+      const { fault } = present(execution, "the run handed the gateway its execution");
+      for (const failure of own.slice(early)) fault(failure);
+      const [timeout, failure] = own.map(ofOperationA);
+      f.reporter.assertReports([timeout], "only the timeout, while the expiry is saved");
+      if (ending === "stop") worker.stop();
+      expiring.release();
+      await run;
+      if (failing) {
+        f.reporter.assertReports([timeout, ofOperationA(disk)], "the failure is kept for the expiry written again");
+        await worker.reconcile();
+      }
+      worker.stop();
+      f.reporter.assertReports([timeout, ...failing ? [ofOperationA(disk)] : [], failure], "each once");
+    });
 
 for (const [name, failure, reported] of [
   ["a failure", new Error("EIO: settings"), (own: unknown, disk: unknown) => [disk, own]],
