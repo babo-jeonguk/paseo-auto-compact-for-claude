@@ -81,4 +81,8 @@ paseo plugin remove auto-compact-for-claude
 
 Reopen remaining sessions when convenient to finish removing the plugin.
 
-[Setup and troubleshooting](docs/runtime.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+[Setup and troubleshooting](docs/runtime.md)
+
+## License
+
+[MIT](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
