@@ -7,7 +7,8 @@ import { createOperationLookup } from "../client/operation-lookup.ts";
 
 const T = 1_000_000;
 const active = id => ({ id });
-const pending = { state: "observing" }, ended = { state: "completed" };
+const pending = { state: "observing" };
+const ENDED = ["succeeded", "failed", "expired", "unknown"].map(state => ({ state }));
 // What the control asks of a lookup whose operation has not been found.
 const missing = (lookup, now) => ({ ...lookup.timing(undefined, now), poll: lookup.pollDelay(undefined, true, 0, now) });
 
@@ -50,8 +51,8 @@ test("a found operation is looked up at the status safety interval until it ends
   for (const state of ["requested", "dispatching", "observing"]) assert.equal(lookup.pollDelay({ state }, true, 0, later), 10_000, state);
   assert.equal(lookup.pollDelay(pending, true, 3, later), 30_000, "it backs off with the status poll");
   assert.equal(lookup.pollDelay(pending, false, 0, later), false, "a hidden control does not poll");
-  assert.equal(lookup.pollDelay(ended, true, 0, T), false);
-  for (const read of [pending, ended]) assert.deepEqual(lookup.timing(read, later), { expired: false, nextAt: null });
+  for (const ended of ENDED) assert.equal(lookup.pollDelay(ended, true, 0, T), false, ended.state);
+  for (const read of [pending, ...ENDED]) assert.deepEqual(lookup.timing(read, later), { expired: false, nextAt: null });
   // The record is gone again: the time it was found in is not given back.
   assert.deepEqual(missing(lookup, later), { expired: true, nextAt: null, poll: false });
 });
@@ -64,4 +65,20 @@ test("Refresh starts the time over at once, also for what the last render left b
   lookup.restart(pressed);
   assert.deepEqual(missing(lookup, pressed), { expired: false, nextAt: pressed + 30_000, poll: 10_000 });
   assert.equal(window.follow("a", null, pressed + 1).timing(undefined, pressed + 1).nextAt, pressed + 30_000);
+});
+
+test("a Refresh left behind by an earlier render starts that render's operation over, so the next one followed gets its whole time", () => {
+  for (const earlierId of ["a", null]) {
+    const window = createOperationLookup();
+    const earlier = window.follow(earlierId, null, T);
+    window.follow("b", null, T + 1_000);
+    assert.equal(earlier.id, earlierId);
+    earlier.restart(T + 2_000);
+    assert.equal(window.follow("b", null, T + 3_000).timing(undefined, T + 3_000).nextAt, T + 33_000, String(earlierId));
+  }
+  // An earlier render that is asked again reads when the wait now running began.
+  const window = createOperationLookup();
+  const earlier = window.follow("a", null, T);
+  window.follow("b", null, T + 1_000);
+  assert.deepEqual(missing(earlier, T + 30_500), { expired: false, nextAt: T + 31_000, poll: 10_000 });
 });
