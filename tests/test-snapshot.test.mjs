@@ -151,7 +151,9 @@ test('snapshot reports an add that git refused, and leaves no temporary folder',
   const failed = await failedRun(scope, repo);
   assert.equal(failed.code, 1, failed.stderr);
   const written = await report();
-  assert.ok(written.error.includes('.git/worktrees'), written.error);
+  // Git ended by itself, with the exit code of a refusal.
+  assert.ok(written.error.includes("'worktree',") || written.error.includes(' worktree add '), written.error);
+  assert.ok(written.error.includes('code: 128,') && written.error.includes('killed: false'), written.error);
   assert.equal(written.cleanupError, undefined);
   assert.equal(await worktrees(), 1);
   assert.deepEqual((await readdir(failed.temp)).filter(name => name.startsWith('compact-snapshot-')), []);

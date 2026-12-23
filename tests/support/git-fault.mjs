@@ -4,7 +4,7 @@
 // git forever stops at its first command. COMPACT_GIT_ADD names what
 // happens once `git worktree add` has finished, one or both of: `gone`, its
 // folder is removed; `cut`, it rejects as a command cut at its limit does, with
-// its registration still locked, as a git that was killed leaves it.
+// its registration still locked, as a git that could not undo its work leaves it.
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { rm } from 'node:fs/promises';

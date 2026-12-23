@@ -21,7 +21,7 @@ class TestRunFailed extends Error {
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // How long one git command may take: each reads the repository or checks out or
 // removes one worktree, which takes seconds on a slow disk. A git that hangs is
-// ended with Node's default signal, on which `worktree add` removes what it made.
+// ended with Node's default signal, on which `worktree add` can still undo its work.
 const GIT_MS = MINUTE_MS;
 const git = async (...args) =>
   (await promisify(execFile)('git', ['-C', root, ...args], { windowsHide: true, timeout: GIT_MS })).stdout.trim();
