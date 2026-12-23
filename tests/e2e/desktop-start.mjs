@@ -46,13 +46,13 @@ export async function awaitDesktopReady(screen, { launch, retries, errors, until
     Object.assign(entry, await live(diagnose(seen.error, entry)));
     // The screen may have changed while the error was recorded, so it is looked
     // at again: only this error, still shown, is clicked or ends the start.
-    if (clicks === retries) {
-      if ((await live(screen.look())).error === seen.error) throw new AppNotReady(launch, retries);
-      continue;
-    }
-    entry.clicked = null;
-    entry.clicked = (await live(screen.look({ click: seen.error }))).clicked === true;
-    if (!entry.clicked) continue;
+    const last = clicks === retries;
+    if (!last) entry.clicked = null;
+    const now = await live(screen.look(last ? {} : { click: seen.error }));
+    entry.clicked = now.clicked === true;
+    if (now.ready) return;
+    if (now.error !== seen.error) continue;
+    if (last) throw new AppNotReady(launch, retries);
     clicks += 1;
     clicked = seen.error;
   }

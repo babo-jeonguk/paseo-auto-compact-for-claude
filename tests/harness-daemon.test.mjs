@@ -11,7 +11,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { DAEMON_POLL_MS, DRAIN_SCAN_MS, DaemonNotReady, DaemonUnowned, daemonOwner, listeningPort, logFiles, readToEnd } from './simulation/daemon.mjs';
+import { DAEMON_POLL_MS, DRAIN_SCAN_MS, DaemonNotReady, DaemonUnowned, daemonOwner, listeningPort, logFiles, readRange } from './simulation/daemon.mjs';
 import { waitAll } from '../shared/wait-all.ts';
 import { StopFailed } from './simulation/process-tree.mjs';
 import { Interrupted, TimedOut } from './simulation/scope.mjs';
@@ -797,15 +797,18 @@ test('the default files seam reads the real log: a missing log is empty, and a r
   assert.equal((await logFiles.read(path, 7)).toString('utf8'), 'after\n');
 });
 
-test('a log is read to its end, however few bytes each read of the file gives', async () => {
+test('a log is read up to the end it was asked for, however few bytes each read of the file gives', async () => {
   const text = Buffer.from('한글\nthe last line\n');
   for (const most of [1, 5, text.length]) {
     const handle = { async read(buffer, offset, length, at) {
       return { buffer, bytesRead: text.subarray(at, at + Math.min(most, length)).copy(buffer, offset) };
     } };
-    assert.deepEqual(await readToEnd(handle, 0), text);
-    assert.deepEqual(await readToEnd(handle, 7), text.subarray(7));
-    assert.equal((await readToEnd(handle, text.length + 1)).length, 0);
+    // What the file gained after its size was read waits for the next read.
+    assert.deepEqual(await readRange(handle, 0, 7), text.subarray(0, 7));
+    assert.deepEqual(await readRange(handle, 7, text.length), text.subarray(7));
+    // A file that ends early gives what it holds.
+    assert.deepEqual(await readRange(handle, 7, text.length + 5), text.subarray(7));
+    assert.equal((await readRange(handle, text.length + 1, text.length)).length, 0);
   }
 });
 

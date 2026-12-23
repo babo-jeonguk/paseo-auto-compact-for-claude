@@ -112,13 +112,25 @@ test('a file that gives a few bytes a read is still read to its end', async (t) 
   for (const most of [1, 40, Buffer.byteLength(shown)]) {
     const { log, write, end } = await setup(t, { openFile: async (...args) => {
       const handle = await open(...args);
-      return { read: (buffer, offset, length, at) => handle.read(buffer, offset, Math.min(length, most), at), close: () => handle.close() };
+      return { stat: () => handle.stat(), close: () => handle.close(),
+        read: (buffer, offset, length, at) => handle.read(buffer, offset, Math.min(length, most), at) };
     } });
     await log.open();
     await write(shown);
     await end([entry(1)], lines(entry(2, 'while stopping', 'stderr')));
     assert.deepEqual(stderrOf(log.entries()), ['while stopping']);
   }
+});
+
+test('a read of a log still being written ends where the log did when the read began', async (t) => {
+  const { path, log, write } = await setup(t, { openFile: async (...args) => {
+    const handle = await open(...args);
+    return { stat: () => handle.stat(), close: () => handle.close(),
+      async read(...range) { await write(lines(entry(2))); return handle.read(...range); } };
+  } });
+  const origin = await log.open();
+  await write(lines(entry(1)));
+  assert.equal((await log.read(path, origin)).toString('utf8'), lines(entry(1)));
 });
 
 test('a log rotated or shortened under a launch fails its reads and its seal, however long the new file is', async (t) => {

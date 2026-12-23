@@ -108,19 +108,18 @@ export function listeningPort(line) {
     ? entry.port : null;
 }
 
-// How much of a log one read asks for.
-const READ_BYTES = 256 * 1024;
-
-// The bytes of the open file `handle` from `from` to its end. One read may give
-// fewer bytes than it asked for, so only a read that gives none is the end.
-export async function readToEnd(handle, from) {
-  const parts = [];
-  for (let at = from; ;) {
-    const { buffer, bytesRead } = await handle.read(Buffer.alloc(READ_BYTES), 0, READ_BYTES, at);
-    if (bytesRead === 0) return Buffer.concat(parts);
-    parts.push(buffer.subarray(0, bytesRead));
-    at += bytesRead;
+// The bytes of the open file `handle` from `from` up to `to`, fewer only when
+// the file ends before `to`. One read may give fewer bytes than it asked for,
+// so the range is read until it is full or a read gives none.
+export async function readRange(handle, from, to) {
+  const bytes = Buffer.alloc(Math.max(0, to - from));
+  let filled = 0;
+  while (filled < bytes.length) {
+    const { bytesRead } = await handle.read(bytes, filled, bytes.length - filled, from + filled);
+    if (bytesRead === 0) break;
+    filled += bytesRead;
   }
+  return bytes.subarray(0, filled);
 }
 
 // The log through the real file system: its size (0 while it does not exist)
@@ -143,7 +142,7 @@ export const logFiles = {
       throw error;
     }
     try {
-      return await readToEnd(handle, from);
+      return await readRange(handle, from, (await handle.stat()).size);
     } finally {
       await handle.close();
     }

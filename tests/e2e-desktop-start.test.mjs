@@ -11,11 +11,13 @@ import { anInstanceOf, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 import { fakeTimers } from './support/timers.ts';
 import { trackedWorks } from './support/tracked.ts';
+import { SECOND_MS } from '../shared/units.ts';
 
 const READY = { ready: true }, SPLASH = {};
 let shownErrors = 0;
 const failed = () => ({ error: `error ${++shownErrors}` });
-const POLLS = 1000;
+// Longer than a few polls of the screen take.
+const A_WHILE_MS = SECOND_MS;
 
 // A start on a screen that shows `showing` and, after each click, the next of
 // `after`. `clicks` are the errors clicked, and `answer` gives a click's answer
@@ -53,7 +55,7 @@ test('a start that is ready clicks nothing', async () => {
 
 test('the last retry\'s success is a success', async () => {
   const { start, timers, screen, errors } = setup({ showing: failed(), after: [failed(), failed(), READY] });
-  await timers.jump(POLLS);
+  await timers.jump(A_WHILE_MS);
   await start;
   assert.equal(screen.clicks.length, 3);
   assert.deepEqual(spent(errors), [[1, true], [2, true], [3, true]]);
@@ -62,7 +64,7 @@ test('the last retry\'s success is a success', async () => {
 test('an error after the last retry fails the start, after exactly the allowed clicks', async () => {
   const { start, timers, screen, errors } = setup({ showing: failed(), after: [failed(), failed(), failed()] });
   const rejected = assert.rejects(start, sameAs(anInstanceOf(AppNotReady, { launch: 2, retries: 3 })));
-  await timers.jump(POLLS);
+  await timers.jump(A_WHILE_MS);
   await rejected;
   assert.equal(screen.clicks.length, 3);
   assert.deepEqual(spent(errors), [[1, true], [2, true], [3, true], [4, false]]);
@@ -71,7 +73,7 @@ test('an error after the last retry fails the start, after exactly the allowed c
 test('an error that stays after its retry is one error, until the start itself ends', async () => {
   const drained = drainer();
   const { controller, timers, screen, errors, outcome } = setup({ showing: failed() });
-  await timers.jump(90_000);
+  await timers.jump(90 * SECOND_MS);
   await drained();
   assert.deepEqual([outcome.settled, screen.clicks.length], [false, 1]);
   const deadline = new Error('the start\'s limit');
@@ -84,10 +86,10 @@ test('an error that stays after its retry is one error, until the start itself e
 test('an error that left and came back is a new one, though it has the same name', async () => {
   const again = failed();
   const { start, timers, screen } = setup({ showing: again, after: [SPLASH, READY] });
-  await timers.jump(POLLS);
+  await timers.jump(A_WHILE_MS);
   assert.equal(screen.clicks.length, 1);
   screen.now = again;
-  await timers.jump(POLLS);
+  await timers.jump(A_WHILE_MS);
   await start;
   assert.deepEqual(screen.clicks, [again.error, again.error]);
 });
@@ -97,7 +99,7 @@ test('an error replaced or gone before the click is not clicked and spends no re
   const swap = [() => other, () => READY];
   const { start, timers, screen, errors } = setup({ showing: failed(), after: [SPLASH],
     diagnose: async () => { screen.now = swap.shift()?.() ?? screen.now; return {}; } });
-  await timers.jump(POLLS);
+  await timers.jump(A_WHILE_MS);
   await start;
   assert.deepEqual(screen.clicks, []);
   assert.deepEqual(spent(errors), [[1, false], [2, false]]);
@@ -109,16 +111,35 @@ test('an error after the last retry fails the start only if it is still shown on
     const shot = held(cleanupScope(t));
     const { start, timers, screen, errors, outcome } = setup({ showing: failed(), after: [failed(), failed(), failed()],
       diagnose: (error, { attempt }) => attempt === 4 ? shot.promise : {} });
-    await timers.jump(POLLS);
+    await timers.jump(A_WHILE_MS);
     await drained();
     assert.deepEqual([errors.length, outcome.settled], [4, false]);
     screen.now = later;
     shot.resolve({});
     await drained();
     screen.now = READY;
-    await timers.jump(POLLS);
+    await timers.jump(A_WHILE_MS);
     await start;
     assert.deepEqual([screen.clicks.length, errors.length], [3, 4]);
+  }
+});
+
+test('a screen seen ready once an error is recorded ends the start there, before the last retry and after it', async () => {
+  for (const [at, after] of [[1, []], [4, [failed(), failed(), failed()]]]) {
+    let seenReady = 0;
+    const { start, timers, screen, errors } = setup({ showing: failed(), after,
+      diagnose: async (error, { attempt }) => { if (attempt === at) screen.now = READY; return {}; } });
+    const { look } = screen;
+    screen.look = async (...args) => {
+      const now = await look(...args);
+      if (now.ready) seenReady += 1;
+      assert(seenReady <= 1, 'the ready screen was looked at again');
+      return now;
+    };
+    await timers.jump(A_WHILE_MS);
+    await start;
+    assert.equal(seenReady, 1);
+    assert.deepEqual([screen.clicks.length, errors.length, errors.at(-1).clicked], [at - 1, at, false]);
   }
 });
 
@@ -137,7 +158,7 @@ test('a start that ends while an error is recorded, the last one too, or while a
     const shot = held(cleanupScope(t));
     const { controller, timers, screen, errors, outcome } = setup({ showing: failed(), after: [failed(), failed(), failed()],
       diagnose: (error, { attempt }) => attempt === at ? shot.promise : {} });
-    await timers.jump(POLLS);
+    await timers.jump(A_WHILE_MS);
     await drained();
     const deadline = new Error('the start\'s limit');
     controller.abort(deadline);

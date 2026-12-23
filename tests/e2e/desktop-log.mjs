@@ -4,12 +4,12 @@
 // plugin wrote while stopping too.
 import { randomUUID } from 'node:crypto';
 import { appendFile, open } from 'node:fs/promises';
-import { logFiles, readToEnd } from '../simulation/daemon.mjs';
+import { logFiles, readRange } from '../simulation/daemon.mjs';
 import { pluginLogEntries, wholeLog } from './common.mjs';
 
 // A launch's part of the log cannot be shown whole, for one `reason`:
 // - `origin`: the file no longer holds the launch's boundary, as after a rotation;
-// - `shortened`: the file ends before bytes already read from it;
+// - `shortened`: the file ends before bytes it was seen to hold;
 // - `unfinished`: the stopped launch's last line never ended;
 // - `malformed`: an entry of the plugin lacks what a plugin log entry holds;
 // - `silent`: the plugin wrote nothing, though each load writes a line;
@@ -36,15 +36,17 @@ const recorded = ({ sequence, stream, message, pid }) => Number.isInteger(sequen
 export function desktopLog(path, { openFile = open } = {}) {
   const launches = [];
   const unsealed = () => launches.find(launch => launch.entries === null);
-  // The bytes of `launch` from `from` to the end, read from a file that still
-  // holds its boundary; one handle serves both, so a file put in its place cannot.
-  async function read({ number, boundary, at }, from) {
+  // The bytes of `launch` from `from` to the end the file has now, read from a
+  // file that still holds its boundary; one handle serves both, so a file put in
+  // its place cannot.
+  async function read({ number, boundary, at, origin }, from) {
     const handle = await openFile(path, 'r');
     try {
-      const part = await readToEnd(handle, at);
-      if (!part.subarray(0, boundary.length).equals(boundary)) throw new DesktopLogLost(number, 'origin');
-      if (at + part.length < from) throw new DesktopLogLost(number, 'shortened');
-      return part.subarray(from - at);
+      const { size } = await handle.stat();
+      if (!(await readRange(handle, at, origin)).equals(boundary)) throw new DesktopLogLost(number, 'origin');
+      const part = await readRange(handle, from, size);
+      if (from + part.length !== size) throw new DesktopLogLost(number, 'shortened');
+      return part;
     } finally {
       await handle.close();
     }
