@@ -6,6 +6,7 @@ import { knownBlockedReason, knownSkipCause, operationPending, operationRowStatu
   type BlockedReason, type CommandResult, type CompactReason, type CompactResult, type CompactTarget, type Row } from "../shared/rpc";
 import { OBSERVER_FAULT, observerFaulted, targetOf, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
   type StoredOperation } from "./model";
+import { createObservedReplies, type ObservedTurn } from "./observed-replies";
 import { createOperationWorker, leftoverRetirement, recoverOperations, inputFingerprint, mayHaveSent,
   publicOperation, sameActivity, syncJobs } from "./operations";
 import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "./policy";
@@ -57,54 +58,6 @@ export type ObservationScope =
   | { kind: "agent"; agentId: string }
   | { kind: "periodic" }
   | { kind: "full" };
-
-// Native activity keys are `${launchId}:${generation}:${revision}`.
-function splitActivityKey(key: string) {
-  const at = key.lastIndexOf(":");
-  return at < 0
-    ? { epoch: key, revision: Number.NaN }
-    : { epoch: key.slice(0, at), revision: Number(key.slice(at + 1)) };
-}
-
-// Observations are read outside the state transaction, so they can commit out of order.
-function staleActivity(prior: string | undefined, next: string | undefined) {
-  if (!prior || !next) return false;
-  const before = splitActivityKey(prior), after = splitActivityKey(next);
-  return before.epoch === after.epoch &&
-    Number.isFinite(before.revision) && Number.isFinite(after.revision) &&
-    after.revision < before.revision;
-}
-
-// Apply one finished native turn to the state in memory. Returns whether the
-// state changed; the caller decides when to persist it.
-function applyObservation(state: State, agent: Observation, endedAt: number) {
-  const prior = state.jobs.find((job) => job.agentId === agent.agentId);
-  if (
-    !agent.eligible ||
-    !agent.idle ||
-    !agent.revision ||
-    Date.parse(agent.revision) > endedAt ||
-    // Background notifications start native turns without a new host
-    // message, so native activity identifies work when it is available.
-    (agent.activityKey
-      ? prior?.activityKey === agent.activityKey ||
-        staleActivity(prior?.activityKey, agent.activityKey)
-      : prior?.revision === agent.revision)
-  )
-    return false;
-  state.jobs = state.jobs.filter((job) => job.agentId !== agent.agentId);
-  state.jobs.push({
-    agentId: agent.agentId,
-    revision: agent.revision,
-    endedAt,
-    ...(agent.activityKey ? { activityKey: agent.activityKey } : {}),
-    ...(agent.sessionId ? { sessionId: agent.sessionId } : {}),
-    status: "scheduled",
-    detail:
-      "Idle delay measured from observed Claude turn end",
-  });
-  return true;
-}
 
 export function createScheduler(options: {
   store: StateStore;
@@ -200,22 +153,7 @@ export function createScheduler(options: {
       error => report("state", error));
   };
   let nextFullScanAt = -Infinity;
-  // Reads run outside the state transaction, so order observations by when they
-  // were read: the newest read wins per conversation. A restart clears this
-  // because no read survives one.
-  let reads = 0;
-  const latestRead = new Map<string, number>();
-  const freshRead = (agentId: string, seq?: number) => {
-    if (seq === undefined) return true;
-    if (seq < (latestRead.get(agentId) ?? 0)) return false;
-    latestRead.set(agentId, seq);
-    return true;
-  };
-  // A successful read fences older reads of the same conversation even when it
-  // saw no finished reply.
-  const fence = (agentId: string, seq: number) => {
-    if (seq > (latestRead.get(agentId) ?? 0)) latestRead.set(agentId, seq);
-  };
+  const observed = createObservedReplies();
   // What a pass's own failures are logged under.
   const OBSERVATION = "observation";
   type Plan = { full: boolean; attention: boolean; agentIds: Set<string> };
@@ -223,15 +161,10 @@ export function createScheduler(options: {
   type Flight = { group: ReturnType<typeof createGroup>; startedAt: number };
   let flight: Flight | null = null;
   let queuedPass: { plan: Plan; promise: Promise<void> } | null = null;
-  const observedTurns = (entries: ReadonlyArray<{ agent: Observation; endedAt: number; seq?: number }>) =>
+  const observedTurns = (entries: readonly ObservedTurn[]) =>
     serialize(async () => {
       const state = await store.read();
-      let changed = false;
-      for (const { agent, endedAt, seq } of entries) {
-        if (!freshRead(agent.agentId, seq)) continue;
-        if (applyObservation(state, agent, endedAt)) changed = true;
-      }
-      if (changed) await store.write(state);
+      if (observed.apply(state, entries)) await store.write(state);
     });
   function planFor(scope: ObservationScope): Plan {
     const plan = newPlan();
@@ -298,7 +231,7 @@ export function createScheduler(options: {
     };
   }
   async function runPlan(plan: Plan, group: ReturnType<typeof createGroup>) {
-    const seq = ++reads;
+    const finish = observed.beginPass();
     // Each conversation's read is bounded on its own, so one conversation's
     // timeout does not hide another's result.
     const collection = collector(() => INSPECT_TIMEOUT_MS, OBSERVATION);
@@ -333,10 +266,7 @@ export function createScheduler(options: {
     for (const failure of failures) report(OBSERVATION, failure);
     // Only a successful listing records anything.
     if (!listed) return;
-    for (const agent of agents) fence(agent.agentId, seq);
-    const entries = agents.flatMap(agent =>
-      agent.activityKey && agent.observedEndedAt != null
-        ? [{ agent, endedAt: agent.observedEndedAt, seq }] : []);
+    const entries = finish(agents);
     if (entries.length) await observedTurns(entries);
   }
   // One pass holds the conversation reads it started, and any raw host work
@@ -766,19 +696,15 @@ export function createScheduler(options: {
   // the queue so one slow conversation cannot delay another's state changes.
   // A status read also records the reply it sees, in its own transaction.
   async function session(agentId: string) {
-    const seq = ++reads;
+    const finish = observed.beginStatus(agentId);
     const [state, config, agent] = await waitAll([
       readState(),
       settings(),
       refresh(agentId),
     ]);
-    if (agent) fence(agentId, seq);
-    let recorded = false;
-    if (agent?.activityKey && agent.observedEndedAt != null) {
-      await observedTurns([{ agent, endedAt: agent.observedEndedAt, seq }]);
-      recorded = true;
-    }
-    const current = recorded ? await serialize(() => store.read()) : state;
+    const entries = finish(agent);
+    if (entries.length) await observedTurns(entries);
+    const current = entries.length ? await serialize(() => store.read()) : state;
     return rowOf(agent, current, config);
   }
   // The row a screen shows for a conversation: none for one that cannot be
