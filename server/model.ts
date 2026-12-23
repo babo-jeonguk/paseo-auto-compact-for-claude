@@ -53,6 +53,10 @@ export const JobSchema = z.object({
   sessionId: z.string().optional(),
 });
 export type Job = z.infer<typeof JobSchema>;
+// A reservation that has ended: the due pass no longer inspects or sends for it.
+export function terminal(job: Job): boolean {
+  return ["expired", "skipped", "completed", "failed", "unknown"].includes(job.status);
+}
 export const NativeOperationSchema = z.object({ id: z.string(), launchId: z.string(), generation: z.string(),
   sessionId: z.string().nullable(), revision: z.number().int(),
   // Which preparation of the native request was sent against; absent from
