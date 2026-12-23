@@ -39,9 +39,22 @@ function pinnedCommand(entries: ReadonlyArray<{ turnId?: string | null; item: Ti
 const LOST_VIEW = new Set(["subscription_restored", "replacement", "rewind", "error"]);
 const RECOVERED = "Recovered matching native completion and command boundary";
 const SESSION_CHANGED: CompactOutcome = { status: "failed", reason: "session_changed", detail: "Claude session changed during compaction" };
+const TURN_FAILED: CompactOutcome = { status: "failed", reason: "compaction_failed", detail: "Compact turn failed or was cancelled; no automatic retry" };
 const UNCONFIRMED: CompactOutcome = { status: "unknown", reason: "unconfirmed", detail: "Compaction completion unconfirmed; no automatic retry" };
-const sessionChanged = (current: string | null | undefined, prepared: string | null) =>
-  !!current && !!prepared && current !== prepared;
+type SessionState = "same" | "changed" | "unknown";
+const sessionOf = (current: string | null | undefined, prepared: string | null): SessionState =>
+  current && prepared ? (current === prepared ? "same" : "changed") : "unknown";
+// A native record counts only when it is dated by the observation deadline.
+const inTime = (record: CompactOutcome | null, at: number, deadline: number) => at <= deadline ? record : null;
+// How live observation and recovery both read the evidence. What fails an
+// attempt, in this order: Claude's own failure, the command turn's, and a
+// changed session. An unknown native record settles nothing here.
+const failureOf = (native: CompactOutcome | null, turnFailed: boolean, session: SessionState): CompactOutcome | null =>
+  native?.status === "failed" ? native : turnFailed ? TURN_FAILED : session === "changed" ? SESSION_CHANGED : null;
+// What completes it: Claude's completion, the command's own boundary and the
+// same session, all three.
+const completes = (native: CompactOutcome | null, boundary: boolean, session: SessionState) =>
+  native?.status === "completed" && boundary && session === "same";
 // Unchanged evidence is still checkpointed this often, as a sign of progress.
 export const CHECKPOINT_INTERVAL_MS = 5 * SECOND_MS;
 // After a lost live view, one history page per second is enough to check for
@@ -197,28 +210,37 @@ export function createGateway(options: {
       const readTimeline = () => read(() => history(operation.agentId, operation.id, prepared.sessionId));
       const timelineRead = api ? readTimeline() : null;
       const receipt = await receiptRead;
-      const native = receipt && receipt.observedAt <= deadlineOf(operation) ? receipt : null;
-      if (native?.status === "failed") return native;
+      const native = receipt && inTime(receipt, receipt.observedAt, deadlineOf(operation));
+      const refused = failureOf(native, false, "unknown");
+      if (refused) return refused;
       const completed = native?.status === "completed";
       // The host can attach while the receipt is being read. A success also
       // needs a refetch now, since a rewind may have retired an earlier boundary.
       const latestRead = api && (!timelineRead || completed) ? readTimeline() : null;
-      if ((await timelineRead)?.changedSession) return SESSION_CHANGED;
+      if ((await timelineRead)?.session === "changed") return SESSION_CHANGED;
       const page = await latestRead;
-      if (page?.changedSession) return SESSION_CHANGED;
+      if (page?.session === "changed") return SESSION_CHANGED;
       if (!completed || !page) return null;
       // Older hosts can lose message and turn IDs on restart. Hosts that
       // expose retirements persist those IDs, so recovery requires fresh proof.
-      if (page.command?.boundary || (!page.hasRetirements && evidence.boundary && evidence.turnId))
-        return { status: "completed", reason: "completed", detail: RECOVERED };
-      return null;
+      const boundary = !!page.command?.boundary || (!page.hasRetirements && !!evidence.boundary && !!evidence.turnId);
+      if (!boundary) return null;
+      // A page that names no session does not show it is the prepared one; the
+      // conversation itself does.
+      let session: SessionState = page.session;
+      if (session === "unknown") {
+        const current = await read(() => answered(requireApi().agents.ref(operation.agentId).refresh()));
+        session = sessionOf(current?.agent.persistence?.sessionId, prepared.sessionId);
+      }
+      return failureOf(native, false, session) ??
+        (completes(native, boundary, session) ? { status: "completed", reason: "completed", detail: RECOVERED } : null);
     },
   };
   const history = async (agentId: string, operationId: string, preparedSession: string | null) => {
     const page = await answered(requireApi().agents.ref(agentId).timeline.refetch({ limit: 200 }));
     return {
       command: pinnedCommand(page.entries, operationId),
-      changedSession: sessionChanged(page.agent?.persistence?.sessionId, preparedSession),
+      session: sessionOf(page.agent?.persistence?.sessionId, preparedSession),
       hasRetirements: Array.isArray(page.retirements),
     };
   };
@@ -235,6 +257,9 @@ export function createGateway(options: {
     const live = options.timeoutMs ?? LIVE_OBSERVATION_MS;
     const sendBy = execution.sendBy;
     let liveUntil: number | null = null;
+    // The observation deadline of the marked record, as the worker's own
+    // transaction computed it.
+    let observeBy: number;
     const remaining = () => liveUntil === null ? sendBy - now() : liveUntil - timers.now();
     const wait = <T>(work: Promise<T>) => bounded(work, remaining(), timers, execution.fault, stopping.signal);
     const read = <T>(work: Promise<T>) => readWithin(work, remaining(), timers, execution.fault, stopping.signal);
@@ -293,10 +318,7 @@ export function createGateway(options: {
       if (event.outcome.kind !== "completed") failedTurns.add(event.turnId);
       return commandTurns.has(event.turnId);
     };
-    const turnFailure = (): CompactOutcome | undefined => {
-      if (Array.from(commandTurns).some(turnId => failedTurns.has(turnId)))
-        return { status: "failed", reason: "compaction_failed", detail: "Compact turn failed or was cancelled; no automatic retry" };
-    };
+    const turnFailed = () => Array.from(commandTurns).some(turnId => failedTurns.has(turnId));
     let boundaryCheckpointIssued = false;
     let saved = "", lastCheckpoint = -Infinity;
     // The evidence both saves carry: what this attempt has found so far, with
@@ -391,7 +413,7 @@ export function createGateway(options: {
       const value = attemptEvidence();
       const admission = new AbortController();
       try {
-        await bounded(execution.dispatch(value, admission.signal), MARKER_SAVE_TIMEOUT_MS, timers,
+        observeBy = await bounded(execution.dispatch(value, admission.signal), MARKER_SAVE_TIMEOUT_MS, timers,
           execution.fault, stopping.signal);
       } finally {
         admission.abort();
@@ -422,27 +444,30 @@ export function createGateway(options: {
         .catch(keep);
       while (currentWorker()) {
         await checkpoint();
-        const native = await observe(observer.receipt(agentId, nativeEvidence)) ??
-          await observe(observer.result(agentId, operation));
-        if (native?.status === "failed") return native;
-        const knownFailure = turnFailure();
-        if (knownFailure) return knownFailure;
+        // A receipt carries its time, and one recorded too late is not replaced
+        // by the ledger, which carries none: a ledger result is as old as its read.
+        const receipt = await observe(observer.receipt(agentId, nativeEvidence));
+        const native = receipt ? inTime(receipt, receipt.observedAt, observeBy)
+          : inTime(await observe(observer.result(agentId, operation)), now(), observeBy);
+        const known = failureOf(native, turnFailed(), "unknown");
+        if (known) return known;
         const refetchAt = timers.now();
         if (losses && refetchAt - lastRefetch >= HISTORY_REFETCH_INTERVAL_MS) {
           lastRefetch = refetchAt;
           const at = losses;
+          let session: SessionState = "unknown";
           const page = await observe(history(agentId, id, sessionId));
           if (page) {
             // The request ID identifies its turn even on a page superseded during the read.
             if (page.command) commandTurns.add(page.command.turnId);
             // Only a current page describes the active boundary and session.
             if (losses === at) {
-              if (page.changedSession) return SESSION_CHANGED;
+              session = page.session;
               pinned = page.command;
             }
           }
-          const attributedFailure = turnFailure();
-          if (attributedFailure) return attributedFailure;
+          const shown = failureOf(native, turnFailed(), session);
+          if (shown) return shown;
         }
         if (!losses && native?.status === "unknown") return native;
         if (proof().boundary && native?.status === "completed") {
@@ -455,28 +480,33 @@ export function createGateway(options: {
             return observation;
           });
           const after = await wait(refreshed);
-          if (sessionChanged(after?.sessionId, sessionId)) return SESSION_CHANGED;
-          if (after?.sessionId && after.sessionId === sessionId) {
+          const session = sessionOf(after?.sessionId, sessionId);
+          const verified = failureOf(native, turnFailed(), session);
+          if (verified) return verified;
+          if (session === "same") {
             await checkpoint(true);
-            const finalFailure = turnFailure();
-            if (finalFailure) return finalFailure;
-            if (!currentWorker())
+            const final = failureOf(native, turnFailed(), session);
+            if (final) return final;
+            // The deadline dates the evidence, not its verification: only a stop
+            // or the used-up budget ends this.
+            if (stopped || remaining() <= 0)
               return { status: "unknown", reason: "unconfirmed", detail: "Worker stopped during completion verification; no automatic retry" };
             // A view lost during verification voids the proof read before it; the
             // next poll proves the command's turn and boundary again from history.
-            if (losses === at) return { status: "completed", reason: "completed", detail: "Compaction completed in the same Claude session" };
+            if (losses === at && completes(native, proof().boundary, session))
+              return { status: "completed", reason: "completed", detail: "Compaction completed in the same Claude session" };
           }
         }
         // The next check, or the deadline if it comes first; the loop then ends.
         await pause(Math.min(options.pollMs ?? EVIDENCE_POLL_MS, remaining()), timers, stopping.signal);
       }
-      return turnFailure() ?? UNCONFIRMED;
+      return turnFailed() ? TURN_FAILED : UNCONFIRMED;
     } catch (error) {
       // The marker exists, so the outcome is at least unknown; the failure is
       // still the attempt's fault unless it is a wait's own end.
       if (sent) {
         if (!(error instanceof DeadlineExceeded || error instanceof Stopped)) execution.fault(error);
-        return turnFailure() ?? UNCONFIRMED;
+        return turnFailed() ? TURN_FAILED : UNCONFIRMED;
       }
       // Before sending, refusals and faults alike are the worker's to classify.
       throw error;
