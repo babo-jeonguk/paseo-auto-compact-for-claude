@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import { ApprovalStuck, UnexpectedApproval, connectAndroidConversation } from './e2e/android-conversation.mjs';
 import { AppCrashed, allNodes, nodeById, pillOf, uiTree } from './e2e/android-ui.mjs';
 import { CommandFailed } from './simulation/process-tree.mjs';
@@ -16,9 +17,13 @@ import { trackedWorks } from './support/tracked.ts';
 import { PILL_TITLE } from '../client/controls.ts';
 
 const S = 1000;
-// How long a read of the screen takes here, and how much later the next one ends at most.
+// How long a read of the screen takes here, and how long after one the next ends.
 const READ = S;
 const NEXT_READ = READ + 150;
+// A limit of `ms`, as the two reads around it see it: [when the next read ends,
+// when the limit takes effect], both from where it counts. A read that ends a
+// millisecond early leaves it to the read after.
+const edges = ms => [[ms, ms], [ms - 1, ms - 1 + NEXT_READ]];
 const dump = name => readFile(new URL(`fixtures/android/${name}.xml`, import.meta.url), 'utf8');
 const node = (attributes, children = '') => `<node ${Object.entries(attributes).map(([name, value]) => `${name}="${value}"`).join(' ')}>${children}</node>`;
 const app = (id, more) => node({ package: 'sh.paseo', class: 'c', 'resource-id': id, ...more });
@@ -43,49 +48,53 @@ const SCREENS = {
   oldDrawer: await dump('paseo-0.16.2-drawer'),
   conversation: await dump('paseo-0.16.2-conversation'),
   systemUiStalled: await dump('system-ui-not-responding'),
+  stalledOverSheet: sheet + await dump('system-ui-not-responding'),
   crashed: await dump('paseo-crashed'),
 };
 const subject = { plugin: 'auto-compact-for-claude', host: 'srv_BBLsqN179e6i' };
 const ROW = 'sidebar-workspace-row-srv_m323b0faaNue:wks_81643649eb3d7595';
 const OLD_ROW = 'sidebar-workspace-row-srv_soDGYzAacNbU:wks_56928229fae3784b';
 const ALLOW = 'tap plugin-execution-approval-allow';
-const FORM = ['launch', 'tap Direct connection', 'tap Host', 'clear', 'type 127.0.0.1', 'tap Port', 'clear', 'type 6767', 'tap Connect'];
+const FORM = ['launch', 'tap Direct connection', 'tap Host field', 'clear', 'type 127.0.0.1', 'tap Port field', 'clear', 'type 6767', 'tap Connect'];
 const accepted = { launch: 'connect', pluginId: subject.plugin, serverId: subject.host, outcome: 'tap-accepted' };
 const cleared = { ...accepted, outcome: 'sheet-cleared' };
 const refused = () => new CommandFailed('adb shell', { code: 1, signal: null, stdout: '', stderr: 'error: device offline' });
 
 // The one name of each command the flow may send; any other argv fails the test.
-const COMMANDS = {
-  'shell monkey -p sh.paseo -c android.intent.category.LAUNCHER 1': 'launch',
-  'shell input keyevent KEYCODE_BACK': 'back',
-  [`shell input keyevent KEYCODE_MOVE_END${' KEYCODE_DEL'.repeat(24)}`]: 'clear',
-};
+const DUMP = ['exec-out', 'uiautomator', 'dump', '/dev/tty'];
+const COMMANDS = [
+  ['launch', ['shell', 'monkey', '-p', 'sh.paseo', '-c', 'android.intent.category.LAUNCHER', '1']],
+  ['back', ['shell', 'input', 'keyevent', 'KEYCODE_BACK']],
+  ['clear', ['shell', 'input', 'keyevent', 'KEYCODE_MOVE_END', ...Array(24).fill('KEYCODE_DEL')]],
+  ...['127.0.0.1', '6767'].map(value => [`type ${value}`, ['shell', 'input', 'text', value]]),
+];
 // A device that shows `device.screen` (a name in SCREENS, or a function that
 // gives one at each read) and names each command it is sent, with its time, in
 // `sent`. `device.on[name]` is what the command does: it may change the screen,
-// fail, or take its time.
+// fail, or take its time; `device.on.read` is the same for a read. `hold(at)`
+// makes the next read end at `at`.
 function setup({ expected = 'optional', row = ROW, afterConnect = 'conversation', asked = subject } = {}) {
   const timers = fakeTimers();
   const trail = { systemDialogs: [], pluginApprovals: [] };
   const sent = [];
-  let shown;
+  let shown, heldUntil = 0;
   const device = { screen: 'start', on: {
     'tap Direct connection': () => { device.screen = 'form'; },
     'tap Connect': () => { device.screen = afterConnect; },
   } };
   const nameOf = (args) => {
-    const line = args.join(' ');
-    if (COMMANDS[line]) return COMMANDS[line];
-    if (args[2] === 'text' && args.length === 4) return `type ${args[3]}`;
-    const at = line.match(/^shell input tap (\S+) (\S+)$/);
-    const target = at && [...allNodes(uiTree(shown))].find(({ x, y }) => String(x) === at[1] && String(y) === at[2]);
-    assert(target, `unexpected command: ${line}`);
-    return `tap ${target.resourceId || target.desc || target.text}`;
+    const known = COMMANDS.find(([, argv]) => isDeepStrictEqual(args, argv));
+    if (known) return known[0];
+    const target = [...allNodes(uiTree(shown))].find(({ x, y }) => isDeepStrictEqual(args, ['shell', 'input', 'tap', String(x), String(y)]));
+    assert(target, `unexpected command: ${JSON.stringify(args)}`);
+    return `tap ${target.resourceId || target.desc || target.text}${target.cls === 'android.widget.EditText' ? ' field' : ''}`;
   };
   const adb = async (args, { signal }) => {
     signal.throwIfAborted();
-    if (args.join(' ') === 'exec-out uiautomator dump /dev/tty') {
-      await pause(READ, { clock: timers, signal });
+    if (isDeepStrictEqual(args, DUMP)) {
+      await device.on.read?.(signal);
+      const ends = Math.max(timers.now() + READ, heldUntil);
+      await pause(ends - timers.now(), { clock: timers, signal });
       shown = SCREENS[typeof device.screen === 'function' ? device.screen() : device.screen];
       return shown;
     }
@@ -96,7 +105,8 @@ function setup({ expected = 'optional', row = ROW, afterConnect = 'conversation'
   };
   const notes = [];
   const owner = trackedWorks({ note: failure => { notes.push(failure); }, clock: timers });
-  const work = new AbortController();
+  // The connection's own signal, and that of every check after it.
+  const work = new AbortController(), check = new AbortController();
   // Moves time on until `promise` settles, and gives its failure, or null, and
   // when that was. No failure may be left for the run to report beside it.
   const end = async (promise) => {
@@ -109,14 +119,17 @@ function setup({ expected = 'optional', row = ROW, afterConnect = 'conversation'
   };
   const ended = async promise => (await end(promise)).failure;
   const connect = () => connectAndroidConversation({ adb, waits: { clock: timers, owner }, subject: asked, row, port: '6767', expected, trail }, work.signal);
-  return { timers, trail, sent, device, work, end, ended, connect, names: () => sent.map(([, name]) => name),
+  return { timers, trail, sent, device, work, check, end, ended, connect, names: () => sent.map(([, name]) => name),
     // Shows `screen` for `ms` and then what `next` gives.
     until: (ms, screen, next) => { const from = timers.now(); return () => (timers.now() - from < ms ? screen : next()); },
-    // The app connected with the conversation open, and what it was sent forgotten.
+    hold: (at) => { heldUntil = at; },
+    // The app connected with the conversation open, what it was sent forgotten,
+    // and the connection's signal over.
     async opened() {
       const connecting = connect();
       assert.equal(await ended(connecting), null);
       sent.length = 0;
+      work.abort(new Error('the connection is over'));
       return connecting;
     } };
 }
@@ -124,21 +137,26 @@ function setup({ expected = 'optional', row = ROW, afterConnect = 'conversation'
 const passed = (from, at, ms, reads = 1) => assert(at - from >= ms && at - from <= ms + reads * NEXT_READ, `${at - from} ms, not ${ms}`);
 
 test('the app connects through its form, and the conversation is open once its pill held for 8 seconds', async () => {
-  const f = setup();
-  let shownAt;
-  f.device.on['tap Connect'] = () => { f.device.screen = () => { shownAt ??= f.timers.now(); return 'conversation'; }; };
-  const { failure, at } = await f.end(f.connect());
-  assert.equal(failure, null);
-  assert.deepEqual(f.names(), FORM);
-  // The first read lets the app settle; the way to the conversation starts with the next.
-  passed(shownAt + READ, at, 8 * S);
-  assert.deepEqual(f.trail, { systemDialogs: [], pluginApprovals: [] });
+  for (const [readEnds, opens] of edges(8 * S)) {
+    const f = setup();
+    const reads = [];
+    // The first read lets the app settle; the way to the conversation starts with the next.
+    f.device.on['tap Connect'] = () => { f.device.screen = () => {
+      if (reads.push(f.timers.now()) === 2) f.hold(reads[1] + readEnds);
+      return 'conversation';
+    }; };
+    const { failure, at } = await f.end(f.connect());
+    assert.equal(failure, null);
+    assert.deepEqual(f.names(), FORM);
+    assert.equal(at - reads[1], opens);
+    assert.deepEqual(f.trail, { systemDialogs: [], pluginApprovals: [] });
+  }
 });
 
 test('a form field adb refuses to tap fails the connection: it is not tapped again', async () => {
   const f = setup();
   const failure = refused();
-  f.device.on['tap Host'] = () => { throw failure; };
+  f.device.on['tap Host field'] = () => { throw failure; };
   assert.equal(await f.ended(f.connect()), failure);
   assert.deepEqual(f.names(), FORM.slice(0, 3));
 });
@@ -177,13 +195,23 @@ test('a sheet for another plugin or another host is never allowed', async () => 
 });
 
 test('a sheet still up 20 seconds after it was first seen is a failed approval, tapped or not', async () => {
-  for (const [screen, allowed] of [['sheet', true], ['sheetNoButton', false]]) {
-    const f = setup({ afterConnect: screen });
-    const { failure, at } = await f.end(f.connect());
-    assertSame(failure, anInstanceOf(PluginApprovalError, { cause: anInstanceOf(ApprovalStuck, { allowed }) }));
-    passed(f.sent[FORM.length - 1][0] + READ, at, 20 * S);
-    assert.deepEqual(f.names(), allowed ? [...FORM, ALLOW] : FORM);
-    assert.deepEqual(f.trail.pluginApprovals, allowed ? [accepted] : []);
+  // Another app and an empty screen tell nothing about the sheet, so its time goes on behind them.
+  for (const [screens, allowed] of [[['sheet'], true], [['sheetNoButton'], false], [['sheetNoButton', 'otherApp', 'nothing', 'sheetNoButton'], false]]) {
+    for (const [readEnds, fails] of edges(20 * S)) {
+      const f = setup();
+      const left = [...screens];
+      let shownAt;
+      f.device.on['tap Connect'] = () => { f.device.screen = () => {
+        shownAt ??= f.timers.now();
+        if (left.length === 1) f.hold(shownAt + readEnds);
+        return left.length > 1 ? left.shift() : left[0];
+      }; };
+      const { failure, at } = await f.end(f.connect());
+      assertSame(failure, anInstanceOf(PluginApprovalError, { cause: anInstanceOf(ApprovalStuck, { allowed }) }));
+      assert.equal(at - shownAt, fails);
+      assert.deepEqual(f.names(), allowed ? [...FORM, ALLOW] : FORM);
+      assert.deepEqual(f.trail.pluginApprovals, allowed ? [accepted] : []);
+    }
   }
 });
 
@@ -231,17 +259,22 @@ test('a required approval that never comes fails the approval once the app conne
 });
 
 test('an app that may ask no approval is left alone for 30 seconds from when it connected, unless the pill shows', async () => {
-  const f = setup();
-  let at;
-  f.device.on['tap Connect'] = () => {
-    f.device.screen = f.until(50 * S, 'otherApp', () => { at ??= f.timers.now(); return 'newChat'; });
-  };
-  f.device.on['tap menu-button'] = () => { f.device.screen = 'conversation'; };
-  assert.equal(await f.ended(f.connect()), null);
-  const [tappedAt, name] = f.sent.at(-1);
-  assert.equal(name, 'tap menu-button');
-  // One read lets the app settle, and the next gives the way.
-  passed(at, tappedAt, 30 * S, 2);
+  for (const [readEnds, settles] of edges(30 * S)) {
+    const f = setup();
+    let at;
+    f.device.on['tap Connect'] = () => {
+      f.device.screen = f.until(50 * S, 'otherApp', () => {
+        if (at === undefined) f.hold((at = f.timers.now()) + readEnds);
+        return 'newChat';
+      });
+    };
+    f.device.on['tap menu-button'] = () => { f.device.screen = 'conversation'; };
+    assert.equal(await f.ended(f.connect()), null);
+    const [tappedAt, name] = f.sent.at(-1);
+    assert.equal(name, 'tap menu-button');
+    // One read lets the app settle, and the next gives the way.
+    assert.equal(tappedAt - at, settles + READ);
+  }
 });
 
 // From here on the app is opened again, which starts from whatever it shows.
@@ -249,7 +282,7 @@ async function reopen(options, screen, on = () => {}) {
   const f = setup(options);
   const phone = await f.opened();
   Object.assign(f.device.on, { launch: () => { f.device.screen = screen; } }, on(f));
-  return { ...f, reopening: phone.reopen(f.work.signal) };
+  return { ...f, reopening: phone.reopen(f.check.signal) };
 }
 
 test('the conversation is opened by its own row, and a drawer that stays is left before the row is tapped again', async () => {
@@ -260,8 +293,7 @@ test('the conversation is opened by its own row, and a drawer that stays is left
     assert.deepEqual(f.names(), ['launch', `tap ${row}`, leave, `tap ${row}`]);
     // The drawer has its time to settle after each.
     const [, first, second, third] = f.sent.map(([at]) => at);
-    passed(first + READ, second, 3 * S);
-    passed(second + READ, third, 3 * S);
+    assert.deepEqual([second - first, third - second], [3 * S + NEXT_READ, 3 * S + NEXT_READ]);
   }
   // Behind this drawer the conversation's header has the row's title, earlier on the screen.
   const tree = uiTree(SCREENS.drawer);
@@ -285,14 +317,19 @@ test('a move adb refuses is made again: only one the device took counts', async 
 });
 
 test('without the drawer the menu is opened, after a selected conversation had 30 seconds to show, and its drawer gets the row again', async () => {
-  let rows = 0;
-  const f = await reopen({}, 'newChat', f => ({
-    'tap menu-button': () => { f.device.screen = 'drawer'; },
-    [`tap ${ROW}`]: () => { f.device.screen = ++rows === 1 ? 'newChat' : 'conversation'; },
-  }));
-  assert.equal(await f.ended(f.reopening), null);
-  assert.deepEqual(f.names(), ['launch', 'tap menu-button', `tap ${ROW}`, 'tap menu-button', `tap ${ROW}`]);
-  passed(f.sent[2][0], f.sent[3][0], 30 * S);
+  for (const [readEnds, opens] of edges(30 * S)) {
+    let rows = 0;
+    const f = await reopen({}, 'newChat', f => ({
+      'tap menu-button': () => { f.device.screen = 'drawer'; },
+      [`tap ${ROW}`]: () => {
+        f.device.screen = ++rows === 1 ? 'newChat' : 'conversation';
+        if (rows === 1) f.hold(f.timers.now() + readEnds);
+      },
+    }));
+    assert.equal(await f.ended(f.reopening), null);
+    assert.deepEqual(f.names(), ['launch', 'tap menu-button', `tap ${ROW}`, 'tap menu-button', `tap ${ROW}`]);
+    assert.equal(f.sent[3][0] - f.sent[2][0], opens);
+  }
 });
 
 test('the pill has to hold for 8 seconds without a break: any other read starts it over', async () => {
@@ -326,6 +363,20 @@ test('another app in front is launched over every 20 seconds, also when a launch
   passed(f.sent[0][0], at, 180 * S);
 });
 
+test('an app another one took the front from is launched again once its launch had 20 seconds', async () => {
+  for (const [readEnds, launches] of edges(20 * S)) {
+    const f = await reopen({}, 'conversation', f => ({ launch: () => {
+      const at = f.timers.now();
+      // The pill lets the start settle; then another app takes the front.
+      f.device.screen = f.sent.length > 1 ? 'conversation'
+        : f.until(READ + 1, 'conversation', () => { f.hold(at + readEnds); return 'otherApp'; });
+    } }));
+    assert.equal(await f.ended(f.reopening), null);
+    assert.deepEqual(f.names(), ['launch', 'launch']);
+    assert.equal(f.sent[1][0] - f.sent[0][0], launches);
+  }
+});
+
 test('an app started again over another one is left alone until it settled, and knows nothing of the row tapped before', async () => {
   let launches = 0;
   const f = await reopen({}, 'drawer', f => ({
@@ -348,7 +399,7 @@ test('an empty screen is waited out, never launched over', async () => {
 
 test('an interrupt while the drawer settles ends the way there: nothing more is sent', async () => {
   const interrupt = new Error('interrupt');
-  const f = await reopen({}, 'drawer', f => ({ [`tap ${ROW}`]: () => { f.timers.setTimeout(() => { f.work.abort(interrupt); }, S); } }));
+  const f = await reopen({}, 'drawer', f => ({ [`tap ${ROW}`]: () => { f.timers.setTimeout(() => { f.check.abort(interrupt); }, S); } }));
   assert.equal(await f.ended(f.reopening), interrupt);
   assert.deepEqual(f.names(), ['launch', `tap ${ROW}`]);
 });
@@ -358,21 +409,68 @@ test('whatever a check looks for, a system dialog and a second sheet are answere
   const phone = await f.opened();
   const wait = 'tap android:id/aerr_wait';
   let waits = 0;
-  f.device.screen = 'systemUiStalled';
-  f.device.on[wait] = () => { if (++waits === 1) throw refused(); f.device.screen = 'sheet'; };
+  // The dialog lies over the sheet: it is answered first, and the sheet once it is gone.
+  f.device.screen = 'stalledOverSheet';
+  f.device.on[wait] = () => { assert.deepEqual(f.trail.pluginApprovals, []); if (++waits === 1) throw refused(); f.device.screen = 'sheet'; };
   f.device.on[ALLOW] = () => { f.device.screen = 'conversation'; };
-  const finding = phone.find(tree => pillOf(tree, PILL_TITLE), 'the pill', f.work.signal);
+  const finding = phone.find(tree => pillOf(tree, PILL_TITLE), 'the pill', f.check.signal);
   assert.equal(await f.ended(finding), null);
   assert.equal((await finding).label, 'Compact 43m', 'what the check picked');
   assert.deepEqual(f.names(), [wait, wait, ALLOW]);
   assert.deepEqual(f.trail, { systemDialogs: ['System UI isn\'t responding'], pluginApprovals: [cleared] });
 });
 
+test('a check that ends with a sheet up is that approval\'s failure, also once the sheet is out of sight', async () => {
+  for (const hidden of [false, true]) {
+    const f = setup();
+    const phone = await f.opened();
+    let reads = 0;
+    f.device.screen = () => (hidden && ++reads > 1 ? 'otherApp' : 'sheetNoButton');
+    assertSame(await f.ended(phone.find(() => true, 'the header', f.check.signal, 5 * S)),
+      anInstanceOf(PluginApprovalError, { cause: anInstanceOf(WaitTimedOut, { label: 'the header', timeout: 5 * S }) }));
+  }
+});
+
+test('each start keeps its own approval in the report, the last one also when its sheet stays', async () => {
+  const f = setup({ afterConnect: 'sheet' });
+  f.device.on[ALLOW] = () => { f.device.screen = 'conversation'; };
+  const phone = await f.opened();
+  f.device.on.launch = () => { f.device.screen = 'sheet'; };
+  f.device.on[ALLOW] = () => {};
+  assertSame(await f.ended(phone.reopen(f.check.signal)), anInstanceOf(PluginApprovalError, { cause: anInstanceOf(ApprovalStuck, { allowed: true }) }));
+  assert.deepEqual(f.trail.pluginApprovals, [cleared, { ...accepted, launch: 'reopen' }]);
+});
+
+test('what a wait sends is cut with the wait, and what a check sends itself only by the check', async () => {
+  const wait = 'tap android:id/aerr_wait';
+  for (const [screen, command, look] of [
+    ['conversation', 'read', (phone, signal) => phone.find(() => null, 'the header', signal)],
+    ['systemUiStalled', wait, (phone, signal) => phone.find(() => null, 'the header', signal)],
+    ['sheet', ALLOW, (phone, signal) => phone.find(() => null, 'the header', signal)],
+    ['newChat', 'tap menu-button', (phone, signal) => phone.reopen(signal)],
+    ['drawer', `tap ${ROW}`, (phone, signal) => phone.reopen(signal)],
+  ]) {
+    const f = setup();
+    const phone = await f.opened();
+    f.device.screen = screen;
+    f.device.on.launch = (signal) => { assert.equal(signal, f.check.signal); };
+    // The device never answers.
+    let given;
+    f.device.on[command] = (signal) => { given = signal; return new Promise((resolve, reject) => { signal.addEventListener('abort', () => { reject(signal.reason); }); }); };
+    assert.notEqual(await f.ended(look(phone, f.check.signal)), null, command);
+    assert.deepEqual([given.aborted, f.check.signal.aborted], [true, false], command);
+  }
+  const f = setup();
+  const phone = await f.opened();
+  f.device.on['tap menu-button'] = (signal) => { assert.equal(signal, f.check.signal); };
+  assert.equal(await f.ended(phone.tap(tree => nodeById(tree, 'menu-button'), 'the menu', f.check.signal)), null);
+});
+
 test('a crash of the app fails the check and stays on the screen', async () => {
   const f = setup();
   const phone = await f.opened();
   f.device.screen = 'crashed';
-  assertSame(await f.ended(phone.tap(() => assert.fail('nothing ordinary is shown'), 'the pill', f.work.signal)),
+  assertSame(await f.ended(phone.tap(() => assert.fail('nothing ordinary is shown'), 'the pill', f.check.signal)),
     anInstanceOf(AppCrashed, { title: 'Paseo keeps stopping' }));
   assert.deepEqual(f.names(), []);
   assert.deepEqual(f.trail.systemDialogs, []);
@@ -383,22 +481,22 @@ test('a wait ends at the check\'s own limit with the last refusal, and another f
   const phone = await f.opened();
   const failure = refused();
   f.device.screen = () => { throw failure; };
-  assertSame(await f.ended(phone.find(() => true, 'the header', f.work.signal, 5 * S)),
+  assertSame(await f.ended(phone.find(() => true, 'the header', f.check.signal, 5 * S)),
     anInstanceOf(WaitTimedOut, { label: 'the header', timeout: 5 * S, cause: failure }));
   f.device.screen = 'conversation';
-  assertSame(await f.ended(phone.find(() => null, 'the header', f.work.signal)), anInstanceOf(WaitTimedOut, { timeout: 120 * S }));
+  assertSame(await f.ended(phone.find(() => null, 'the header', f.check.signal)), anInstanceOf(WaitTimedOut, { timeout: 120 * S }));
   const other = new Error('spawn adb ENOENT');
   f.device.screen = () => { throw other; };
-  assert.equal(await f.ended(phone.find(() => true, 'the header', f.work.signal)), other);
+  assert.equal(await f.ended(phone.find(() => true, 'the header', f.check.signal)), other);
 });
 
 test('a control is tapped once: a tap adb refuses is the check\'s failure', async () => {
   const f = setup();
   const phone = await f.opened();
   const menu = tree => nodeById(tree, 'menu-button');
-  assert.equal(await f.ended(phone.tap(menu, 'the menu', f.work.signal)), null);
+  assert.equal(await f.ended(phone.tap(menu, 'the menu', f.check.signal)), null);
   const failure = refused();
   f.device.on['tap menu-button'] = () => { throw failure; };
-  assert.equal(await f.ended(phone.tap(menu, 'the menu', f.work.signal)), failure);
+  assert.equal(await f.ended(phone.tap(menu, 'the menu', f.check.signal)), failure);
   assert.deepEqual(f.names(), ['tap menu-button', 'tap menu-button']);
 });

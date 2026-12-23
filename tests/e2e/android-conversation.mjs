@@ -1,8 +1,8 @@
 // The run's conversation in the released Android app, driven through adb: the
 // app connects to the daemon, its plugin approval is answered, and the
-// conversation is reached and held open. Every read of the screen goes through
-// here, so whatever a check looks for, Android's own dialogs and Paseo's
-// approval sheet are answered first (docs/testing.md, "Android E2E").
+// conversation is reached and held open. Whatever a check looks for on the
+// screen, Android's own dialogs and Paseo's approval sheet are answered first
+// (docs/testing.md, "Android E2E").
 import { PILL_TITLE } from '../../client/controls.ts';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { WaitTimedOut, pause, waitFor } from '../simulation/scope.mjs';
@@ -174,8 +174,8 @@ const field = label => tree => [...allNodes(tree)].find(n => n.cls === 'android.
 //
 // A crash of the app is an AppCrashed, an approval that fails or is due when a
 // wait ends a PluginApprovalError, and any other wait that ends a WaitTimedOut.
-// Only a read, and a tap that answers or navigates, is tried again when adb
-// refuses; one a check asked for is not.
+// When adb refuses a command, a wait reads the screen again and goes on from
+// what it shows; a refused Allow and a tap a check asked for fail at once.
 export async function connectAndroidConversation({ adb, waits, subject, row, port, expected, trail }, connectSignal) {
   const { clock } = waits;
   // What is known of the app since it was last started; `launch` replaces it.
