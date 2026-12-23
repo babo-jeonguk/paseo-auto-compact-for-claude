@@ -45,7 +45,7 @@ const results = report => report.checks.map(({ name, result }) => [name, result]
 test('each check runs in order in its own scope, its detail and evidence are kept, and the report names every check', async (t) => {
   const released = [];
   const install = async () => assert.fail('no check installs here');
-  const { report, junit, lines, host } = await loop(t, {
+  const { report, junit, lines, host, reportDir } = await loop(t, {
     inventory: async () => ({ sources: { harness: HARNESS }, install }),
     setup: async (root, given) => {
       assert.equal(given.install, install);
@@ -74,13 +74,14 @@ test('each check runs in order in its own scope, its detail and evidence are kep
   assert.match(junit, /<testcase name="second"[^>]*><skipped message="not on this host"\/>/);
   assert.deepEqual(lines.slice(0, 4), ['RUN  first', 'PASS first', 'RUN  second', 'SKIP second']);
   assert.match(lines.at(-1), /^PASSED 2\/2;/);
+  assert.ok(lines.at(-1).includes(join(reportDir, 'report.json')));
   assert.deepEqual(host.exits, [0]);
 });
 
 test('the first failing check ends the list: the rest are not run, diagnose runs before the releases, and its own failure is kept beside', async (t) => {
   const order = [];
   const failure = new Error('the row never scheduled'), unreadable = new Error('the page is gone');
-  const { outcome, report, junit, lines, host } = await loop(t, {
+  const { outcome, report, junit, lines, host, reportDir } = await loop(t, {
     setup: async root => { root.add('daemon', () => { order.push('daemon stopped'); }); return {}; },
     diagnose: async (context, error) => { order.push(['diagnose', error === failure]); throw unreadable; },
     checks: [
@@ -97,9 +98,11 @@ test('the first failing check ends the list: the rest are not run, diagnose runs
   assert.equal(report.result, 'failed');
   assert.match(junit, /<testcase name="failing"[^>]*><failure>/);
   assert.match(junit, /<testcase name="after"[^>]*><skipped\/>/);
-  assert.ok(lines.some(line => line.startsWith('FAIL failing')));
+  assert.ok(lines.some(line => line.startsWith('FAIL failing') && line.includes(failure.message)));
   assert.ok(lines.every(line => !line.includes('    at ')), 'no stack on the screen');
-  assert.match(lines.at(-2), /^FAILED 0\/2;/, 'the next step follows');
+  assert.match(lines.at(-2), /^FAILED 0\/2;/);
+  assert.ok(lines.at(-2).includes(join(reportDir, 'report.json')));
+  assert.notEqual(lines.at(-1).trim(), '', 'the next step');
   assert.deepEqual(host.exits, [1]);
 });
 
@@ -121,7 +124,7 @@ test('a setup that fails after acquiring releases what it registered, keeps its 
   assert.ok(report.failures[0].error.includes(failure.message));
   assertSame(report.evidence.daemonStops, [{ start: 1, outcome: 'stopped' }]);
   assertSame(report.sources, { harness: HARNESS, package: { 'index.server.ts': 'aa' } }, 'what was staged before the failure');
-  assert.match(junit, /<testcase name="setup or cleanup"><failure>/);
+  assert.match(junit, /<testcase name="setup or cleanup"><failure>setup\b/);
 });
 
 test('no check starts once the run is interrupted, the first one included', async (t) => {

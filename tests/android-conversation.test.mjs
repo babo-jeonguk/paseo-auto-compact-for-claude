@@ -59,6 +59,8 @@ const FORM = ['launch', 'tap Direct connection', 'tap Host field', 'clear', 'typ
 const alertTitle = screen => nodeById(uiTree(SCREENS[screen]), 'android:id/alertTitle').text;
 const accepted = { launch: 'connect', pluginId: subject.plugin, serverId: subject.host, outcome: 'tap-accepted' };
 const cleared = { ...accepted, outcome: 'sheet-cleared' };
+// What a check here says it looks for.
+const LOOKED_FOR = 'looked-for';
 const refused = () => new CommandFailed('adb shell', { code: 1, signal: null, stdout: '', stderr: 'error: device offline' });
 
 // The one name of each command the flow may send; any other argv fails the test.
@@ -73,16 +75,13 @@ const COMMANDS = [
 // gives one at each read) and names each command it is sent, with its time, in
 // `sent`. `device.on[name]` is what the command does: it may change the screen,
 // fail, or take its time; `device.on.read` is the same for a read. `hold(at)`
-// makes the next read end at `at`. `history` has every screen read and command
-// with the approvals the report then held, repeats left out.
+// makes the next read end at `at`. `history` has every command and
+// screen read with the approvals the report then held, a repeated read left out.
 function setup({ expected = 'optional', row = ROW, afterConnect = 'conversation', asked = subject } = {}) {
   const timers = fakeTimers();
   const trail = { systemDialogs: [], pluginApprovals: [] };
   const sent = [], history = [];
-  const saw = (name) => {
-    const entry = [name, trail.pluginApprovals.map(({ launch, outcome }) => `${launch} ${outcome}`)];
-    if (!isDeepStrictEqual(entry, history.at(-1))) history.push(entry);
-  };
+  const saw = name => [name, structuredClone(trail.pluginApprovals)];
   let shown, heldUntil = 0;
   const device = { screen: 'start', on: {
     'tap Direct connection': () => { device.screen = 'form'; },
@@ -102,13 +101,14 @@ function setup({ expected = 'optional', row = ROW, afterConnect = 'conversation'
       const ends = Math.max(timers.now() + READ, heldUntil);
       await pause(ends - timers.now(), { clock: timers, signal });
       const screen = typeof device.screen === 'function' ? device.screen() : device.screen;
-      saw(screen);
+      const read = saw(screen);
+      if (!isDeepStrictEqual(read, history.at(-1))) history.push(read);
       shown = SCREENS[screen];
       return shown;
     }
     const name = nameOf(args);
     sent.push([timers.now(), name]);
-    saw(name);
+    history.push(saw(name));
     await device.on[name]?.(signal);
     return '';
   };
@@ -182,7 +182,8 @@ test('the report follows each start\'s own approval, and nothing but the answere
   f.device.on[ALLOW] = () => { show(['sheet', 3 * S], ['otherApp', 3 * S], ['nothing', 3 * S], ['conversation']); };
   const connecting = f.connect();
   assert.equal(await f.ended(connecting), null);
-  const connected = ['connect sheet-cleared'], tapped = ['connect tap-accepted'];
+  assert.deepEqual(f.names(), [...FORM, ALLOW]);
+  const connected = [cleared], tapped = [accepted];
   assert.deepEqual(f.history.slice(f.history.findIndex(([name]) => name === 'tap Connect') + 1), [
     ['conversation', []], ['sheetNoButton', []], ['conversation', []], ['sheetNoButton', []], ['sheet', []], [ALLOW, []],
     ['sheet', tapped], ['otherApp', tapped], ['nothing', tapped], ['conversation', tapped], ['conversation', connected],
@@ -191,15 +192,14 @@ test('the report follows each start\'s own approval, and nothing but the answere
   f.device.on.launch = () => { f.device.screen = 'sheet'; };
   f.history.length = 0;
   assert.equal(await f.ended(phone.reopen(f.check.signal)), null);
-  const again = [...connected, 'reopen tap-accepted'], reopened = [...connected, 'reopen sheet-cleared'];
+  const again = [cleared, { ...accepted, launch: 'reopen' }], reopened = [cleared, { ...cleared, launch: 'reopen' }];
   assert.deepEqual(f.history, [['launch', connected], ['sheet', connected], [ALLOW, connected],
     ['sheet', again], ['otherApp', again], ['nothing', again], ['conversation', again], ['conversation', reopened]]);
   // This time the sheet stays.
   f.device.on[ALLOW] = () => {};
   f.history.length = 0;
   assertSame(await f.ended(phone.reopen(f.check.signal)), anInstanceOf(PluginApprovalError, { cause: anInstanceOf(ApprovalStuck, { allowed: true }) }));
-  assert.deepEqual(f.history, [['launch', reopened], ['sheet', reopened], [ALLOW, reopened], ['sheet', [...reopened, 'reopen tap-accepted']]]);
-  assert.deepEqual(f.trail.pluginApprovals, [cleared, { ...cleared, launch: 'reopen' }, { ...accepted, launch: 'reopen' }]);
+  assert.deepEqual(f.history, [['launch', reopened], ['sheet', reopened], [ALLOW, reopened], ['sheet', [...reopened, { ...accepted, launch: 'reopen' }]]]);
 });
 
 test('a sheet is known by its IDs, and by the bare ID of a plugin or host without a name', async () => {
@@ -437,17 +437,17 @@ test('a check that ends with a sheet up is that approval\'s failure, also once t
     const phone = await f.opened();
     let reads = 0;
     f.device.screen = () => (hidden && ++reads > 1 ? 'otherApp' : 'sheetNoButton');
-    assertSame(await f.ended(phone.find(() => true, 'the header', f.check.signal, 5 * S)),
-      anInstanceOf(PluginApprovalError, { cause: anInstanceOf(WaitTimedOut, { timeout: 5 * S }) }));
+    assertSame(await f.ended(phone.find(() => true, LOOKED_FOR, f.check.signal, 5 * S)),
+      anInstanceOf(PluginApprovalError, { cause: anInstanceOf(WaitTimedOut, { label: LOOKED_FOR, timeout: 5 * S }) }));
   }
 });
 
 test('what a wait sends is cut with the wait, and what a check sends itself only by the check', async () => {
   const wait = 'tap android:id/aerr_wait';
   for (const [screen, command, look] of [
-    ['conversation', 'read', (phone, signal) => phone.find(() => null, 'the header', signal)],
-    ['systemUiStalled', wait, (phone, signal) => phone.find(() => null, 'the header', signal)],
-    ['sheet', ALLOW, (phone, signal) => phone.find(() => null, 'the header', signal)],
+    ['conversation', 'read', (phone, signal) => phone.find(() => null, LOOKED_FOR, signal)],
+    ['systemUiStalled', wait, (phone, signal) => phone.find(() => null, LOOKED_FOR, signal)],
+    ['sheet', ALLOW, (phone, signal) => phone.find(() => null, LOOKED_FOR, signal)],
     ['newChat', 'tap menu-button', (phone, signal) => phone.reopen(signal)],
     ['drawer', `tap ${ROW}`, (phone, signal) => phone.reopen(signal)],
   ]) {
@@ -482,13 +482,13 @@ test('a wait ends at the check\'s own limit with the last refusal, and another f
   const phone = await f.opened();
   const failure = refused();
   f.device.screen = () => { throw failure; };
-  assertSame(await f.ended(phone.find(() => true, 'the header', f.check.signal, 5 * S)),
-    anInstanceOf(WaitTimedOut, { timeout: 5 * S, cause: failure }));
+  assertSame(await f.ended(phone.find(() => true, LOOKED_FOR, f.check.signal, 5 * S)),
+    anInstanceOf(WaitTimedOut, { label: LOOKED_FOR, timeout: 5 * S, cause: failure }));
   f.device.screen = 'conversation';
-  assertSame(await f.ended(phone.find(() => null, 'the header', f.check.signal)), anInstanceOf(WaitTimedOut, { timeout: 120 * S }));
+  assertSame(await f.ended(phone.find(() => null, LOOKED_FOR, f.check.signal)), anInstanceOf(WaitTimedOut, { timeout: 120 * S }));
   const other = new Error('spawn adb ENOENT');
   f.device.screen = () => { throw other; };
-  assert.equal(await f.ended(phone.find(() => true, 'the header', f.check.signal)), other);
+  assert.equal(await f.ended(phone.find(() => true, LOOKED_FOR, f.check.signal)), other);
 });
 
 test('a control is tapped once: a tap adb refuses is the check\'s failure', async () => {
