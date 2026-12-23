@@ -32,8 +32,12 @@ const RELEASE_MS = 30 * SECOND_MS;
 // reports: every stop in a run at its own limit still fits, and a run that
 // cannot end still reports and exits.
 const TEARDOWN_MS = 5 * MINUTE_MS;
-// How long the leak check waits for a port to answer or refuse.
-const PORT_MS = 5 * SECOND_MS;
+// How long the leak check waits for a port to refuse, from its first dial. A
+// daemon that was killed can leave its listener accepting for a moment while
+// the OS takes the process apart. The worst delay forced on Windows was 2.3 s,
+// a real daemon's a few milliseconds. A process that outlives the run never
+// refuses, so a longer limit would only report it later.
+const PORT_RELEASE_MS = 5 * SECOND_MS;
 // How long the run waits, after its releases, for the work it owns to settle:
 // a model request or an approval still in flight ends within seconds once the
 // daemon and the browser are gone, so this bounds only work that hangs.
@@ -115,7 +119,7 @@ export class RunEndedHolding extends EndedHolding {
 }
 
 // What the leak check found still there once the run had ended: a port that
-// accepts, a process group that exists, or a child that has not exited.
+// still accepts at its limit, a process group that exists, or a child that has not exited.
 export class Leaked extends Error {
   name = "Leaked";
 
@@ -127,12 +131,13 @@ export class Leaked extends Error {
   }
 }
 
-// Both attempts connected the probe to itself, leaving the port's status unknown.
+// At the limit the probe was still connecting to itself, leaving the port's
+// status unknown.
 export class InconclusivePortProbe extends Error {
   name = "InconclusivePortProbe";
 
-  constructor(port, message = `Port ${port} could not be told apart from its own connection`) {
-    super(message);
+  constructor(port) {
+    super(`Port ${port} could not be told apart from its own connection`);
     this.port = port;
   }
 }
@@ -312,14 +317,10 @@ export async function listenLoopback(ports, server, what) {
 
 // One leak target's failure, or null when what it names is gone: a port that
 // refuses, a process group that no longer exists, a child that has exited.
-// The port's probe classifies its answer inside its work, so an answer that
-// comes after the probe's limit reaches the run as that work's own failure,
-// never as a pass.
 async function leakOf(run, proc, target, connect) {
   if ("port" in target) {
     try {
-      await bounded(`port ${target.port}`, signal => portRefuses({ port: target.port, what: target.what, connect, signal,
-        clock: run.clock, diagnostics: run.evidence.diagnostics }), { ms: PORT_MS, clock: run.clock, owner: run });
+      await portRefuses(run, target, connect);
       return null;
     } catch (error) {
       return error;
@@ -362,43 +363,54 @@ function dial({ port, connect }) {
   });
 }
 
-// Resolves when nothing accepts on `port` (it refuses), and rejects with
-// Leaked when something does, with InconclusivePortProbe when the target's own
-// loopback tuple is accepted twice, or with the error when the probe could not
-// tell. Only a full IPv4 loopback tuple matching the target at both ends can
-// be the port connecting to itself: that socket is destroyed and the port is
-// dialled once more within the same bounded work, unless the work's signal has
-// aborted. A connection accepted later still rejects with Leaked, so it
-// reaches the owner as that work's own failure.
-async function portRefuses({ port, what, connect, signal, clock, diagnostics }) {
-  const record = (attempt, result, details = {}) => {
-    diagnostics.push(Object.freeze({ what, port, attempt, at: clock.now(), result, ...details }));
+// Whether a dial connected to itself: only a full IPv4 loopback tuple with
+// `port` at both ends can be that.
+const isSelfConnection = (sample, port) => sample.localAddress === "127.0.0.1" && sample.localFamily === "IPv4" && sample.localPort === port
+  && sample.remoteAddress === "127.0.0.1" && sample.remoteFamily === "IPv4" && sample.remotePort === port;
+
+// Resolves once `port` refuses. A dial that connects, to a listener or to
+// itself, is kept as evidence and the port is dialled again until the limit,
+// where the last dial decides: Leaked when something accepted it,
+// InconclusivePortProbe when it was the probe itself, and the wait's own
+// timeout when it had no answer. Any other socket error is the probe's failure.
+// An answer after the limit cannot pass: it is kept marked `late`, and a
+// listener or an error reaches the run as the late work's own failure.
+async function portRefuses(run, { port, what }, connect) {
+  const { clock } = run;
+  const startedAt = clock.now();
+  let attempt = 0;
+  // What the last dial came to: "accepted", "self", or "unanswered" so far.
+  let last;
+  const record = (result, details) => {
+    const at = clock.now();
+    run.evidence.diagnostics.push(Object.freeze({ what, port, attempt, at, elapsedMs: at - startedAt, result, ...details }));
   };
-  for (let attempt = 1; ; attempt++) {
+  const refused = async ({ signal }) => {
+    const answered = (result, details) => { record(result, signal.aborted ? { ...details, late: true } : details); };
+    attempt += 1;
+    last = "unanswered";
     const { sample, error } = await dial({ port, connect });
+    if (error?.code === "ECONNREFUSED") {
+      if (attempt > 1 || signal.aborted) answered("refused", { code: error.code });
+      return true;
+    }
     if (error !== undefined) {
-      if (error.code === "ECONNREFUSED") {
-        if (attempt > 1) record(attempt, "refused", { code: error.code });
-        return;
-      }
-      record(attempt, "error", { code: error.code });
+      answered("error", { code: error.code });
       throw error;
     }
-    const self = sample.localAddress === "127.0.0.1" && sample.localFamily === "IPv4" && sample.localPort === port
-      && sample.remoteAddress === "127.0.0.1" && sample.remoteFamily === "IPv4" && sample.remotePort === port;
-    if (!self) {
-      record(attempt, "leaked", sample);
-      throw new Leaked("port", port);
-    }
-    if (attempt > 1) {
-      record(attempt, "inconclusive", sample);
-      throw new InconclusivePortProbe(port, `Port ${port} accepted its own connection twice`);
-    }
-    if (signal?.aborted) {
-      record(attempt, "self", sample);
-      throw signal.reason;
-    }
-    record(attempt, "self", sample);
+    last = isSelfConnection(sample, port) ? "self" : "accepted";
+    answered(last, sample);
+    if (signal.aborted && last === "accepted") throw new Leaked("port", port);
+    return false;
+  };
+  try {
+    await waitFor(refused, `port ${port}`, PORT_RELEASE_MS, { clock, owner: run });
+  } catch (error) {
+    if (!(error instanceof WaitTimedOut)) throw error;
+    record("deadline", { last });
+    if (last === "accepted") throw new Leaked("port", port);
+    if (last === "self") throw new InconclusivePortProbe(port);
+    throw error;
   }
 }
 
