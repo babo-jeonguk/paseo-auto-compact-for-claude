@@ -1878,21 +1878,27 @@ test("live observation takes a native record, completed or failed, only when it 
   for (const outcome of [completed, failed]) {
     for (const source of ["receipt", "ledger"] as const) {
       for (const [when, late] of [["at the deadline", 0], ["a millisecond after it", 1]] as const) {
-        const clock = testClock(START), native = observer(null);
+        const clock = testClock(START), native = observer(outcome);
         const deadline = clock.now() + OBSERVATION_MS;
+        native.receipt = async () => null;
         // A receipt carries its own time, here while the wall clock still reads
         // before the deadline, and the ledger holds the same outcome. A ledger
         // result alone carries none: it is dated by when its read returns.
+        const ledgerRead = gate(scope);
         if (source === "receipt") native.receipt = async () => ({ ...outcome, observedAt: deadline + late });
-        native.result = async () => {
-          if (source === "ledger" && clock.now() < deadline) clock.stepWall(deadline + late - clock.now());
-          return outcome;
-        };
+        else native.result = async () => { await ledgerRead.pass(); return outcome; };
         const host = fixture(scope, [], undefined, false, [BOUNDARY_ITEM], { clock, observer: native });
-        const result = await clock.finish(host.gateway.compact("a", undefined, {
+        const attempt = host.gateway.compact("a", undefined, {
           id: "dated", sendBy: clock.now() + 30_000, dispatch: async () => deadline, checkpoint: async () => {},
           current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
-        }), 40);
+        });
+        if (source === "ledger") {
+          // The read starts in time, and the clock moves on while it runs.
+          await ledgerRead.reached;
+          clock.stepWall(deadline + late - clock.now());
+          ledgerRead.release();
+        }
+        const result = await clock.finish(attempt, 40);
         assert.equal(result.status, late ? "unknown" : outcome.status, `${outcome.status} ${source} recorded ${when}`);
         assertSame(host.faults, []);
       }
@@ -1935,13 +1941,16 @@ interface SentEvidence {
   withoutIds?: boolean;
   // The conversation's session once the command was sent, and whether history names it.
   session?: string | null; pageSession?: boolean;
-  // When the wall clock passes the deadline in the live attempt. A restarted
-  // plugin then starts after it; without it, both start before.
+  // When the wall clock passes the deadline in the live attempt: as it sends,
+  // so that its last inspection reads the evidence, or while it reads or
+  // verifies the evidence itself. A restarted plugin then starts after the
+  // deadline; without it, both start before.
   crossing?: "send" | "receipt" | "verification";
 }
 type Settled = { code: string | undefined; reason: string | undefined };
 const NATIVE_COMPLETED: CompactOutcome = { status: "completed", reason: "completed", detail: "Native PostCompact" };
 const NATIVE_RESTARTED: CompactOutcome = { status: "failed", reason: "query_restarted", detail: "Claude query restarted" };
+const UNSETTLED: CompactOutcome = { status: "unknown", reason: "unconfirmed", detail: "Native completion unknown" };
 const COMMAND_BOUNDARY = { turnId: "compact-1", item: BOUNDARY };
 const SETTLED_COMPLETED: Settled = { code: "completed", reason: "completed" };
 const SETTLED_UNKNOWN: Settled = { code: "unknown", reason: "unconfirmed" };
@@ -2019,6 +2028,8 @@ test("the same evidence settles a sent /compact the same way live and after a re
     ["history that names no session, in the same conversation session", { receipt: inTime, pageSession: false, crossing: "send" }, SETTLED_COMPLETED],
     ["a conversation that is gone", { receipt: inTime, session: null, crossing: "send" }, SETTLED_UNKNOWN],
     ["a refusal recorded at the deadline and read after it", { receipt: { outcome: NATIVE_RESTARTED, at: 0 }, crossing: "send" }, SETTLED_RESTARTED],
+    ["a refusal, in a session that changed too", { receipt: { outcome: NATIVE_RESTARTED, at: -1 }, session: "native-b", crossing: "send" }, SETTLED_RESTARTED],
+    ["a receipt that settles nothing, with a completion in the ledger", { receipt: { outcome: UNSETTLED, at: -1 }, ledger: NATIVE_COMPLETED }, SETTLED_UNKNOWN],
     ["a refusal recorded after the deadline", { receipt: { outcome: NATIVE_RESTARTED, at: 1 } }, SETTLED_UNKNOWN],
     ["history without IDs, after the boundary was saved", { receipt: inTime, withoutIds: true, crossing: "receipt" }, SETTLED_COMPLETED],
     ["no evidence", { boundary: { turnId: "compact-1", item: { type: "assistant_message" } }, crossing: "send" }, SETTLED_UNKNOWN],
@@ -2029,6 +2040,69 @@ test("the same evidence settles a sent /compact the same way live and after a re
   for (const [name, evidence, live, restart = live] of table) {
     assert.deepEqual(await settle(scope, "live", evidence), live, `live: ${name}`);
     assert.deepEqual(await settle(scope, "restart", evidence), restart, `restart: ${name}`);
+  }
+});
+
+test("a boundary withdrawn after a lost view never completes the request, whatever became of the save that withdraws it", async (t) => {
+  const scope = cleanupScope(t);
+  const failure = new Error("Could not save the withdrawal");
+  for (const withdrawal of ["saved", "queued", "failed"] as const) {
+    for (const crossing of [true, false]) {
+      const what = `${withdrawal}, ${crossing ? "at" : "before"} the deadline`;
+      const clock = testClock(START), native = observer(null), id = "withdrawn";
+      const host = fixture(scope, [], undefined, false, [BOUNDARY_ITEM], { clock, observer: native, timeoutMs: 1_000, pollMs: 100 });
+      // A host that names no IDs after a reconnect, so only a stored boundary could stand for its history.
+      host.ref.timeline.refetch = async () => ({ entries: [{ turnId: null, item: { type: "user_message", text: "/compact" } }],
+        agent: { persistence: { sessionId: "native-a" } } });
+      let lost = false;
+      native.receipt = async () => {
+        if (!lost) {
+          lost = true;
+          assert.equal(state.operations[0].evidence?.boundary, true, `${what}: the boundary was saved before the view was lost`);
+          host.emit(lostEvent("subscription_restored"));
+          if (crossing) clock.stepWall(OBSERVATION_MS);
+        }
+        return { ...NATIVE_COMPLETED, observedAt: START + 1 };
+      };
+      const before = await observation(host.gateway, "a");
+      let state: State = { version: 1, disabled: [], jobs: [], operations: [storedOperation({ id, state: "requested", inputFingerprint: id,
+        revision: present(before.revision, "a's revision"), target: targetOf(before), createdAt: START, updatedAt: START, sendBy: START + 10_000 })] };
+      const queue = createQueue(), reporter = testReporter(scope), saving = gate(scope);
+      const update = <T>(change: (next: State) => T): Promise<T> => queue.run(async () => {
+        const next = structuredClone(state);
+        const value = change(next);
+        if (state.operations[0].evidence?.boundary && !next.operations[0].evidence?.boundary) {
+          if (withdrawal === "queued") await saving.pass();
+          if (withdrawal === "failed") throw failure;
+        }
+        state = next;
+        return value;
+      });
+      const worker = createOperationWorker({
+        store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
+        update, gateway: host.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: clock.now, timers: clock.timers, reporter,
+      });
+      scope.defer(() => worker.stop());
+      const run = clock.watch(worker.reconcile());
+      // Past the live budget and the cleanup's wait, so what follows the
+      // attempt reads the state while a queued withdrawal still waits.
+      await clock.jump(3_000);
+      await clock.drained();
+      saving.release();
+      await clock.finish(run.outcome, 0);
+      if (!crossing) {
+        assert.equal(state.operations[0].state, "observing", what);
+        await clock.finish(worker.reconcile(), 0);
+        assert.equal(state.operations[0].state, "observing", `${what}: nor in a later pass`);
+        await clock.to(clock.elapsedAt(START + OBSERVATION_MS));
+        await clock.finish(worker.reconcile(), 0);
+      }
+      assert.equal(state.operations[0].result?.code, "unknown", what);
+      assert.equal(host.sendCount(), 1, what);
+      for (const { error } of reporter.reports) assert.equal(error, failure, what);
+      assert.equal(reporter.reports.length > 0, withdrawal === "failed", `${what}: a failed save is reported`);
+      reporter.assertReports([...reporter.reports]);
+    }
   }
 });
 

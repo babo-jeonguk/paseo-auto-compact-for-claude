@@ -1035,6 +1035,24 @@ test("an attempt that ends unknown once its observation deadline has come is ins
   }
 });
 
+test("sent work is closed only by an inspection that began once its observation deadline had come", async (t) => {
+  const f = fixture(t), worker = f.make();
+  f.operation.state = "observing";
+  f.operation.evidence = { dispatchStartedAt: f.time };
+  const inspecting = gate(f.scope);
+  f.use("inspect", async () => { await inspecting.pass(); return null; });
+  await f.clock.jump(179_999);
+  const early = worker.reconcile();
+  await inspecting.reached;
+  await f.clock.jump(1);
+  inspecting.release();
+  await early;
+  assert.equal(f.operation.state, "observing", "what was recorded after that inspection read is still to be seen");
+  f.use("inspect", async () => ({ status: "completed", reason: "completed", detail: "recorded in the last millisecond" }));
+  await worker.reconcile();
+  assert.equal(f.operation.state, "succeeded");
+});
+
 test("an attempt whose evidence was invalidated ends with its own reason, without another inspection", async (t) => {
   const f = fixture(t);
   f.use("compact", async (_id, _expected, execution) => {
