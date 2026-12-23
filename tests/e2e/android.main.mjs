@@ -17,20 +17,16 @@ import { startModel } from '../simulation/model.mjs';
 import { hasExited, runCommand, spawnTracked, stopTree } from '../simulation/process-tree.mjs';
 import { pluginSources } from '../simulation/plugin-sources.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
-import { pause } from '../simulation/scope.mjs';
-import { PluginApprovalError } from '../simulation/ui.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
-import { PACKAGE, adbRefused, allNodes, approvalFailed, approvalStep, avdFor, conversationMove, nodeById, pillOf, readable, ready, settleStep, started, systemDialog,
-  uiTree, watching } from './android-ui.mjs';
+import { connectAndroidConversation } from './android-conversation.mjs';
+import { PACKAGE, adbRefused, allNodes, avdFor, nodeById, pillOf } from './android-ui.mjs';
 import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, PLUGIN, refusingProxy, revisionOf,
   SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 import { checkInstalledRevision } from './revision.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
-// The app's name, as the device's own dialogs give it.
-const APP_NAME = 'Paseo';
 const arg = parseOptions('android.mjs', [['--paseo', '0.16.2'], ['--to', 'main'], ['--apk', ''],
   ['--source', DEFAULT_SOURCE],
   ['--sdk', process.env.ANDROID_HOME ?? join(homedir(), 'Android', 'Sdk')],
@@ -55,8 +51,6 @@ const clock = realClock;
 // when the step names no limit of its own: seconds on a loaded runner, so this
 // only bounds a step that hangs.
 const STEP_MS = 45 * SECOND_MS;
-// How long the app's drawer takes to settle after a tap, before the screen is read again.
-const DRAWER_SETTLE_MS = 3 * SECOND_MS;
 // How long one adb command (a UI dump, a screenshot, a tap) may take on a
 // loaded emulator.
 const ADB_QUERY_MS = MINUTE_MS;
@@ -69,17 +63,10 @@ const EMULATOR_BOOT_MS = 10 * MINUTE_MS;
 // signals; its release is bounded by both.
 const EMULATOR_GRACE_MS = 30 * SECOND_MS;
 const EMULATOR_STOP_MS = 2 * EMULATOR_GRACE_MS;
-// How long reaching the conversation may take from whatever the app shows: its
-// start, its connection to the daemon, and the taps in between.
-const NAVIGATE_MS = 3 * MINUTE_MS;
-// How long an element of the app or the plugin may take to appear.
-const SCREEN_MS = 2 * MINUTE_MS;
 // How long a tapped pill may take to show its popover before the run taps it once
 // more. The popover shows by the first screen read after a tap that lands; a
 // later one would be closed by the second tap, which the screen wait then reports.
 const POPOVER_MS = 20 * SECOND_MS;
-// How long the app may take, from when it may connect, to connect to the daemon and settle (`settleStep`).
-const CONNECT_MS = 3 * MINUTE_MS;
 // How long a compaction started on the device may take to its recorded
 // outcome: a native compaction, reached through the device's slower client.
 const DEVICE_COMPACTION_MS = 3 * MINUTE_MS;
@@ -157,62 +144,10 @@ async function bootEmulator(root, signal) {
   extra.androidSdk = Number((await shell(signal, 'getprop', 'ro.build.version.sdk')).trim());
 }
 
-// ---- UI through uiautomator -------------------------------------------------------------------
-// What is known of the app since it was last started (`started`); `launch` replaces it.
-let app = started('connect', EXPECT_APPROVAL, clock.now());
-// What the device shows, as uiautomator's tree, or null when that was no ordinary screen: the system's
-// own error dialog, since a busy device reports its own apps as stalled or crashed over whatever the
-// app shows, or Paseo's plugin approval sheet. Either is answered here, before anything behind it is
-// tapped. Nor is anything the app shows ordinary before its start settled (`readable`), whichever wait reads it. A dialog's title is kept in `systemDialogs` once it is answered; one whose answer the device
-// refused is read again. A crash of the Paseo app itself, or an approval that fails, fails the check.
-async function screen(signal) {
-  const tree = uiTree(await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty'], { signal }));
-  const dialog = systemDialog(tree, APP_NAME);
-  if (dialog) {
-    await press(dialog.answer, signal);
-    extra.systemDialogs.push(dialog.title);
-    return null;
-  }
-  const step = approvalStep(app.approval, tree, { subject: state.subject, now: clock.now() });
-  app.approval = step.state;
-  if (step.kind === 'allow') {
-    try {
-      await press(step.node, signal);
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      throw new PluginApprovalError(error);
-    }
-    app.approval = { ...step.state, allowed: true };
-    extra.pluginApprovals.push({ launch: app.launch, pluginId: state.subject.plugin, serverId: state.subject.host, outcome: 'tap-accepted' });
-  }
-  if (step.kind === 'cleared') {
-    app.approved = true;
-    extra.pluginApprovals.at(-1).outcome = 'sheet-cleared';
-  }
-  if (step.kind !== 'absent' && step.kind !== 'cleared') return null;
-  app = settleStep(app, tree, { pill: PILL_TITLE, now: clock.now() });
-  return readable(app, tree) ? tree : null;
-}
-// Runs `look(read, signal)` until it gives something; `read()` is one read of the screen. A wait that
-// ends while the approval is due is that approval's failure (`approvalFailed`).
-async function watch(look, what, signal, timeout) {
-  try {
-    return await waitFor(attempt => look(() => screen(attempt.signal), attempt.signal), what, timeout,
-      { ...fixture.waits, signal, retry: adbRefused });
-  } catch (error) {
-    if (error instanceof WaitTimedOut && approvalFailed(app)) throw new PluginApprovalError(error);
-    throw error;
-  }
-}
-// The first node `pick` chooses from the screen, once one is there.
-const find = (pick, what, signal, timeout = SCREEN_MS) => watch(async read => {
-  const tree = await read();
-  return tree && pick(tree);
-}, what, signal, timeout);
-const press = (node, signal) => shell(signal, 'input', 'tap', String(node.x), String(node.y));
-const tap = async (pick, what, signal) => press(await find(pick, what, signal), signal);
-// A node by its visible text or its accessibility description: Paseo's own screens.
-const labelled = label => tree => [...allNodes(tree)].find(n => [n.text, n.desc].includes(label)) ?? null;
+// What a check learns for later ones; `app` is the conversation in the app, once connected.
+const state = {};
+
+// ---- the plugin in the app -----------------------------------------------------------------------
 // A plugin control by its test ID (client/controls.ts).
 const control = name => tree => nodeById(tree, CONTROL_IDS[name]);
 // The plugin's composer pill, by its accessibility description, the pill title.
@@ -221,64 +156,22 @@ const pill = tree => pillOf(tree, PILL_TITLE)?.node ?? null;
 // takes it), which looks like a popover that never opens; a user taps again, and
 // so does the run, once, recording it in `pillRetaps`.
 async function openPopover(what, signal) {
-  await tap(pill, what, signal);
+  const { app } = state;
+  await app.tap(pill, what, signal);
   try {
-    return await find(control('header'), `the popover after tapping ${what}`, signal, POPOVER_MS);
+    return await app.find(control('header'), `the popover after tapping ${what}`, signal, POPOVER_MS);
   } catch (error) {
     if (!(error instanceof WaitTimedOut)) throw error;
   }
   extra.pillRetaps.push(what);
-  await tap(pill, `${what}, again`, signal);
-  return find(control('header'), `the popover after tapping ${what} again`, signal);
+  await app.tap(pill, `${what}, again`, signal);
+  return app.find(control('header'), `the popover after tapping ${what} again`, signal);
 }
 const lastCompaction = tree => [...allNodes(tree)].find(n => /^Last compaction: /.test(n.text)) ?? null;
-// The field itself, not its visible label of the same name.
-async function type(label, value, signal) {
-  await tap(tree => [...allNodes(tree)].find(n => n.cls === 'android.widget.EditText' && n.desc === label) ?? null,
-    `${label} field`, signal);
-  await shell(signal, 'input', 'keyevent', 'KEYCODE_MOVE_END', ...Array(24).fill('KEYCODE_DEL'));
-  await shell(signal, 'input', 'text', value);
-}
 const shot = async (name, signal) =>
   writeFile(join(reportDir, `${name}.png`), await adb(['exec-out', 'screencap', '-p'], { signal, encoding: 'buffer' }));
-// Starts the app as `start`, which replaces all that is known of the app before it.
-async function launch(start, signal) {
-  app = start;
-  await shell(signal, 'monkey', '-p', PACKAGE, '-c', 'android.intent.category.LAUNCHER', '1');
-}
-// Starts the app again. It connects by itself to the host it keeps, and keeps the answer it was given, so
-// it normally asks no more.
-const reopen = signal => launch(watching(started('reopen', 'optional', clock.now())), signal);
-// Waits until the app's start has settled.
-const settled = signal => watch(async read => {
-  await read();
-  return ready(app);
-}, `the app settled after its ${app.launch}`, signal, CONNECT_MS);
-// Reach the conversation from whatever the app shows: it may reopen it, show a new chat, or leave the
-// drawer over an already selected conversation (`conversationMove`).
-async function openConversation(signal) {
-  app.route = null;
-  const move = (from, tree) => conversationMove(from, tree, { row: state.row, pill: PILL_TITLE, now: clock.now(), launchedAt: app.launchedAt });
-  await watch(async (read, attempt) => {
-    // Until this read and its move succeed, it counts as one that showed no ordinary screen.
-    const before = app.route;
-    app.route = move(before, null).state;
-    const step = move(before, await read());
-    if (step.kind === 'launch') {
-      // The new start begins its own way, and nothing is read from it before it settled.
-      await reopen(attempt);
-      return false;
-    }
-    if (step.kind === 'back') await shell(attempt, 'input', 'keyevent', 'KEYCODE_BACK');
-    if (step.kind === 'tap') await press(step.node, attempt);
-    app.route = step.state;
-    if (step.kind === 'back' || step.kind === 'tap') await pause(DRAWER_SETTLE_MS, { clock, signal: attempt });
-    return step.kind === 'done';
-  }, 'the conversation with the plugin pill', signal, NAVIGATE_MS);
-}
 
 // ---- checks -------------------------------------------------------------------------------------
-const state = {};
 const checks = [
   { name: `the plugin installs from ${SOURCE} at ${TO} and a conversation earns a 55-minute reservation`, async run() {
     const info = await installedPlugin(fixture);
@@ -307,21 +200,13 @@ const checks = [
     // The device's 127.0.0.1:<port> reaches this host's daemon; the daemon sees a loopback client.
     const port = fixture.target.split(':').at(-1);
     await adb(['reverse', `tcp:${port}`, `tcp:${port}`], { signal });
-    await launch(started('connect', EXPECT_APPROVAL, clock.now()), signal);
-    await tap(labelled('Direct connection'), 'Direct connection', signal);
-    await type('Host', '127.0.0.1', signal);
-    await type('Port', port, signal);
-    const connect = await find(labelled('Connect'), 'Connect', signal);
-    // The app may connect from this tap on, and is not acted on again until it settled.
-    app = watching(app);
-    await press(connect, signal);
-    await settled(signal);
-    await openConversation(signal);
+    state.app = await connectAndroidConversation({ adb, waits: fixture.waits, subject: state.subject, row: state.row, port,
+      expected: EXPECT_APPROVAL, trail: { systemDialogs: extra.systemDialogs, pluginApprovals: extra.pluginApprovals } }, signal);
     await shot('connected', signal);
   } },
   { name: 'the plugin pill renders natively with the reservation', async run(context, { scope }) {
     // The pill is found by its title, and its countdown is the text inside it.
-    const shown = await find(tree => {
+    const shown = await state.app.find(tree => {
       const found = pillOf(tree, PILL_TITLE);
       return found && /^Compact \d+[mh]$/.test(found.label) ? found : null;
     }, 'the plugin pill with its countdown', scope.signal);
@@ -331,10 +216,10 @@ const checks = [
   { name: 'Skip and Undo in the native sheet update the daemon', async run(context, { scope }) {
     const { signal } = scope;
     await openPopover('the plugin pill', signal);
-    await tap(control('skip'), 'Skip', signal);
+    await state.app.tap(control('skip'), 'Skip', signal);
     await waitFor(async () => (await fixture.row(state.id)).status === 'skipped', 'skip on the daemon', STEP_MS,
       { ...fixture.waits, signal });
-    await tap(control('undoSkip'), 'Undo skip', signal);
+    await state.app.tap(control('undoSkip'), 'Undo skip', signal);
     await waitFor(async () => (await fixture.row(state.id)).status === 'scheduled', 'undo on the daemon', STEP_MS,
       { ...fixture.waits, signal });
     await shot('undone', signal);
@@ -342,8 +227,8 @@ const checks = [
   { name: 'confirmed Compact now on the device compacts once with an operation ID made on the device', async run(context, { scope }) {
     const { signal } = scope;
     const requests = model.count;
-    await tap(control('compactNow'), 'Compact now', signal);
-    await tap(control('confirmCompact'), 'Confirm compact', signal);
+    await state.app.tap(control('compactNow'), 'Compact now', signal);
+    await state.app.tap(control('confirmCompact'), 'Confirm compact', signal);
     const row = await waitFor(async () => { const r = await fixture.row(state.id);
       return r.status === 'completed' && r.latestOperation?.state === 'succeeded' ? r : null; },
     'device compaction', DEVICE_COMPACTION_MS, { ...fixture.waits, signal });
@@ -356,7 +241,7 @@ const checks = [
     assert.equal(boundaries.length, 1);
   } },
   { name: 'the native sheet shows the last compaction', async run(context, { scope }) {
-    await find(lastCompaction, 'the last compaction in the sheet', scope.signal);
+    await state.app.find(lastCompaction, 'the last compaction in the sheet', scope.signal);
     await shot('completed', scope.signal);
   } },
   { name: 'force-stopping and reopening the app shows the last result and sends nothing', async run(context, { scope }) {
@@ -364,11 +249,9 @@ const checks = [
     // Like the OS killing the app: its in-memory submission state is gone; the daemon's record remains.
     const requests = model.count;
     await shell(signal, 'am', 'force-stop', PACKAGE);
-    await reopen(signal);
-    await settled(signal);
-    await openConversation(signal);
+    await state.app.reopen(signal);
     await openPopover('the plugin pill after restart', signal);
-    await find(lastCompaction, 'the last compaction after restart', signal);
+    await state.app.find(lastCompaction, 'the last compaction after restart', signal);
     await shot('after-app-restart', signal);
     assert.deepEqual((await fixture.rpc('operation', { operationId: state.operation.id })).operation, state.operation);
     assert.equal(model.count, requests);
