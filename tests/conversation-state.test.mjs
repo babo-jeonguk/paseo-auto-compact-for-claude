@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { canUndoSkip, commandFailureText, commandNotice, commandRefusalText, compactCompletionNotice, compactOutcomeNotice,
   compactReasonText, compactReplyOutcome, controlsModel, outcomeText, sessionPresentation, pendingPresentation, sessionKey,
   INPUT_IDLE_GRACE_MS } from "../client/session-state.ts";
-import { countdownTickDelay, STATUS_FRESH_MS } from "../client/cadence.ts";
+import { STATUS_FRESH_MS } from "../client/cadence.ts";
 import { DEFAULT_SETTINGS } from "../shared/settings.ts";
 import { BLOCKED_REASONS, COMMAND_REFUSALS, COMPACT_REASONS, compactRpc, operationRowStatus, RowSchema } from "../shared/rpc.ts";
 
@@ -432,12 +432,4 @@ test("the last compaction is told by its operation's status, code and reason, ne
   for (const state of ["succeeded", "failed", "unknown", "expired"])
     assert.equal(line(state, null), `Last compaction: ${outcomeText({ status: operationRowStatus({ state }) })}`, state);
   assert.equal(line("succeeded", { code: "completed", message: "x" }), "Last compaction: Conversation compacted");
-});
-
-test("a countdown's label and its next tick change unit together at exactly one minute", () => {
-  // One minute shows seconds and next changes a second later; a millisecond
-  // more shows minutes and changes as soon as that millisecond has passed.
-  assert.deepEqual([present({ dueAt: now + 60_000 }).label, countdownTickDelay(60_000)], ["Compact in 60s", 1_000]);
-  assert.deepEqual([present({ dueAt: now + 60_001 }).label, countdownTickDelay(60_001)], ["Compact in 2m", 1]);
-  assert.deepEqual([present({ dueAt: now + 60_000 - 1_000 }).label, countdownTickDelay(59_000)], ["Compact in 59s", 1_000]);
 });

@@ -2,7 +2,7 @@ import { knownBlockedReason, knownCommandRefusal, knownCompactReason, knownSkipC
   sentNothing, type CommandResult, type CompactOperation, type CompactReason, type CompactResult, type Row } from "../shared/rpc";
 import type { Settings } from "../shared/settings";
 import { HOUR_MS, MINUTE_MS, SECOND_MS } from "../shared/units";
-import { countdownUnitMs, STATUS_FRESH_MS } from "./cadence";
+import { countdownUnitMs, nextRenderAt, STATUS_FRESH_MS } from "./cadence";
 import { formatTokenThreshold } from "./format";
 
 export const sessionKey = (hostId: string, agentId: string) =>
@@ -52,6 +52,10 @@ export function compactCompletionNotice(
 // of it with no reply running is stuck, not slow, and the control asks for a check.
 export const INPUT_IDLE_GRACE_MS = MINUTE_MS;
 
+// When pending input counts as stuck, or null with no idle input.
+const inputStuckAt = (row: Row): number | null =>
+  row.inputIdleSince != null ? row.inputIdleSince + INPUT_IDLE_GRACE_MS : null;
+
 export function canUndoSkip(row: Row, now: number): boolean {
   return row.status === "skipped" && !!row.revision && !!row.undoSkip && row.undoSkip.dueAt > now;
 }
@@ -85,11 +89,6 @@ const countdown = (remaining: number, description: string): Presentation => {
   };
 };
 
-// The component's own check presentations, built through the same helper.
-export function checkPresentation(description: string): Presentation {
-  return check(description);
-}
-
 // Describe automation now, rather than preserving a previous reservation's result.
 export function sessionPresentation(row: Row, settings: Settings, now: number): Presentation {
   if (row.status === "running")
@@ -114,7 +113,8 @@ export function sessionPresentation(row: Row, settings: Settings, now: number): 
   if (row.status === "failed" && outcome !== null)
     return check(outcome);
   if (row.status === "busy") {
-    if (row.inputIdleSince != null && now - row.inputIdleSince >= INPUT_IDLE_GRACE_MS)
+    const stuckAt = inputStuckAt(row);
+    if (stuckAt !== null && now >= stuckAt)
       return check("Claude still reports pending input after the reply ended. Check the conversation; reopen the session if no work is pending.");
     if (row.busyReason === "permission")
       return on("Resolve the permission request before automatic compaction can be scheduled.");
@@ -181,6 +181,63 @@ export function pendingPresentation(previous: Presentation | null, elapsed: numb
       description: changing ? "Updating compact settings…" : "Refreshing compact status…",
     } : null,
     loading: true,
+  };
+}
+
+// What the view remembers between renders: the last current status, even one a
+// change in flight hid, and when it began waiting for the next.
+export type StatusMemory = Readonly<{ previous: Presentation | null; pendingSince: number | null }>;
+type StatusRead = Readonly<{ data?: { row: Row | null } | undefined; dataUpdatedAt: number; isError: boolean }>;
+type StatusSettings = Readonly<{ status: "ready"; values: Settings } | { status: "loading" | "invalid" | "error" }>;
+type ConversationStatus = Readonly<{
+  row: Row | null;
+  ready: boolean;
+  presentation: Presentation | null;
+  description: string;
+  loading: boolean;
+  memory: StatusMemory;
+  // Takes live memory rather than this decision's: returning to the foreground
+  // restarts the wait and asks the clock before the view renders again.
+  nextAt(at: number, live: StatusMemory): number | null;
+}>;
+
+// What the view shows and when the clock should ask it to render again, from
+// the latest status read, its settings and the view's memory.
+export function conversationStatus(query: StatusRead, settings: StatusSettings, mutating: boolean,
+  before: StatusMemory, now: number): ConversationStatus {
+  const row = query.data?.row ?? null;
+  const staleAt = query.dataUpdatedAt + STATUS_FRESH_MS;
+  const fresh = !query.isError && query.dataUpdatedAt > 0 && now < staleAt;
+  const ready = fresh && !!row && settings.status === "ready";
+  const current = ready ? sessionPresentation(row, settings.values, now) : null;
+  const memory: StatusMemory = current
+    ? { previous: current, pendingSince: null }
+    : { previous: before.previous, pendingSince: before.pendingSince ?? now };
+  const display = current?.kind === "compacting"
+    ? { presentation: current, loading: false }
+    : mutating
+    ? pendingPresentation(memory.previous, 0, true)
+    : settings.status === "invalid" || settings.status === "error"
+    ? { presentation: check("Compact settings could not be read. Open Settings to check them."), loading: false }
+    : fresh && !row
+    ? { presentation: check("Automatic compaction is unavailable for this conversation. Refresh the status."), loading: false }
+    : current
+    ? { presentation: current, loading: false }
+    : pendingPresentation(memory.previous, now - (memory.pendingSince ?? now));
+  return {
+    row, ready, presentation: display.presentation,
+    description: display.presentation?.description ?? "Loading compact status…",
+    loading: display.loading, memory,
+    nextAt: (at, live) => nextRenderAt({
+      now: at,
+      dueAt: current?.kind === "countdown" ? row?.dueAt ?? null : null,
+      deadlines: [
+        fresh ? staleAt : null,
+        live.pendingSince !== null ? live.pendingSince + STATUS_FRESH_MS : null,
+        row?.undoSkip?.dueAt,
+        row && inputStuckAt(row),
+      ],
+    }),
   };
 }
 

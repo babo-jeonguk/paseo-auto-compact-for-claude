@@ -2,15 +2,16 @@ import { randomUUID } from "node:crypto";
 import { createLifetime, host, INSPECT_TIMEOUT_MS, local, mapped, pending, readWithin, SEND_DEADLINE_MS, Stopped,
   waitEnded, type Pending, type Timers } from "./deadline";
 import type { Settings } from "../shared/settings";
-import { knownBlockedReason, knownSkipCause, operationPending, operationRowStatus, SESSION_RESUME_REQUIRED, type Blocked,
+import { knownBlockedReason, operationPending, operationRowStatus, SESSION_RESUME_REQUIRED, type Blocked,
   type BlockedReason, type CommandResult, type CompactReason, type CompactResult, type CompactTarget, type Row } from "../shared/rpc";
-import { OBSERVER_FAULT, observerFaulted, targetOf, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
+import { OBSERVER_FAULT, observerFaulted, targetOf, terminal, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
   type StoredOperation } from "./model";
 import { createObservedReplies, type ObservedTurn } from "./observed-replies";
 import { createOperationWorker, leftoverRetirement, recoverOperations, inputFingerprint, mayHaveSent,
   publicOperation, sameActivity, syncJobs } from "./operations";
 import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "./policy";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
+import { afterActivity, afterInspection, createReservationSkips, type InspectionDisposition, type SkipRequest } from "./reservation-skips";
 import { createGroup, failureOf, waitAll } from "./group";
 import { createQueue } from "../shared/queue";
 import { MINUTE_MS, SECOND_MS } from "../shared/units";
@@ -28,8 +29,6 @@ const jobTarget = (job: { sessionId?: string | null; activityKey?: string | null
 const UNAVAILABLE = "This conversation is unavailable for compaction";
 const POLICY_CHANGED = "Automation policy or idle delay changed before dispatch";
 const LATE_DURING_INSPECTION = "Delivery window passed during inspection";
-const terminal = (job: Job) =>
-  ["expired", "skipped", "completed", "failed", "unknown"].includes(job.status);
 const pendingOf = (state: State, agentId: string) =>
   state.operations.find(entry => entry.agentId === agentId && operationPending(entry));
 
@@ -37,9 +36,7 @@ const pendingOf = (state: State, agentId: string) =>
 // the same one after host I/O.
 type Candidate = Pick<Job, "agentId" | "revision" | "endedAt"> & {
   activityKey: string | null; sessionId: string | null };
-type ReservationOutcome = { kind: "expired" | "skipped"; detail: string } |
-  { kind: "blocked"; detail: string; reason: BlockedReason } |
-  { kind: "reserve"; agent: Observation; config: Settings };
+type ReservationOutcome = InspectionDisposition | { kind: "reserve"; agent: Observation; config: Settings };
 // Readings that say nothing yet about the session: a reservation stays as it is.
 const TRANSIENT: readonly BlockedReason[] = ["observer_starting", "observer_unreadable", "observer_fault"];
 type Decision = { candidate: Candidate; outcome: ReservationOutcome };
@@ -119,6 +116,7 @@ export function createScheduler(options: {
       error => report(subject, error));
   };
   const now = options.now;
+  const skips = createReservationSkips(now, randomUUID);
   const receiptFiles = options.receipts;
   const receipts: OperationReceipts | undefined = receiptFiles && {
     remove: (agentId, operationId) => wait(begin(() => receiptFiles.remove(agentId, operationId)),
@@ -306,25 +304,6 @@ export function createScheduler(options: {
     return entry.promise;
   };
   const due = (job: Job, config: Settings) => dueAt(job.endedAt, config);
-  // A conversation read at another revision than the one a command names no
-  // longer has that reservation: skip and undo skip both refuse it as
-  // `reservation_changed`. One that could not be read is not evidence of change.
-  const readElsewhere = (agent: Observation | null, revision: string) =>
-    agent !== null && agent.revision !== revision;
-  // Only the user's own skip keeps an undo window (`skip`): a skip caused by a
-  // change drops it, so the window alone says the skip can be reversed.
-  function reversibleSkip(
-    job: Job | undefined,
-    agent: Observation,
-    config: Settings | null
-  ) {
-    return config && job?.status === "skipped" && job.skip &&
-      job.attemptedAt === undefined && agent.eligible && agent.idle &&
-      job.revision === agent.revision && job.skip.sessionId === agent.sessionId &&
-      job.activityKey === agent.activityKey &&
-      job.skip.dueAt === due(job, config) && job.skip.dueAt > now()
-      ? job.skip : null;
-  }
   async function recover() {
     const state = await store.read();
     // A stop ends recovery; the host not answering means the settings are not
@@ -474,16 +453,12 @@ export function createScheduler(options: {
       status = "running";
       detail = "Waiting for completed compaction boundary";
     }
-    const skipped = activeOperation ? null : reversibleSkip(job, agent, config);
     if (status === 'scheduled' && agent.cache) {
       const { ttlMinutes, source } = agent.cache;
       detail += `; ${ttlMinutes}-minute cache ${source === 'default' ? 'assumed (TTL unavailable)' : `from ${source}`}`;
     }
     // The row carries what the screen shows. The observer's reading stays on
     // the server: a fault in it can hold a file system error and its path.
-    const skipCause = status === "skipped"
-      ? knownSkipCause(job?.skipCause) ?? (job?.skip ? "user" : undefined)
-      : undefined;
     const shown: Observation = { ...agent };
     delete shown.observer;
     return {
@@ -492,7 +467,7 @@ export function createScheduler(options: {
       target: targetOf(agent),
       activeOperation: activeOperation ? publicOperation(activeOperation) : null,
       latestOperation: latestOperation ? publicOperation(latestOperation) : null,
-      undoSkip: skipped ? { id: skipped.id, dueAt: skipped.dueAt } : null,
+      ...skips.row(job, agent, config, status, activeOperation !== null),
       dueAt:
         !activeOperation && job &&
         config &&
@@ -504,7 +479,6 @@ export function createScheduler(options: {
       status,
       detail,
       ...(status === "blocked" && reason ? { blockedReason: reason } : {}),
-      ...(skipCause ? { skipCause } : {}),
       operationId: activeOperation?.id ?? job?.operationId ?? null,
     };
   }
@@ -625,7 +599,8 @@ export function createScheduler(options: {
         const state = await store.read();
         const at = now();
         const { candidate, outcome } = decision;
-        const job = state.jobs.find(entry => entry.agentId === candidate.agentId);
+        const index = state.jobs.findIndex(entry => entry.agentId === candidate.agentId);
+        const job = state.jobs[index];
         if (!job || terminal(job) || job.status === "running") return false;
         if (job.revision !== candidate.revision || job.endedAt !== candidate.endedAt ||
             (job.activityKey ?? null) !== candidate.activityKey ||
@@ -633,12 +608,7 @@ export function createScheduler(options: {
         let changed = false;
         let reserved = false;
         if (outcome.kind !== "reserve") {
-          job.status = outcome.kind;
-          job.detail = outcome.detail;
-          if (outcome.kind === "blocked") job.blockedReason = outcome.reason;
-          else delete job.blockedReason;
-          if (outcome.kind === "skipped") job.skipCause = "changed";
-          else delete job.skipCause;
+          state.jobs[index] = afterInspection(job, outcome);
           changed = true;
         } else if (!pendingOf(state, job.agentId)) {
           // A toggle or a closed delivery window during inspection wins.
@@ -711,6 +681,20 @@ export function createScheduler(options: {
   // read or is not eligible.
   const rowOf = (agent: Observation | null, state: State, config: Settings | null) =>
     agent?.eligible ? view(agent, state, config) : null;
+  // The store half of skip and undo skip: judge the request against the job
+  // stored now, and save the job it leaves.
+  const changeSkip = (agentId: string, request: SkipRequest, agent: Observation | null, config: Settings | null) =>
+    serialize(async (): Promise<CommandResult> => {
+      const state = await store.read();
+      const index = state.jobs.findIndex(job => job.agentId === agentId &&
+        (request.kind === "undo" || job.revision === request.revision));
+      const result = skips.command(state.jobs[index], request, agent, config);
+      if (!result.changed)
+        return { changed: false, refusal: result.refusal, row: await rowOf(agent, state, config) };
+      state.jobs[index] = result.job;
+      await store.write(state);
+      return { changed: true, row: await rowOf(agent, state, config) };
+    });
 
   return {
     ready,
@@ -728,13 +712,10 @@ export function createScheduler(options: {
     invalidate: (agentId: string) =>
       serialize(async () => {
         const state = await store.read();
-        const job = state.jobs.find((job) => job.agentId === agentId);
-        if (job && ((job.status === "skipped" && job.skip) ||
-            (!terminal(job) && job.status !== "running"))) {
-          job.status = "skipped";
-          job.detail = "Activity or session state changed";
-          job.skipCause = "changed";
-          delete job.skip;
+        const index = state.jobs.findIndex(job => job.agentId === agentId);
+        const next = afterActivity(state.jobs[index]);
+        if (next) {
+          state.jobs[index] = next;
           await store.write(state);
         }
       }),
@@ -786,46 +767,11 @@ export function createScheduler(options: {
           return null;
         }),
       ]);
-      return serialize(async () => {
-        const state = await store.read();
-        const job = state.jobs.find(
-          (job) => job.agentId === agentId && job.revision === revision
-        );
-        if (!job || terminal(job) || job.status === "running" || readElsewhere(agent, revision))
-          return { changed: false as const, refusal: "reservation_changed" as const,
-            row: await rowOf(agent, state, config) };
-        job.status = "skipped";
-        job.detail = "This reservation skipped; session policy unchanged";
-        job.skipCause = "user";
-        if (config && agent?.eligible && agent.idle &&
-            agent.revision === revision && agent.sessionId &&
-            job.attemptedAt === undefined && due(job, config) > now()) {
-          job.skip = { id: randomUUID(), dueAt: due(job, config), sessionId: agent.sessionId };
-        } else delete job.skip;
-        await store.write(state);
-        return { changed: true as const,
-          row: await rowOf(agent, state, config) };
-      });
+      return changeSkip(agentId, { kind: "skip", revision }, agent, config);
     },
     undoSkip: async (agentId: string, revision: string, skipId: string): Promise<CommandResult> => {
       const [config, agent] = await waitAll([settings(), refresh(agentId)]);
-      return serialize(async () => {
-        const state = await store.read();
-        const job = state.jobs.find(entry => entry.agentId === agentId);
-        if (!job || job.revision !== revision || job.skip?.id !== skipId || readElsewhere(agent, revision))
-          return { changed: false as const, refusal: "reservation_changed" as const,
-            row: await rowOf(agent, state, config) };
-        if (!agent || !reversibleSkip(job, agent, config))
-          return { changed: false as const, refusal: "undo_expired" as const,
-            row: await rowOf(agent, state, config) };
-        job.status = "scheduled";
-        job.detail = "Skip undone; original reservation time preserved";
-        delete job.skip;
-        delete job.skipCause;
-        await store.write(state);
-        return { changed: true as const,
-          row: await rowOf(agent, state, config) };
-      });
+      return changeSkip(agentId, { kind: "undo", revision, skipId }, agent, config);
     },
     operation: (operationId: string) => serialize(async () => {
       const operation = (await store.read()).operations.find(entry => entry.id === operationId);
