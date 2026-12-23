@@ -143,7 +143,6 @@ async function ask(run, name, request, ms) {
   }
 }
 
-// The forced end of a POSIX group and of a Windows tree, as an outcome's `forced`.
 function forceGroup(host, leaderPid) {
   const group = forceProcessGroup(host, leaderPid);
   return typeof group === "object" ? group.cause : group;

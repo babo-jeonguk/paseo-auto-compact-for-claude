@@ -9,7 +9,6 @@ import { WaitTimedOut, pause, waitFor } from '../simulation/scope.mjs';
 import { PluginApprovalError } from '../simulation/ui.mjs';
 import { PACKAGE, adbRefused, allNodes, approvalSheet, drawerOpen, nodeById, pillOf, systemDialog, uiTree } from './android-ui.mjs';
 
-// The app's name, as the device's own dialogs give it.
 const APP_NAME = 'Paseo';
 // How long an element of the app or the plugin may take to appear.
 const SCREEN_MS = 2 * MINUTE_MS;
@@ -38,7 +37,6 @@ const SELECT_SETTLE_MS = 30 * SECOND_MS;
 // again: a launch adb refused may not have reached the device.
 const LAUNCH_MS = 20 * SECOND_MS;
 
-// The sheet was still up at its limit; `allowed` says whether Allow was tapped.
 export class ApprovalStuck extends Error {
   name = 'ApprovalStuck';
 
@@ -48,7 +46,6 @@ export class ApprovalStuck extends Error {
   }
 }
 
-// The sheet asks about something else than this run's plugin on its daemon.
 export class UnexpectedApproval extends Error {
   name = 'UnexpectedApproval';
 
@@ -59,16 +56,12 @@ export class UnexpectedApproval extends Error {
   }
 }
 
-// Whether anything on the screen is the app's.
 const ofApp = nodes => nodes.some(node => node.pkg === PACKAGE);
 // The sheet shows a name with its ID in brackets, or the ID alone.
 const names = (shown, id) => shown === id || shown.endsWith(` (${id})`);
 
-// What one read of the screen means for the approval of `subject`, the plugin
-// and host IDs of this run. `state` is null, or what is known of the sheet since
-// the read that first showed it: `since`, and whether Allow was tapped, which the
-// caller sets once the device took the tap. `absent` and `cleared` are ordinary
-// screens. Allow is tapped once: a sheet that is closing looks like a lost tap.
+// The caller sets `state.allowed` once the device took the tap. Allow is tapped
+// once: a sheet that is closing looks like a lost tap.
 function approvalStep(state, tree, { subject, now }) {
   const sheet = approvalSheet(tree);
   if (!sheet) {
@@ -83,21 +76,13 @@ function approvalStep(state, tree, { subject, now }) {
   return { state: open, kind: 'allow', node: sheet.allow };
 }
 
-// What is known of the app since one start of it (`launch`: 'connect' the first
-// time, 'reopen' after, launched at `launchedAt`), which the next start replaces
-// whole: whether it may connect and has settled (`watch`), its approval sheet
-// (`approvalStep`) and whether one was answered, and the way taken to the
-// conversation (`conversationMove`). `expected` says whether this start must ask
-// for approval ('required') or may ('optional').
+// The next start of the app replaces all of this. `expected` says whether this
+// one must ask for approval ('required') or may ('optional').
 const started = (launch, expected, launchedAt) => ({ launch, expected, launchedAt, watch: null, approval: null, approved: false, route: null });
 // The start may connect from now on: by itself once reopened, at the Connect tap the first time.
 const watching = start => ({ ...start, watch: { connectedAt: null, settled: false } });
 
-// The start after an ordinary screen read at `now`. Once it may connect, it is
-// connected when its header's menu button shows, and settled when its approval
-// was answered, or, when it may ask none, when the pill shows or
-// `APPROVAL_OBSERVE_MS` passed since connecting: the sheet comes seconds after the
-// app connects, and a tap that meets it opening declines the plugin for good.
+// The header's menu button shows only once the app connected.
 function settleStep(start, tree, now) {
   const { watch } = start;
   if (!watch || watch.settled) return start;
@@ -107,29 +92,20 @@ function settleStep(start, tree, now) {
     (start.expected === 'optional' && (pillOf(tree, PILL_TITLE) !== null || now - connectedAt >= APPROVAL_OBSERVE_MS));
   return { ...start, watch: { connectedAt, settled } };
 }
-// Whether what the app shows may be acted on: not while a start that may connect has not settled.
 const ready = start => !start.watch || start.watch.settled;
-// Whether the read `tree` may be acted on: the app's screens once the start is
-// `ready`, and a read with nothing of the app on it at any time, since all it says
-// is that the app is not in front.
+// A read with nothing of the app on it only says the app is not in front, so it
+// counts at any time.
 const readable = (start, tree) => ready(start) || !ofApp([...allNodes(tree)]);
-// Whether a wait that ended now failed the approval: a sheet is up, or a required
-// one has not been answered since the app connected.
 const approvalFailed = start => start.approval !== null ||
   (start.expected === 'required' && start.watch !== null && start.watch.connectedAt !== null && !start.watch.settled);
 
-// The next move towards the conversation whose drawer row has the test ID `row`,
-// from one read of the screen (`tree`, or null when it was no ordinary screen),
-// until its pill has held; the app was last launched at `launchedAt`. `state`
-// starts as null; the caller keeps the returned one once the device took the move.
+// The caller keeps the returned state only once the device took the move.
 function conversationMove(state, tree, { row, now, launchedAt }) {
   const { rowTapped, selectedAt, heldSince } = state ?? { rowTapped: false, selectedAt: null, heldSince: null };
-  // Any read but one that shows the pill starts the hold over.
   const waiting = { rowTapped, selectedAt, heldSince: null };
   const nodes = tree ? [...allNodes(tree)] : [];
   if (!nodes.length) return { state: waiting, kind: 'wait' };
   if (!ofApp(nodes)) {
-    // A new start knows nothing of this one's way, so there is no state to keep.
     return now - launchedAt >= LAUNCH_MS ? { kind: 'launch' } : { state: waiting, kind: 'wait' };
   }
   if (drawerOpen(tree)) {
@@ -153,7 +129,6 @@ function conversationMove(state, tree, { row, now, launchedAt }) {
   return { state: closed, kind: 'tap', node: menu };
 }
 
-// A node by its visible text or its accessibility description: Paseo's own screens.
 const labelled = label => tree => [...allNodes(tree)].find(n => [n.text, n.desc].includes(label)) ?? null;
 // The field itself, not its visible label of the same name.
 const field = label => tree => [...allNodes(tree)].find(n => n.cls === 'android.widget.EditText' && n.desc === label) ?? null;
@@ -162,33 +137,18 @@ const field = label => tree => [...allNodes(tree)].find(n => n.cls === 'android.
 // device reaches at 127.0.0.1:`port`, and gives the app once the conversation
 // whose drawer row has the test ID `row` is open.
 //
-// - `adb(args, { signal })` runs one adb command on the device and gives its
-//   output; `waits` is the fixture's.
-// - `subject` holds the plugin and host IDs the approval sheet must name, and
-//   `expected` whether the first connection must show it ('required') or may
-//   ('optional').
-// - `trail` holds the report's own lists, filled as things happen, so a run that
-//   fails keeps them: `systemDialogs`, the title of each dialog the device took
-//   an answer to, and `pluginApprovals`, one entry per Allow it took, whose
-//   `outcome` goes from 'tap-accepted' to 'sheet-cleared' once the sheet is gone.
-//
-// A crash of the app is an AppCrashed, an approval that fails or is due when a
-// wait ends a PluginApprovalError, and any other wait that ends a WaitTimedOut.
-// When adb refuses a command, a wait reads the screen again and goes on from
-// what it shows; a refused Allow and a tap a check asked for fail at once.
+// `subject` holds the plugin and host IDs the approval sheet must name. `trail`
+// holds the report's own lists, filled as things happen, so a run that fails
+// keeps them.
 export async function connectAndroidConversation({ adb, waits, subject, row, port, expected, trail }, connectSignal) {
   const { clock } = waits;
-  // What is known of the app since it was last started; `launch` replaces it.
   let app;
   const shell = (signal, ...args) => adb(['shell', ...args], { signal });
   const press = (node, signal) => shell(signal, 'input', 'tap', String(node.x), String(node.y));
 
-  // What the device shows, as uiautomator's tree, or null when that was no
-  // ordinary screen: the system's own error dialog, since a busy device reports
-  // its own apps as stalled or crashed over whatever the app shows, or Paseo's
-  // plugin approval sheet. Either is answered here, before anything behind it is
-  // tapped. Nor is anything the app shows ordinary before its start settled
-  // (`readable`), whichever wait reads it.
+  // Null when the screen is not to be acted on. A busy device reports its own
+  // apps as stalled or crashed over whatever the app shows, so the system's
+  // dialog and the approval sheet are answered before anything behind them.
   async function screen(signal) {
     const tree = uiTree(await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty'], { signal }));
     const dialog = systemDialog(tree, APP_NAME);
@@ -217,9 +177,6 @@ export async function connectAndroidConversation({ adb, waits, subject, row, por
     app = settleStep(app, tree, clock.now());
     return readable(app, tree) ? tree : null;
   }
-  // Runs `look(read, signal)` until it gives something; `read()` is one read of
-  // the screen. A wait that ends while the approval is due is that approval's
-  // failure (`approvalFailed`).
   async function watch(look, what, signal, timeout) {
     try {
       return await waitFor(attempt => look(() => screen(attempt.signal), attempt.signal), what, timeout,
@@ -240,21 +197,17 @@ export async function connectAndroidConversation({ adb, waits, subject, row, por
     await shell(signal, 'input', 'text', value);
   }
 
-  // Starts the app as `start`, which replaces all that is known of the app before it.
   async function launch(start, signal) {
     app = start;
     await shell(signal, 'monkey', '-p', PACKAGE, '-c', 'android.intent.category.LAUNCHER', '1');
   }
-  // Starts the app again. It connects by itself to the host it keeps, and keeps
-  // the answer it was given, so it normally asks no more.
+  // The app connects by itself to the host it keeps, and keeps the answer it was
+  // given, so it normally asks no more.
   const relaunch = signal => launch(watching(started('reopen', 'optional', clock.now())), signal);
-  // Waits until the app's start has settled.
   const settled = signal => watch(async read => {
     await read();
     return ready(app);
   }, `the app settled after its ${app.launch}`, signal, CONNECT_MS);
-  // Reaches the conversation from whatever the app shows: it may reopen it, show
-  // a new chat, or leave the drawer over an already selected conversation.
   async function openConversation(signal) {
     const move = (from, tree) => conversationMove(from, tree, { row, now: clock.now(), launchedAt: app.launchedAt });
     await watch(async (read, attempt) => {
@@ -263,7 +216,6 @@ export async function connectAndroidConversation({ adb, waits, subject, row, por
       app.route = move(before, null).state;
       const step = move(before, await read());
       if (step.kind === 'launch') {
-        // The new start begins its own way, and nothing is read from it before it settled.
         await relaunch(attempt);
         return false;
       }
@@ -286,11 +238,8 @@ export async function connectAndroidConversation({ adb, waits, subject, row, por
   await settled(connectSignal);
   await openConversation(connectSignal);
   return {
-    // What `pick(tree)` first gives of an ordinary screen, within `timeout`.
     find,
-    // Taps the node `pick` gives, once.
     tap,
-    // Starts the stopped app again and opens the conversation again.
     async reopen(signal) {
       await relaunch(signal);
       await settled(signal);

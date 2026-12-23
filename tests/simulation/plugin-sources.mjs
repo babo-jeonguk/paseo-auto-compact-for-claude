@@ -11,13 +11,11 @@ import { runCommand } from './process-tree.mjs';
 
 // How long git may take to list the harness's tracked files.
 const GIT_LIST_MS = 30 * SECOND_MS;
-// The folders whose tracked files are the harness the run tested.
 const HARNESS_FOLDERS = ['tests/simulation', 'tests/e2e', 'tests/support'];
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
-// sha256 of every tracked harness file, by its path under the checkout. One
-// deleted from the working tree is recorded as null: it was not part of the run.
+// A tracked file deleted from the working tree is null: it was not part of the run.
 async function harnessHashes(checkout, listed) {
   const entries = [];
   for (const path of listed) {
@@ -31,10 +29,9 @@ async function harnessHashes(checkout, listed) {
   return Object.fromEntries(entries);
 }
 
-// Reads the package once, as npm lists it (a listed file that is missing fails
-// here), and gives the install that stages those bytes, without node_modules
-// or test files, so Paseo compiles the plugin as a real user installation.
-// `staged(hashes)` is called once every file is written, before Paseo is asked.
+// Stages only what npm packs, so Paseo compiles the plugin as a real user
+// installation. The bytes are read before the run's setup, so an edit during the
+// run is not installed.
 async function checkoutInstall(run, temp, checkout, staged) {
   const files = [];
   for (const path of await packageFiles(run, checkout, { cache: join(temp, 'npm-cache'), signal: run.signal }))
@@ -51,14 +48,9 @@ async function checkoutInstall(run, temp, checkout, staged) {
   };
 }
 
-// The inventory of a run (checks.mjs) that installs the checkout's package,
-// or, given a `target`, `{ source, ref }` through Paseo's CLI. It reads what
-// it needs of `checkout` before the run's setup, and gives
-//
-// - `install(fixture)`: installs the plugin, once the fixture's daemon is up;
-// - `sources`: the report's record. `harness` has the harness files' hashes,
-//   and `package` the package files', once they are staged: it is absent
-//   before, and in a run that installs a target.
+// The inventory of a run (checks.mjs): it installs the checkout's package, or,
+// given a `target`, `{ source, ref }` through Paseo's CLI. `sources.package` is
+// absent until those files are staged, and in a run that installs a target.
 export function pluginSources(target) {
   return async (run, temp, checkout) => {
     const listed = await runCommand(run, 'git ls-files', 'git', ['ls-files', '-z', ...HARNESS_FOLDERS],

@@ -1,8 +1,6 @@
-// The forced end of a process tree, as the operating system does it, for a
-// child the caller started: the unit tests' scope (scope.ts) and the harness's
-// stop (tests/simulation/process-tree.mjs). Each answers what this one attempt
-// established, and nothing about an exit: when to force, how long to wait for
-// the exit and how a failure is reported stay with the caller.
+// The forced end of a child's process tree, for the unit tests' scope (scope.ts)
+// and the harness's stop (tests/simulation/process-tree.mjs). It says nothing
+// about an exit: the caller still waits for one.
 
 interface KillHost { kill(pid: number, signal: "SIGKILL" | 0): unknown }
 interface TaskkillReply { status: number | null; error?: Error; signal?: string | null; stdout?: string | null; stderr?: string | null }
@@ -12,9 +10,7 @@ interface WindowsHost extends KillHost {
 
 const noSuchProcess = (error: unknown) => (error as NodeJS.ErrnoException).code === "ESRCH";
 
-// POSIX: SIGKILL to the group `leaderPid` leads, which can outlive its leader.
-// "sent" when the group still had a member, "gone" when it had none, and
-// otherwise why the signal was refused.
+// The group can outlive its leader.
 export function forceProcessGroup(host: KillHost, leaderPid: number): "sent" | "gone" | { cause: unknown } {
   try {
     host.kill(-leaderPid, "SIGKILL");
@@ -24,13 +20,10 @@ export function forceProcessGroup(host: KillHost, leaderPid: number): "sent" | "
   }
 }
 
-// Windows: taskkill over the tree of `pid`, a child whose exit Node has not
-// reported. Synchronous, so Node keeps the child's handle open throughout and
-// its PID cannot pass to another process before taskkill looks it up;
-// `timeoutMs` bounds a taskkill that hangs. "sent" when taskkill reported
-// success, "gone" when it failed and the child was no longer there right after,
-// and otherwise its failed reply. One that could not start or timed out is a
-// failure either way.
+// For a child whose exit Node has not reported. Synchronous, so Node keeps the
+// child's handle open and its PID cannot pass to another process before taskkill
+// looks it up. A taskkill that could not start or timed out is a failure even
+// with the child gone: the rest of its tree may not be.
 export function forceRunningWindowsTree(host: WindowsHost, pid: number, timeoutMs: number): "sent" | "gone" | TaskkillReply {
   const reply = host.spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, encoding: "utf8", timeout: timeoutMs });
   if (reply.status === 0) return "sent";

@@ -26,17 +26,13 @@ export function stablePaseoVersions() {
 
 export const timelineRewind = 'timeline rewind';
 export const providerSwitching = 'provider switching';
-// The stable Paseo from which on a run must exercise both.
-const BOTH_SINCE = '0.19.0';
+const REQUIRED_SINCE = '0.19.0';
 
-// Whether `version` names one stable release: no range, tag or prerelease.
 export const isExactStableVersion = version => /^\d+\.\d+\.\d+$/.test(version);
-// The order of two exact stable versions.
 export const compareStableVersions = new Intl.Collator('en', { numeric: true }).compare;
 
-// The checks a run on `version` may not skip. They follow from the version, so
-// a new pin needs no entry here.
+// These follow from the version, so a new pin needs no entry here.
 export function requiredPaseoChecks(version) {
-  return new Set(isExactStableVersion(version) && compareStableVersions(version, BOTH_SINCE) >= 0
+  return new Set(isExactStableVersion(version) && compareStableVersions(version, REQUIRED_SINCE) >= 0
     ? [timelineRewind, providerSwitching] : []);
 }
