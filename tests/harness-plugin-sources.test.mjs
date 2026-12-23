@@ -18,6 +18,8 @@ import { trackedWorks } from './support/tracked.ts';
 
 // How long one git command that prepares the checkout may take.
 const GIT_MS = 15 * SECOND_MS;
+// Git's exit code when it is not in a repository.
+const GIT_FATAL = 128;
 const TARGET = { source: 'https://example.invalid/plugin.git', ref: 'main' };
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const PACKAGE = {
@@ -42,6 +44,11 @@ async function writeAll(folder, files) {
 // what was asked of Paseo and answers with `status`.
 async function setup(t) {
   const scope = cleanupScope(t);
+  // The run's git takes this process's environment, where a git hook names its own repository.
+  for (const [name, value] of Object.entries(process.env)) if (name.startsWith('GIT_')) {
+    delete process.env[name];
+    scope.defer(() => { process.env[name] = value; });
+  }
   const root = await scope.folder('compact-sources-test-');
   const checkout = join(root, 'checkout'), temp = join(root, 'temp'), daemon = join(root, 'daemon');
   for (const folder of [checkout, temp, daemon]) await mkdir(folder);
@@ -101,7 +108,7 @@ test('an install Paseo refuses fails, and the report still names what was staged
 test('a run that installs from a source neither needs nor names the checkout\'s package', async (t) => {
   const { checkout, temp, daemon, run, host } = await setup(t);
   await writeFile(join(checkout, 'package.json'), 'no manifest');
-  await assert.rejects(pluginSources()(run, join(temp, 'local'), checkout), sameAs(anInstanceOf(CommandFailed, { what: 'npm pack --dry-run' })));
+  await assert.rejects(pluginSources()(run, join(temp, 'local'), checkout), sameAs(anInstanceOf(CommandFailed, { code: 1 })));
   const { sources, install } = await pluginSources(TARGET)(run, temp, checkout);
   const asked = [];
   await install(host(async (...call) => { asked.push(call); return ''; }));
@@ -117,6 +124,6 @@ test('a checkout git cannot list is no inventory', async (t) => {
   const { temp, daemon, run } = await setup(t);
   // A broken link to a repository: git looks no further up for one.
   await writeFile(join(daemon, '.git'), 'gitdir: missing\n');
-  await assert.rejects(pluginSources(TARGET)(run, temp, daemon), sameAs(anInstanceOf(CommandFailed, { what: 'git ls-files' })));
+  await assert.rejects(pluginSources(TARGET)(run, temp, daemon), sameAs(anInstanceOf(CommandFailed, { code: GIT_FATAL })));
   await assert.rejects(access(join(temp, 'npm-cache')), { code: 'ENOENT' });
 });

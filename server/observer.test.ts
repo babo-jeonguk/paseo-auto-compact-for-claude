@@ -2064,7 +2064,7 @@ test('S8: a manifest that lands but whose temporary file cannot be removed fails
     } };
   const f = await fixture(cleanupScope(t), files);
   failNext = true;
-  assert.deepEqual(await openSession(f.observer, f.request), { kind: 'failed', error: cleanup, reuseFaults: [] });
+  assertSame(await openSession(f.observer, f.request), { kind: 'failed', error: cleanup, reuseFaults: [] });
   assert.equal(f.observer.startedHere('a', f.manifest.launchId), false);
   assert.equal(await kindOf(f.observer), 'setup');
 });

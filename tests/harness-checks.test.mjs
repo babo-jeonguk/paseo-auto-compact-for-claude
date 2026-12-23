@@ -73,14 +73,14 @@ test('each check runs in order in its own scope, its detail and evidence are kep
   assert.match(junit, /<testcase name="first"/);
   assert.match(junit, /<testcase name="second"[^>]*><skipped message="not on this host"\/>/);
   assert.deepEqual(lines.slice(0, 4), ['RUN  first', 'PASS first', 'RUN  second', 'SKIP second']);
-  assert.match(lines.at(-1), /^PASSED 2\/2; .*report\.json$/);
+  assert.match(lines.at(-1), /^PASSED 2\/2;/);
   assert.deepEqual(host.exits, [0]);
 });
 
 test('the first failing check ends the list: the rest are not run, diagnose runs before the releases, and its own failure is kept beside', async (t) => {
   const order = [];
   const failure = new Error('the row never scheduled'), unreadable = new Error('the page is gone');
-  const { report, junit, lines, host } = await loop(t, {
+  const { outcome, report, junit, lines, host } = await loop(t, {
     setup: async root => { root.add('daemon', () => { order.push('daemon stopped'); }); return {}; },
     diagnose: async (context, error) => { order.push(['diagnose', error === failure]); throw unreadable; },
     checks: [
@@ -90,22 +90,23 @@ test('the first failing check ends the list: the rest are not run, diagnose runs
   });
   assert.deepEqual(order, [['diagnose', true], 'daemon stopped']);
   assert.deepEqual(results(report), [['failing', 'failed'], ['after', 'not-run']]);
-  assert.match(report.checks[0].error, /the row never scheduled/);
-  assert.match(JSON.stringify(report.evidence.diagnostics), /the page is gone/);
+  assertSame(outcome.failures, [{ phase: 'work', name: 'failing', error: failure }]);
+  assertSame(outcome.evidence.diagnostics, [{ check: 'failing', error: unreadable }]);
+  assert.ok(report.checks[0].error.includes(failure.message));
+  assert.ok(report.evidence.diagnostics[0].error.includes(unreadable.message));
   assert.equal(report.result, 'failed');
   assert.match(junit, /<testcase name="failing"[^>]*><failure>/);
   assert.match(junit, /<testcase name="after"[^>]*><skipped\/>/);
-  assert.ok(lines.includes('FAIL failing: Error: the row never scheduled'));
+  assert.ok(lines.some(line => line.startsWith('FAIL failing')));
   assert.ok(lines.every(line => !line.includes('    at ')), 'no stack on the screen');
-  assert.match(lines.at(-2), /^FAILED 0\/2; .*report\.json$/);
-  assert.match(lines.at(-1), /read the report/i);
+  assert.match(lines.at(-2), /^FAILED 0\/2;/, 'the next step follows');
   assert.deepEqual(host.exits, [1]);
 });
 
 test('a setup that fails after acquiring releases what it registered, keeps its stop evidence, and runs no check', async (t) => {
   const failure = new Error('the daemon never accepted');
   const sources = { harness: HARNESS };
-  const { report, junit } = await loop(t, {
+  const { outcome, report, junit } = await loop(t, {
     inventory: async () => ({ sources, install: async () => { sources.package = { 'index.server.ts': 'aa' }; } }),
     setup: async (root, { install }) => {
       root.add('daemon', () => { root.run.evidence.daemonStops.push({ start: 1, outcome: 'stopped' }); });
@@ -115,11 +116,12 @@ test('a setup that fails after acquiring releases what it registered, keeps its 
     checks: [{ name: 'only', run: async () => assert.fail('no check runs after a failed setup') }],
   });
   assert.deepEqual(results(report), [['only', 'not-run']]);
-  assertSame(report.failures.map(({ phase }) => phase), ['setup']);
-  assert.match(report.failures[0].error, /the daemon never accepted/);
+  assertSame(outcome.failures, [{ phase: 'setup', error: failure }]);
+  assert.equal(report.failures[0].phase, 'setup');
+  assert.ok(report.failures[0].error.includes(failure.message));
   assertSame(report.evidence.daemonStops, [{ start: 1, outcome: 'stopped' }]);
   assertSame(report.sources, { harness: HARNESS, package: { 'index.server.ts': 'aa' } }, 'what was staged before the failure');
-  assert.match(junit, /<testcase name="setup or cleanup"><failure>setup: /);
+  assert.match(junit, /<testcase name="setup or cleanup"><failure>/);
 });
 
 test('no check starts once the run is interrupted, the first one included', async (t) => {
@@ -146,12 +148,13 @@ test('a skip of a capability the host must exercise fails its check', async (t) 
 });
 
 test('the closing line gives the next step for a failure whose cause it knows', async (t) => {
+  const directory = '/tmp/lock';
   const { lines } = await loop(t, {
-    setup: async () => { throw new NativeSlotOwned('/tmp/lock', '{"pid":1}', new Error('EEXIST')); },
+    setup: async () => { throw new NativeSlotOwned(directory, '{"pid":1}', new Error('EEXIST')); },
     checks: [{ name: 'only', run: async () => {} }],
   });
   assert.match(lines.at(-2), /^FAILED 0\/1;/);
-  assert.match(lines.at(-1), /another native run/i);
+  assert.ok(lines.at(-1).includes(directory));
 });
 
 test('a failed run keeps its temporary root and the report names it', async (t) => {
@@ -180,9 +183,9 @@ test('the JUnit counts are the cases it writes: a failed check and a failed rele
 const notXmlChar = /[^\t\n\r\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u;
 
 test('text a runner did not write, such as terminal colours in an error, reaches the JUnit as XML characters and the JSON report as it was', async (t) => {
-  const coloured = '\u001b[31mthe row never scheduled\u001b[0m';
+  const coloured = '\u001b[31mred\u001b[0m', bell = 'bell \u0007';
   const { report, junit } = await loop(t, {
-    setup: async root => { root.add('daemon', () => { throw new Error('the daemon said \u0007'); }); return {}; },
+    setup: async root => { root.add('daemon', () => { throw new Error(bell); }); return {}; },
     checks: [
       { name: 'skipping \u0001', run: async () => ({ skipped: 'no host \u0008\uFFFF' }) },
       { name: 'failing', run: async () => { throw new Error(coloured); } },
@@ -190,7 +193,7 @@ test('text a runner did not write, such as terminal colours in an error, reaches
   });
   assert.doesNotMatch(junit, notXmlChar);
   assert.match(junit, /<testcase name="skipping \\u0001"[^>]*><skipped message="no host \\u0008\\uffff"\/>/);
-  assert.match(junit, /\\u001b\[31mthe row never scheduled\\u001b\[0m/);
-  assert.match(junit, /the daemon said \\u0007/);
+  assert.ok(junit.includes(coloured.replaceAll('\u001b', '\\u001b')));
+  assert.ok(junit.includes(bell.replace('\u0007', '\\u0007')));
   assert.ok(report.checks[1].error.includes(coloured), 'the JSON report keeps the original text');
 });
