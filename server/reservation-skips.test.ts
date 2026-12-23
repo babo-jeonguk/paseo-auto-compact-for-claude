@@ -21,8 +21,10 @@ const skipped: Job = { ...pending, status: "skipped", skipCause: "user", skip: w
 const at = (time: number) => createReservationSkips(() => time, () => "issued");
 const skipIt = { kind: "skip", revision: REVISION } as const;
 const undoIt = { kind: "undo", revision: REVISION, skipId: "window" } as const;
-// What a change left of the record's own fields: all but the wording.
-const stored = ({ detail, ...fields }: Job) => { assert.notEqual(detail, "before", "the change says what happened"); return fields; };
+// The details each change stores: the row shows them.
+const SKIPPED = "This reservation skipped; session policy unchanged";
+const UNDONE = "Skip undone; original reservation time preserved";
+const CHANGED = "Activity or session state changed";
 const without = (job: Job, ...names: (keyof Job)[]) =>
   Object.fromEntries(Object.entries(job).filter(([name]) => !names.some(gone => gone === name)));
 
@@ -31,7 +33,7 @@ test("skip keeps every other field and opens an undo window until the reservatio
   const result = at(DUE_AT - 1).command(pending, skipIt, { ...agent, sessionId: "other", activityKey: "launch:generation:2" }, DEFAULT_SETTINGS);
   assert.ok(result.changed);
   // The window names the session that was read, not the one the job recorded.
-  assert.deepEqual(stored(result.job), { ...without(pending, "detail"), status: "skipped", skipCause: "user",
+  assert.deepEqual(result.job, { ...pending, status: "skipped", detail: SKIPPED, skipCause: "user",
     skip: { id: "issued", dueAt: DUE_AT, sessionId: "other" } });
   assert.deepEqual(pending, before, "the record given is left as it was");
 });
@@ -50,7 +52,7 @@ test("skip without the evidence for an undo is still the user's skip, drops an o
   for (const [what, time, job, read, settings] of cases) {
     const result = noId(time).command({ ...job, skip: window }, skipIt, read, settings);
     assert.ok(result.changed, what);
-    assert.deepEqual(stored(result.job), { ...without(job, "detail"), status: "skipped", skipCause: "user" }, what);
+    assert.deepEqual(result.job, { ...job, status: "skipped", detail: SKIPPED, skipCause: "user" }, what);
   }
 });
 
@@ -67,7 +69,7 @@ test("undo restores the schedule and removes the skip, whatever cause was stored
   for (const skipCause of ["user", "changed", "from-a-newer-release", undefined]) {
     const result = at(DUE_AT - 1).command({ ...skipped, skipCause }, undoIt, agent, DEFAULT_SETTINGS);
     assert.ok(result.changed);
-    assert.deepEqual(stored(result.job), { ...without(pending, "detail"), status: "scheduled" }, String(skipCause));
+    assert.deepEqual(result.job, { ...pending, status: "scheduled", detail: UNDONE }, String(skipCause));
   }
 });
 
@@ -121,7 +123,7 @@ test("activity ends a pending reservation and an open or expired window, and lea
   for (const job of [pending, skipped]) {
     const next = afterActivity(job);
     assert.ok(next);
-    assert.deepEqual(stored(next), { ...without(pending, "detail"), status: "skipped", skipCause: "changed" });
+    assert.deepEqual(next, { ...pending, status: "skipped", detail: CHANGED, skipCause: "changed" });
   }
   assert.equal(afterActivity(undefined), null);
   assert.equal(afterActivity({ ...skipped, skip: undefined }), null, "a user's skip without a window stays the user's");

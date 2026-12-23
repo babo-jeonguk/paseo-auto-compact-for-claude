@@ -126,6 +126,19 @@ test('snapshot leaves no temporary folder when its report folder cannot be made'
   assert.equal(await worktrees(), 1);
 });
 
+test('snapshot leaves no worktree registered when its checkout is gone before it is removed', async (t) => {
+  const scope = cleanupScope(t);
+  const { repo, git, commit, report, worktrees } = await repository(scope);
+  await writeFile(join(repo, 'check.mjs'), "import { rmSync } from 'node:fs';\nrmSync(import.meta.dirname, { recursive: true });\nprocess.exitCode = 1;\n");
+  await git('add', 'check.mjs');
+  await commit('a check that removes its own checkout');
+  const failed = await failedRun(scope, repo);
+  assert.equal(failed.code, 1, failed.stderr);
+  assert.equal((await report()).cleanupError, undefined);
+  assert.equal(await worktrees(), 1);
+  assert.equal(await readFile(join(repo, 'node_modules/keep'), 'utf8'), 'shared dependencies');
+});
+
 test('snapshot removes the worktree of a git command that was cut before it answered', async (t) => {
   const scope = cleanupScope(t);
   const { repo, report, worktrees } = await repository(scope);

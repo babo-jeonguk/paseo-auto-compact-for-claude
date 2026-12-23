@@ -60,6 +60,13 @@ test("a status hidden by a change in flight is still the last one", () => {
   assert.deepEqual(shown(status(read(row, { isError: true }), { memory: hidden.memory })), ["Compact on", true]);
 });
 
+test("a wait that another text covers still runs from when it began", () => {
+  const covered = status(read(null), { at: now });
+  assert.equal(covered.presentation.label, "Check compact");
+  const uncovered = status(read(null, { isError: true }), { memory: covered.memory, at: now + STATUS_FRESH_MS });
+  assert.match(uncovered.description, /could not be refreshed/);
+});
+
 test("returning to the foreground restarts the wait, at the clock's next question and at the next render", () => {
   const { memory } = status(read(row));
   const missed = status(read(row, { isError: true }), { memory });
@@ -90,7 +97,8 @@ test("compacting outranks a change in flight, which outranks unreadable settings
   assert.deepEqual(says(read(row), { settings: { status: "error" } }), [unreadable.description, false]);
   const missing = status(read(null), { settings: loading });
   assert.deepEqual(shown(missing), ["Check compact", false]);
-  assert.notEqual(missing.description, unreadable.description);
+  assert.match(unreadable.description, /Open Settings/);
+  assert.match(missing.description, /unavailable for this conversation/);
   assert.deepEqual(shown(status(read(null, { isError: true }), { settings: loading })), [null, true]);
   assert.deepEqual(shown(status(read(row), { settings: loading })), [null, true]);
 });
@@ -108,6 +116,17 @@ test("the undo window and the input grace change the text exactly when the view 
     const missed = status(read(changing, { isError: true }));
     assert.equal(missed.nextAt(now, missed.memory), end, what);
     assert.equal(missed.nextAt(end, missed.memory), now + STATUS_FRESH_MS, `${what}: a time that has come is not due again`);
+  }
+});
+
+test("the undo and input times are due whatever the row shows, each until it has come", () => {
+  const undoEnd = now + 5_000, inputEnd = now + 7_000;
+  const times = { undoSkip: { id: "skip", dueAt: undoEnd }, inputIdleSince: inputEnd - INPUT_IDLE_GRACE_MS };
+  for (const changes of [{}, { status: "skipped", revision: null }, { status: "skipped", tokens: 1 }]) {
+    const decision = status(read({ ...row, dueAt: null, ...changes, ...times }));
+    assert.equal(decision.nextAt(now, decision.memory), undoEnd);
+    assert.equal(decision.nextAt(undoEnd, decision.memory), inputEnd);
+    assert.equal(decision.nextAt(inputEnd, decision.memory), now + STATUS_FRESH_MS);
   }
 });
 

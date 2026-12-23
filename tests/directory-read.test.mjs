@@ -33,6 +33,26 @@ test("a plain list changes pills and tells no view; an empty snapshot is still a
   assert.deepEqual([pills(empty, ["gone"]), [...empty.statusIds(["gone"])], empty.confirmsHost], [[["remove", "gone"]], ["gone"], true]);
 });
 
+test("registered IDs are read as the changes are applied, listening ones when the first is asked for", () => {
+  const live = new Map();
+  const first = directoryRead([entry("a")], live).finish("complete");
+  const registered = new Map([["one", 1], ["two", 2]]);
+  const changes = first.pillChanges(registered.keys())[Symbol.iterator]();
+  assert.deepEqual(change(changes.next().value), ["remove", "one"]);
+  registered.delete("two");
+  registered.set("three", 3);
+  assert.deepEqual([change(changes.next().value), change(changes.next().value)], [["remove", "three"], ["reconcile", "a@w"]]);
+  const listening = new Map([["x", 1], ["y", 2], ["z", 3]]);
+  const told = first.statusIds(listening.keys())[Symbol.iterator]();
+  assert.equal(told.next().value, "x");
+  listening.set("late", 4);
+  live.set("y", {});
+  assert.deepEqual([told.next().value, told.next().done], ["z", true]);
+  // The next read of the same stream knows only its own pages.
+  live.clear();
+  assert.deepEqual(pills(directoryRead([entry("b")], live).finish("complete"), ["a"]), [["remove", "a"], ["reconcile", "b@w"]]);
+});
+
 test("a conversation with a live update waiting is left to that update, as of each step", () => {
   const live = new Map([["waiting", {}]]);
   const read = directoryRead([entry("waiting"), entry("a"), entry("b"), entry("done")], live);
