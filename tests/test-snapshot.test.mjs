@@ -126,28 +126,32 @@ test('snapshot leaves no temporary folder when its report folder cannot be made'
   assert.equal(await worktrees(), 1);
 });
 
-test('snapshot leaves no worktree registered when its checkout is gone before it is removed', async (t) => {
+test('snapshot leaves no worktree of a git command that was cut, nor one whose folder is gone', async (t) => {
   const scope = cleanupScope(t);
-  const { repo, git, commit, report, worktrees } = await repository(scope);
-  await writeFile(join(repo, 'check.mjs'), "import { rmSync } from 'node:fs';\nrmSync(import.meta.dirname, { recursive: true });\nprocess.exitCode = 1;\n");
-  await git('add', 'check.mjs');
-  await commit('a check that removes its own checkout');
-  const failed = await failedRun(scope, repo);
-  assert.equal(failed.code, 1, failed.stderr);
-  assert.equal((await report()).cleanupError, undefined);
-  assert.equal(await worktrees(), 1);
-  assert.equal(await readFile(join(repo, 'node_modules/keep'), 'utf8'), 'shared dependencies');
+  for (const fault of ['cut', 'gone', 'cut gone']) {
+    const { repo, report, worktrees } = await repository(scope);
+    const failed = await failedRun(scope, repo, './support/git-fault.mjs', { COMPACT_GIT_ADD: fault });
+    assert.equal(failed.code, 1, failed.stderr);
+    assert.equal(failed.stdout.includes(STARTED), false, 'no check ran');
+    const written = await report();
+    assert.equal(written.result, 'failed');
+    // Each run ends by its own fault: the cut command, or the first link into the missing folder.
+    assert.ok(written.error.includes(fault === 'gone' ? "code: 'ENOENT'" : 'killed: true'), written.error);
+    assert.equal(written.cleanupError, undefined, fault);
+    assert.equal(await worktrees(), 1, fault);
+    assert.deepEqual((await readdir(failed.temp)).filter(name => name.startsWith('compact-snapshot-')), [], fault);
+  }
 });
 
-test('snapshot removes the worktree of a git command that was cut before it answered', async (t) => {
+test('snapshot reports an add that git refused, and leaves no temporary folder', async (t) => {
   const scope = cleanupScope(t);
   const { repo, report, worktrees } = await repository(scope);
-  const failed = await failedRun(scope, repo, './support/git-fault.mjs', { COMPACT_GIT_CUT: '1' });
+  // A file where git keeps its worktrees: the add fails before it registers one.
+  await writeFile(join(repo, '.git/worktrees'), '');
+  const failed = await failedRun(scope, repo);
   assert.equal(failed.code, 1, failed.stderr);
-  assert.equal(failed.stdout.includes(STARTED), false, 'no check ran');
   const written = await report();
-  assert.equal(written.result, 'failed');
-  assert.ok(written.error.includes('killed: true'), written.error);
+  assert.ok(written.error.includes('.git/worktrees'), written.error);
   assert.equal(written.cleanupError, undefined);
   assert.equal(await worktrees(), 1);
   assert.deepEqual((await readdir(failed.temp)).filter(name => name.startsWith('compact-snapshot-')), []);

@@ -27,6 +27,9 @@ test("a status read counts until exactly its limit, and the view is due again th
   assert.deepEqual([stale.ready, stale.row, ...shown(stale)], [false, waiting, null, true]);
   assert.equal(stale.description, "Loading compact status…");
   assert.equal(status(read(waiting)).nextAt(now, nothing), end);
+  // A clock set back after the read leaves its end where it was.
+  const setBack = status(read(waiting), { at: now - 1_000 });
+  assert.deepEqual([setBack.ready, setBack.nextAt(now - 1_000, setBack.memory)], [true, end]);
   // A failed read, or none yet, is not fresh whatever its time.
   for (const query of [read(waiting, { isError: true }), read(waiting, { dataUpdatedAt: 0 }),
     { data: undefined, dataUpdatedAt: 0, isError: false }]) {
