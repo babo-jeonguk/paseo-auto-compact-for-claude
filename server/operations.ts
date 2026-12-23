@@ -202,28 +202,30 @@ export function createOperationWorker(options: {
   // finally ends a request is reported; a run whose retry is not known to be
   // saved reports its own at once and leaves this one. It is reported once,
   // when the request expires or when this worker stops first and leaves the
-  // request to the next instance. Kept across a failed save. `provisional`
-  // while the last run may still meet a failure that takes its place: it only
-  // marks a wait's end, or it is an earlier run's, kept because this one only
-  // ran out of time.
-  const causes = new Map<string, { error: unknown; provisional: boolean }>();
+  // request to the next instance. Kept across a failed save. `cause` is null
+  // when what the run met is already in the log. `provisional` while the last
+  // run may still meet a failure that takes its place: nothing is left to
+  // report, it only marks a wait's end, or it is an earlier run's, kept because
+  // this one only ran out of time.
+  type Cause = { error: unknown } | null;
+  const causes = new Map<string, { cause: Cause; provisional: boolean }>();
   // From its classification on, a run's cause is its request's. A stopped
   // worker carries nothing to a later expiry, so it reports it at once.
-  const handOver = (id: string, error: unknown) => {
+  const handOver = (id: string, cause: Cause) => {
     const earlier = causes.get(id);
-    if (error instanceof WindowEnded && earlier) causes.set(id, { error: earlier.error, provisional: true });
-    else if (live()) causes.set(id, { error, provisional: waitEnded(error) });
-    else reportOperation(id, error);
+    if (cause?.error instanceof WindowEnded && earlier) causes.set(id, { cause: earlier.cause, provisional: true });
+    else if (live()) causes.set(id, { cause, provisional: cause === null || waitEnded(cause.error) });
+    else if (cause) reportOperation(id, cause.error);
   };
   // A failure the run's work met takes the place of a provisional cause; any
   // other can no longer become the cause, and is reported at once. Local work
-  // that did not finish is always reported at once, and leaves no cause to
-  // carry in the place it takes.
+  // that did not finish is always reported at once, so it leaves nothing to
+  // report in the place it takes, which a later failure can still take.
   const carry = (id: string, error: unknown) => {
+    const timedOut = error instanceof LocalTimeout;
     const replaces = causes.get(id)?.provisional === true && !waitEnded(error);
-    if (replaces) causes.delete(id);
-    if (replaces && !(error instanceof LocalTimeout)) causes.set(id, { error, provisional: false });
-    else reportOperation(id, error);
+    if (replaces) causes.set(id, timedOut ? { cause: null, provisional: true } : { cause: { error }, provisional: false });
+    if (!replaces || timedOut) reportOperation(id, error);
   };
   let lastConnected = true;
   // Runs this worker has in flight, keyed by operation, so a second reconcile
@@ -257,7 +259,7 @@ export function createOperationWorker(options: {
     outcomes.delete(id);
     found.delete(id);
     // Read once the terminal write has landed, so a fault met during it counts.
-    const cause = causes.get(id);
+    const cause = causes.get(id)?.cause;
     causes.delete(id);
     if (finished && ending === "expired" && cause) reportOperation(id, cause.error);
     if (finished) await release(finished, fault);
@@ -525,26 +527,26 @@ export function createOperationWorker(options: {
       // The run's cause: its own fault, or the first failure its work met in
       // place of a wait's own end, which then only marks the wait's end. A
       // refusal is a condition, never a cause. Local work that did not finish
-      // is already reported and clears an earlier carried cause instead. Every
+      // is already reported and leaves nothing (null) to hand over. Every
       // other failure the run met can no longer become a cause, so it is
       // reported now, as is the cause of a run that does not hand it to its
       // request: dropping either would hide a defect.
       // A combined read can group a refusal with other failures; the refusal
       // still decides the attempt, and those failures still reach their owner.
       const refusal = causesOf(error).find((cause): cause is Refusal => cause instanceof Refusal);
-      const settle = () => {
+      const settle = (): Cause => {
         const met = [...causesOf(error).filter(failure => !(failure instanceof Refusal) && !(failure instanceof LocalTimeout)),
           ...joined.splice(0)];
         const at = met.findIndex(fault => !waitEnded(fault));
         if (at >= 0) {
           met.forEach((fault, index) => { if (index !== at && !waitEnded(fault)) reportError(fault); });
-          return { cause: met[at] };
+          return { error: met[at] };
         }
-        return !sawLocal && met.length ? { cause: met[0] } : null;
+        return !sawLocal && met.length ? { error: met[0] } : null;
       };
       const report = () => {
         const settled = settle();
-        if (settled) reportError(settled.cause);
+        if (settled) reportError(settled.error);
       };
       if (!claimed || outcomes.has(claimed.id)) return report();
       const id = claimed.id;
@@ -579,16 +581,13 @@ export function createOperationWorker(options: {
         // cause handed over, every other failure is reported as the run ends.
         if (next instanceof Refusal) {
           const settled = settle();
-          if (settled && !waitEnded(settled.cause)) reportError(settled.cause);
+          if (settled && !waitEnded(settled.error)) reportError(settled.error);
           return await finishRun(id, { status: "failed", reason: refusalReason(next.code), detail: next.message });
         }
         // Handed over before the terminal write, so a failed save keeps it for
         // the expiry written again later. It is reported if the request
-        // expires, and never again by this run. With no cause, a local timeout
-        // met clears the cause an earlier run carried.
-        const settled = settle();
-        if (settled) handOver(id, settled.cause);
-        else if (sawLocal) causes.delete(id);
+        // expires, and never again by this run.
+        handOver(id, settle());
         handed = id;
         if (next === "expired") return await finishRun(id, "expired");
         // This operation wakes itself for its retry; other conversations keep running.
@@ -605,7 +604,7 @@ export function createOperationWorker(options: {
     retries.clear();
     // Requests waiting here go on in the next instance, which never sees the
     // causes they carry, so they are reported now under their operations.
-    for (const [id, cause] of causes) reportOperation(id, cause.error);
+    for (const [id, { cause }] of causes) if (cause) reportOperation(id, cause.error);
     causes.clear();
   },
   // Resolves once the runs in flight now have ended, including those a stopped

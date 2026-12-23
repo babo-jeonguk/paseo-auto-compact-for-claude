@@ -602,6 +602,9 @@ export function createScheduler(options: {
   // other conversations. `inspecting` lets a later tick leave those in flight
   // alone while it handles every other due conversation.
   const inspecting = new Set<string>();
+  // The parts of a tick each report their own failure when it is met: the work
+  // beside them, or a save of it on a stuck disk, can last long after it.
+  const reconciled = (connected: boolean) => worker.reconcile(connected).catch(reportAs("tick"));
   async function reserveDue(connected: boolean): Promise<void> {
     // Unreadable settings keep every reservation for the next tick.
     const config = await settings();
@@ -751,7 +754,7 @@ export function createScheduler(options: {
       }
       // A reservation starts its own worker pass at once, without waiting for
       // another conversation's inspection to finish.
-      if (reserved) await worker.reconcile(connected);
+      if (reserved) await reconciled(connected);
     }));
   }
   const existingResult = (operation: StoredOperation) => ({
@@ -1015,10 +1018,8 @@ export function createScheduler(options: {
       // failure is reported under its own subject, so it is never unhandled.
       const pruning = pruneLaunches().catch(reportAs("launch pruning"));
       await serialize(cleanup);
-      // Reconcile and the reservation pass run side by side. The reservation
-      // pass's failure is reported when it is met: reconcile's runs, or a save
-      // of theirs on a stuck disk, can last long after it.
-      await waitAll([worker.reconcile(connected), reserveDue(connected).catch(reportAs("tick")), pruning]);
+      // Reconcile and the reservation pass run side by side.
+      await waitAll([reconciled(connected), reserveDue(connected).catch(reportAs("tick")), pruning]);
     },
   };
 }
