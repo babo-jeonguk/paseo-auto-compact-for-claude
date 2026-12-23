@@ -11,7 +11,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { DAEMON_POLL_MS, DRAIN_SCAN_MS, DaemonNotReady, DaemonUnowned, daemonOwner, listeningPort, logFiles } from './simulation/daemon.mjs';
+import { DAEMON_POLL_MS, DRAIN_SCAN_MS, DaemonNotReady, DaemonUnowned, daemonOwner, listeningPort, logFiles, readRange } from './simulation/daemon.mjs';
 import { waitAll } from '../shared/wait-all.ts';
 import { StopFailed } from './simulation/process-tree.mjs';
 import { Interrupted, TimedOut } from './simulation/scope.mjs';
@@ -795,6 +795,44 @@ test('the default files seam reads the real log: a missing log is empty, and a r
   await writeFile(path, 'before\nafter\n');
   assert.equal(await logFiles.size(path), 13);
   assert.equal((await logFiles.read(path, 7)).toString('utf8'), 'after\n');
+});
+
+test('a log is read up to the end it was asked for, however few bytes each read of the file gives', async () => {
+  const text = Buffer.from('한글\nthe last line\n');
+  for (const most of [1, 5, text.length]) {
+    const handle = { async read(buffer, offset, length, at) {
+      return { buffer, bytesRead: text.subarray(at, at + Math.min(most, length)).copy(buffer, offset) };
+    } };
+    // What the file gained after its size was read waits for the next read.
+    assert.deepEqual(await readRange(handle, 0, 7), text.subarray(0, 7));
+    assert.deepEqual(await readRange(handle, 7, text.length), text.subarray(7));
+    // A file that ends early gives what it holds.
+    assert.deepEqual(await readRange(handle, 7, text.length + 5), text.subarray(7));
+    assert.equal((await readRange(handle, text.length + 1, text.length)).length, 0);
+  }
+});
+
+test('an adapter that reads its own log is read through it, by the start and by its stop, and a read it refuses fails either', async (t) => {
+  const f = await setup(t);
+  f.answers.set(40191, 'accept');
+  const lost = new Error('the log is another file');
+  let refusing = false;
+  const reads = [];
+  const adapter = f.adapter({
+    logOrigin: () => 100,
+    readLog: async (path, from) => {
+      if (refusing) throw lost;
+      reads.push([path, from]);
+      return Buffer.from(reads.length === 1 ? listening(40191) : '');
+    },
+  });
+  const instance = await f.owner.start(adapter, { readyMs: 10_000 });
+  assert.equal(instance.port, 40191);
+  const read = 100 + Buffer.byteLength(listening(40191));
+  assert.deepEqual(reads.slice(0, 2), [[f.log, 100], [f.log, read]]);
+  refusing = true;
+  await assert.rejects(instance.stop(), sameAs(lost));
+  await assert.rejects(f.owner.start(adapter, { readyMs: 10_000 }), error => error === lost || error.errors?.includes(lost));
 });
 
 test('S2: a start reads from where its adapter says its new lines start, so a log reused from an earlier run and emptied by the launch is read whole', async (t) => {

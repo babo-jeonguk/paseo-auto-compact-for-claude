@@ -1,15 +1,11 @@
 // Helpers shared by the E2E scripts: options, the refusing proxy, the installed
-// plugin and its GitHub revision, and the plugin's own stderr in daemon logs.
+// plugin, and the plugin's own stderr in daemon logs.
 // Their check loop and report are the simulation's (tests/simulation/checks.mjs).
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { paseoPackages } from '../simulation/paseo-versions.mjs';
-import { runCommand } from '../simulation/process-tree.mjs';
 import { listenLoopback } from '../simulation/scope.mjs';
 import { readOptions } from '../simulation/options.mjs';
-import { MINUTE_MS } from '../../shared/units.ts';
 
 export const PLUGIN = 'auto-compact-for-claude';
 
@@ -65,21 +61,6 @@ export async function installedPlugin(fixture) {
 }
 export const revisionOf = info => info?.installation?.currentRevision ?? info?.commit ?? info?.revision ?? '';
 
-// How long GitHub may take to answer one ls-remote.
-const LS_REMOTE_MS = MINUTE_MS;
-
-// The commit GitHub resolves `ref` to, or null for a non-GitHub source. The
-// query runs as one of the run's commands, so the run's signal and its limit
-// stop it.
-export async function remoteRevision(run, source, ref) {
-  if (!source.startsWith('git:')) return null;
-  const { stdout } = await runCommand(run, 'git ls-remote', 'git',
-    ['ls-remote', `https://github.com/${source.slice(4)}.git`, ref, `${ref}^{}`],
-    { timeout: LS_REMOTE_MS, signal: run.signal, cwd: tmpdir() });
-  const rows = stdout.trim().split('\n').filter(Boolean).map(line => line.split('\t'));
-  return (rows.find(([, name]) => name.endsWith('^{}')) ?? rows[0])?.[0] ?? null;
-}
-
 // The plugin's output in one Paseo daemon's log, which records each line of plugin output
 // as a JSON entry (`Plugin output`) naming the plugin, the stream and the entry's sequence in
 // that daemon. Other entries name the plugin too, such as its registered methods. A line
@@ -95,12 +76,6 @@ export const pluginLogEntries = text => text.slice(0, text.lastIndexOf('\n') + 1
 // load/hook failures for it.
 export const stderrOf = entries => entries.filter(entry => entry.stream === 'stderr').map(entry => String(entry.message));
 
-// The plugin's stderr in a daemon log file, such as the desktop app's own daemon log. A file
-// that cannot be read fails the read.
-export async function pluginStderr(path) {
-  return stderrOf(pluginLogEntries(await readFile(path, 'utf8')));
-}
-
 // A daemon's plugin log that is not whole: entry `expected` of daemon `daemon` (from 1, in
 // the order the run started them) is missing, and `found` stands in its place.
 export class PluginLogIncomplete extends Error {
@@ -111,6 +86,14 @@ export class PluginLogIncomplete extends Error {
     this.expected = expected;
     this.found = found;
   }
+}
+
+// The entries of daemon `daemon` when they are numbered 1, 2, 3… with none
+// missing or repeated; otherwise PluginLogIncomplete.
+export function wholeLog(entries, daemon) {
+  const gap = entries.findIndex((entry, index) => entry.sequence !== index + 1);
+  if (gap >= 0) throw new PluginLogIncomplete(daemon, gap + 1, entries[gap].sequence);
+  return entries;
 }
 
 // The plugin's log across every daemon a run starts, each one whole. `read` returns the
@@ -128,9 +111,7 @@ export function pluginLogOfRun(read) {
   const kept = [];
   const whole = async daemon => {
     const entries = await read();
-    const gap = entries.findIndex((entry, index) => entry.sequence !== index + 1);
-    if (gap >= 0) throw new PluginLogIncomplete(daemon, gap + 1, entries[gap].sequence);
-    return entries;
+    return wholeLog(entries, daemon);
   };
   return {
     async daemonEnding() { kept.push(await whole(kept.length + 1)); },

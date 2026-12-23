@@ -42,9 +42,11 @@ npm run test:e2e -- --paseo 0.16.2 --to <branch, tag or commit>
 
 On Windows, run `node.exe --no-maglev tests\e2e\run.mjs …` with Windows Node and the same flags. `--expect-platform win32` makes a run under WSL fail instead of reporting Linux as Windows.
 
-Each run writes `report.json`, `junit.xml` and the daemon logs to `<report-dir>/<platform>-paseo-<version>/`. The report records the installed revisions, the Claude/Git/Node versions, the synthetic request count and every refused connection. A passing run deletes its temporary home; a failing one keeps it and records its path.
+Each run writes `report.json`, `junit.xml` and the daemon logs to `<report-dir>/<platform>-paseo-<version>/`. The report records the installed revisions and their checks, the Claude/Git/Node versions, the synthetic request count and every refused connection. A passing run deletes its temporary home; a failing one keeps it and records its path.
 
 ## Checked items
+
+For a GitHub source (`git:owner/repo` or `github:owner/repo`), each installed revision must be the commit the requested branch, tag or commit names. The report marks any other source `unverified` under `revisionChecks`. This holds for the desktop and Android runs too.
 
 | # | Item |
 |---|---|
@@ -79,7 +81,7 @@ The run keeps the app at the version under test and its UI readable:
 
 - **No self-update.** The app checks for, downloads and on Windows installs its own updates. Its Chromium network goes to a second refusing proxy through `PASEO_ELECTRON_FLAGS`; loopback stays direct. The daemon is not proxied, so the GitHub install still works. The report lists the refused app connections, and an item checks that no update was downloaded.
 - **English UI.** `--lang=en-US`, so Paseo's own strings match the selectors on a non-English Windows.
-- **Startup retry.** The app waits 30 seconds for the daemon it starts. On a slow host it then shows "The local server failed to start" while that daemon is still starting. The run clicks Retry, as a user would, up to three times and records each in `appStartupRetries` with a screenshot.
+- **Startup retry.** On a slow host the app can show "The local server failed to start" while its daemon is still starting. The run clicks Retry, as a user would, up to three times for each launch, and waits for what the last click brings. An error that stays on screen is not counted again. `appStartupRetries` records each error and whether its Retry was clicked, with a screenshot when the window gives one.
 
 | # | Item |
 |---|---|
@@ -91,7 +93,7 @@ The run keeps the app at the version under test and its UI readable:
 | 6 | The window shows the last compaction after reload |
 | 7 | Closing the window quits the app and, by the app's default, its daemon; reopening starts a new daemon and shows the last compaction without resending |
 | 8 | The app downloaded no update of itself |
-| 9 | No plugin errors in the daemon log |
+| 9 | The plugin log of both launches is whole and has no plugin errors, those written while the daemon stops included (see the [testing guide](../../docs/testing.md#reports-and-failure-handling)) |
 
 The report adds the Electron and bundled Node versions, the daemon executable and screenshots.
 

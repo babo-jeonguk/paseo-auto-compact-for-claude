@@ -10,11 +10,14 @@
 // runs through its serial queue, so no two operations touch them at once.
 //
 // What a start launches varies (the seam): an adapter
-// `{ name, log, logOrigin(), launch(ctx), ready?(signal), bound?(port, ctx), quit?(ctx) }`.
+// `{ name, log, logOrigin(), readLog?(path, from), launch(ctx), ready?(signal), bound?(port, ctx), quit?(ctx) }`.
 // - `log` is the file the start's daemon logs to.
 // - `logOrigin()` is the byte offset where this start's lines begin, true
 //   before the start reads anything: an adapter whose launch would empty the
 //   log empties it here, so a failed launch leaves no earlier run's lines.
+// - `readLog(path, from)` reads the log's bytes in place of the owner's
+//   `files`, for an adapter whose log must prove it is still the one
+//   `logOrigin()` measured.
 // - `launch(ctx)` starts the processes through `ctx.spawn(name, command, args,
 //   options, { critical, stop })`, which owns a process before it returns:
 //   `critical` says its exit fails a start still waiting, and `stop(tracked,
@@ -105,6 +108,20 @@ export function listeningPort(line) {
     ? entry.port : null;
 }
 
+// The bytes of the open file `handle` from `from` up to `to`, fewer only when
+// the file ends before `to`. One read may give fewer bytes than it asked for,
+// so the range is read until it is full or a read gives none.
+export async function readRange(handle, from, to) {
+  const bytes = Buffer.alloc(Math.max(0, to - from));
+  let filled = 0;
+  while (filled < bytes.length) {
+    const { bytesRead } = await handle.read(bytes, filled, bytes.length - filled, from + filled);
+    if (bytesRead === 0) break;
+    filled += bytesRead;
+  }
+  return bytes.subarray(0, filled);
+}
+
 // The log through the real file system: its size (0 while it does not exist)
 // and its bytes from an offset.
 export const logFiles = {
@@ -125,10 +142,7 @@ export const logFiles = {
       throw error;
     }
     try {
-      const { size } = await handle.stat();
-      const bytes = Buffer.alloc(Math.max(0, size - from));
-      const { bytesRead } = await handle.read(bytes, 0, bytes.length, from);
-      return bytes.subarray(0, bytesRead);
+      return await readRange(handle, from, (await handle.stat()).size);
     } finally {
       await handle.close();
     }
@@ -137,10 +151,10 @@ export const logFiles = {
 
 // The ports of the complete lines written to `path` since `offset`, a read at
 // a time: a line still being written is read once it ends.
-function logReader(files, path, offset) {
+function logReader(read, path, offset) {
   let at = offset;
   return async () => {
-    const fresh = await files.read(path, at);
+    const fresh = await read(path, at);
     const end = fresh.lastIndexOf(0x0a);
     if (end < 0) return [];
     at += end + 1;
@@ -426,7 +440,7 @@ export function daemonOwner(scope, { probe, files = logFiles }) {
     };
     const waiting = async signal => {
       signal.addEventListener('abort', () => { controller.abort(signal.reason); }, { once: true });
-      readLines = logReader(files, adapter.log, await adapter.logOrigin());
+      readLines = logReader(adapter.readLog ?? files.read, adapter.log, await adapter.logOrigin());
       controller.signal.throwIfAborted();
       await adapter.launch(foregroundCtx);
       controller.signal.throwIfAborted();

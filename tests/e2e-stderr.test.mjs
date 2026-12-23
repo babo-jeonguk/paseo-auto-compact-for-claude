@@ -1,9 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { join } from 'node:path';
-import { writeFile } from 'node:fs/promises';
-import { checkPluginReports, matchPluginReports, pluginLogEntries, pluginLogOfRun, PluginLogIncomplete, pluginStderr } from './e2e/common.mjs';
-import { cleanupScope } from './support/scope.ts';
+import { checkPluginReports, matchPluginReports, pluginLogEntries, pluginLogOfRun, PluginLogIncomplete } from './e2e/common.mjs';
 import { anInstanceOf, sameAs } from './support/same.ts';
 
 const REAL_32_LINES = [
@@ -287,13 +284,4 @@ test('a read of a daemon\'s log that fails fails the run\'s log with that failur
   await log.daemonEnding(); run.restart();
   assert.deepEqual(await log.entries(), [...logged(1), ...logged(1, 2, 3), ...logged(1, 2)],
     'the daemon kept before the failure, the one ending after its retry once, then the running one');
-});
-
-test('a daemon log file that cannot be read fails the read, never reads as a log with no errors', async (t) => {
-  const folder = await cleanupScope(t).folder('compact-plugin-log-');
-  const log = join(folder, 'daemon.log');
-  await writeFile(log, JSON.stringify({ pluginId: 'auto-compact-for-claude', sequence: 1, stream: 'stderr',
-    message: 'a report', msg: 'Plugin output' }) + '\n');
-  assert.deepEqual(await pluginStderr(log), ['a report']);
-  await assert.rejects(pluginStderr(join(folder, 'missing.log')), error => error?.code === 'ENOENT');
 });
