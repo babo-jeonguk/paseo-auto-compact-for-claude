@@ -1929,7 +1929,7 @@ test("a request that only ran out of time expires without a report", async (t) =
   f.reporter.assertReports([]);
 });
 
-test("a timed-out attempt's cause gives way to its own local timeout, and later work's failure is reported beside it", async (t) => {
+test("a local timeout met while the retry is saved is reported at once, and a later failure becomes the request's cause", async (t) => {
   const f = fixture(t), worker = f.make();
   const state = new LocalTimeout("state"), late = new Error("EIO: state");
   let execution: ExecutionContext | undefined;
@@ -1940,11 +1940,51 @@ test("a timed-out attempt's cause gives way to its own local timeout, and later 
   const { fault } = present(execution, "the run handed the gateway its execution");
   fault(state);
   fault(late);
-  f.reporter.assertReports([ofOperationA(state), ofOperationA(late)], "each as it arrives");
+  f.reporter.assertReports([ofOperationA(state)], "the later failure is this run's cause, carried as any other");
   classifying.release();
   await run;
   worker.stop();
   f.reporter.assertReports([ofOperationA(state), ofOperationA(late)], "neither again, nor the host timeout they replaced");
+});
+
+test("a local timeout met while the expiry is saved takes the host timeout's place, and is reported once", async (t) => {
+  const f = fixture(t), worker = f.make();
+  const state = new LocalTimeout("state"), late = new Error("EIO: state");
+  let execution: ExecutionContext | undefined;
+  f.hook("a", async current => {
+    execution = current;
+    f.clock.stepWall(200_000); // the wall time this fake spends, within one moment of the timers
+    throw new HostTimeout("agent");
+  });
+  const expiring = f.holdCommit(expired);
+  const run = worker.reconcile();
+  await expiring.reached;
+  const { fault } = present(execution, "the run handed the gateway its execution");
+  fault(state);
+  fault(late);
+  f.reporter.assertReports([ofOperationA(state), ofOperationA(late)], "no cause is left for the later failure to replace");
+  expiring.release();
+  await run;
+  worker.stop();
+  f.reporter.assertReports([ofOperationA(state), ofOperationA(late)], "the expiry has nothing left to report");
+});
+
+for (const [name, failure, reported] of [
+  ["a failure", new Error("EIO: settings"), (own: unknown, disk: unknown) => [disk, own]],
+  ["a local timeout", new LocalTimeout("settings"), (own: unknown, disk: unknown) => [own, disk]],
+] as const) test(`an attempt that ended with ${name} and whose retry was not saved leaves the fault an earlier attempt carries`, async (t) => {
+  const f = fixture(t), worker = f.make();
+  const earlier = new Error("EBUSY"), disk = new Error("EIO: state file");
+  f.hook("a", async () => { throw earlier; });
+  await worker.reconcile();
+  f.hook("a", async () => { throw failure; });
+  f.failCommit(disk, retrying);
+  await f.clock.jump(2_000);
+  await f.clock.drained();
+  const own = reported(failure, disk).map(ofOperationA);
+  f.reporter.assertReports(own, "the attempt's own failure and the failed save");
+  worker.stop();
+  f.reporter.assertReports([...own, ofOperationA(earlier)], "the earlier fault is still the request's");
 });
 
 test("a local timeout beside another failure is reported once, and the failure stays the request's cause", async (t) => {

@@ -3,8 +3,8 @@ import type { StoredOperation } from "./model";
 
 // A wait that reached its limit. What that says depends on the wait: see the
 // three kinds below.
-export class DeadlineExceeded extends Error {
-  constructor(message = "Compaction deadline exceeded") { super(message); }
+export abstract class DeadlineExceeded extends Error {
+  constructor(message: string) { super(message); }
 }
 // The part of a work a wait was waiting on, named by the work itself: a call to
 // the Paseo host, or something this plugin's own process does with its files
@@ -69,7 +69,7 @@ export const MARKER_SAVE_TIMEOUT_MS = 30 * SECOND_MS;
 export const CLEANUP_TIMEOUT_MS = SECOND_MS;
 
 // Timers the scheduler, the operation worker and the gateway schedule through,
-// and every bounded wait runs on. Handles stay opaque so a caller can supply a
+// and every wait runs on. Handles stay opaque so a caller can supply a
 // fake implementation.
 export type Timers = {
   setTimeout(callback: () => void, ms: number): unknown;
@@ -144,6 +144,16 @@ function limit(milliseconds: number, timers: Timers, stop: AbortSignal | undefin
   return { get ended() { return ended; }, end };
 }
 
+// A timeout bounds waiting; it does not cancel a remote side effect. A work
+// that rejects while the wait is still open rejects the wait; one that rejects
+// after the wait already ended at its deadline or its stop is handed to `late`
+// with the original error, never to both. The wait runs on the caller's timers,
+// and `stop`, when given, ends it early when the caller stops, rejecting at
+// once without arming a timer if it has already stopped. `Infinity` means no
+// deadline of its own: no timer is armed, and the wait ends only when the work
+// settles or `stop` aborts. It settles once: a late settle, abort or deadline
+// after it ended does nothing. However it ends, a timer it armed is cleared; a
+// wait that armed none clears none.
 function waitWithin<T>(work: Promise<T>, milliseconds: number, timers: Timers, late: (error: unknown) => void,
   expired: () => unknown, stop?: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -157,21 +167,6 @@ function waitWithin<T>(work: Promise<T>, milliseconds: number, timers: Timers, l
         else waiting.end(() => reject(error));
       });
   });
-}
-
-// A timeout bounds waiting; it does not cancel a remote side effect. A work
-// that rejects while the wait is still open rejects the wait; one that rejects
-// after the wait already ended at its deadline or its stop is handed to `late`
-// with the original error, never to both. The wait runs on the caller's timers,
-// and `stop`, when given, ends it early when the caller stops, rejecting at
-// once without arming a timer if it has already stopped. `Infinity` means no
-// deadline of its own: no timer is armed, and the wait ends only when the work
-// settles or `stop` aborts. It settles once: a late settle, abort or deadline
-// after it ended does nothing. However it ends, a timer it armed is cleared; a
-// wait that armed none clears none.
-export function bounded<T>(work: Promise<T>, milliseconds: number, timers: Timers, late: (error: unknown) => void,
-  stop?: AbortSignal): Promise<T> {
-  return waitWithin(work, milliseconds, timers, late, () => new DeadlineExceeded(), stop);
 }
 // A work and the part of it running now. The work names its part itself, so a
 // wait that reaches its limit can say what it was waiting on.
@@ -196,7 +191,7 @@ export function waitEnded(error: unknown): boolean {
   return error instanceof HostTimeout || error instanceof WindowEnded || error instanceof Stopped;
 }
 // Waits for a work up to a limit of its own, and then fails with what it was
-// waiting on. Otherwise as every wait (`bounded`).
+// waiting on. Otherwise as every wait (`waitWithin`).
 export function watch<T>(work: Pending<T>, milliseconds: number, timers: Timers, late: (error: unknown) => void,
   stop?: AbortSignal): Promise<T> {
   return waitWithin(work.result, milliseconds, timers, late, () => {
@@ -220,30 +215,31 @@ export function capped<T>(work: Pending<T>, cap: number, remaining: number, time
     : watch(work, Math.min(cap, remaining), timers, late, stop);
 }
 
-class NotImplemented extends Error {}
-
 // A component's one lifetime, which `end()` ends. Every await of the
-// component goes through `wait`: bounded by its own deadline where it has one
-// and by the lifetime where it has none, so ending the lifetime ends them all
-// at once and clears their timers. `begin` starts I/O only while the lifetime
-// lasts and returns it as it is, for the caller to wait on. A rejection that
-// arrives after its wait ended goes to the wait's owner, `late` unless the
-// caller names another; each owner decides what a stopped component still
-// reports.
+// component waits on it: `wait` ends only when its work settles or the
+// lifetime ends, while `watch` and `window` also end at their own limit.
+// Ending the lifetime ends them all at once and clears their timers. `begin`
+// and `read` start I/O only while the lifetime lasts and return it as it is,
+// for the caller to wait on. A rejection that arrives after its wait ended
+// goes to the wait's owner, `late` unless the caller names another; each owner
+// decides what a stopped component still reports.
 export function createLifetime(timers: Timers, late: (error: unknown) => void) {
   const controller = new AbortController();
   const live = () => !controller.signal.aborted;
-  const wait = <T>(work: Promise<T>, milliseconds = Infinity, owner = late) =>
-    bounded(work, milliseconds, timers, owner, controller.signal);
+  const wait = <T>(work: Promise<T>, owner = late) =>
+    waitWithin(work, Infinity, timers, owner, () => new Stopped(), controller.signal);
   return {
     signal: controller.signal,
     live,
     wait,
     begin: <T>(work: () => Promise<T>): Promise<T> => live() ? work() : Promise.reject(new Stopped()),
     // A read that names its parts, started only while the lifetime lasts.
-    read: <T>(_work: () => Pending<T>): Pending<T> => { throw new NotImplemented(); },
-    watch: <T>(_work: Pending<T>, _milliseconds: number, _owner = late): Promise<T> => Promise.reject(new NotImplemented()),
-    window: <T>(_work: Promise<T>, _milliseconds: number, _owner = late): Promise<T> => Promise.reject(new NotImplemented()),
+    read: <T>(work: () => Pending<T>): Pending<T> => live() ? work()
+      : { result: Promise.reject(new Stopped()), step: () => { throw new Stopped(); } },
+    watch: <T>(work: Pending<T>, milliseconds: number, owner = late): Promise<T> =>
+      watch(work, milliseconds, timers, owner, controller.signal),
+    window: <T>(work: Promise<T>, milliseconds: number, owner = late): Promise<T> =>
+      waitWindow(work, milliseconds, timers, owner, controller.signal),
     end: () => controller.abort(),
   };
 }
@@ -256,6 +252,6 @@ export const pause = (milliseconds: number, timers: Timers, stop?: AbortSignal) 
 
 // A read: at most INSPECT_TIMEOUT_MS, and never past what is left of its
 // deadline. `remaining` is the time left as a duration, subtracted on one clock.
-export const readWithin = <T>(work: Promise<T>, remaining: number, timers: Timers,
+export const readWithin = <T>(work: Pending<T>, remaining: number, timers: Timers,
   late: (error: unknown) => void, stop?: AbortSignal) =>
-  bounded(work, Math.min(INSPECT_TIMEOUT_MS, remaining), timers, late, stop);
+  capped(work, INSPECT_TIMEOUT_MS, remaining, timers, late, stop);

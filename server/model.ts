@@ -309,10 +309,10 @@ export interface DispatchGuard {
 // wrong, anything else when it could not be checked.
 export interface Gateway {
   // Pages the host's agent listing and hands each listed agent's observation to
-  // `observe` synchronously, as soon as that observation starts. Resolves once
-  // every page is read; rejects if the config read or a listing page fails. Each
-  // observation settles on its own, so one slow or failing read does not hide
-  // the others.
+  // `observe` synchronously, as soon as that observation starts. Each
+  // observation names the part it is reading. Resolves once every page is
+  // read; rejects if the config read or a listing page fails. Each observation
+  // settles on its own, so one slow or failing read does not hide the others.
   list(observe: (agentId: string, observation: Pending<Observation>) => void): Promise<void>;
   refresh(agentId: string): Pending<Observation | null>;
   compact(
