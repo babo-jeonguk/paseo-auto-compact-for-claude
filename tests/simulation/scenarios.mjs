@@ -520,8 +520,9 @@ export const scenarios = [
       await f.client.disablePlugin('auto-compact-for-claude');
       const pendingState = JSON.parse(await readFile(statePath, 'utf8'));
       const pendingId = randomUUID(), future = f.clock.wallNow() + HOUR_MS;
+      // Work not sent yet, so its retry time keeps it untouched for this check.
       pendingState.operations.push({ ...structuredClone(old), id: pendingId, agentId: 'retention-pending-fixture',
-        state: 'requested', result: null, sendBy: future, nextAttemptAt: future });
+        state: 'requested', result: null, evidence: undefined, sendBy: future, nextAttemptAt: future });
       await mkdir(join(receiptPath('retention-pending-fixture', pendingId), '..'), { recursive: true });
       await writeFile(receiptPath('retention-pending-fixture', pendingId), JSON.stringify({ ...receipt, id: pendingId }));
       await writeFile(statePath, JSON.stringify(pendingState));

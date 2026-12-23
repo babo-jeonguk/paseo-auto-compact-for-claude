@@ -2028,7 +2028,8 @@ test("the same evidence settles a sent /compact the same way live and after a re
     ["history that names no session, in the same conversation session", { receipt: inTime, pageSession: false, crossing: "send" }, SETTLED_COMPLETED],
     ["a conversation that is gone", { receipt: inTime, session: null, crossing: "send" }, SETTLED_UNKNOWN],
     ["a refusal recorded at the deadline and read after it", { receipt: { outcome: NATIVE_RESTARTED, at: 0 }, crossing: "send" }, SETTLED_RESTARTED],
-    ["a refusal, in a session that changed too", { receipt: { outcome: NATIVE_RESTARTED, at: -1 }, session: "native-b", crossing: "send" }, SETTLED_RESTARTED],
+    ["a refusal read in time, in a session that changed too", { receipt: { outcome: NATIVE_RESTARTED, at: -1 }, session: "native-b" }, SETTLED_RESTARTED],
+    ["a refusal read after the deadline, in a session that changed too", { receipt: { outcome: NATIVE_RESTARTED, at: -1 }, session: "native-b", crossing: "send" }, SETTLED_RESTARTED],
     ["a receipt that settles nothing, with a completion in the ledger", { receipt: { outcome: UNSETTLED, at: -1 }, ledger: NATIVE_COMPLETED }, SETTLED_UNKNOWN],
     ["a refusal recorded after the deadline", { receipt: { outcome: NATIVE_RESTARTED, at: 1 } }, SETTLED_UNKNOWN],
     ["history without IDs, after the boundary was saved", { receipt: inTime, withoutIds: true, crossing: "receipt" }, SETTLED_COMPLETED],
@@ -2045,7 +2046,6 @@ test("the same evidence settles a sent /compact the same way live and after a re
 
 test("a boundary withdrawn after a lost view never completes the request, whatever became of the save that withdraws it", async (t) => {
   const scope = cleanupScope(t);
-  const failure = new Error("Could not save the withdrawal");
   for (const withdrawal of ["saved", "queued", "failed"] as const) {
     for (const crossing of [true, false]) {
       const what = `${withdrawal}, ${crossing ? "at" : "before"} the deadline`;
@@ -2068,12 +2068,18 @@ test("a boundary withdrawn after a lost view never completes the request, whatev
       let state: State = { version: 1, disabled: [], jobs: [], operations: [storedOperation({ id, state: "requested", inputFingerprint: id,
         revision: present(before.revision, "a's revision"), target: targetOf(before), createdAt: START, updatedAt: START, sendBy: START + 10_000 })] };
       const queue = createQueue(), reporter = testReporter(scope), saving = gate(scope);
+      // Each failed save has its own error, so one told twice or not at all shows.
+      const failures: Error[] = [];
       const update = <T>(change: (next: State) => T): Promise<T> => queue.run(async () => {
         const next = structuredClone(state);
         const value = change(next);
         if (state.operations[0].evidence?.boundary && !next.operations[0].evidence?.boundary) {
           if (withdrawal === "queued") await saving.pass();
-          if (withdrawal === "failed") throw failure;
+          if (withdrawal === "failed") {
+            const failure = new Error(`Could not save withdrawal ${failures.length + 1}`);
+            failures.push(failure);
+            throw failure;
+          }
         }
         state = next;
         return value;
@@ -2099,9 +2105,9 @@ test("a boundary withdrawn after a lost view never completes the request, whatev
       }
       assert.equal(state.operations[0].result?.code, "unknown", what);
       assert.equal(host.sendCount(), 1, what);
-      for (const { error } of reporter.reports) assert.equal(error, failure, what);
-      assert.equal(reporter.reports.length > 0, withdrawal === "failed", `${what}: a failed save is reported`);
-      reporter.assertReports([...reporter.reports]);
+      assert.equal(failures.length > 0, withdrawal === "failed", what);
+      // The cleanup's failed save is told at once, the attempt's own when the request ends.
+      reporter.assertReports(failures.toReversed().map(error => ({ subject: `operation ${id}`, error })), what);
     }
   }
 });

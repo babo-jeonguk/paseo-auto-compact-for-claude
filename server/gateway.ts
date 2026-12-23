@@ -386,9 +386,9 @@ export function createGateway(options: {
         }
         if (commandBoundary(event.item, event.turnId, entry.turnId)) boundary = true;
       });
-      // The Paseo client rejects readiness it never reached once the
-      // subscription is released, which only this attempt's cleanup does: a
-      // rejection then is that release's result, not a fault of the read.
+      // The Paseo client also rejects readiness it never reached when this
+      // attempt's cleanup releases the subscription: a rejection that arrives
+      // then is that release's result, not another fault.
       await readWithin(answered(subscription.ready), remaining(), timers,
         error => { if (!releasing) execution.fault(error); }, stopping.signal);
       viewReady = true;
