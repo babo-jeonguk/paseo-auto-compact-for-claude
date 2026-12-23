@@ -17,12 +17,11 @@ import { operationRowStatus, operationPending, compactRpc, operationRpc, session
 import { compactSettings } from "../shared/settings";
 import { hostDisconnected } from "../shared/host";
 import { tokenLabel } from "./format";
-import { checkPresentation, commandFailureText, commandNotice, compactCompletionNotice, compactOutcomeNotice,
-  compactReasonText, compactReplyOutcome, controlsModel, INPUT_IDLE_GRACE_MS, operationKey, pendingPresentation, sessionKey,
-  sessionPresentation, type Presentation } from "./session-state";
+import { commandFailureText, commandNotice, compactCompletionNotice, compactOutcomeNotice,
+  compactReasonText, compactReplyOutcome, controlsModel, conversationStatus, operationKey, sessionKey,
+  type StatusMemory } from "./session-state";
 import { compactSubmissions } from "./compact-submission";
-import { OPERATION_LOOKUP_MS, nextRenderAt, operationPollDelay,
-  sessionFailures, sessionPollDelay, STATUS_FRESH_MS } from "./cadence";
+import { OPERATION_LOOKUP_MS, operationPollDelay, sessionFailures, sessionPollDelay } from "./cadence";
 import { sharedClock } from "./clock";
 import { useStateChanges } from "./state-events";
 import { useClockRender, useSurfaceActive } from "./surface";
@@ -77,12 +76,12 @@ export function useConversation(hostId: string, agentId: string, subscribe: Agen
   });
   const mutations = useIsMutating({ mutationKey: key });
   const previousActive = useRef(active);
-  const pendingSince = useRef<number | null>(null);
+  const memory = useRef<StatusMemory>({ previous: null, pendingSince: null });
   useEffect(() => {
     if (active && !previousActive.current) {
       failures.record("focus");
       // Time spent hidden is not a failed refresh: restart the grace window.
-      pendingSince.current = null;
+      memory.current = { ...memory.current, pendingSince: null };
       queryClient.invalidateQueries({ queryKey: key }).catch((error: unknown) => {
         report("conversation status", error);
       });
@@ -95,41 +94,11 @@ export function useConversation(hostId: string, agentId: string, subscribe: Agen
     () => bindAgentStatus(subscribe, queryClient, { hostId, agentId }, report),
     [subscribe, agentId, hostId, queryClient, report]
   );
-  const row = query.data?.row ?? null;
-  const fresh = !query.isError && query.dataUpdatedAt > 0 && now - query.dataUpdatedAt < STATUS_FRESH_MS;
-  const ready = fresh && !!row && settings.status === "ready";
-  const previous = useRef<Presentation | null>(null);
-  const current = ready ? sessionPresentation(row, settings.values, now) : null;
-  if (current) {
-    previous.current = current;
-    pendingSince.current = null;
-  } else {
-    pendingSince.current ??= now;
-  }
-  useClockRender(at => nextRenderAt({
-    now: at,
-    dueAt: current?.kind === "countdown" ? row?.dueAt ?? null : null,
-    deadlines: [
-      fresh ? query.dataUpdatedAt + STATUS_FRESH_MS : null,
-      pendingSince.current !== null ? pendingSince.current + STATUS_FRESH_MS : null,
-      row?.undoSkip?.dueAt,
-      row?.inputIdleSince != null ? row.inputIdleSince + INPUT_IDLE_GRACE_MS : null,
-    ],
-  }));
-  const display = current?.kind === "compacting"
-    ? { presentation: current, loading: false }
-    : mutations
-    ? pendingPresentation(previous.current, 0, true)
-    : settings.status === "invalid" || settings.status === "error"
-    ? { presentation: checkPresentation("Compact settings could not be read. Open Settings to check them."), loading: false }
-    : fresh && !row
-    ? { presentation: checkPresentation("Automatic compaction is unavailable for this conversation. Refresh the status."), loading: false }
-    : current
-    ? { presentation: current, loading: false }
-    : pendingPresentation(previous.current, now - (pendingSince.current ?? now));
-  return { row, query, settings, ready, presentation: display.presentation,
-    description: display.presentation?.description ?? "Loading compact status…",
-    loading: display.loading, mutations, now, active };
+  const status = conversationStatus(query, settings, mutations > 0, memory.current, now);
+  memory.current = status.memory;
+  useClockRender(at => status.nextAt(at, memory.current));
+  return { row: status.row, query, settings, ready: status.ready, presentation: status.presentation,
+    description: status.description, loading: status.loading, mutations, now, active };
 }
 
 export function ConversationControls({

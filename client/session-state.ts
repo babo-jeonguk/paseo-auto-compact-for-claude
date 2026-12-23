@@ -2,7 +2,7 @@ import { knownBlockedReason, knownCommandRefusal, knownCompactReason, knownSkipC
   sentNothing, type CommandResult, type CompactOperation, type CompactReason, type CompactResult, type Row } from "../shared/rpc";
 import type { Settings } from "../shared/settings";
 import { HOUR_MS, MINUTE_MS, SECOND_MS } from "../shared/units";
-import { countdownUnitMs, STATUS_FRESH_MS } from "./cadence";
+import { countdownUnitMs, nextRenderAt, STATUS_FRESH_MS } from "./cadence";
 import { formatTokenThreshold } from "./format";
 
 export const sessionKey = (hostId: string, agentId: string) =>
@@ -84,11 +84,6 @@ const countdown = (remaining: number, description: string): Presentation => {
     description,
   };
 };
-
-// The component's own check presentations, built through the same helper.
-export function checkPresentation(description: string): Presentation {
-  return check(description);
-}
 
 // Describe automation now, rather than preserving a previous reservation's result.
 export function sessionPresentation(row: Row, settings: Settings, now: number): Presentation {
@@ -184,23 +179,60 @@ export function pendingPresentation(previous: Presentation | null, elapsed: numb
   };
 }
 
+// What the view remembers between renders: the last current status, even one a
+// change in flight hid, and when it began waiting for the next.
 export type StatusMemory = Readonly<{ previous: Presentation | null; pendingSince: number | null }>;
 type StatusRead = Readonly<{ data?: { row: Row | null } | undefined; dataUpdatedAt: number; isError: boolean }>;
 type StatusSettings = Readonly<{ status: "ready"; values: Settings } | { status: "loading" | "invalid" | "error" }>;
-export type ConversationStatus = Readonly<{
+type ConversationStatus = Readonly<{
   row: Row | null;
   ready: boolean;
   presentation: Presentation | null;
   description: string;
   loading: boolean;
   memory: StatusMemory;
+  // Takes live memory rather than this decision's: returning to the foreground
+  // restarts the wait and asks the clock before the view renders again.
   nextAt(at: number, live: StatusMemory): number | null;
 }>;
-class NotImplemented extends Error {}
 
+// What the view shows and when the clock should ask it to render again, from
+// the latest status read, its settings and the view's memory.
 export function conversationStatus(query: StatusRead, settings: StatusSettings, mutating: boolean,
   before: StatusMemory, now: number): ConversationStatus {
-  throw new NotImplemented(`${query.dataUpdatedAt} ${settings.status} ${mutating} ${before.pendingSince} ${now}`);
+  const row = query.data?.row ?? null;
+  const fresh = !query.isError && query.dataUpdatedAt > 0 && now - query.dataUpdatedAt < STATUS_FRESH_MS;
+  const ready = fresh && !!row && settings.status === "ready";
+  const current = ready ? sessionPresentation(row, settings.values, now) : null;
+  const memory: StatusMemory = current
+    ? { previous: current, pendingSince: null }
+    : { previous: before.previous, pendingSince: before.pendingSince ?? now };
+  const display = current?.kind === "compacting"
+    ? { presentation: current, loading: false }
+    : mutating
+    ? pendingPresentation(memory.previous, 0, true)
+    : settings.status === "invalid" || settings.status === "error"
+    ? { presentation: check("Compact settings could not be read. Open Settings to check them."), loading: false }
+    : fresh && !row
+    ? { presentation: check("Automatic compaction is unavailable for this conversation. Refresh the status."), loading: false }
+    : current
+    ? { presentation: current, loading: false }
+    : pendingPresentation(memory.previous, now - (memory.pendingSince ?? now));
+  return {
+    row, ready, presentation: display.presentation,
+    description: display.presentation?.description ?? "Loading compact status…",
+    loading: display.loading, memory,
+    nextAt: (at, live) => nextRenderAt({
+      now: at,
+      dueAt: current?.kind === "countdown" ? row?.dueAt ?? null : null,
+      deadlines: [
+        fresh ? query.dataUpdatedAt + STATUS_FRESH_MS : null,
+        live.pendingSince !== null ? live.pendingSince + STATUS_FRESH_MS : null,
+        row?.undoSkip?.dueAt,
+        row?.inputIdleSince != null ? row.inputIdleSince + INPUT_IDLE_GRACE_MS : null,
+      ],
+    }),
+  };
 }
 
 // The fixed text for one of COMPACT_REASONS; the generic text for any other code.
