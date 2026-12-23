@@ -59,7 +59,6 @@ const FORM = ['launch', 'tap Direct connection', 'tap Host field', 'clear', 'typ
 const alertTitle = screen => nodeById(uiTree(SCREENS[screen]), 'android:id/alertTitle').text;
 const accepted = { launch: 'connect', pluginId: subject.plugin, serverId: subject.host, outcome: 'tap-accepted' };
 const cleared = { ...accepted, outcome: 'sheet-cleared' };
-// What a check here says it looks for.
 const LOOKED_FOR = 'looked-for';
 const refused = () => new CommandFailed('adb shell', { code: 1, signal: null, stdout: '', stderr: 'error: device offline' });
 
@@ -114,7 +113,6 @@ function setup({ expected = 'optional', row = ROW, afterConnect = 'conversation'
   };
   const notes = [];
   const owner = trackedWorks({ note: failure => { notes.push(failure); }, clock: timers });
-  // The connection's own signal, and that of every check after it.
   const work = new AbortController(), check = new AbortController();
   // Moves time on until `promise` settles, and gives its failure, or null, and
   // when that was. No failure may be left for the run to report beside it.
@@ -195,11 +193,12 @@ test('the report follows each start\'s own approval, and nothing but the answere
   const again = [cleared, { ...accepted, launch: 'reopen' }], reopened = [cleared, { ...cleared, launch: 'reopen' }];
   assert.deepEqual(f.history, [['launch', connected], ['sheet', connected], [ALLOW, connected],
     ['sheet', again], ['otherApp', again], ['nothing', again], ['conversation', again], ['conversation', reopened]]);
-  // This time the sheet stays.
   f.device.on[ALLOW] = () => {};
   f.history.length = 0;
   assertSame(await f.ended(phone.reopen(f.check.signal)), anInstanceOf(PluginApprovalError, { cause: anInstanceOf(ApprovalStuck, { allowed: true }) }));
-  assert.deepEqual(f.history, [['launch', reopened], ['sheet', reopened], [ALLOW, reopened], ['sheet', [...reopened, { ...accepted, launch: 'reopen' }]]]);
+  const stuck = [...reopened, { ...accepted, launch: 'reopen' }];
+  assert.deepEqual(f.history, [['launch', reopened], ['sheet', reopened], [ALLOW, reopened], ['sheet', stuck]]);
+  assert.deepEqual(f.trail.pluginApprovals, stuck);
 });
 
 test('a sheet is known by its IDs, and by the bare ID of a plugin or host without a name', async () => {
@@ -455,7 +454,6 @@ test('what a wait sends is cut with the wait, and what a check sends itself only
     const phone = await f.opened();
     f.device.screen = screen;
     f.device.on.launch = (signal) => { assert.equal(signal, f.check.signal); };
-    // The device never answers.
     let given;
     f.device.on[command] = (signal) => { given = signal; return new Promise((resolve, reject) => { signal.addEventListener('abort', () => { reject(signal.reason); }); }); };
     assert.notEqual(await f.ended(look(phone, f.check.signal)), null, command);

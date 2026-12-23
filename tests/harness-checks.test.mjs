@@ -80,7 +80,7 @@ test('each check runs in order in its own scope, its detail and evidence are kep
 
 test('the first failing check ends the list: the rest are not run, diagnose runs before the releases, and its own failure is kept beside', async (t) => {
   const order = [];
-  const failure = new Error('the row never scheduled'), unreadable = new Error('the page is gone');
+  const failure = new TypeError('the row never scheduled'), unreadable = new Error('the page is gone');
   const { outcome, report, junit, lines, host, reportDir } = await loop(t, {
     setup: async root => { root.add('daemon', () => { order.push('daemon stopped'); }); return {}; },
     diagnose: async (context, error) => { order.push(['diagnose', error === failure]); throw unreadable; },
@@ -98,7 +98,7 @@ test('the first failing check ends the list: the rest are not run, diagnose runs
   assert.equal(report.result, 'failed');
   assert.match(junit, /<testcase name="failing"[^>]*><failure>/);
   assert.match(junit, /<testcase name="after"[^>]*><skipped\/>/);
-  assert.ok(lines.some(line => line.startsWith('FAIL failing') && line.includes(failure.message)));
+  assert.ok(lines.some(line => line.startsWith('FAIL failing') && line.includes(failure.name) && line.includes(failure.message)));
   assert.ok(lines.every(line => !line.includes('    at ')), 'no stack on the screen');
   assert.match(lines.at(-2), /^FAILED 0\/2;/);
   assert.ok(lines.at(-2).includes(join(reportDir, 'report.json')));
