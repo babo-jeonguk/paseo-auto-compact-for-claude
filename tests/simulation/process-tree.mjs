@@ -8,6 +8,7 @@
 import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from "node:child_process";
 import { failureOf, waitAll } from "../../shared/wait-all.ts";
 import { SECOND_MS } from "../../shared/units.ts";
+import { forceProcessGroup, forceRunningWindowsTree } from "../support/tree-force.ts";
 import { TimedOut, bounded, pause } from "./scope.mjs";
 
 // How long a forced stop waits for the child to exit after the force signal,
@@ -142,30 +143,14 @@ async function ask(run, name, request, ms) {
   }
 }
 
-// POSIX force: SIGKILL to the child's process group.
-function forceGroup(host, pid) {
-  try {
-    host.kill(-pid, "SIGKILL");
-    return "sent";
-  } catch (error) {
-    return error.code === "ESRCH" ? "gone" : error;
+// The forced end of the tree, as an outcome's `forced`.
+function force(host, pid, forceMs) {
+  if (host.platform !== "win32") {
+    const group = forceProcessGroup(host, pid);
+    return typeof group === "object" ? group.cause : group;
   }
-}
-
-// Windows force: a synchronous taskkill over the tree, while the child is unexited.
-function forceWindows(host, child, forceMs) {
-  const ended = host.spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"],
-    { windowsHide: true, encoding: "utf8", timeout: forceMs });
-  if (ended.status === 0) return "sent";
-  // taskkill ran but the child exited on its own before it reached it: its
-  // handle is still open, so the PID is still ours, and it no longer runs.
-  if (!ended.error) {
-    try {
-      host.kill(child.pid, 0);
-    } catch (error) {
-      if (error.code === "ESRCH") return "gone";
-    }
-  }
+  const ended = forceRunningWindowsTree(host, pid, forceMs);
+  if (typeof ended === "string") return ended;
   return ended.error ?? new CommandFailed("taskkill", { code: ended.status, signal: ended.signal, stdout: ended.stdout, stderr: ended.stderr });
 }
 
@@ -181,8 +166,7 @@ export async function stopTree(run, name, tracked, { request = null, graceMs = 0
   const graceLeft = graceEnds - run.clock.now();
   outcome.graceful = hasExited(child) || (graceLeft > 0 && await exitedWithin(run, tracked, graceLeft));
   const forceEnds = run.clock.now() + forceMs;
-  if (host.platform !== "win32") outcome.forced = forceGroup(host, tracked.pid);
-  else if (!outcome.graceful) outcome.forced = forceWindows(host, child, forceMs);
+  if (host.platform !== "win32" || !outcome.graceful) outcome.forced = force(host, tracked.pid, forceMs);
   outcome.exited = outcome.graceful || await exitedWithin(run, tracked, Math.max(0, forceEnds - run.clock.now()));
   if (!outcome.exited) {
     // The child is let go: its pipes are destroyed and its handle unref'd, so

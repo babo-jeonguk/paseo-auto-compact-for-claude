@@ -10,6 +10,7 @@ import { causesOf } from "../../server/report";
 import { changes } from "./changes";
 import { EndedHolding } from "./gate";
 import { Unsettled, trackedWorks, type Registration, type TrackedNote, type Work } from "./tracked";
+import { forceProcessGroup, forceRunningWindowsTree } from "./tree-force";
 
 // What the scope needs from a test context; the runner's TestContext has both.
 export interface ScopeContext {
@@ -431,26 +432,13 @@ export const tree = { end: endTree };
 function endTree(child: ChildProcess): boolean {
   if (child.pid === undefined) return false;
   if (process.platform !== "win32") {
-    try { process.kill(-child.pid, "SIGKILL"); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; // nothing left in the group
-      throw error;
-    }
-    return true;
+    const group = forceProcessGroup(process, child.pid);
+    if (typeof group === "object") throw group.cause;
+    return group === "sent";
   }
   if (child.exitCode !== null || child.signalCode !== null) return false;
-  // Synchronous, so Node keeps the child's process handle open throughout and
-  // its PID cannot pass to another process before taskkill looks it up. It
-  // runs within the cleanup's limit, which bounds a taskkill that hangs.
-  const ended = spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"],
-    { windowsHide: true, encoding: "utf8", timeout: CLEANUP_MS });
-  if (ended.status === 0) return true;
-  // taskkill ran, but the child exited on its own before it reached it: still
-  // our child's PID, since its handle is still open, and no longer running.
-  // A taskkill that could not start or timed out is reported either way.
-  if (!ended.error) {
-    try { process.kill(child.pid, 0); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-    }
-  }
+  // Within the cleanup's limit, which taskkill's own time is part of.
+  const ended = forceRunningWindowsTree({ kill: process.kill, spawnSync }, child.pid, CLEANUP_MS);
+  if (typeof ended === "string") return ended === "sent";
   throw ended.error ?? new Error(`taskkill could not end process tree ${child.pid} (exit ${ended.status}): ${ended.stderr}`);
 }
