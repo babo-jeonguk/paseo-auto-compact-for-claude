@@ -599,7 +599,8 @@ export function createScheduler(options: {
         const state = await store.read();
         const at = now();
         const { candidate, outcome } = decision;
-        const job = state.jobs.find(entry => entry.agentId === candidate.agentId);
+        const index = state.jobs.findIndex(entry => entry.agentId === candidate.agentId);
+        const job = state.jobs[index];
         if (!job || terminal(job) || job.status === "running") return false;
         if (job.revision !== candidate.revision || job.endedAt !== candidate.endedAt ||
             (job.activityKey ?? null) !== candidate.activityKey ||
@@ -607,7 +608,7 @@ export function createScheduler(options: {
         let changed = false;
         let reserved = false;
         if (outcome.kind !== "reserve") {
-          state.jobs[state.jobs.indexOf(job)] = afterInspection(job, outcome);
+          state.jobs[index] = afterInspection(job, outcome);
           changed = true;
         } else if (!pendingOf(state, job.agentId)) {
           // A toggle or a closed delivery window during inspection wins.

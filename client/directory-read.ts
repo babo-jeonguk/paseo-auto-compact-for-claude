@@ -12,12 +12,12 @@ export interface DirectorySelection {
   // while pagination was waiting run next in delivery order, so each step skips
   // IDs that are pending at that moment and the read cannot temporarily undo them.
   pillChanges(registeredIds: Iterable<string>): Iterable<PillChange>;
-  // Decides which views to tell after a read: every listener for a complete
-  // snapshot, only those the read listed for a partial one. A partial snapshot
-  // can tell us about agents we saw, even when a later failed read prevents us
-  // from proving omissions or announcing recovery.
+  // Decides which conversations' views to tell after a snapshot, leaving those
+  // with a pending update to that update; a plain list tells none. A partial
+  // snapshot can tell us about agents we saw, even when a later failed read
+  // prevents us from proving omissions or announcing recovery.
   statusIds(listenerIds: Iterable<string>): Iterable<string>;
-  // Decides whether the read proves the host is connected: only a complete
+  // Whether the read proves the host is connected: only a complete
   // snapshot does, even an empty one.
   readonly confirmsHost: boolean;
 }
@@ -33,13 +33,14 @@ export function directoryRead(firstSnapshotEntries: Entries | undefined,
   pendingLive: ReadonlyMap<string, unknown> | undefined): DirectoryRead {
   const snapshot = firstSnapshotEntries !== undefined;
   const agents = new Map<string, DiscoveredAgent>();
-  for (const { agent } of firstSnapshotEntries ?? []) agents.set(agent.id, agent);
+  const addPage = (entries: Entries) => {
+    for (const { agent } of entries) agents.set(agent.id, agent);
+  };
+  if (firstSnapshotEntries) addPage(firstSnapshotEntries);
   const isPending = (agentId: string) => pendingLive?.has(agentId) ?? false;
 
   return {
-    addPage(entries) {
-      for (const { agent } of entries) agents.set(agent.id, agent);
-    },
+    addPage,
     finish(coverage) {
       const complete = coverage === "complete";
       return {
@@ -48,8 +49,8 @@ export function directoryRead(firstSnapshotEntries: Entries | undefined,
           for (const agentId of registeredIds) {
             if (!agents.has(agentId) && !isPending(agentId)) yield { kind: "remove", agentId };
           }
-          for (const agent of agents.values()) {
-            if (!isPending(agent.id)) yield { kind: "reconcile", agent };
+          for (const [agentId, agent] of agents) {
+            if (!isPending(agentId)) yield { kind: "reconcile", agent };
           }
         },
         *statusIds(listenerIds) {

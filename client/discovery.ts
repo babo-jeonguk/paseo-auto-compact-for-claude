@@ -239,7 +239,7 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
     const selection = read.finish(result.kind === "ready" ? "complete" : "partial");
     const outcome = result.kind === "ready" ? commitDirectory(attempt, selection) : result;
     settleRefresh(attempt, outcome);
-    if (!attempt || !snapshot || !current(attempt)) return;
+    if (!attempt || !current(attempt)) return;
 
     const source = attempt.lifetime.signal;
     for (const agentId of selection.statusIds(listeners.keys())) notify(agentId, source);

@@ -96,7 +96,7 @@ export function afterActivity(job: Job | undefined): Job | null {
   return next;
 }
 
-// The job an inspection outcome leaves, with the cause and block reason that
+// The job an inspection that reserves nothing leaves, with the cause and block reason that
 // belong to it; a skip window is kept. Called when an inspection is applied to fresh state.
 export function afterInspection(job: Job, outcome: InspectionDisposition): Job {
   const next = { ...job };

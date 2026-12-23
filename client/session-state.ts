@@ -52,6 +52,10 @@ export function compactCompletionNotice(
 // of it with no reply running is stuck, not slow, and the control asks for a check.
 export const INPUT_IDLE_GRACE_MS = MINUTE_MS;
 
+// When pending input counts as stuck, or null with no idle input.
+const inputStuckAt = (row: Row): number | null =>
+  row.inputIdleSince != null ? row.inputIdleSince + INPUT_IDLE_GRACE_MS : null;
+
 export function canUndoSkip(row: Row, now: number): boolean {
   return row.status === "skipped" && !!row.revision && !!row.undoSkip && row.undoSkip.dueAt > now;
 }
@@ -109,7 +113,8 @@ export function sessionPresentation(row: Row, settings: Settings, now: number): 
   if (row.status === "failed" && outcome !== null)
     return check(outcome);
   if (row.status === "busy") {
-    if (row.inputIdleSince != null && now - row.inputIdleSince >= INPUT_IDLE_GRACE_MS)
+    const stuckAt = inputStuckAt(row);
+    if (stuckAt !== null && now >= stuckAt)
       return check("Claude still reports pending input after the reply ended. Check the conversation; reopen the session if no work is pending.");
     if (row.busyReason === "permission")
       return on("Resolve the permission request before automatic compaction can be scheduled.");
@@ -201,7 +206,8 @@ type ConversationStatus = Readonly<{
 export function conversationStatus(query: StatusRead, settings: StatusSettings, mutating: boolean,
   before: StatusMemory, now: number): ConversationStatus {
   const row = query.data?.row ?? null;
-  const fresh = !query.isError && query.dataUpdatedAt > 0 && now - query.dataUpdatedAt < STATUS_FRESH_MS;
+  const staleAt = query.dataUpdatedAt + STATUS_FRESH_MS;
+  const fresh = !query.isError && query.dataUpdatedAt > 0 && now < staleAt;
   const ready = fresh && !!row && settings.status === "ready";
   const current = ready ? sessionPresentation(row, settings.values, now) : null;
   const memory: StatusMemory = current
@@ -226,10 +232,10 @@ export function conversationStatus(query: StatusRead, settings: StatusSettings, 
       now: at,
       dueAt: current?.kind === "countdown" ? row?.dueAt ?? null : null,
       deadlines: [
-        fresh ? query.dataUpdatedAt + STATUS_FRESH_MS : null,
+        fresh ? staleAt : null,
         live.pendingSince !== null ? live.pendingSince + STATUS_FRESH_MS : null,
         row?.undoSkip?.dueAt,
-        row?.inputIdleSince != null ? row.inputIdleSince + INPUT_IDLE_GRACE_MS : null,
+        row && inputStuckAt(row),
       ],
     }),
   };
