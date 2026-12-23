@@ -2024,6 +2024,7 @@ test("the same evidence settles a sent /compact the same way live and after a re
     ["no evidence", { boundary: { turnId: "compact-1", item: { type: "assistant_message" } }, crossing: "send" }, SETTLED_UNKNOWN],
     // Only the attempt that read the ledger in time can date what it showed.
     ["a completion only the ledger shows", { ledger: NATIVE_COMPLETED }, SETTLED_COMPLETED, SETTLED_UNKNOWN],
+    ["a completion only the ledger shows, verified after the deadline", { ledger: NATIVE_COMPLETED, crossing: "verification" }, SETTLED_COMPLETED, SETTLED_UNKNOWN],
   ];
   for (const [name, evidence, live, restart = live] of table) {
     assert.deepEqual(await settle(scope, "live", evidence), live, `live: ${name}`);
