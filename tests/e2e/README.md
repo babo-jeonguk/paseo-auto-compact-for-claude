@@ -81,7 +81,7 @@ The run keeps the app at the version under test and its UI readable:
 
 - **No self-update.** The app checks for, downloads and on Windows installs its own updates. Its Chromium network goes to a second refusing proxy through `PASEO_ELECTRON_FLAGS`; loopback stays direct. The daemon is not proxied, so the GitHub install still works. The report lists the refused app connections, and an item checks that no update was downloaded.
 - **English UI.** `--lang=en-US`, so Paseo's own strings match the selectors on a non-English Windows.
-- **Startup retry.** On a slow host the app can show "The local server failed to start" while its daemon is still starting. The run clicks Retry, as a user would, up to three times for each launch, and waits for what the last click brings. An error that stays on screen is not counted again. `appStartupRetries` records each error with a screenshot.
+- **Startup retry.** On a slow host the app can show "The local server failed to start" while its daemon is still starting. The run clicks Retry, as a user would, up to three times for each launch, and waits for what the last click brings. An error that stays on screen is not counted again. `appStartupRetries` records each error and whether its Retry was clicked, with a screenshot when the window gives one.
 
 | # | Item |
 |---|---|

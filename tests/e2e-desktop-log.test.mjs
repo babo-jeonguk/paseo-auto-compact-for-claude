@@ -3,78 +3,139 @@
 // real files that a stand-in for the app's daemon appends to and rotates.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { appendFile, rename, truncate, writeFile } from 'node:fs/promises';
+import { appendFile, open, rename, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { PLUGIN, PluginLogIncomplete } from './e2e/common.mjs';
+import { PLUGIN, PluginLogIncomplete, stderrOf } from './e2e/common.mjs';
 import { DesktopLogLost, desktopLog } from './e2e/desktop-log.mjs';
+import { drainer } from './support/drained.ts';
+import { held } from './support/gate.ts';
 import { anInstanceOf, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 
+const WORKER = 7;
 const entry = (sequence, message = `line ${sequence}`, stream = 'stdout') => ({ sequence, stream, message });
-const line = (logged, pluginId = PLUGIN) => `${JSON.stringify({ level: 30, pid: 7, pluginId, ...logged, msg: 'Plugin output' })}\n`;
+const line = (logged, pluginId = PLUGIN) => `${JSON.stringify({ level: 30, pid: WORKER, pluginId, ...logged, msg: 'Plugin output' })}\n`;
 const lines = (...entries) => entries.map(logged => line(logged)).join('');
 const messages = log => log.entries().map(({ message }) => message);
 const lost = (launch, reason) => sameAs(anInstanceOf(DesktopLogLost, { launch, reason }));
 
-async function setup(t) {
+async function setup(t, options) {
   const path = join(await cleanupScope(t).folder('compact desktop 한글 '), 'daemon.log');
-  return { path, log: desktopLog(path), write: text => appendFile(path, text) };
+  const log = desktopLog(path, options);
+  const write = text => appendFile(path, text);
+  // Ends the running launch, whose daemon showed `shown` and writes `last` as it stops.
+  const end = (shown, last = '') => log.ending(async () => shown, async (seal) => { await write(last); await seal(); });
+  return { path, log, write, end };
 }
 
 test('the log is each launch\'s own part, with what the plugin wrote while it stopped', async (t) => {
-  const { log, write } = await setup(t);
+  const { log, write, end } = await setup(t);
   await log.open();
   await write(`${lines(entry(1), entry(2, '한글'))}the CLI's own text\r\n${line(entry(1), 'another-plugin')}`);
-  log.witness([entry(1), entry(2, '한글')]);
-  await write(lines(entry(3, 'while stopping', 'stderr')));
-  await log.seal();
+  await end([entry(1), entry(2, '한글')], lines(entry(3, 'while stopping', 'stderr')));
   await log.open();
   // Paseo keeps a bounded tail in memory: the file still holds its start.
-  await write(lines(entry(1, 'second launch'), entry(2), entry(3)));
-  log.witness([entry(2), entry(3)]);
-  await log.seal();
+  await write(lines(...[entry(1, 'second launch'), entry(2), entry(3)].map(logged => ({ ...logged, pid: WORKER + 1 }))));
+  await end([entry(2), entry(3)]);
   assert.deepEqual(messages(log), ['line 1', '한글', 'while stopping', 'second launch', 'line 2', 'line 3']);
 });
 
-test('a launch whose part is not whole fails, whatever the other launch holds', async (t) => {
-  const { log, write } = await setup(t);
-  await log.open();
-  await write(lines(entry(1)));
-  log.witness([entry(1)]);
-  await log.seal();
-  for (const [what, text, witness, expected] of [
-    ['no output', '', [entry(1)], lost(2, 'silent')],
-    ['another plugin\'s output only', line(entry(1), 'another-plugin'), [entry(1)], lost(3, 'silent')],
-    ['a lost start', lines(entry(2)), [entry(2)], sameAs(anInstanceOf(PluginLogIncomplete, { daemon: 4, expected: 1, found: 2 }))],
-    ['a gap', lines(entry(1), entry(3)), [entry(1)], sameAs(anInstanceOf(PluginLogIncomplete, { daemon: 5, expected: 2, found: 3 }))],
-    ['a replaced worker', lines(entry(1), entry(1)), [entry(1)], sameAs(anInstanceOf(PluginLogIncomplete, { daemon: 6, expected: 2, found: 1 }))],
-    ['a lost end', lines(entry(1)), [entry(1), entry(2)], lost(7, 'witness')],
-    ['another message', lines(entry(1)), [entry(1, 'other')], lost(8, 'witness')],
-    ['no running daemon asked', lines(entry(1)), [], lost(9, 'witness')],
-    ['a cut last line', lines(entry(1)) + line(entry(2)).slice(0, 20), [entry(1)], lost(10, 'unfinished')],
+test('a launch whose part is not whole fails', async (t) => {
+  const gap = (expected, found) => sameAs(anInstanceOf(PluginLogIncomplete, { daemon: 1, expected, found }));
+  const other = { ...entry(2), pid: WORKER + 1 };
+  for (const [what, text, shown, expected] of [
+    ['no output', '', [entry(1)], lost(1, 'silent')],
+    ['another plugin\'s output only', line(entry(1), 'another-plugin'), [entry(1)], lost(1, 'silent')],
+    ['a lost start', lines(entry(2)), [entry(2)], gap(1, 2)],
+    ['a gap', lines(entry(1), entry(3)), [entry(1)], gap(2, 3)],
+    ['a repeated entry', lines(entry(1), entry(1)), [entry(1)], gap(2, 1)],
+    ['a second worker whose numbers go on from the first\'s', lines(entry(1), other), [entry(1), entry(2)], lost(1, 'worker')],
+    ['an entry with no worker', lines({ ...entry(1), pid: undefined }), [entry(1)], lost(1, 'malformed')],
+    ['an entry with no stream', lines(entry(1), { ...entry(2), stream: undefined }), [entry(1)], lost(1, 'malformed')],
+    ['an entry of an unknown stream', lines(entry(1), entry(2, 'text', 'log')), [entry(1)], lost(1, 'malformed')],
+    ['an entry with no text', lines(entry(1), { ...entry(2), message: undefined }), [entry(1)], lost(1, 'malformed')],
+    ['a lost end', lines(entry(1)), [entry(1), entry(2)], lost(1, 'witness')],
+    ['another message', lines(entry(1)), [entry(1, 'other')], lost(1, 'witness')],
+    ['a running daemon with an empty log', lines(entry(1)), [], lost(1, 'witness')],
+    ['a cut last line', lines(entry(1)) + line(entry(2)).slice(0, 20), [entry(1)], lost(1, 'unfinished')],
   ]) {
+    const { log, end } = await setup(t);
     await log.open();
-    await write(text);
-    log.witness(witness);
-    await assert.rejects(log.seal(), expected, what);
-    assert.throws(() => log.entries(), lost(2, 'unsealed'), what);
-    // The next launch's boundary starts a line of its own.
-    if (!text.endsWith('\n')) await write('\n');
+    await assert.rejects(end(shown, text), expected, what);
+    assert.throws(() => log.entries(), lost(1, 'unsealed'), what);
   }
 });
 
-test('a log rotated under a launch fails its reads and its seal, however long the new file is', async (t) => {
-  const { path, log, write } = await setup(t);
+test('a launch is sealed after its running daemon was asked and has stopped, and the next one opens only then', async (t) => {
+  const drained = drainer();
+  const { log, write } = await setup(t);
+  await log.open();
+  await write(lines(entry(1)));
+  const steps = [];
+  const asked = held(cleanupScope(t)), stopped = held(cleanupScope(t));
+  const ending = log.ending(() => { steps.push('asked'); return asked.promise; }, async (seal) => {
+    steps.push('stopping');
+    await stopped.promise;
+    await write(lines(entry(2, 'while stopping', 'stderr')));
+    await seal();
+    await log.open();
+  });
+  await drained();
+  assert.deepEqual(steps, ['asked']);
+  asked.resolve([entry(1)]);
+  await drained();
+  assert.deepEqual(steps, ['asked', 'stopping']);
+  await assert.rejects(log.open(), lost(1, 'unsealed'));
+  stopped.resolve();
+  await ending;
+  // The second launch runs now, so the log is not whole yet.
+  assert.throws(() => log.entries(), lost(2, 'unsealed'));
+  await write(lines(entry(1)));
+  await log.ending(async () => [entry(1)], seal => seal());
+  assert.deepEqual(stderrOf(log.entries()), ['while stopping']);
+});
+
+test('a launch whose daemon could not be asked is not stopped, and one that was not sealed fails', async (t) => {
+  const { log, write } = await setup(t);
+  await log.open();
+  await write(lines(entry(1)));
+  const failure = new Error('the daemon does not answer');
+  await assert.rejects(log.ending(async () => { throw failure; }, () => assert.fail('stopped')), sameAs(failure));
+  await assert.rejects(log.ending(async () => [entry(1)], async () => { throw failure; }), sameAs(failure));
+  await assert.rejects(log.ending(async () => [entry(1)], async () => {}), lost(1, 'unsealed'));
+  assert.throws(() => log.entries(), lost(1, 'unsealed'));
+});
+
+test('a file that gives a few bytes a read is still read to its end', async (t) => {
+  // The first launch's part ends where a read does; the error follows it.
+  const shown = lines(entry(1));
+  for (const most of [1, 40, Buffer.byteLength(shown)]) {
+    const { log, write, end } = await setup(t, { openFile: async (...args) => {
+      const handle = await open(...args);
+      return { read: (buffer, offset, length, at) => handle.read(buffer, offset, Math.min(length, most), at), close: () => handle.close() };
+    } });
+    await log.open();
+    await write(shown);
+    await end([entry(1)], lines(entry(2, 'while stopping', 'stderr')));
+    assert.deepEqual(stderrOf(log.entries()), ['while stopping']);
+  }
+});
+
+test('a log rotated or shortened under a launch fails its reads and its seal, however long the new file is', async (t) => {
+  const { path, log, write, end } = await setup(t);
   await write('an earlier start\n'.repeat(10));
   const origin = await log.open();
   await write(lines(entry(1)));
+  const all = Buffer.byteLength(lines(entry(1)));
   assert.equal((await log.read(path, origin)).toString('utf8'), lines(entry(1)));
-  log.witness([entry(1)]);
+  assert.equal((await log.read(path, origin + all)).length, 0);
+  await truncate(path, origin + all - 1);
+  await assert.rejects(log.read(path, origin + all), lost(1, 'shortened'));
   await rename(path, `${path}.1`);
   for (const text of ['', lines(entry(1)), lines(entry(1)).repeat(20)]) {
     await writeFile(path, text);
     await assert.rejects(log.read(path, origin), lost(1, 'origin'));
-    await assert.rejects(log.seal(), lost(1, 'origin'));
+    await assert.rejects(end([entry(1)]), lost(1, 'origin'));
   }
   await truncate(path);
   await assert.rejects(log.read(path, origin), lost(1, 'origin'));
@@ -84,5 +145,5 @@ test('a log that cannot be read fails with that failure, never as a log with no 
   const { path, log } = await setup(t);
   await log.open();
   await rename(path, `${path}.gone`);
-  await assert.rejects(log.seal(), sameAs(anInstanceOf(Error, { code: 'ENOENT' })));
+  await assert.rejects(log.ending(async () => [entry(1)], seal => seal()), sameAs(anInstanceOf(Error, { code: 'ENOENT' })));
 });

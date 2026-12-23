@@ -51,10 +51,10 @@ const extra = { from: FROM, to: TO, source: SOURCE, revisions: {}, revisionCheck
   model: 'synthetic-loopback; no paid model requests', requests: [] };
 
 // ---- helpers --------------------------------------------------------------------------------------
-// Records the revision the plugin runs, which must be the commit SOURCE gives for `ref`.
-async function recordRevision({ fixture }, scope, ref, phase, info) {
+// Records the revision the plugin runs after `action`, which must be the commit SOURCE gives for `ref`.
+async function recordRevision({ fixture }, scope, ref, action, phase, info) {
   extra.revisions[phase] = revisionOf(info);
-  await checkInstalledRevision({ run: scope.run, root: fixture.root, source: SOURCE, ref, actual: extra.revisions[phase],
+  await checkInstalledRevision({ run: scope.run, root: fixture.root, source: SOURCE, ref, action, actual: extra.revisions[phase],
     phase, checks: extra.revisionChecks });
 }
 const statePath = fixture => join(fixture.home, 'plugin-data', PLUGIN, 'state.json');
@@ -67,7 +67,7 @@ async function moveTo({ fixture }, scope, ref, key) {
     const current = await installedPlugin(fixture);
     return current.status === 'running' && revisionOf(current) !== before ? current : null;
   }, `plugin running at ${ref}`, UPDATE_MS, fixture.waits);
-  await recordRevision({ fixture }, scope, ref, key, info);
+  await recordRevision({ fixture }, scope, ref, 'update', key, info);
   return output;
 }
 
@@ -78,7 +78,7 @@ const legacy = {};
 checks.push({ name: `install ${FROM} from ${SOURCE} with paseo plugin install`, async run({ fixture }, { scope }) {
   const info = await installedPlugin(fixture);
   assert.equal(info.status, 'running', JSON.stringify(info));
-  await recordRevision({ fixture }, scope, FROM, 'from', info);
+  await recordRevision({ fixture }, scope, FROM, 'install', 'from', info);
   assert.deepEqual((await fixture.rpc('list')).rows, []);
   assert.equal((await fixture.settings()).enabled, true);
 } });

@@ -4,15 +4,18 @@
 // plugin wrote while stopping too.
 import { randomUUID } from 'node:crypto';
 import { appendFile, open } from 'node:fs/promises';
-import { logFiles } from '../simulation/daemon.mjs';
+import { logFiles, readToEnd } from '../simulation/daemon.mjs';
 import { pluginLogEntries, wholeLog } from './common.mjs';
 
 // A launch's part of the log cannot be shown whole, for one `reason`:
 // - `origin`: the file no longer holds the launch's boundary, as after a rotation;
+// - `shortened`: the file ends before bytes already read from it;
 // - `unfinished`: the stopped launch's last line never ended;
+// - `malformed`: an entry of the plugin lacks what a plugin log entry holds;
 // - `silent`: the plugin wrote nothing, though each load writes a line;
-// - `witness`: the file lacks an entry the running daemon had shown, or no
-//   running daemon was asked;
+// - `worker`: more than one daemon worker wrote the entries;
+// - `witness`: the file lacks an entry the running daemon had shown, or that
+//   daemon showed none;
 // - `unsealed`: the launch was never checked.
 export class DesktopLogLost extends Error {
   name = 'DesktopLogLost';
@@ -23,55 +26,71 @@ export class DesktopLogLost extends Error {
   }
 }
 
-// The log at `path`, in the order the run calls: `open()` before a launch,
-// `witness(entries)` with the running daemon's plugin log just before the app
-// is closed, `seal()` once its daemon has stopped. `entries()` is then the
-// plugin's log of every launch.
-export function desktopLog(path) {
+// A plugin entry as Paseo's daemon writes it, with the worker that wrote it.
+const recorded = ({ sequence, stream, message, pid }) => Number.isInteger(sequence) &&
+  (stream === 'stdout' || stream === 'stderr') && typeof message === 'string' && Number.isInteger(pid);
+
+// The log at `path`. The run calls `open()` before a launch and `ending()` to
+// stop it; a launch opens only once the one before it is sealed. `entries()` is
+// then the plugin's log of every launch. `openFile` is the file system's open.
+export function desktopLog(path, { openFile = open } = {}) {
   const launches = [];
-  // The bytes from `from` on, read from a file that still holds the launch's
-  // boundary; one handle serves both, so a file put in its place cannot.
-  async function read(from) {
-    const { number, boundary, at } = launches.at(-1);
-    const handle = await open(path, 'r');
+  const unsealed = () => launches.find(launch => launch.entries === null);
+  // The bytes of `launch` from `from` to the end, read from a file that still
+  // holds its boundary; one handle serves both, so a file put in its place cannot.
+  async function read({ number, boundary, at }, from) {
+    const handle = await openFile(path, 'r');
     try {
-      const { size } = await handle.stat();
-      const part = Buffer.alloc(Math.max(0, size - at));
-      const { bytesRead } = await handle.read(part, 0, part.length, at);
+      const part = await readToEnd(handle, at);
       if (!part.subarray(0, boundary.length).equals(boundary)) throw new DesktopLogLost(number, 'origin');
-      return part.subarray(from - at, bytesRead);
+      if (at + part.length < from) throw new DesktopLogLost(number, 'shortened');
+      return part.subarray(from - at);
     } finally {
       await handle.close();
     }
   }
+  // Checks the part of a launch whose daemon has stopped, against the entries
+  // that daemon showed while it ran, and keeps its entries.
+  async function seal(launch, witness) {
+    const lost = reason => new DesktopLogLost(launch.number, reason);
+    const text = (await read(launch, launch.origin)).toString('utf8');
+    if (text !== '' && !text.endsWith('\n')) throw lost('unfinished');
+    const entries = pluginLogEntries(text);
+    if (entries.length === 0) throw lost('silent');
+    if (!entries.every(recorded)) throw lost('malformed');
+    if (entries.some(({ pid }) => pid !== entries[0].pid)) throw lost('worker');
+    wholeLog(entries, launch.number);
+    const kept = ({ sequence, stream, message }) => {
+      const entry = entries[sequence - 1];
+      return entry?.stream === stream && entry.message === message;
+    };
+    if (witness.length === 0 || !witness.every(kept)) throw lost('witness');
+    launch.entries = entries;
+  }
   return {
     // Marks where the next launch's part begins, and gives that offset.
     async open() {
+      if (unsealed()) throw new DesktopLogLost(unsealed().number, 'unsealed');
       const number = launches.length + 1;
       const boundary = Buffer.from(`desktop launch ${number} ${randomUUID()}\n`);
       const at = await logFiles.size(path);
       await appendFile(path, boundary);
-      launches.push({ number, boundary, at, origin: at + boundary.length, witness: [], entries: null });
-      return at + boundary.length;
+      const origin = at + boundary.length;
+      launches.push({ number, boundary, at, origin, entries: null });
+      return origin;
     },
-    read: (_path, from) => read(from),
-    witness(entries) { launches.at(-1).witness = entries; },
-    async seal() {
+    read: (_path, from) => read(launches.at(-1), from),
+    // Ends the running launch: `live()` gives the running daemon's plugin log,
+    // then `stop(seal)` stops the daemon and calls `seal` once it has stopped,
+    // before anything else writes to the log.
+    async ending(live, stop) {
       const launch = launches.at(-1);
-      const text = (await read(launch.origin)).toString('utf8');
-      if (text !== '' && !text.endsWith('\n')) throw new DesktopLogLost(launch.number, 'unfinished');
-      const entries = wholeLog(pluginLogEntries(text), launch.number);
-      if (entries.length === 0) throw new DesktopLogLost(launch.number, 'silent');
-      const kept = ({ sequence, stream, message }) => {
-        const entry = entries[sequence - 1];
-        return entry?.stream === stream && entry.message === message;
-      };
-      if (launch.witness.length === 0 || !launch.witness.every(kept)) throw new DesktopLogLost(launch.number, 'witness');
-      launch.entries = entries;
+      const witness = await live();
+      await stop(() => seal(launch, witness));
+      if (launch.entries === null) throw new DesktopLogLost(launch.number, 'unsealed');
     },
     entries() {
-      const open = launches.find(launch => launch.entries === null);
-      if (open) throw new DesktopLogLost(open.number, 'unsealed');
+      if (unsealed()) throw new DesktopLogLost(unsealed().number, 'unsealed');
       return launches.flatMap(launch => launch.entries);
     },
   };

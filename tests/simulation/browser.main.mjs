@@ -12,6 +12,7 @@ import { startFixture, waitFor } from './fixture.mjs';
 import { startModel } from './model.mjs';
 import { realClock } from './real-clock.mjs';
 import { withUiSession } from './ui.mjs';
+import { desktopScreen } from '../e2e/desktop-start.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
@@ -68,6 +69,33 @@ await runChecks({
     return { fixture, id, page: await browser.newPage(), ui: { owner: scope.run, evidence: scope.run.evidence.approvals } };
   },
   checks: [
+    // Paseo's desktop window, reduced to what the desktop run reads of it.
+    { name: 'the desktop start\'s screen clicks only the error it was given, and sees ready first', async run({ page }) {
+      const window = await page.context().browser().newPage();
+      const screen = desktopScreen(window);
+      const show = html => window.evaluate((body) => { globalThis.document.body.innerHTML = body; }, html);
+      const clicks = () => window.evaluate(() => globalThis.clicks ?? 0);
+      const error = `<p>The local server failed to start</p><p>Retry</p><div role="button" hidden>Retry</div>
+        <div role="button">Docs</div><div role="button" onclick="globalThis.clicks = (globalThis.clicks ?? 0) + 1"><svg></svg><span>Retry</span></div>`;
+      await show('<div data-testid="startup-splash"></div>');
+      assert.deepEqual(await screen.look(), {});
+      await show(error);
+      const { error: first } = await screen.look();
+      assert.deepEqual(await screen.look(), { error: first });
+      assert.deepEqual(await screen.look({ click: first }), { error: first, clicked: true });
+      assert.equal(await clicks(), 1);
+      // The same words on another element are another error.
+      await show(error);
+      const { error: second, clicked } = await screen.look({ click: first });
+      assert.notEqual(second, first);
+      assert.deepEqual([clicked, await clicks()], [undefined, 1]);
+      await show(`${error}<div><span>New workspace</span></div>`);
+      assert.deepEqual(await screen.look({ click: second }), { ready: true });
+      await show(`${error}<div style="display: none"><span>New workspace</span></div>`);
+      assert.equal(typeof (await screen.look()).error, 'string');
+      assert.equal(await clicks(), 1);
+      await window.close();
+    } },
     { name: 'Skip updates UI and daemon state', run: ({ fixture, id, page, ui }) => withUiSession(page, async () => {
       await page.goto('http://'+fixture.target,{waitUntil:'domcontentloaded'});
       await openConversation(page, fixture, id);

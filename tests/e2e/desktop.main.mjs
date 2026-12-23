@@ -141,6 +141,7 @@ function createDesktop(scope) {
     async diagnose(error, { launch, attempt }) {
       const at = new Date(clock.wallNow()).toISOString();
       const message = (await activePage.locator('body').innerText()).split('\n').find(line => /server id|start/i.test(line));
+      signal.throwIfAborted();
       // The screenshot explains the error; without one the start still goes on.
       try { await activePage.screenshot({ path: join(reportDir, `startup-error-${launch}-${attempt}.png`) }); }
       catch (screenshotError) { return { at, message, screenshotError: String(screenshotError) }; }
@@ -273,8 +274,8 @@ const openConversation = async (page) => {
   if (await skip.isVisible()) await skip.click();
   await page.getByTestId(fixture.workspaceRow(state.id)).click({ timeout: UI_MS });
 };
-// The running daemon's plugin log, kept just before the app that owns it closes.
-const witnessLog = async () => pluginLog.witness(await fixture.client.getPluginLogs(PLUGIN));
+// The running daemon's plugin log, as Paseo holds it.
+const liveLog = () => fixture.client.getPluginLogs(PLUGIN);
 
 // ---- checks -------------------------------------------------------------------------------------
 const state = {};
@@ -292,7 +293,7 @@ check(`the plugin installs from ${SOURCE} at ${TO} into the desktop daemon`, asy
   const info = await installedPlugin(fixture);
   assert.equal(info.status, 'running', JSON.stringify(info));
   extra.revision = revisionOf(info);
-  await checkInstalledRevision({ run: harness, root: fixture.root, source: SOURCE, ref: TO, actual: extra.revision,
+  await checkInstalledRevision({ run: harness, root: fixture.root, source: SOURCE, ref: TO, action: 'install', actual: extra.revision,
     phase: 'to', checks: extra.revisionChecks });
   // Paseo 0.16's app loads plugin client bundles when the window loads, so a plugin installed
   // through the CLI while the window is open shows no UI until it reloads. Earlier apps load it live.
@@ -344,11 +345,12 @@ check('the desktop window shows the last compaction after reload', () => desktop
 }));
 check('closing the window quits the app and its daemon; reopening restores the last result without resending', async () => {
   const before = await daemonInstance(), requests = model.count;
-  await witnessLog();
-  assert(await desktop.closeApp(), 'the app quits when its window closes');
-  // Default desktop setting: a desktop-managed daemon stops with the app (keepRunningAfterQuit off).
-  await waitFor(() => !alive(before.pid), 'desktop daemon stopping with the app', APP_QUIT_MS, fixture.waits);
-  await fixture.restart({ onStopped: () => pluginLog.seal() });
+  await pluginLog.ending(liveLog, async (seal) => {
+    assert(await desktop.closeApp(), 'the app quits when its window closes');
+    // Default desktop setting: a desktop-managed daemon stops with the app (keepRunningAfterQuit off).
+    await waitFor(() => !alive(before.pid), 'desktop daemon stopping with the app', APP_QUIT_MS, fixture.waits);
+    await fixture.restart({ onStopped: seal });
+  });
   const after = await daemonInstance();
   assert.notEqual(after.pid, before.pid); assert.equal(after.desktopManaged, true);
   await desktop.run(page => lastResultVisible(page, 'after-app-restart'));
@@ -366,9 +368,10 @@ check('the app downloaded no update of itself', async () => {
   assert.deepEqual(extra.appUpdateFiles, []);
 });
 check('the plugin log of both launches is whole and has no errors, up to the end of each daemon', async () => {
-  await witnessLog();
-  await fixture.close();
-  await pluginLog.seal();
+  await pluginLog.ending(liveLog, async (seal) => {
+    await fixture.close();
+    await seal();
+  });
   checkPluginReports(stderrOf(pluginLog.entries()), [], extra);
 });
 

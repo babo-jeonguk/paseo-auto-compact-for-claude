@@ -1,6 +1,6 @@
 // The desktop app's start (tests/e2e/desktop-start.mjs): which startup errors
 // count, when Retry is clicked, and how a start ends. Driven by a scripted
-// screen, whose errors are objects known by identity as the app's are.
+// screen, whose errors are known by name as the app's are.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AppNotReady, awaitDesktopReady } from './e2e/desktop-start.mjs';
@@ -13,24 +13,26 @@ import { fakeTimers } from './support/timers.ts';
 import { trackedWorks } from './support/tracked.ts';
 
 const READY = { ready: true }, SPLASH = {};
-const failed = () => ({ error: { text: 'The local server failed to start' } });
+let shownErrors = 0;
+const failed = () => ({ error: `error ${++shownErrors}` });
 const POLLS = 1000;
 
 // A start on a screen that shows `showing` and, after each click, the next of
-// `after`. `clicks` are the errors clicked.
-function setup({ showing, after = [], diagnose = async () => ({}) }) {
+// `after`. `clicks` are the errors clicked, and `answer` gives a click's answer
+// once the app has acted on it.
+function setup({ showing, after = [], diagnose = async () => ({}), answer = async () => {} }) {
   const timers = fakeTimers();
   const controller = new AbortController();
   const works = trackedWorks({ note: failure => assert.fail(failure.error), clock: timers });
   const screen = {
     now: showing, clicks: [],
-    observe: async () => screen.now,
-    same: async (one, other) => one === other,
-    async retry(error) {
-      if (screen.now.error !== error) return false;
-      screen.clicks.push(error);
-      screen.now = after[screen.clicks.length - 1] ?? screen.now;
-      return true;
+    async look({ click } = {}) {
+      const { now } = screen;
+      if (!now.error || now.error !== click) return now;
+      screen.clicks.push(click);
+      screen.now = after[screen.clicks.length - 1] ?? now;
+      await answer();
+      return { ...now, clicked: true };
     },
   };
   const errors = [];
@@ -79,7 +81,7 @@ test('an error that stays after its retry is one error, until the start itself e
   assert.deepEqual(spent(errors), [[1, true]]);
 });
 
-test('an error that left and came back is a new one, though it is the same element', async () => {
+test('an error that left and came back is a new one, though it has the same name', async () => {
   const again = failed();
   const { start, timers, screen } = setup({ showing: again, after: [SPLASH, READY] });
   await timers.jump(POLLS);
@@ -101,15 +103,60 @@ test('an error replaced or gone before the click is not clicked and spends no re
   assert.deepEqual(spent(errors), [[1, false], [2, false]]);
 });
 
-test('a start that ends while an error is being recorded clicks nothing more', async (t) => {
+test('an error after the last retry fails the start only if it is still shown once it is recorded', async (t) => {
+  for (const later of [READY, SPLASH]) {
+    const drained = drainer();
+    const shot = held(cleanupScope(t));
+    const { start, timers, screen, errors, outcome } = setup({ showing: failed(), after: [failed(), failed(), failed()],
+      diagnose: (error, { attempt }) => attempt === 4 ? shot.promise : {} });
+    await timers.jump(POLLS);
+    await drained();
+    assert.deepEqual([errors.length, outcome.settled], [4, false]);
+    screen.now = later;
+    shot.resolve({});
+    await drained();
+    screen.now = READY;
+    await timers.jump(POLLS);
+    await start;
+    assert.deepEqual([screen.clicks.length, errors.length], [3, 4]);
+  }
+});
+
+test('a click whose answer is lost fails the start with that failure, and is not made again', async () => {
+  const lost = new Error('the window closed its connection');
+  const { start, screen, errors } = setup({ showing: failed(), after: [SPLASH], answer: async () => { throw lost; } });
+  await assert.rejects(start, sameAs(lost));
+  assert.equal(screen.clicks.length, 1);
+  assert.deepEqual(spent(errors), [[1, null]]);
+});
+
+test('a start that ends while an error is recorded, the last one too, or while a click is answered does nothing more', async (t) => {
+  for (const [what, at, clicks, recorded] of [['the first error', 1, 0, [[1, false]]],
+    ['the error after the last retry', 4, 3, [[1, true], [2, true], [3, true], [4, false]]]]) {
+    const drained = drainer();
+    const shot = held(cleanupScope(t));
+    const { controller, timers, screen, errors, outcome } = setup({ showing: failed(), after: [failed(), failed(), failed()],
+      diagnose: (error, { attempt }) => attempt === at ? shot.promise : {} });
+    await timers.jump(POLLS);
+    await drained();
+    const deadline = new Error('the start\'s limit');
+    controller.abort(deadline);
+    shot.resolve({ message: 'too late' });
+    await drained();
+    assert.equal(outcome.error, deadline, what);
+    assert.equal(screen.clicks.length, clicks, what);
+    assert.deepEqual(spent(errors), recorded, what);
+    assert.equal(errors.at(-1).message, undefined, what);
+  }
   const drained = drainer();
-  const shot = held(cleanupScope(t));
-  const { controller, screen, outcome } = setup({ showing: failed(), diagnose: () => shot.promise });
+  const answer = held(cleanupScope(t));
+  const { controller, screen, errors, outcome } = setup({ showing: failed(), after: [READY], answer: () => answer.promise });
   await drained();
   const deadline = new Error('the start\'s limit');
   controller.abort(deadline);
-  shot.resolve({});
+  answer.resolve();
   await drained();
   assert.equal(outcome.error, deadline);
-  assert.deepEqual(screen.clicks, []);
+  assert.equal(screen.clicks.length, 1);
+  assert.deepEqual(spent(errors), [[1, null]]);
 });
