@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { inspect, promisify } from 'node:util';
-import { access, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, rmdir, symlink, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { MINUTE_MS } from '../shared/units.ts';
 import { realClock as clock } from './simulation/real-clock.mjs';
 
 // A check or simulation run that did not end cleanly; `code` and `signal` are how it ended.
@@ -18,7 +19,17 @@ class TestRunFailed extends Error {
 }
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const git = async (...args) => (await promisify(execFile)('git', ['-C', root, ...args], { windowsHide: true })).stdout.trim();
+// How long one git command may take: each reads the repository or checks out or
+// removes one worktree, which takes seconds on a slow disk. A git that hangs is
+// ended with Node's default signal, on which `worktree add` removes what it made.
+const GIT_MS = MINUTE_MS;
+const git = async (...args) =>
+  (await promisify(execFile)('git', ['-C', root, ...args], { windowsHide: true, timeout: GIT_MS })).stdout.trim();
+// Whether a path is there. Any failure to reach it but its absence is thrown.
+const exists = path => access(path).then(() => true, error => {
+  if (error.code === 'ENOENT') return false;
+  throw error;
+});
 const options = new Map([['--suite', 'check'], ['--ref', 'HEAD'], ['--paseo', 'all']]);
 const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
 const versions = Object.entries(pkg.scripts)
@@ -47,7 +58,15 @@ if (suite !== 'check') await access(join(root, 'tests/simulation/node_modules'))
 const directory = await mkdtemp(join(tmpdir(), 'compact-snapshot-'));
 const checkout = join(directory, 'checkout');
 const reportDir = join(root, 'test-results', 'snapshots', `${revision}-${clock.wallNow()}`);
-await mkdir(reportDir, { recursive: true });
+try {
+  await mkdir(reportDir, { recursive: true });
+} catch (error) {
+  // Without a report folder nothing below runs, its cleanup included.
+  await rmdir(directory).catch(left => {
+    throw new AggregateError([error, left], 'The report folder could not be made, nor the temporary folder removed');
+  });
+  throw error;
+}
 const report = { revision, suite, paseo, platform: process.platform, startedAt: new Date(clock.wallNow()).toISOString(), result: 'running' };
 const run = (args) => new Promise((done, fail) => {
   const child = spawn(process.execPath, args, { cwd: checkout, stdio: 'inherit', windowsHide: true,
@@ -55,20 +74,14 @@ const run = (args) => new Promise((done, fail) => {
   child.on('error', fail);
   child.on('exit', (code, signal) => code === 0 ? done() : fail(new TestRunFailed(code, signal)));
 });
-let added = false;
 const linked = [];
 try {
   await git('worktree', 'add', '--detach', checkout, revision);
-  added = true;
   for (const path of ['node_modules', 'tests/simulation/node_modules']) {
     const source = join(root, path);
     // A folder that is absent is not linked; any other failure to reach it
     // ends the run, so the snapshot never runs without dependencies it has.
-    const present = await access(source).then(() => true, error => {
-      if (error.code === 'ENOENT') return false;
-      throw error;
-    });
-    if (!present) continue;
+    if (!await exists(source)) continue;
     await symlink(source, join(checkout, path), process.platform === 'win32' ? 'junction' : 'dir');
     linked.push(path);
   }
@@ -89,7 +102,10 @@ try {
     for (const path of linked) {
       await unlink(join(checkout, path)).catch(error => { if (error.code !== 'ENOENT') throw error; });
     }
-    if (added) await git('worktree', 'remove', '--force', checkout);
+    // The folder tells whether there is a worktree: a git that failed or was
+    // ended can leave one, and removes the folder when it undid its work. Forced
+    // twice, since git keeps a worktree it had not finished locked.
+    if (await exists(checkout)) await git('worktree', 'remove', '--force', '--force', checkout);
     await rm(directory, { recursive: true, force: true });
   } catch (error) {
     report.cleanupError = String(error); report.result = 'failed'; process.exitCode = 1;
