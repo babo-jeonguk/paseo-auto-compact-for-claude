@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "description": "Schedule compaction of large idle Claude conversations in Paseo",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/babo-jeonguk/paseo-auto-compact-for-claude.git"
