@@ -555,7 +555,7 @@ export function createObserver(options: { home: string; now: () => number; files
   // (design 2.4, table S). Entries run one at a time per conversation; every
   // decision re-reads the newest open, so a delayed earlier entry can neither
   // authorize nor record a failure after a newer open began.
-  async function prepareSession(request: PluginSessionOpenRequest, eligible: boolean, isNewest: () => boolean):
+  async function prepareSession(request: PluginSessionOpenRequest, eligible: boolean, isNewest: (agentId: string) => boolean):
     Promise<SessionOpenOutcome> {
     const agentId = request.agentId;
     const parent = agentDirectory(agentId);
@@ -568,7 +568,7 @@ export function createObserver(options: { home: string; now: () => number; files
     return sessions.run(parent, async () => {
       // A newer open already decides this conversation's session: this entry
       // installs nothing and authorizes nothing.
-      if (!isNewest()) return { kind: 'superseded' as const, request, reuseFaults: [], failed: false as const };
+      if (!isNewest(agentId)) return { kind: 'superseded' as const, request, reuseFaults: [], failed: false as const };
       if (!eligible) {
         // Nothing is installed, and the failure recorded for an earlier open no
         // longer applies; the session stays unauthorized for the newer open.
@@ -714,7 +714,7 @@ export function createObserver(options: { home: string; now: () => number; files
         // Still the newest open as the entry ends: it authorizes the launch it
         // reused or published, and this instance's earlier failure no longer
         // applies. Otherwise a newer open, queued behind this entry, decides.
-        if (isNewest()) {
+        if (isNewest(agentId)) {
           launchesStartedHere.set(agentId, prepared.launchId);
           setupFailed.delete(agentId);
           return { kind: 'opened' as const, request: prepared.request, reuseFaults };
@@ -724,12 +724,12 @@ export function createObserver(options: { home: string; now: () => number; files
         // The plugin's own stop refuses the work; it is not this session's
         // observer failing to set up.
         if (error instanceof Stopped) return { kind: 'stopped' as const, reuseFaults };
-        if (isNewest()) {
+        if (isNewest(agentId)) {
           setupFailed.add(agentId);
           return { kind: 'failed' as const, error, reuseFaults };
         }
-        // The newer open decides what to record and report; this entry hands
-        // back only its own failure, with the request as it was.
+        // The newer open decides what is recorded; this entry hands back only
+        // its own failure, with the request as it was.
         return { kind: 'superseded' as const, request, reuseFaults, failed: true as const, error };
       }
     });
@@ -791,14 +791,15 @@ export function createObserver(options: { home: string; now: () => number; files
     beginInteractiveOpen(request: PluginSessionOpenRequest) {
       const { agentId } = request;
       const open = Symbol();
-      const isNewest = () => newestOpen.get(agentId) === open;
+      const isNewest = (agentId: string) => newestOpen.get(agentId) === open;
       newestOpen.set(agentId, open);
       launchesStartedHere.delete(agentId);
       return {
         // The open's host config could not be read: only the newest open records
         // the failure, since a newer one decides the session that follows.
         configUnavailable(): void {
-          if (isNewest()) setupFailed.add(agentId);
+          const { agentId } = request;
+          if (isNewest(agentId)) setupFailed.add(agentId);
         },
         prepare: (eligible: boolean) => prepareSession(request, eligible, isNewest),
       };

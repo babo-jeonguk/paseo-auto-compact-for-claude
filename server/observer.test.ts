@@ -1998,6 +1998,21 @@ test('S4: an open a newer one followed does nothing once its turn comes', async 
   assert.equal(await readFile(join(f.parent, 'current.json'), 'utf8'), manifest, 'nothing was published');
 });
 
+test('an open ends for the conversation its request then names, and only as that one\'s newest open', async (t) => {
+  const f = await fixture(cleanupScope(t));
+  const manifest = await readFile(join(f.parent, 'current.json'), 'utf8');
+  const [preparing, failing] = [{ ...f.request, agentId: 'b' }, { ...f.request, agentId: 'c' }];
+  const opens = [f.observer.beginInteractiveOpen(preparing), f.observer.beginInteractiveOpen(failing)] as const;
+  f.observer.beginInteractiveOpen(f.request);
+  preparing.agentId = failing.agentId = 'a';
+  assert.deepEqual(await opens[0].prepare(true), { kind: 'superseded', request: preparing, reuseFaults: [], failed: false });
+  opens[1].configUnavailable();
+  assert.equal(await readFile(join(f.parent, 'current.json'), 'utf8'), manifest, 'nothing was published');
+  assert.equal(f.observer.startedHere('a', f.manifest.launchId), false);
+  assert.equal(await kindOf(f.observer), 'ledger', 'no setup failure is recorded');
+  assert.notEqual(await kindOf(f.observer, 'c'), 'setup', 'nor for the conversation it began as');
+});
+
 test('S5: an ineligible newest open installs nothing, leaves the session unauthorized and clears a setup failure', async (t) => {
   const f = await fixture(cleanupScope(t));
   const manifest = await readFile(join(f.parent, 'current.json'), 'utf8');
