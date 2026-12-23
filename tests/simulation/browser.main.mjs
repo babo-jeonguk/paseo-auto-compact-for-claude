@@ -50,7 +50,7 @@ const pill = page => page.getByRole('button', { name: PILL_TITLE, exact: true })
 const control = (page, name) => page.getByTestId(CONTROL_IDS[name]);
 await runChecks({
   name: 'browser', reportDir, clock, extra, rootPrefix: 'paseo-ui-validation-',
-  async setup(scope, { temp, packaged }) {
+  async setup(scope, { temp, install }) {
     // The tools are found here, inside the loop, so one that is missing is
     // this run's setup failure in its report.
     const { chromium }=await import(pathToFileURL(resolve(playwright)));
@@ -58,7 +58,7 @@ await runChecks({
     const binary=claudeIn(req);
     const model=await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    const fixture=await startFixture({scope,root:temp,packaged,cliPackage,appVersion:version,binary,model,reportDir,webUi:true});
+    const fixture=await startFixture({scope,root:temp,install,cliPackage,appVersion:version,binary,model,reportDir,webUi:true});
     const id=await fixture.agent('claude', { ownWorkspace: true }); await fixture.turn(id,'UI_READY: reply without tools.');
     await waitFor(async()=> (await fixture.row(id)).status==='scheduled', 'UI reservation', STEP_MS, fixture.waits);
     // The run owns the signals, so the browser's own handlers stay off.

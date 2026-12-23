@@ -1,24 +1,18 @@
 // The one check loop every simulation runner uses (docs/testing.md, "The
 // run"): a runner supplies its setup and its checks, and the loop owns the
 // rest. That is admission of each check, the run itself (tests/simulation/
-// scope.mjs), the record of the sources the run tested, the JSON and JUnit
-// reports, and what the screen shows.
-import { createHash } from 'node:crypto';
-import { mkdir, readFile } from 'node:fs/promises';
+// scope.mjs), the JSON and JUnit reports, and what the screen shows.
+import { mkdir } from 'node:fs/promises';
 import { release } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import { SECOND_MS } from '../../shared/units.ts';
-import { NativeSlotOwned, PreflightMismatch, ToolsAbsent, packageFiles } from './execution.mjs';
-import { runCommand } from './process-tree.mjs';
+import { NativeSlotOwned, PreflightMismatch, ToolsAbsent } from './execution.mjs';
+import { pluginSources } from './plugin-sources.mjs';
 import { Interrupted, reported, runHarness, writeReport } from './scope.mjs';
 
 const plugin = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-// How long git may take to list the harness's tracked files.
-const GIT_LIST_MS = 30 * SECOND_MS;
-// The folders whose tracked files are the harness the run tested.
-const HARNESS_FOLDERS = ['tests/simulation', 'tests/e2e', 'tests/support'];
 
 // A check skipped a capability its host must exercise (a pinned Paseo that
 // has it): `reason` is the check's own skip.
@@ -32,39 +26,6 @@ export class RequiredSkipped extends Error {
     this.reason = reason;
   }
 }
-
-// sha256 of each file, by its path under the plugin. A tracked file deleted
-// from the working tree is recorded as null: it was not part of the run.
-async function hashes(paths) {
-  const entries = [];
-  for (const path of paths) {
-    try {
-      entries.push([path, createHash('sha256').update(await readFile(join(plugin, path))).digest('hex')]);
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-      entries.push([path, null]);
-    }
-  }
-  return Object.fromEntries(entries);
-}
-
-// What the run tested: the package's files as npm lists them, each captured
-// once as `{ path, bytes }` (a listed file that is missing fails the
-// inventory; npm just listed it), and every tracked file of the harness with
-// its sha256 (null when deleted). `temp` is the run's temporary root, which
-// holds npm's cache for the listing.
-export async function testedSources(run, temp) {
-  const listed = await runCommand(run, 'git ls-files', 'git', ['ls-files', '-z', ...HARNESS_FOLDERS],
-    { cwd: plugin, signal: run.signal, timeout: GIT_LIST_MS });
-  const shipped = await packageFiles(run, plugin, { cache: join(temp, 'npm-cache'), signal: run.signal });
-  const packaged = [];
-  for (const path of shipped) packaged.push({ path, bytes: await readFile(join(plugin, path)) });
-  return { package: packaged, harness: await hashes(listed.stdout.split('\0').filter(Boolean)) };
-}
-
-// sha256 of each captured package file's bytes, by its path under the plugin.
-const packageHashes = packaged => Object.fromEntries(packaged.map(({ path, bytes }) =>
-  [path, createHash('sha256').update(bytes).digest('hex')]));
 
 // One line for a failure, without its stack: its name and the first line of
 // its message.
@@ -112,12 +73,11 @@ function junitOf(name, report, outcome) {
 
 // Runs a suite's checks as one run and reports it.
 //
-// - `setup(root, { temp, packaged })` acquires what the run needs into the
+// - `setup(root, { temp, install })` acquires what the run needs into the
 //   run's root scope and gives the context every check gets; `temp` is the
-//   run's temporary root and `packaged` the captured package files
-//   (`[{ path, bytes }]`) the report hashed and setup stages. A setup that
-//   fails runs no check: what it registered is released, and its failure is
-//   the run's `setup` failure.
+//   run's temporary root and `install` puts the plugin on the fixture's
+//   daemon. A setup that fails runs no check: what it registered is released,
+//   and its failure is the run's `setup` failure.
 // - `checks` run in order, each `run(context, { scope, root, evidence })` in
 //   its own child scope (`scope`), released when it ends. `root` is for what
 //   a check acquires that later checks use; `evidence(value)` keeps what the
@@ -135,11 +95,12 @@ function junitOf(name, report, outcome) {
 // - The report is `report.json` and `junit.xml` in `reportDir`. The screen
 //   shows RUN, PASS, SKIP and FAIL per check, with no stack, and one closing
 //   line, followed on a failure by the next step.
-// - `inventory(run, temp)` gives the tested sources (testedSources): the
-//   captured package files, whose bytes the report hashes, and the harness
-//   hashes; `process`, `signals` and `screen` are the host's (fakes in a test).
+// - `inventory` is what the run tests, from pluginSources: the checkout's
+//   package unless the runner installs another source. The report holds its
+//   `sources` as they are when it is written.
+// - `process`, `signals` and `screen` are the host's (fakes in a test).
 export async function runChecks({ name, reportDir, clock, setup, checks, diagnose, required = new Set(), extra = {},
-  rootPrefix, inventory = testedSources, process: proc = process, signals, screen = line => { proc.stdout.write(`${line}\n`); } }) {
+  rootPrefix, inventory = pluginSources(), process: proc = process, signals, screen = line => { proc.stdout.write(`${line}\n`); } }) {
   await mkdir(reportDir, { recursive: true });
   const report = { name, startedAt: new Date(clock.wallNow()).toISOString(), platform: process.platform, arch: process.arch,
     osRelease: release(), node: process.version, revision: process.env.GITHUB_SHA ?? null, sources: null, checks: [] };
@@ -148,9 +109,9 @@ export async function runChecks({ name, reportDir, clock, setup, checks, diagnos
     let context;
     try {
       const temp = await run.tempRoot(rootPrefix);
-      const { package: packaged, harness } = await inventory(run, temp);
-      report.sources = { package: packageHashes(packaged), harness };
-      context = await setup(root, { temp, packaged });
+      const { sources, install } = await inventory(run, temp, plugin);
+      report.sources = sources;
+      context = await setup(root, { temp, install });
     } catch (error) {
       screen(`FAIL setup: ${headline(error)}`);
       run.note({ phase: 'setup', error });

@@ -323,7 +323,7 @@ if (run('browser')) checks.push({ name: 'disconnect removes stale countdown; rec
 
 await runChecks({
   name: 'restart-reconnect', reportDir, clock, extra, rootPrefix: 'paseo-restart-reconnect-',
-  async setup(scope, { temp, packaged }) {
+  async setup(scope, { temp, install }) {
     // The tools are found here, inside the loop, so one that is missing is
     // this run's setup failure in its report. A tools folder made for one
     // version holds the plain package; the pinned tools hold an alias.
@@ -342,7 +342,7 @@ await runChecks({
     extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: VERSION_MS, signal: scope.signal })).stdout.trim();
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    fixture = await startFixture({ scope, root: temp, packaged, cliPackage, appVersion: version, binary, model, reportDir,
+    fixture = await startFixture({ scope, root: temp, install, cliPackage, appVersion: version, binary, model, reportDir,
       webUi: true, readyTimeoutMs: DAEMON_READY_MS,
       daemonEnv: minimalBuiltins ? { NODE_OPTIONS: `--experimental-loader=${pathToFileURL(join(here, 'minimal-builtins-loader.mjs')).href}` } : {},
       recoverySettings: { resumeOnStartup: true, resumePrompt: 'RESTART_RECOVERY: reply without tools.' } });

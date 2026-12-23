@@ -15,6 +15,7 @@ import { claudeIn } from '../simulation/execution.mjs';
 import { WaitTimedOut, startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { hasExited, runCommand, spawnTracked, stopTree } from '../simulation/process-tree.mjs';
+import { pluginSources } from '../simulation/plugin-sources.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
 import { pause } from '../simulation/scope.mjs';
 import { PluginApprovalError } from '../simulation/ui.mjs';
@@ -379,8 +380,8 @@ const checks = [
 
 // ---- run ----------------------------------------------------------------------------------------
 await runChecks({
-  name: 'android', reportDir, clock, extra, rootPrefix: 'Auto Compact android 한글 ',
-  async setup(scope, { temp }) {
+  name: 'android', reportDir, clock, extra, inventory: pluginSources({ source: SOURCE, ref: TO }), rootPrefix: 'Auto Compact android 한글 ',
+  async setup(scope, { temp, install }) {
     harness = scope.run;
     assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
     for (const path of [apk, tool('platform-tools', 'adb'), tool('emulator', 'emulator')]) await access(path);
@@ -400,9 +401,8 @@ await runChecks({
     const proxy = await scope.use('refusing proxy', () => refusingProxy(scope.run, extra.blocked), started => started.close());
     model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    fixture = await startFixture({ scope, root: temp, packaged: null, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
-      readyTimeoutMs: DAEMON_READY_MS, providerEnv: proxy.env,
-      install: async f => { await f.paseo('plugin', 'install', SOURCE, '--ref', TO, '--json'); } });
+    fixture = await startFixture({ scope, root: temp, install, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
+      readyTimeoutMs: DAEMON_READY_MS, providerEnv: proxy.env });
     // The device is part of what the run needs: an image, a tool or a boot
     // that fails is this run's setup failure, not the app's.
     await bootEmulator(scope, scope.signal);

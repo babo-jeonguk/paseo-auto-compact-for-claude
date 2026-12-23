@@ -2,7 +2,6 @@
 // then each check in order in its own scope, the run's end, and one report
 // (JSON and JUnit) and one closing screen line for whatever happened.
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -32,7 +31,7 @@ async function loop(t, options) {
   const host = fakeProcess();
   const lines = [];
   const outcome = await runChecks({ name: 'simulation', reportDir, clock, process: host, signals: [],
-    screen: line => { lines.push(line); }, inventory: async () => ({ package: packaged, harness: { 'tests/simulation/checks.mjs': 'bb' } }),
+    screen: line => { lines.push(line); }, inventory: async () => ({ sources: { harness: HARNESS }, install: async () => {} }),
     rootPrefix: 'compact-checks-root-', ...options });
   const report = JSON.parse(await readFile(join(reportDir, 'report.json'), 'utf8'));
   // A failed run keeps its temporary root for inspection; the test removes it.
@@ -40,16 +39,13 @@ async function loop(t, options) {
   const junit = await readFile(join(reportDir, 'junit.xml'), 'utf8');
   return { outcome, report, junit, lines, host, reportDir };
 }
-const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
-// The package as the fake inventory captured it: what is staged and what is hashed.
-const packaged = [{ path: 'index.server.ts', bytes: Buffer.from('export default {};\n') }];
+const HARNESS = { 'tests/simulation/checks.mjs': 'bb' };
 const results = report => report.checks.map(({ name, result }) => [name, result]);
 
 test('each check runs in order in its own scope, its detail and evidence are kept, and the report names every check', async (t) => {
   const released = [];
-  let given;
   const { report, junit, lines, host } = await loop(t, {
-    setup: async (root, options) => { given = options; return { fixture: 'up', root }; },
+    setup: async root => ({ fixture: 'up', root }),
     checks: [
       { name: 'first', run: async (context, { scope, evidence }) => {
         assert.equal(context.fixture, 'up');
@@ -66,9 +62,7 @@ test('each check runs in order in its own scope, its detail and evidence are kep
   assertSame(report.checks[0].evidence, { partial: true });
   assert.equal(report.result, 'passed');
   assert.equal(report.startedAt, '2027-01-15T08:00:00.000Z');
-  // The report hashes the bytes setup is given to stage: one inventory for both.
-  assertSame(report.sources, { package: { 'index.server.ts': sha256(packaged[0].bytes) }, harness: { 'tests/simulation/checks.mjs': 'bb' } });
-  assert.equal(given.packaged, packaged);
+  assertSame(report.sources, { harness: HARNESS });
   assert.equal(report.platform, process.platform);
   assert.equal('root' in report, false, 'a passing run removes its temporary root');
   assert.match(junit, /<testcase name="first"/);
@@ -105,9 +99,12 @@ test('the first failing check ends the list: the rest are not run, diagnose runs
 
 test('a setup that fails after acquiring releases what it registered, keeps its stop evidence, and runs no check', async (t) => {
   const failure = new Error('the daemon never accepted');
+  const sources = { harness: HARNESS };
   const { report, junit } = await loop(t, {
-    setup: async root => {
+    inventory: async () => ({ sources, install: async () => { sources.package = { 'index.server.ts': 'aa' }; } }),
+    setup: async (root, { install }) => {
       root.add('daemon', () => { root.run.evidence.daemonStops.push({ start: 1, outcome: 'stopped' }); });
+      await install();
       throw failure;
     },
     checks: [{ name: 'only', run: async () => assert.fail('no check runs after a failed setup') }],
@@ -116,6 +113,7 @@ test('a setup that fails after acquiring releases what it registered, keeps its 
   assertSame(report.failures.map(({ phase }) => phase), ['setup']);
   assert.match(report.failures[0].error, /the daemon never accepted/);
   assertSame(report.evidence.daemonStops, [{ start: 1, outcome: 'stopped' }]);
+  assertSame(report.sources, { harness: HARNESS, package: { 'index.server.ts': 'aa' } }, 'what was staged before the failure');
   assert.match(junit, /<testcase name="setup or cleanup"><failure>setup: /);
 });
 
