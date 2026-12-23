@@ -267,9 +267,9 @@ export function createGateway(options: {
     let turn: ReturnType<typeof turns.hold> | undefined;
     let sent = false, armed = false, ownershipLost = false, releasing = false;
     let boundary = false;
-    // Lost live views so far. After one, the live command turn and boundary
-    // prove nothing on their own; `pinned` holds what history read since the
-    // last loss shows, and is cleared by every new loss.
+    // Lost live views since subscribing. After one, the live command turn and
+    // boundary prove nothing on their own; `pinned` holds what history read
+    // since the last loss shows, and is cleared by every new loss.
     let losses = 0, lastRefetch = -Infinity;
     let pinned: { turnId: string; boundary: boolean } | null = null;
     const proof = () => losses ? { turnId: pinned?.turnId ?? null, boundary: !!pinned?.boundary }
@@ -277,6 +277,11 @@ export function createGateway(options: {
     const evidence: AttemptEvidence = {};
     const entry = { turnId: null as string | null };
     let subscription: ReturnType<typeof ref.timeline.subscribe> | undefined;
+    // A live view that fails before it is ready also rejects its readiness, and
+    // that rejection carries the failure; `failedEarly` is only reported if the
+    // view becomes ready all the same.
+    let viewReady = false;
+    let failedEarly: TimelineViewFailed | undefined;
     // Attributing a turn lets a failure settle the attempt even if a later
     // timeline loss revokes its boundary. The two events can arrive in either order.
     const commandTurns = new Set<string>();
@@ -342,9 +347,15 @@ export function createGateway(options: {
       await checkpoint(true);
       completions.set(agentId, completion);
       subscription = ref.timeline.subscribe(({ event }) => {
-        if (!armed) return;
+        if (releasing) return;
         if (LOST_VIEW.has(event.type)) { losses++; pinned = null; }
-        if (event.type === "error") execution.fault(new TimelineViewFailed(agentId, id, event.error ?? ""));
+        if (event.type === "error") {
+          const failed = new TimelineViewFailed(agentId, id, event.error ?? "");
+          if (viewReady) execution.fault(failed);
+          else failedEarly = failed;
+        }
+        // A view can be lost at any time; only what follows the send is the command's.
+        if (!armed) return;
         if (event.type !== "timeline" || !event.item) return;
         // Only the command's own message pins its turn; other input is not evidence.
         if (event.item.type === "user_message" && event.item.clientMessageId === id) {
@@ -358,6 +369,8 @@ export function createGateway(options: {
       // rejection then is that release's result, not a fault of the read.
       await readWithin(answered(subscription.ready), remaining(), timers,
         error => { if (!releasing) execution.fault(error); }, stopping.signal);
+      viewReady = true;
+      if (failedEarly) execution.fault(failedEarly);
       const current = await read(gateway.refresh(agentId).then(readable));
       // Running out of time is a fault the worker retries until the send
       // deadline; before then, a worker that is no longer current has stopped.
@@ -469,6 +482,7 @@ export function createGateway(options: {
       throw error;
     } finally {
       armed = false;
+      releasing = true;
       // Faults the attempt heard but did not act on are its owner's, once.
       if (lastFault) execution.fault(lastFault.error);
       if (completions.get(agentId) === completion) completions.delete(agentId);
@@ -490,7 +504,6 @@ export function createGateway(options: {
           if (!(error instanceof DeadlineExceeded || error instanceof Stopped)) execution.cleanupFault(error);
         }
       };
-      releasing = true;
       await waitAll([
         sent && boundaryCheckpointIssued && !proof().boundary && !stopped
           ? cleanup(execution.checkpoint(attemptEvidence())) : undefined,

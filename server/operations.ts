@@ -446,6 +446,8 @@ export function createOperationWorker(options: {
               throw new OwnershipExpired(operation.id);
             current.evidence = { ...merge(current.evidence, evidence), dispatchStartedAt: at };
             current.state = "observing";
+            // Retry timing belongs to unsent work.
+            delete current.nextAttemptAt;
             current.updatedAt = at;
             return deadlineOf(current);
           }, late);

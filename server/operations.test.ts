@@ -620,7 +620,7 @@ test("sent work is inspected at once after the clock steps back, whatever retry 
   await f.clock.to(retry.at);
   assert.equal(f.operation.state, "observing", "the retry sent it");
   assert.equal(f.operation.nextAttemptAt, undefined, "the marker's save removes the unsent work's retry time");
-  f.clock.stepWall(-60_000);
+  f.clock.stepWall(-1_500); // before the time the retry was due
   f.evidence = { status: "completed", reason: "completed", detail: "matching native receipt" };
   await worker.reconcile();
   assert.equal(f.operation.state, "succeeded");
