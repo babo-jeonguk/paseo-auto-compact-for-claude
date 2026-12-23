@@ -1791,6 +1791,85 @@ test("a failed live view reaches the run with Paseo's message, and completion is
   assertSame(faults, [viewFailed]);
 });
 
+// Where an attempt waits between its ready live view and the send.
+const BEFORE_SEND = ["the last conversation read", "the policy check", "the marker's save"] as const;
+
+test("a live view lost between its readiness and the send is not forgotten: completion is read from history", async (t) => {
+  const scope = cleanupScope(t);
+  for (const lost of LOST_VIEW) {
+    for (const where of BEFORE_SEND) {
+      const what = `${lost} during ${where}`, id = `early-${lost}`;
+      const host = fixture(scope, [], undefined, false, [], { timeoutMs: 1_000 });
+      const lose = (at: typeof BEFORE_SEND[number]) => { if (at === where) host.emit(lostEvent(lost)); };
+      const expected = await observation(host.gateway, "a");
+      const refresh = host.ref.refresh;
+      let refreshes = 0;
+      host.ref.refresh = async () => {
+        // The attempt reads the conversation before it prepares, then again before it sends.
+        if (++refreshes === 2) lose("the last conversation read");
+        return refresh();
+      };
+      // The lost view delivers nothing of the send.
+      host.ref.send = async () => {};
+      host.ref.timeline.refetch = async () => ({ entries: [command(id), { turnId: "compact-1", item: BOUNDARY }] });
+      const result = await host.clock.finish(host.gateway.automatic(expected,
+        { expiresAt: Infinity, allowed: async () => { lose("the policy check"); return true; } }, {
+          id, sendBy: host.clock.now() + 30_000, dispatch: async () => { lose("the marker's save"); },
+          checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+        }), 1_000);
+      assert.equal(result.status, "completed", what);
+      assert.equal(host.starts("send").length, 1, `${what}: sent once`);
+      assertSame(host.faults, lost === "error"
+        ? [anInstanceOf(TimelineViewFailed, { agentId: "a", operationId: id, hostMessage: "transport closed" })] : [], what);
+    }
+  }
+});
+
+test("a live view that fails before it is ready is one failure: its readiness carries it, or the attempt goes on from history", async (t) => {
+  const scope = cleanupScope(t);
+  const refused = new Error("transport closed");
+  for (const becomesReady of [false, true]) {
+    const host = fixture(scope, [], undefined, false, [], { timeoutMs: 1_000 });
+    const subscribe = host.ref.timeline.subscribe, ready = held<void>(scope);
+    host.ref.timeline.subscribe = listener => Object.assign(() => {}, { ready: ready.promise, release: subscribe(listener).release });
+    host.ref.send = async () => {};
+    host.ref.timeline.refetch = async () => ({ entries: [command("unready"), { turnId: "compact-1", item: BOUNDARY }] });
+    const attempt = host.gateway.compact("a", undefined, {
+      id: "unready", sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {}, current: () => true,
+      fault: host.fault, cleanupFault: host.cleanupFault,
+    });
+    await host.startOf("subscribe");
+    // Paseo's client settles the readiness and tells the failure in one step.
+    if (becomesReady) ready.resolve();
+    else ready.reject(refused);
+    host.emit(lostEvent("error"));
+    if (becomesReady) {
+      assert.equal((await host.clock.finish(attempt, 1_000)).status, "completed");
+      assertSame(host.faults, [anInstanceOf(TimelineViewFailed, { operationId: "unready", hostMessage: "transport closed" })]);
+    } else {
+      await assert.rejects(attempt, sameAs(refused));
+      assertSame(host.faults, [], "the rejection is the worker's to classify, and is not reported a second time");
+    }
+    assert.equal(host.starts("send").length, becomesReady ? 1 : 0);
+  }
+});
+
+test("a command and boundary the live view shows before the send are not this attempt's evidence", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, [], undefined, false, [], { timeoutMs: 40 });
+  host.ref.send = async () => {};
+  const result = await host.clock.finish(host.gateway.compact("a", undefined, {
+    id: "early-items", sendBy: host.clock.now() + 30_000,
+    dispatch: async () => {
+      for (const { turnId, item } of [command("early-items"), { turnId: "compact-1", item: BOUNDARY }])
+        host.emit({ agentId: "a", event: { type: "timeline", provider: "claude", turnId, item } });
+    },
+    checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+  }), 40);
+  assert.equal(result.status, "unknown");
+  assert.equal(host.starts("send").length, 1);
+});
+
 test("a failed history read after a failed live view joins its fault and does not replace it", async (t) => {
   const scope = cleanupScope(t);
   const unread = new Error("history unavailable");

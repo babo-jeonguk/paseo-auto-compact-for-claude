@@ -608,6 +608,26 @@ test("a retry whose saved time a clock correction moved far ahead is checked aga
   assert.deepEqual(f.clock.timers.dueTimes, []);
 });
 
+test("sent work is inspected at once after the clock steps back, whatever retry time it had before it was sent", async (t) => {
+  const f = fixture(t), worker = f.make();
+  f.hook("a", async () => { throw new Error("observer preparation timed out"); });
+  await worker.reconcile();
+  const retry = await f.retrySaved();
+  f.hook("a", async execution => {
+    await execution.dispatch({}, unabandoned);
+    return { status: "unknown", reason: "unconfirmed", detail: "send unconfirmed" };
+  });
+  await f.clock.to(retry.at);
+  assert.equal(f.operation.state, "observing", "the retry sent it");
+  assert.equal(f.operation.nextAttemptAt, undefined, "the marker's save removes the unsent work's retry time");
+  f.clock.stepWall(-60_000);
+  f.evidence = { status: "completed", reason: "completed", detail: "matching native receipt" };
+  await worker.reconcile();
+  assert.equal(f.operation.state, "succeeded");
+  assert.equal(f.sends, 1);
+  assert.deepEqual(f.clock.timers.dueTimes, [], "no retry is armed for sent work");
+});
+
 test("a retry due in the send deadline's last millisecond is attempted, and the request expires at the deadline with no attempt", async (t) => {
   const f = fixture(t), worker = f.make();
   const preparation = new Error("observer preparation timed out");

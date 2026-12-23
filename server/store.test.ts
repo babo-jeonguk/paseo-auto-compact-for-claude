@@ -12,6 +12,7 @@ import { StatusSchema } from "../shared/rpc";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { held } from "../tests/support/gate";
 import { present } from "../tests/support/present";
+import { storedOperation } from "../tests/support/builders";
 import { anInstanceOf, sameAs } from "../tests/support/same";
 import { readLegacyState, readState } from "../tests/support/stored-files";
 import { diskOf, recordedFiles } from "../tests/support/recorded-files";
@@ -199,6 +200,24 @@ function countingStore(initial: State = { version: 1, disabled: ["a"], jobs: [],
     hold(scope: CleanupScope) { const step = held<void>(scope); gate = step.promise; return () => { gate = null; step.resolve(); }; },
   };
 }
+
+test("a stored retry time is kept for unsent work and dropped from work that may have been sent", async (t) => {
+  const root = await cleanupScope(t).folder("compact-store-");
+  const path = join(root, "state.json");
+  // Earlier releases left the retry time on work they then sent. A marker of
+  // time 0 is a marker too.
+  const pending = (id: string, evidence?: { dispatchStartedAt: number }) => storedOperation({ id, state: evidence ? "observing" : "requested",
+    sendBy: 10_000, attempt: 1, nextAttemptAt: 5_000, ...(evidence ? { evidence } : {}) });
+  await writeFile(path, JSON.stringify({ version: 1, disabled: [], jobs: [],
+    operations: [pending("unsent"), pending("sent", { dispatchStartedAt: 4_000 }), pending("sent-at-0", { dispatchStartedAt: 0 })] }));
+  const store = createStore(path, diskOf(systemFiles));
+  const retries = (state: State) => state.operations.map(({ id, nextAttemptAt }) => [id, nextAttemptAt]);
+  const expected = [["unsent", 5_000], ["sent", undefined], ["sent-at-0", undefined]];
+  const state = await store.read();
+  assert.deepEqual(retries(state), expected);
+  await store.write(state);
+  assert.deepEqual(retries(await readState(path)), expected, "the next save leaves the file without it");
+});
 
 test("repeated state reads are served from memory after the first read", async (t) => {
   const file = countingStore();
