@@ -6,7 +6,7 @@ import { fakeTimers, reusedHandleTimers, undefinedHandleTimers } from "../tests/
 import { changes } from "../tests/support/changes";
 import { held } from "../tests/support/gate";
 import { cleanupScope } from "../tests/support/scope";
-import { anInstanceOf, sameAs } from "../tests/support/same";
+import { anInstanceOf, assertSame, sameAs } from "../tests/support/same";
 
 // The owner of a wait's work, for a rejection that arrives after the wait has
 // ended; `handed()` resolves with the first one it is given.
@@ -187,6 +187,8 @@ test("a pause ends at its time, or at once with Stopped when its caller stops, a
   assert.equal(timers.pending, 0, "a pause after the stop arms nothing");
 });
 
+// Every wait's failure, listened to from the start: several can end in one tick.
+const failures = (waits: Promise<unknown>[]) => waits.map(wait => wait.then(() => assert.fail("the wait ended with a value"), (error: unknown) => error));
 const never = () => new Promise<never>(() => {});
 const hostTimeout = (step: HostStep) => sameAs(anInstanceOf(HostTimeout, { step }));
 const localTimeout = (step: LocalStep) => sameAs(anInstanceOf(LocalTimeout, { step }));
@@ -194,13 +196,12 @@ const windowEnded = sameAs(anInstanceOf(WindowEnded));
 
 test("a watched wait that reaches its limit fails with the part of the work it was waiting on", async () => {
   const timers = fakeTimers();
-  const onHost = watch(pending(host("agent"), never()), 5_000, timers, owner().late);
-  const onDisk = watch(pending(local("settings"), never()), 5_000, timers, owner().late);
+  const [onHost, onDisk] = failures([host("agent"), local("settings")].map(step =>
+    watch(pending(step, never()), 5_000, timers, owner().late)));
   await timers.tick(4_999);
   assert.equal(timers.pending, 2, "neither ends before its limit");
   await timers.tick(1);
-  await assert.rejects(onHost, hostTimeout("agent"));
-  await assert.rejects(onDisk, localTimeout("settings"));
+  assertSame([await onHost, await onDisk], [anInstanceOf(HostTimeout, { step: "agent" }), anInstanceOf(LocalTimeout, { step: "settings" })]);
   assert.equal(timers.pending, 0);
 });
 
@@ -214,12 +215,11 @@ test("a work of several parts names the one running at the limit, and gets no fr
     at(local("observer"));
     return await never();
   }));
-  const [onHost, onDisk] = reads.map(read => watch(read, 5_000, timers, owner().late));
+  const [onHost, onDisk] = failures(reads.map(read => watch(read, 5_000, timers, owner().late)));
   await timers.tick(4_900);
   agents[1].resolve("answered");
   await timers.tick(100);
-  await assert.rejects(onHost, hostTimeout("agent"));
-  await assert.rejects(onDisk, localTimeout("observer"));
+  assertSame([await onHost, await onDisk], [anInstanceOf(HostTimeout, { step: "agent" }), anInstanceOf(LocalTimeout, { step: "observer" })]);
 });
 
 test("a part the work reaches after its wait ended does not change what the wait said", async (t) => {
