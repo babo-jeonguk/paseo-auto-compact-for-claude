@@ -100,13 +100,13 @@ test("a failed removal keeps its record, and comes back before the failure of th
   const f = sweeping(stateWith(operation("blocked"), operation("clean"), operation("busy")));
   const blocked = new Error("permission denied"), busy = new Error("receipt busy"), lost = new Error("folder gone");
   f.during.set("remove a/blocked", failing(blocked)).set("remove a/busy", failing(busy)).set("sweep", failing(lost));
-  assertSame(failuresOf(present(await f.sweep(), "the pass's failures").error), [blocked, busy, lost]);
+  assertSame(failuresOf(present(await f.sweep(), "the pass's failures").error), [[null, blocked], [null, busy], [null, lost]]);
   assert.deepEqual(f.steps(), ["elapsed", "wall", "read", "remove a/blocked", "remove a/clean", "remove a/busy", "write", "sweep"]);
   assert.deepEqual(f.stored(), ["blocked", "busy"]);
   assert.deepEqual(f.sweeps, [{ retained: ["blocked", "busy"], cutoff: 1000 }], "the receipts of failed removals stay protected");
 
   f.during.delete("sweep");
-  assertSame(failuresOf(present(await f.sweep(), "the pass's failures").error), [blocked, busy]);
+  assertSame(failuresOf(present(await f.sweep(), "the pass's failures").error), [[null, blocked], [null, busy]]);
   assert.deepEqual(f.steps(), ["elapsed", "wall", "read", "remove a/blocked", "remove a/busy", "sweep"], "nothing removed, nothing written");
   f.during.clear();
   assert.equal(await f.sweep(), null, "a failed removal is due again at once");
