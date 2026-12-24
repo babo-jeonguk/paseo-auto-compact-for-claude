@@ -777,10 +777,12 @@ test('what the ledger records of Claude\'s activity is what the conversation\'s 
     // A compaction clears the ordinary reply but keeps the activity it compacted.
     ['a running compaction', { ordinaryRevision: null, ordinaryEndedAt: null, compact: compact('running') },
       { ...settled, idle: false, observedEndedAt: null }],
-    ['a finished compaction', { ordinaryRevision: null, ordinaryEndedAt: null, compact: compact('completed') },
-      { ...settled, observedEndedAt: null }],
+    ...['completed', 'failed', 'unknown'].map(status => [`a ${status} compaction`,
+      { ordinaryRevision: null, ordinaryEndedAt: null, compact: compact(status) }, { ...settled, observedEndedAt: null }] as const),
     ['a compaction of earlier activity', { ordinaryRevision: null, ordinaryEndedAt: null, revision: 2, compact: compact('completed') },
       { ...settled, activityKey: null, observedEndedAt: null }],
+    ['the next finished reply', { revision: 2, ordinaryRevision: 2, ordinaryEndedAt: 1_000_500, compact: compact('completed') },
+      { ...settled, activityKey: `${f.manifest.launchId}:generation-1:2`, observedEndedAt: 1_000_500 }],
     // Without an activity key, the last reply's end is still what was observed.
     ['activity no reply has ended', { revision: 2 }, { ...settled, activityKey: null }],
   ] as const) {

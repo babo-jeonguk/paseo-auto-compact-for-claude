@@ -1369,7 +1369,19 @@ test('facts of another Claude session say nothing of this conversation but that 
       [true, 'reply', null, null, null, true], String(session));
     assert.equal(other.sessionId, 'native-a', 'the session is the one the host names');
   }
-  assert.deepEqual(asked, ['launch', 'launch', 'launch'], 'the launch asked about is the one running');
+  // A conversation the host names no session for matches no reading, not even
+  // one of an observer that has seen no session either.
+  const named = host.ref.refresh;
+  host.ref.refresh = async () => {
+    const current = await named();
+    return current && { agent: { ...current.agent, persistence: null } };
+  };
+  for (session of ['native-a', null]) {
+    const unnamed = (await observation(host.gateway, "a"));
+    assert.deepEqual([unnamed.idle, unnamed.busyReason, unnamed.activityKey, unnamed.observedEndedAt, unnamed.cache,
+      unnamed.resumeRequired, unnamed.sessionId], [true, 'reply', null, null, null, true, null], `no host session, ${session}`);
+  }
+  assert.deepEqual(asked, Array(5).fill('launch'), 'the launch asked about is the one running');
   host.stop();
 });
 

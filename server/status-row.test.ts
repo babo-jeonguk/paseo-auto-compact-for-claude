@@ -28,12 +28,17 @@ function rowOf(parts: { agent?: Partial<Observation>; job?: Job; operations?: St
   const seen = { ...agent, ...parts.agent };
   const state: State = { version: 1, disabled: parts.disabled ?? [], jobs: parts.job ? [parts.job] : [],
     operations: parts.operations ?? [] };
-  const before = structuredClone({ state, agent: { ...seen, observer: undefined } });
+  // The observer's reading can hold an error, which no copy equals: it is compared by identity.
+  const { observer, ...rest } = seen;
+  const before = structuredClone({ state, rest }), keys = Object.keys(seen);
   const skips = createReservationSkips(() => { asked.push("clock"); return parts.now ?? 0; },
     () => assert.fail("a row issues no ID"));
   const row = statusRow(seen, state, parts.config === undefined ? DEFAULT_SETTINGS : parts.config,
     { readiness: (_agent, due) => { asked.push(`readiness ${due}`); return parts.blocked ?? null; } }, skips);
-  assert.deepEqual(structuredClone({ state, agent: { ...seen, observer: undefined } }), before, "what it was given is left as it was");
+  const { observer: left, ...unchanged } = seen;
+  assert.deepEqual({ state, rest: unchanged }, before, "what it was given is left as it was");
+  assert.deepEqual(Object.keys(seen), keys);
+  assert.equal(left, observer);
   return { row, asked };
 }
 const shown = ({ row }: { row: Row }) => [row.status, row.blockedReason];
