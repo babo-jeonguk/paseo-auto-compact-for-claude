@@ -40,10 +40,10 @@ test('only the idle delay asks for a number pad, which has no letters for k and 
   assert.deepEqual([threshold.keyboardType, idleMinutes.keyboardType], ['default', 'number-pad']);
 });
 
-test('the out-of-range texts and the Reset hint name the contract\'s bounds and defaults, the same on every device', () => {
+test('the out-of-range texts and the Reset hint name the contract\'s bounds and defaults as each field shows them, the same on every device', () => {
   const { threshold, idleMinutes, resetHint } = settingsFields();
-  const amounts = (text) => text.match(/\d[\d.,]*[km]?/g)?.map(amount => threshold.parse(amount.replaceAll(',', '')));
-  assert.deepEqual(amounts(threshold.outOfRange)?.slice(-2), [1, 10_000_000]);
-  assert.deepEqual(amounts(idleMinutes.outOfRange.replace(/\.$/, '')), [1, 1_440]);
-  assert.deepEqual(amounts(resetHint), [DEFAULT_SETTINGS.threshold, DEFAULT_SETTINGS.idleMinutes]);
+  const amounts = (text) => text.match(/\d+(?:[.,]\d+)*[km]?/g);
+  assert.deepEqual(amounts(threshold.outOfRange), ['200k', '1.5m', '1', '10m']);
+  assert.deepEqual(amounts(idleMinutes.outOfRange), ['1', '1,440']);
+  assert.deepEqual(amounts(resetHint), ['200,000', '55']);
 });

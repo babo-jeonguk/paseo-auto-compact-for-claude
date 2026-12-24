@@ -122,7 +122,7 @@ export function createScheduler(options: {
       reportAs("cleanup")),
     sweep: (retained, cutoff) => wait(begin(() => receiptFiles.sweep(retained, cutoff)), reportAs("cleanup")),
   };
-  const sweep = createHistorySweep({ store, receipts, now, elapsed });
+  const sweepHistory = createHistorySweep({ store, receipts, now, elapsed });
   const queue = createQueue();
   // Launch pruning has its own hourly clock in elapsed time: it runs outside
   // the state queue, and a failure is reported without bringing the next
@@ -333,7 +333,7 @@ export function createScheduler(options: {
     return store.read();
   }
   async function cleanup() {
-    const result = await sweep();
+    const result = await sweepHistory();
     if (result) report("cleanup", result.error);
   }
   // The worker bounds its own reads on its own lifetime, so it reads the

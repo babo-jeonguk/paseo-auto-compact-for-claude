@@ -998,8 +998,9 @@ export const scenarios = [
   {
     name: 'an overdue reservation is expired after plugin downtime instead of replayed',
     async run({ fixture: f, model, id, fallbackId, settingsId, envId }) {
-      useConversations(id, fallbackId, settingsId, envId);
-      for (const other of [id, fallbackId, settingsId, envId])
+      const conversations = [id, fallbackId, settingsId, envId];
+      useConversations(...conversations);
+      for (const other of conversations)
         await f.rpc('toggle', { agentId: other, enabled: false });
       await f.settings({ idleMinutes: 1 });
       await f.turn(id, 'MISSED_WINDOW: reply without tools.');

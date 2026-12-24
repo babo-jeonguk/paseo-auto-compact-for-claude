@@ -76,7 +76,8 @@ test("a sweep retires the finished operations a week old, and no pending or youn
 test("a full batch leaves the next sweep due at once, even when nothing is left", async () => {
   const ids = (count: number) => Array.from({ length: count }, (_, index) => `old-${index}`);
   const removals = (from: string[]) => from.map(id => `remove a/${id}`);
-  const more = sweeping(stateWith(...ids(105).map(id => operation(id)), operation("young", "succeeded", now)));
+  // The last ones ended first: a batch goes by stored order, not by age.
+  const more = sweeping(stateWith(...ids(105).map((id, index) => operation(id, "succeeded", 1000 - index)), operation("young", "succeeded", now)));
   assert.equal(await more.sweep(), null);
   assert.deepEqual(more.steps(), ["elapsed", "wall", "read", ...removals(ids(105).slice(0, 100)), "write", "sweep"]);
   assert.deepEqual(more.stored(), [...ids(105).slice(100), "young"]);

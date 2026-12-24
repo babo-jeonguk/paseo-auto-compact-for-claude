@@ -1,5 +1,3 @@
-// The settings screen's bounds, out-of-range texts and Reset hint, taken from
-// the settings contract so the screen holds no number of its own.
 import {
   DEFAULT_SETTINGS,
   IDLE_MINUTES_MAX,

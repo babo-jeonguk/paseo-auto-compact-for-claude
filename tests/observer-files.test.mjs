@@ -44,12 +44,14 @@ test('the current ledger is that of the launch named at each read; a launch\'s o
   await assert.rejects(files.currentLedgerOnce(), SyntaxError);
   await put('{"launchId":"B"}', 'current.json');
   assert.deepEqual(await files.currentLedgerOnce(), { launchId: 'B', extra: 2 });
+  await put('{"launchId":"B","extra":3}', 'B', 'ledger.json');
+  assert.deepEqual(await files.currentLedgerOnce(), { launchId: 'B', extra: 3 }, 'a rewritten ledger is read again');
   await put('{}', 'A', 'ledger.json');
   assert.deepEqual(await files.ledgerOf('A'), {}, 'a placeholder is given as it is');
   await put('{"launchId"', 'current.json');
   await assert.rejects(files.current(), SyntaxError);
   await assert.rejects(files.currentLedgerOnce(), SyntaxError);
-  assert.deepEqual(await files.ledgerOf('B'), { launchId: 'B', extra: 2 }, 'the current launch plays no part');
+  assert.deepEqual(await files.ledgerOf('B'), { launchId: 'B', extra: 3 }, 'the current launch plays no part');
   await put('{}', 'current.json');
   await assert.rejects(files.currentLedgerOnce(), TypeError);
 });

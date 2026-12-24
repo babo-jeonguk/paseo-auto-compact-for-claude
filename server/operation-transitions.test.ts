@@ -9,7 +9,9 @@ import { anInstanceOf, assertSame, sameAs } from "../tests/support/same";
 
 const SEND_BY = 10_000;
 const native = { id: "native-op", launchId: "launch", generation: "generation", sessionId: "native-a", revision: 1 };
-const operation = (fields: Partial<StoredOperation> = {}): StoredOperation => ({
+// Each call gives a record of its own, down to its evidence, so an expected one
+// never changes with the draft.
+const operation = (fields: Partial<StoredOperation> = {}): StoredOperation => structuredClone({
   id: "op", agentId: "a", revision: "rev", target: { sessionId: "native-a", activityKey: "activity" },
   kind: "manual", state: "requested", createdAt: 1, updatedAt: 1, result: null, inputFingerprint: "fingerprint",
   sendBy: SEND_BY, ...fields,
@@ -18,7 +20,7 @@ const finished = (fields: Partial<StoredOperation> = {}) => operation({ state: "
   result: { code: "legacy_outcome", message: "from an earlier release" }, ...fields });
 // The record with some of its fields left out, to compare the others.
 const without = (record: StoredOperation, ...left: Array<keyof StoredOperation>) =>
-  Object.fromEntries(Object.entries(record).filter(([key]) => !left.some(name => name === key)));
+  Object.fromEntries(Object.entries(structuredClone(record)).filter(([key]) => !left.some(name => name === key)));
 const completed: Ending = { status: "completed", reason: "completed", detail: "the outcome's text" };
 const unabandoned = new AbortController().signal;
 const expiredFor = (id: string) => sameAs(anInstanceOf(OwnershipExpired, { operationId: id }));
@@ -27,8 +29,8 @@ const expiredFor = (id: string) => sameAs(anInstanceOf(OwnershipExpired, { opera
 // transitions on it. The clock steps on with each reading, so a decision that
 // reads it twice gives its fields two times.
 function draftOf(...operations: StoredOperation[]) {
-  const neighbour = operation({ id: "neighbour", owner: "somebody", attempt: 3 });
-  const state: State = { version: 1, disabled: [], jobs: [], operations: [neighbour, ...operations] };
+  const neighbour = () => operation({ id: "neighbour", owner: "somebody", attempt: 3 });
+  const state: State = { version: 1, disabled: [], jobs: [], operations: [neighbour(), ...operations] };
   const clock = { time: 1000, readings: 0 };
   const now = () => { clock.readings += 1; return clock.time + clock.readings - 1; };
   const at = (time: number) => { clock.time = time; clock.readings = 0; };
@@ -37,7 +39,7 @@ function draftOf(...operations: StoredOperation[]) {
     // The operation without its owner, a token only its worker knows.
     record: () => without(find(), "owner"),
     copy: () => structuredClone(state),
-    othersUntouched: () => assert.deepEqual(state.operations[0], neighbour) };
+    othersUntouched: () => assert.deepEqual(state.operations.filter(entry => entry.id !== "op"), [neighbour()]) };
 }
 // The same, after its worker claimed the operation, with the clock at `time`.
 function claimed(fields: Partial<StoredOperation> = {}, time = 1000) {
@@ -80,7 +82,7 @@ test("a claim of unsent work takes it from any worker and counts the attempt", (
   ] as Array<{ name: string; fields: Partial<StoredOperation>; attempt: number }>) {
     const automatic = { kind: "automatic", deliveryExpiresAt: 9000, reservationEndedAt: 500 } as const;
     const f = draftOf(operation({ ...automatic, ...fields }));
-    const before = structuredClone(f.record());
+    const before = f.record();
     const claim = f.transitions.claim(f.state, "op", undefined);
     assert(claim.kind === "prepare", name);
     const { id, agentId, kind, revision, target, sendBy, deliveryExpiresAt, reservationEndedAt } = claim.request;
@@ -96,7 +98,7 @@ test("a claim of unsent work takes it from any worker and counts the attempt", (
 
 test("a claim of marked work inspects it as stored", () => {
   const f = draftOf(operation({ state: "observing", owner: "earlier", attempt: 2, evidence: { native, dispatchStartedAt: 0 } }));
-  const before = structuredClone(f.record());
+  const before = f.record();
   const claim = f.transitions.claim(f.state, "op", undefined);
   assert(claim.kind === "inspect");
   assert.deepEqual(claim.record, f.find());

@@ -5,9 +5,10 @@ import { test } from 'node:test';
 import { waitAll } from '../shared/wait-all.ts';
 import { diagnoseConversations, useConversations, withinCheckConversations } from './simulation/check-conversations.mjs';
 import { RequiredSkipped } from './simulation/checks.mjs';
+import { scenarios } from './simulation/scenarios.mjs';
 import { fakeProcess, loop } from './support/check-loop.mjs';
 import { gate } from './support/gate.ts';
-import { anInstanceOf, assertSame } from './support/same.ts';
+import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 
 const reply = text => ({ item: { type: 'assistant_message', text } });
@@ -65,15 +66,16 @@ test('two checks at once keep their own, and work left by an ended check reaches
   });
 });
 
-test('a check that throws still ends its list, and throws its own error', async () => {
-  const failure = new Error('the row never scheduled');
-  let late;
+test('a check that throws still ends its list, and throws its own error', async (t) => {
+  const failure = new Error('the row never scheduled'), leftover = gate(cleanupScope(t));
+  let left;
   await assert.rejects(withinCheckConversations(async () => {
     useConversations('a');
-    late = named;
+    left = (async () => { await leftover.pass(); useConversations('late'); return named(); })();
     throw failure;
-  }), error => error === failure);
-  assert.equal(await late(), undefined);
+  }), sameAs(failure));
+  leftover.release();
+  assert.equal(await left, undefined);
 });
 
 test('each conversation is read by itself: one that cannot be read keeps its error and hides no other', async () => {
@@ -93,7 +95,7 @@ test('each conversation is read by itself: one that cannot be read keeps its err
 });
 
 test('a failed check reports the conversations it created or took, not those of an earlier check', async (t) => {
-  const failure = new Error('the reservation stayed'), refused = new Error('creation refused');
+  const failure = new Error('the reservation stayed');
   const fixture = reading({ rows: { taken: null }, timelines: { created: [reply('done')] } });
   const order = [];
   const { outcome, report } = await loop(t, {
@@ -116,13 +118,6 @@ test('a failed check reports the conversations it created or took, not those of 
     { id: 'taken', row: null }, { id: 'created', row: { status: 'idle' }, lastAssistant: 'done' }] } }]);
   assert.deepEqual(report.checks[1].evidence, { requests: 1 });
   assert.deepEqual(order, ['row taken', 'timeline taken', 'row created', 'timeline created', 'check released', 'daemon stopped']);
-
-  const second = await loop(t, {
-    setup: async () => ({ fixture }),
-    diagnose: diagnoseConversations,
-    checks: [{ name: 'creating two', run: async ({ fixture: f }) => { await f.agent('one'); throw refused; } }],
-  });
-  assert.deepEqual(second.report.evidence.diagnostics.map(({ read }) => read.conversations.map(({ id }) => id)), [['one']]);
 });
 
 test('a conversation whose reads fail is reported with its error, beside the check\'s own failure', async (t) => {
@@ -162,4 +157,46 @@ test('a skip the host had to exercise is diagnosed as a failure, and any other s
   });
   assertSame(outcome.failures[0].error, anInstanceOf(RequiredSkipped, { check: 'required' }));
   assert.deepEqual(outcome.evidence.diagnostics.map(({ check, read }) => [check, read.conversations.map(({ id }) => id)]), [['required', ['a']]]);
+});
+
+test('a runner with a diagnosis of its own reports that, and no conversation is read', async (t) => {
+  const fixture = reading(), screen = { screenshot: 'page.png' };
+  const { outcome } = await loop(t, {
+    setup: async () => ({ fixture }),
+    diagnose: async () => screen,
+    checks: [{ name: 'browser', run: async ({ fixture: f }) => { await f.agent('a'); throw new Error('no pill'); } }],
+  });
+  assertSame(outcome.evidence.diagnostics, [{ check: 'browser', read: screen }]);
+  assert.deepEqual(fixture.reads, []);
+});
+
+// What the shared context holds beside the conversations earlier checks left in it.
+const notConversations = { baseline: { dueAt: 0 }, sessionId: 'session', expectedReports: [] };
+
+test('a scenario that takes an earlier conversation has named it by the time its first step fails', async () => {
+  const down = new Error('the daemon is down');
+  // A fixture without a daemon: each call to it, and each value a wait or a
+  // path would need of it, throws.
+  const fail = () => { throw down; };
+  const client = new Proxy({}, { get: () => fail });
+  const unavailable = new Proxy({}, {
+    get: (_known, key) => (key === 'client' ? client : ['waits', 'clock', 'home', 'root'].includes(key) ? fail() : fail),
+  });
+  const took = [];
+  for (const { name, run } of scenarios) {
+    const taken = [];
+    const context = new Proxy({ ...notConversations, fixture: unavailable, model: { count: 0, requests: [], setTtl() {} } }, {
+      get(known, key) {
+        if (key in known) return known[key];
+        taken.push(`its ${key}`);
+        return `its ${key}`;
+      },
+    });
+    await withinCheckConversations(async () => {
+      await assert.rejects(async () => run(context, { scope: { add() {} }, evidence() {} }), sameAs(down), name);
+      assert.deepEqual(await named() ?? [], taken, name);
+    });
+    took.push(taken.length);
+  }
+  assert.equal(Math.max(...took), 4, 'the overdue scenario takes four');
 });

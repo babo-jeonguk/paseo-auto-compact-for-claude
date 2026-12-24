@@ -1,8 +1,8 @@
 // The observer's files of one conversation, where the suites expect them. The
 // layout is written out here instead of taken from the plugin: the plugin
 // under test may be an earlier release, and a file it moved must fail a check
-// rather than move the check with it. Each read is one read of what is there
-// now: no waiting, no cache, no schema, and every error as it came.
+// rather than move the check with it. Nothing here waits, retries, caches or
+// checks a schema: a caller that waits says what it waits for.
 import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
