@@ -17,7 +17,8 @@ import { systemFiles, type Files } from './files';
 import { diskOf } from '../tests/support/recorded-files';
 import { createGateway } from './gateway';
 import { waitAll } from './group';
-import { ObserverFaultRecordInvalid, ObserverFileFault, ObserverModFault, ObserverModFaultsDropped, Refusal } from './model';
+import { ObserverFileFault, Refusal } from './model';
+import { ObserverFaultRecordInvalid, ObserverModFault, ObserverModFaultsDropped } from './mod-faults';
 import { Stopped } from './deadline';
 import { heldFiles } from '../tests/support/files';
 import { gate } from '../tests/support/gate';
@@ -283,7 +284,7 @@ test('a request the server publishes or retires reads through the parser the obs
       launchId: operation.launchId, generation: operation.generation, sessionId: operation.sessionId,
       revision: operation.revision, preparedAt: operation.preparedAt, expiresAt: operation.expiresAt,
       clockEpoch: operation.clockEpoch, requireCache, cacheDeadline: operation.cacheDeadline } }, `requireCache ${requireCache}`);
-    await f.observer.cancel(operation, requireCache);
+    await f.observer.release('a', operation, requireCache);
     assertSame(await read(), { kind: requireCache ? 'cancelled' : 'settled', id: operation.id, preparation: operation.preparation },
       'a retirement leaves the identity it retired');
   }
@@ -296,7 +297,7 @@ test('native receipt must match operation and revision; settling preserves subse
   assert.equal(await f.observer.result('a', operation), null);
   f.ledger.compact = { id: operation.id, revision: 1, status: 'completed' }; await f.save();
   assert.equal((await f.observer.result('a', operation))?.status, 'completed');
-  await f.observer.cancel(operation);
+  await f.observer.release('a', operation, true);
   assert.equal((await readRequest(f.directory)).kind, 'settled');
   // Input after the command advances the ledger; the operation's own record still decides.
   f.ledger.revision++; await f.save();
@@ -305,7 +306,7 @@ test('native receipt must match operation and revision; settling preserves subse
   assert.equal(await f.observer.result('a', operation), null, 'still running is no answer yet');
   f.ledger.compact = { id: operation.id, revision: 1, status: 'completed' }; f.ledger.revision--; await f.save();
   const next = await f.observer.prepare(f.agent, true, 1_030_000).ready;
-  await f.observer.cancel(operation);
+  await f.observer.release('a', operation, true);
   assert.equal((await readRequest(f.directory, 'prepared')).request.id, next.id);
   // Once a durable receipt exists, release settles request.json even if later
   // activity replaced ledger.compact.
@@ -328,7 +329,7 @@ test('release caught in the middle of a ledger write still retires the request',
   // as an unobserved send is.
   const unrecorded = await f.observer.prepare(f.agent, true, 1_030_000).ready;
   await writeFile(ledgerPath, '');
-  await f.observer.cancel(unrecorded);
+  await f.observer.release('a', unrecorded, true);
   assert.equal(await status(), 'cancelled');
   // A durable receipt alone proves Claude consumed the request.
   await f.save();
@@ -338,7 +339,7 @@ test('release caught in the middle of a ledger write still retires the request',
     revision: recorded.revision, status: 'completed', reason: null, observedAt: 1_000_050,
   }));
   await writeFile(ledgerPath, '{"version":1,"launch');
-  await f.observer.cancel(recorded);
+  await f.observer.release('a', recorded, true);
   assert.equal(await status(), 'settled');
 });
 
@@ -619,7 +620,7 @@ test('a permission fault on the ledger, the request or a receipt keeps its under
     { path, cause: anInstanceOf(Error, { code: 'EACCES', syscall: 'open', path }) });
   assertSame(await f.observer.receipt('a', operation).then(() => null, (error: unknown) => error), denied(receipt));
   await chmod(join(f.directory, 'request.json'), 0);
-  assertSame(await f.observer.cancel(operation, false).then(() => null, (error: unknown) => error),
+  assertSame(await f.observer.release('a', operation, false).then(() => null, (error: unknown) => error),
     denied(join(f.directory, 'request.json')), 'a retirement that cannot read its request fails with why');
   await chmod(join(f.directory, 'ledger.json'), 0);
   assertSame(await f.observer.read('a').then(() => null, (error: unknown) => error), denied(join(f.directory, 'ledger.json')));
@@ -630,7 +631,7 @@ test('the active-launch manifest and the native request are replaced whole, so a
   const f = await fixture(cleanupScope(t));
   const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready;
   await writeFile(join(f.directory, 'request.json'), '{"id":"op-1",');
-  await assert.rejects(f.observer.cancel(operation, true), (error: unknown) => error instanceof ObserverFileFault &&
+  await assert.rejects(f.observer.release('a', operation, true), (error: unknown) => error instanceof ObserverFileFault &&
     error.path === join(f.directory, 'request.json') && error.cause instanceof SyntaxError);
   await writeFile(join(f.parent, 'current.json'), '{"launchId":');
   await assert.rejects(f.observer.read('a'), (error: unknown) => error instanceof ObserverFileFault &&
@@ -677,7 +678,7 @@ test('retiring a request that was never sent reads neither the ledger nor the re
   const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'op-1').ready;
   // A ledger that would fault if it were read.
   await writeFile(join(f.directory, 'ledger.json'), 'null');
-  await f.observer.cancel(operation, false);
+  await f.observer.release('a', operation, false);
   assert.equal((await readRequest(f.directory)).kind, 'settled');
 });
 
@@ -688,7 +689,7 @@ test('a retirement proven by its receipt still delivers the fault of the ledger 
     generation: operation.generation, sessionId: operation.sessionId, revision: operation.revision, status: 'completed',
     reason: null, observedAt: 1_000_050, preparation: operation.preparation }));
   await writeFile(join(f.directory, 'ledger.json'), 'null');
-  const failure = await f.observer.cancel(operation, true).then(() => null, (error: unknown) => error);
+  const failure = await f.observer.release('a', operation, true).then(() => null, (error: unknown) => error);
   assert.equal((await readRequest(f.directory)).kind, 'settled', 'the receipt proves Claude consumed it');
   assertSame(failure, anInstanceOf(ObserverFileFault, { path: join(f.directory, 'ledger.json'), cause: anInstanceOf(z.ZodError) }),
     'and the ledger fault still reaches the retirement\'s owner');
@@ -849,17 +850,19 @@ test('a confirmed query-restart refusal is accepted by both receipt and result; 
 
 test('each preparation of a request has its own identity, and retiring one never retires another', async (t) => {
   const f = await fixture(cleanupScope(t));
-  const first = await f.observer.prepare(f.agent, false, 1_030_000, 'same-operation').ready;
-  const second = await f.observer.prepare(f.agent, false, 1_030_000, 'same-operation').ready;
+  const earlier = f.observer.prepare(f.agent, false, 1_030_000, 'same-operation');
+  const first = await earlier.ready;
+  const later = f.observer.prepare(f.agent, false, 1_030_000, 'same-operation');
+  const second = await later.ready;
   assert.equal(typeof first.preparation, 'string');
   assert.notEqual(first.preparation, second.preparation, 'a retry of the same operation is a new preparation');
   assert.equal((await readRequest(f.directory, 'prepared')).request.preparation, second.preparation);
   // A late retirement of the earlier preparation, by the attempt or by release.
-  await f.observer.cancel(first, false);
+  await earlier.retire(false);
   await f.observer.release('a', { id: 'same-operation', launchId: first.launchId, preparation: first.preparation }, true);
   // Still the later preparation's prepared request.
   assert.equal((await readRequest(f.directory, 'prepared')).request.preparation, second.preparation);
-  await f.observer.cancel(second, false);
+  await later.retire(false);
   assert.deepEqual((await requestFile(f.directory)).written,
     { id: 'same-operation', preparation: second.preparation, status: 'settled' },
     'the retired request still names the preparation it retired');
@@ -880,7 +883,8 @@ test('a retirement and a newer preparation of the same request land in the order
   const { files, holdRename } = heldFiles(scope);
   const f = await fixture(cleanupScope(t), files);
   const drained = drainer();
-  const first = await f.observer.prepare(f.agent, false, 1_030_000, 'same-operation').ready;
+  const first = f.observer.prepare(f.agent, false, 1_030_000, 'same-operation');
+  await first.ready;
   // The newer preparation's rename is issued and held at the file system.
   const held = holdRename(join(f.directory, 'request.json'));
   const preparing = f.observer.prepare(f.agent, false, 1_030_000, 'same-operation').ready;
@@ -888,7 +892,7 @@ test('a retirement and a newer preparation of the same request land in the order
   // A late retirement of the earlier preparation, asked for after it, waits
   // for that rename to land rather than reading the request beneath it.
   let retired = false;
-  const retiring = f.observer.cancel(first, false).then(() => { retired = true; });
+  const retiring = first.retire(false).then(() => { retired = true; });
   await drained();
   assert.equal(retired, false, 'the retirement waits for the preparation asked for before it');
   held.release();
@@ -942,7 +946,7 @@ test('once durable writes close, no launch, preparation or retirement is written
   assert.deepEqual(await openSession(f.observer, f.request), { kind: 'stopped', reuseFaults: [] });
   assert.equal(await kindOf(f.observer), 'ledger', 'a stop is not a session whose observer failed to set up');
   await assert.rejects(f.observer.prepare(f.agent, false, 1_030_000, 'another').ready, Stopped);
-  await assert.rejects(f.observer.cancel(prepared, false), Stopped);
+  await assert.rejects(f.observer.release('a', prepared, false), Stopped);
   assert.equal(await readFile(join(f.parent, 'current.json'), 'utf8'), manifest);
   assert.equal((await readRequest(f.directory, 'prepared')).request.preparation, prepared.preparation);
   assert.equal((await readRequest(f.directory)).kind, 'prepared');
@@ -1049,7 +1053,7 @@ test('a retirement counts only a record of its own preparation as Claude having 
   await f.save();
   // A retry, sent and never observed: its late /compact must stay refused.
   const second = await f.observer.prepare(f.agent, true, 1_030_000, 'operation').ready;
-  await f.observer.cancel(second, true);
+  await f.observer.release('a', second, true);
   assert.deepEqual((await requestFile(f.directory)).written, { id: 'operation', preparation: second.preparation, status: 'cancelled' });
   // Startup recovery retires a leftover by the same rule.
   const third = await f.observer.prepare(f.agent, true, 1_030_000, 'operation').ready;
@@ -1088,7 +1092,7 @@ test('a request that does not validate is never rewritten by a retirement or rec
   await writeFile(join(f.directory, 'request.json'), malformed);
   // The parser the observer itself uses says why.
   const invalid = anInstanceOf(InvalidObserverRequest, { field: 'preparation' });
-  await assert.rejects(f.observer.cancel(operation, false), sameAs(anInstanceOf(ObserverFileFault,
+  await assert.rejects(f.observer.release('a', operation, false), sameAs(anInstanceOf(ObserverFileFault,
     { path: join(f.directory, 'request.json'), cause: invalid })));
   assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), malformed);
   const next = createObserver({ intake: f.intake, home: f.home, now: f.now, ...diskOf(systemFiles) });
@@ -1163,7 +1167,7 @@ test('across a reload, a retirement the stopped instance had issued lands before
   const first = await f.observer.prepare(f.agent, false, 1_030_000, 'operation').ready;
   // A late retirement, issued and held at the file system.
   const held = holdRename(join(f.directory, 'request.json'));
-  const cancelling = f.observer.cancel(first, true);
+  const cancelling = f.observer.release('a', first, true);
   await held.reached;
   // The host stops the plugin (its writes close, then drain) and starts the
   // next instance only once that stop has ended.
@@ -1218,11 +1222,12 @@ test('across a reload, a launch publication the stopped instance had issued land
 
 test('a retirement leaves a request that is no longer prepared, or in a state it does not know, as it is', async (t) => {
   const f = await fixture(cleanupScope(t));
-  const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'operation').ready;
+  const prepared = f.observer.prepare(f.agent, false, 1_030_000, 'operation');
+  const operation = await prepared.ready;
   for (const record of ['{}', ...['settled', 'cancelled', 'future-state']
     .map(status => JSON.stringify({ id: 'operation', preparation: operation.preparation, status }))]) {
     await writeFile(join(f.directory, 'request.json'), record);
-    await f.observer.cancel(operation, true);
+    await prepared.retire(true);
     await f.observer.release('a', operation, true);
     assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), record, record);
   }
@@ -1230,12 +1235,13 @@ test('a retirement leaves a request that is no longer prepared, or in a state it
 
 test('a request without a status has no state, so its retirement fails with the parser\'s cause and leaves it', async (t) => {
   const f = await fixture(cleanupScope(t));
-  const operation = await f.observer.prepare(f.agent, false, 1_030_000, 'operation').ready;
+  const prepared = f.observer.prepare(f.agent, false, 1_030_000, 'operation');
+  const operation = await prepared.ready;
   const record = JSON.stringify({ id: 'operation', preparation: operation.preparation });
   await writeFile(join(f.directory, 'request.json'), record);
   const fault = sameAs(anInstanceOf(ObserverFileFault, { path: join(f.directory, 'request.json'),
     cause: anInstanceOf(InvalidObserverRequest, { field: 'status' }) }));
-  await assert.rejects(f.observer.cancel(operation, true), fault);
+  await assert.rejects(prepared.retire(true), fault);
   await assert.rejects(f.observer.release('a', operation, true), fault);
   assert.equal(await readFile(join(f.directory, 'request.json'), 'utf8'), record);
 });

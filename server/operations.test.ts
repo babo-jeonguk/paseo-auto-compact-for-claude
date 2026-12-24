@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createOperationWorker, leftoverRetirement, OwnershipExpired, recoverOperations, retryDelay, SettingsUnavailable } from "./operations";
+import { createOperationWorker, leftoverRetirement, SettingsUnavailable } from "./operations";
+import { OwnershipExpired, recoverOperations, retryDelay } from "./operation-transitions";
 import { DAY_MS } from "../shared/units";
 import { createQueue } from "../shared/queue";
 import { waitAll } from "./group";

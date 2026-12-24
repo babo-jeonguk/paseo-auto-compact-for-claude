@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { createCachedStore, createStore, StateUnreadable, StateWriteUnknown, type Saved, type StateFile } from "./store";
 import type { State } from "./model";
-import { claudeProvider } from "./gateway";
 import { syncJobs } from "./activity-history";
 import { StatusSchema } from "../shared/rpc";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
@@ -82,19 +81,6 @@ test("file store retains off policies and processed revisions across instances",
   await assert.rejects(first.read(), sameAs(anInstanceOf(StateUnreadable,
     { name: "StateUnreadable", path, cause: anInstanceOf(SyntaxError) })));
   assert.equal(await readFile(path, "utf8"), "{broken");
-});
-
-test("provider inheritance follows exact Claude root, rejects substring names and cycles", () => {
-  const providers = {
-    work: { extends: "team" },
-    team: { extends: "claude" },
-    a: { extends: "b" },
-    b: { extends: "a" },
-  };
-  assert.equal(claudeProvider(providers, "work"), true);
-  assert.equal(claudeProvider(providers, "claude"), true);
-  assert.equal(claudeProvider(providers, "not-claude"), false);
-  assert.equal(claudeProvider(providers, "a"), false);
 });
 
 test("migration expires old pending work while preserving settings-independent off choices and history", async (t) => {

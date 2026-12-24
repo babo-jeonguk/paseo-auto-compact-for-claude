@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { OBSERVATION_MS, Stopped } from "./deadline";
-import { createOperationTransitions, expiredUnsent, inspectionRecord, pendingRetryAt, type Ending } from "./operation-transitions";
-import { OwnershipExpired, recoverOperations, retryDelay } from "./operations";
+import { createOperationTransitions, expiredUnsent, inspectionRecord, OwnershipExpired, pendingRetryAt, recoverOperations,
+  retryDelay, type Ending } from "./operation-transitions";
 import { Refusal, type AttemptEvidence, type OperationEvidence, type State, type StoredOperation } from "./model";
 import { present } from "../tests/support/present";
 import { anInstanceOf, assertSame, sameAs } from "../tests/support/same";

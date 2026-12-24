@@ -13,8 +13,6 @@ import { createOperationTransitions, expiredUnsent, inspectionRecord, MAX_RETRY_
 import { automaticBlock } from "./policy";
 import { operationSubject, type Reporter } from "./report";
 
-export { OwnershipExpired, recoverOperations, retryDelay } from "./operation-transitions";
-
 export function inputFingerprint(agentId: string, revision: string, target?: CompactTarget) {
   // Preserve omitted legacy target as part of caller intent. Never re-fingerprint
   // using a refreshed session when the caller retries a lost acknowledgement.

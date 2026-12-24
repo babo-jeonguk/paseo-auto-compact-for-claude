@@ -4,8 +4,8 @@ import type { ModFault } from "../shared/observer";
 import { cleanupScope, type ScopeContext } from "../tests/support/scope";
 import { testReporter } from "../tests/support/report";
 import { anInstanceOf } from "../tests/support/same";
-import { createModFaultIntake, type ModFaultSnapshot } from "./mod-faults";
-import { ObserverFaultRecordInvalid, ObserverModFault, ObserverModFaultsDropped } from "./model";
+import { createModFaultIntake, ObserverFaultRecordInvalid, ObserverModFault, ObserverModFaultsDropped,
+  type ModFaultSnapshot } from "./mod-faults";
 
 // The Mod fault intake (design table I): each fault a ledger carries is
 // reported once per launch and fault ID, each growth of the dropped count once

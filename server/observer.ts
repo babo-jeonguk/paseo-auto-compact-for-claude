@@ -454,7 +454,7 @@ export function createObserver(options: { home: string; now: () => number; files
     choose: (request: { id: string; preparation?: string }) => { sent: boolean } | null) {
     return requests.run(dirname(directory), () => retireLocked(directory, choose));
   }
-  async function cancel(operation: { directory: string; id: string; preparation?: string }, sent = true) {
+  async function cancel(operation: { directory: string; id: string; preparation?: string }, sent: boolean) {
     // Retire only the preparation this call is about; a retry's newer
     // preparation of the same operation is left alone.
     return retirePrepared(operation.directory, request =>
@@ -823,7 +823,6 @@ export function createObserver(options: { home: string; now: () => number; files
       return matchNativeRecord({ ...ledger.compact, launchId: ledger.launchId,
         generation: ledger.generation, sessionId: ledger.sessionId }, operation);
     },
-    cancel,
     // A finished operation whose call did not end normally, such as one
     // recovered after a restart, may leave its native request prepared. Retire
     // it so that it can no longer claim a later /compact. A request this

@@ -13,7 +13,6 @@ import { SESSION_RESUME_REQUIRED } from "../shared/rpc";
 import { createKeyedQueue } from "../shared/queue";
 import { SECOND_MS } from "../shared/units";
 import { waitAll } from "./group";
-export { claudeProvider } from "../shared/providers";
 
 type Api = GatewayPaseo;
 type Agent = NonNullable<Awaited<ReturnType<ReturnType<Api["agents"]["ref"]>["refresh"]>>>["agent"];
