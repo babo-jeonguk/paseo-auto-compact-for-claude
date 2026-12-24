@@ -7,7 +7,7 @@ import { z } from "zod";
 import { createCachedStore, createStore, StateUnreadable, StateWriteUnknown, type Saved, type StateFile } from "./store";
 import type { State } from "./model";
 import { claudeProvider } from "./gateway";
-import { syncJobs } from "./operations";
+import { syncJobs } from "./activity-history";
 import { StatusSchema } from "../shared/rpc";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
 import { held } from "../tests/support/gate";
