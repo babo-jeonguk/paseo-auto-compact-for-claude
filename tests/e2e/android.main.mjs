@@ -14,6 +14,7 @@ import { runChecks } from '../simulation/checks.mjs';
 import { claudeIn } from '../simulation/execution.mjs';
 import { WaitTimedOut, startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
+import { assertSingleNativeCompaction } from '../simulation/native-compaction-evidence.mjs';
 import { hasExited, runCommand, spawnTracked, stopTree } from '../simulation/process-tree.mjs';
 import { pluginSources } from '../simulation/plugin-sources.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
@@ -235,10 +236,8 @@ const checks = [
     state.operation = row.latestOperation;
     assert.equal(state.operation.kind, 'manual');
     assert.match(state.operation.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-    assert.equal(model.count, requests + 1);
-    assert.equal((await fixture.refresh(state.id)).persistence.sessionId, state.sessionId);
-    const boundaries = (await fixture.timeline(state.id)).filter(e => e.item.type === 'compaction' && e.item.status === 'completed');
-    assert.equal(boundaries.length, 1);
+    await assertSingleNativeCompaction(fixture, state.id, state.operation,
+      { sessionId: state.sessionId, requestsBefore: requests, requestsNow: model.count });
   } },
   { name: 'the native sheet shows the last compaction', async run(context, { scope }) {
     await state.app.find(lastCompaction, 'the last compaction in the sheet', scope.signal);

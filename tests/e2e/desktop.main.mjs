@@ -10,6 +10,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { notYetWritten, startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
+import { assertSingleNativeCompaction } from '../simulation/native-compaction-evidence.mjs';
 import { withUiSession } from '../simulation/ui.mjs';
 import { exitedOnItsOwn, hasExited, pidAlive as alive, runCommand, stopTree } from '../simulation/process-tree.mjs';
 import { pluginSources } from '../simulation/plugin-sources.mjs';
@@ -326,10 +327,8 @@ check('confirmed Compact now in the desktop window compacts once in the same ses
   const row = await waitFor(async () => { const r = await fixture.row(state.id);
     return r.status === 'completed' && r.latestOperation?.state === 'succeeded' ? r : null; }, 'desktop compaction', COMPACTION_MS, fixture.waits);
   state.operation = row.latestOperation;
-  assert.equal(model.count, requests + 1);
-  assert.equal((await fixture.refresh(state.id)).persistence.sessionId, state.sessionId);
-  const boundaries = (await fixture.timeline(state.id)).filter(e => e.item.type === 'compaction' && e.item.status === 'completed');
-  assert.equal(boundaries.length, 1);
+  await assertSingleNativeCompaction(fixture, state.id, state.operation,
+    { sessionId: state.sessionId, requestsBefore: requests, requestsNow: model.count });
 }));
 const lastResultVisible = async (page, name) => {
   await openConversation(page);
