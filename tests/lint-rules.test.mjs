@@ -65,7 +65,13 @@ function typedSamples(samples) {
 
 // The test runner bounds every unit test, so no test starts a real timer of
 // its own, not even to bound a wait.
-test('unit tests start no real timer with a delay', () => {
+test('unit tests start no real timer with a delay', async () => {
+  // Exercise the installed configuration too. The selector examples below
+  // would still pass if the default export dropped the project rules.
+  const eslint = new ESLint({ cwd: root });
+  const [result] = await eslint.lintText('setInterval(() => {}, 10);', { filePath: join(root, 'tests/a.test.mjs') });
+  assert(result.messages.some(({ ruleId, severity }) => ruleId === 'no-restricted-syntax' && severity === 2));
+
   for (const file of ['server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts',
     'server/nested/a.test.ts', 'client/nested/a.test.tsx', 'tests/nested/a.test.mjs', 'tests/fixtures/a.generate.mts']) {
     for (const code of [

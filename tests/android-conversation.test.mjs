@@ -79,8 +79,9 @@ const targets = {
   start: [['Direct connection', 0, 0, 11, 10]],
   form: [['Host field', 0, 20, 10, 30], ['Port field', 0, 60, 10, 70], ['Connect', 0, 80, 10, 90]],
   newChat: menu, conversation: menu,
-  drawer: [[ROW, 21, 496, 1059, 611]],
-  oldDrawer: [[OLD_ROW, 21, 892, 1059, 1007], ['sidebar-close', 944, 149, 1059, 265]],
+  // The clickable child takes the tap before its enclosing row.
+  drawer: [['Workspace actions', 981, 511, 1059, 595], [ROW, 21, 496, 1059, 611]],
+  oldDrawer: [['Workspace actions', 981, 907, 1059, 991], [OLD_ROW, 21, 892, 1059, 1007], ['sidebar-close', 944, 149, 1059, 265]],
   sheet: approval, sheetBare: approval,
   systemUiStalled: stalled, stalledOverSheet: stalled,
 };
@@ -105,6 +106,7 @@ function setup({ expected = 'optional', row = ROW, afterConnect = 'conversation'
     if (known) return known[0];
     const [, , , x, y] = args;
     assert.deepEqual(args, ['shell', 'input', 'tap', x, y]);
+    assert(x.trim() && y.trim(), 'a blank coordinate is not zero');
     const target = targets[shown]?.find(([, left, top, right, bottom]) =>
       left <= Number(x) && Number(x) < right && top <= Number(y) && Number(y) < bottom);
     assert(target, `missed tap on ${shown}: ${x},${y}`);
