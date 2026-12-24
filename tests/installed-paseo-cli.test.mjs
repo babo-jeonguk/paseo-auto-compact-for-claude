@@ -14,7 +14,7 @@ const PLAIN = '@getpaseo/cli';
 const UNPINNED = '0.16.999';
 
 // A tools folder of its own that holds the packages in `installed`, each
-// name's `package.json` fields (its version alone when a string). `misses` is
+// name's `package.json` fields (its version alone when a string, or its text). `misses` is
 // every lookup in it that failed, as [name, error]. Node also looks in folders
 // above and in those the environment names, so a name this folder does not hold
 // must not be found at all.
@@ -24,7 +24,7 @@ async function toolsWith(t, installed) {
   const manifest = name => join(folder, 'node_modules', name, 'package.json');
   for (const [name, fields] of Object.entries(installed)) {
     await mkdir(join(manifest(name), '..'), { recursive: true });
-    await writeFile(manifest(name), JSON.stringify(typeof fields === 'string' ? { name, version: fields } : { name, ...fields }));
+    await writeFile(manifest(name), fields.text ?? JSON.stringify(typeof fields === 'string' ? { name, version: fields } : { name, ...fields }));
   }
   const tools = createRequire(join(folder, 'package.json'));
   for (const name of [ALIAS, PLAIN].filter(name => !(name in installed)))
@@ -79,4 +79,12 @@ test('a version the tools do not pin is found only as the ordinary package', asy
 test('a package that is there but cannot be read is not taken for a missing one', async (t) => {
   const closed = await toolsWith(t, { [ALIAS]: { version: VERSION, exports: { '.': './index.js' } }, [PLAIN]: VERSION });
   await assert.rejects(resolveCli(closed.tools, VERSION), sameAs(anInstanceOf(Error, { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' })));
+  for (const [names, first, other] of [['alias-first', ALIAS, PLAIN], ['plain-first', PLAIN, ALIAS]]) {
+    const unnamed = await toolsWith(t, { [first]: {}, [other]: VERSION });
+    await assert.rejects(resolveCli(unnamed.tools, VERSION, names),
+      sameAs(anInstanceOf(PreflightMismatch, { found: undefined, expected: VERSION })), `${names}: no version`);
+    const broken = await toolsWith(t, { [first]: { text: '{' }, [other]: VERSION });
+    const failure = await resolveCli(broken.tools, VERSION, names).then(() => null, error => error);
+    assert.ok(failure instanceof Error && !(failure instanceof ToolsAbsent) && !(failure instanceof PreflightMismatch), `${names}: no JSON`);
+  }
 });

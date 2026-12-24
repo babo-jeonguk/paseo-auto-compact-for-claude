@@ -36,15 +36,16 @@ async function fixture(scope: CleanupScope, wrap: (files: Files) => Files = file
 }
 const receipt = (id: string, changes: Record<string, unknown> = {}) => JSON.stringify({ id, launchId: 'launch',
   generation: 'generation', sessionId: 'native', revision: 1, status: 'completed', reason: null, observedAt: 1, ...changes });
-// The same files, each folder listed in reverse name order: an order of its own
-// that no sorting gives, so what a sweep did first shows.
+// The same files, each folder listed from the middle of its names on and then
+// from their start: neither order a sort gives, so what a sweep did first shows.
 const nameOf = (entry: unknown) => typeof entry === 'object' && entry !== null && 'name' in entry ? String(entry.name) : String(entry);
-const listedBackwards = (files: Files): Files => ({ ...files, readdir: new Proxy(files.readdir, {
+const listedFromTheMiddle = (files: Files): Files => ({ ...files, readdir: new Proxy(files.readdir, {
   apply: async (readdir, _self, args) => {
     const listed: unknown = await Reflect.apply(readdir, files, args);
     assert.ok(Array.isArray(listed));
     const entries: unknown[] = listed;
-    return entries.sort((left, right) => nameOf(right).localeCompare(nameOf(left)));
+    entries.sort((left, right) => nameOf(left) < nameOf(right) ? -1 : 1);
+    return [...entries.splice(Math.floor(entries.length / 2)), ...entries];
   } }) });
 // The same files, with what each folder and file was asked to be made as.
 function madeWith(made: unknown[]) {
@@ -204,28 +205,28 @@ test('a sweep never reads a retained receipt, and leaves alone what is not a rec
 test('a sweep goes on past what it cannot check, list, read or remove, and delivers each failure in the order met', async (t) => {
   const busy = fileError('EBUSY'), unlisted = fileError('EACCES');
   const f = await fixture(cleanupScope(t), files => {
-    const listed = listedBackwards(files);
+    const listed = listedFromTheMiddle(files);
     return { ...listed,
       readdir: new Proxy(listed.readdir, { apply: (readdir, _self, args) => {
-        const result: unknown = String(args[0]) === f.directory('c') ? Promise.reject(unlisted) : Reflect.apply(readdir, listed, args);
+        const result: unknown = String(args[0]) === f.directory('d') ? Promise.reject(unlisted) : Reflect.apply(readdir, listed, args);
         return result;
       } }),
       rm: (path, options) => String(path).endsWith('busy.json') ? Promise.reject(busy) : files.rm(path, options) };
   });
-  await mkdir(f.conversationDirectory('d'), { recursive: true });
-  await writeFile(f.directory('d'), 'not a folder');
-  await f.save('c', 'kept.json', receipt('kept'));
-  await f.save('b', 'busy.json', receipt('busy'));
-  await f.save('b', 'a-gone.json', receipt('a-gone'));
-  const damaged = await f.save('a', 'damaged.json', receipt('damaged', { revision: 'one' }));
+  await mkdir(f.conversationDirectory('c'), { recursive: true });
+  await writeFile(f.directory('c'), 'not a folder');
+  await f.save('d', 'kept.json', receipt('kept'));
+  await f.save('a', 'busy.json', receipt('busy'));
   await f.save('a', 'a-gone.json', receipt('a-gone'));
+  const damaged = await f.save('b', 'damaged.json', receipt('damaged', { revision: 'one' }));
+  await f.save('b', 'a-gone.json', receipt('a-gone'));
   assertSame(failuresOf(await rejection(f.receipts.sweep([], CUTOFF))), [
-    [null, anInstanceOf(ObserverFileFault, { path: f.directory('d'), code: 'not_a_directory' })],
+    [null, anInstanceOf(ObserverFileFault, { path: f.directory('c'), code: 'not_a_directory' })],
     [null, unlisted],
     [null, busy],
     [null, anInstanceOf(ObserverFileFault, { path: damaged, cause: anInstanceOf(z.ZodError) })],
   ]);
-  assert.deepEqual([await readdir(f.directory('b')), await readdir(f.directory('a'))], [['busy.json'], ['damaged.json']]);
+  assert.deepEqual([await readdir(f.directory('a')), await readdir(f.directory('b'))], [['busy.json'], ['damaged.json']]);
 });
 
 test('a sweep with no observers folder does nothing, and one that cannot be listed fails at once', async (t) => {
@@ -237,14 +238,14 @@ test('a sweep with no observers folder does nothing, and one that cannot be list
 });
 
 test('one sweep removes a hundred receipts over all conversations as they are listed, and still delivers the failures it met', async (t) => {
-  const f = await fixture(cleanupScope(t), files => ({ ...listedBackwards(files),
+  const f = await fixture(cleanupScope(t), files => ({ ...listedFromTheMiddle(files),
     // A file already gone is no removal of this sweep.
-    rm: (path, options) => String(path).endsWith('c-59.json') ? Promise.reject(fileError('ENOENT')) : files.rm(path, options) }));
+    rm: (path, options) => String(path).endsWith('b-59.json') ? Promise.reject(fileError('ENOENT')) : files.rm(path, options) }));
   const names = (agentId: string, count: number) =>
     Array.from({ length: count }, (_, index) => `${agentId}-${String(index).padStart(2, '0')}`);
   for (const [agentId, count] of [['a', 1], ['b', 60], ['c', 60]] as const)
     for (const id of names(agentId, count)) await f.save(agentId, `${id}.json`, receipt(id));
-  const damaged = await f.save('c', 'damaged.json', receipt('damaged', { revision: 'one' }));
+  const damaged = await f.save('b', 'damaged.json', receipt('damaged', { revision: 'one' }));
   const left = async () => {
     const all = [];
     for (const agentId of ['a', 'b', 'c']) all.push(...(await readdir(f.directory(agentId))).sort());
@@ -252,8 +253,8 @@ test('one sweep removes a hundred receipts over all conversations as they are li
   };
   const failure = [[null, anInstanceOf(ObserverFileFault, { path: damaged })]];
   assertSame(failuresOf(await rejection(f.receipts.sweep([], CUTOFF))), failure);
-  // 59 went from the first folder listed, 41 from the end of the next, and none after the hundredth.
-  assert.deepEqual(await left(), [...names('a', 1), ...names('b', 19), 'c-59', 'damaged'].map(name => `${name}.json`));
+  // 59 went from b, listed first, then 30 to 59 and 0 to 10 from c, and none after the hundredth.
+  assert.deepEqual(await left(), [...names('a', 1), 'b-59', 'damaged', ...names('c', 60).slice(11, 30)].map(name => `${name}.json`));
   assertSame(failuresOf(await rejection(f.receipts.sweep([], CUTOFF))), failure);
-  assert.deepEqual(await left(), ['c-59.json', 'damaged.json'], 'the next sweep goes on');
+  assert.deepEqual(await left(), ['b-59.json', 'damaged.json'], 'the next sweep goes on');
 });
