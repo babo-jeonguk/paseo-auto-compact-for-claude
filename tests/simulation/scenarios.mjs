@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { matchPluginReports, PLUGIN, stderrOf } from '../e2e/common.mjs';
+import { useConversations } from './check-conversations.mjs';
 import { notYetWritten, pause, torn, waitFor } from './fixture.mjs';
 import { commandTrace, completedBoundaries as boundaries, nativeOutcome } from './native-compaction-evidence.mjs';
 import { connectionProxy } from './proxy.mjs';
@@ -229,6 +230,7 @@ export const scenarios = [
   {
     name: '50-minute automatic delay is preserved; manual compaction works below the token threshold',
     async run({ fixture: f, id, baseline }) {
+      useConversations(id);
       await f.settings({ idleMinutes: 50 });
       const row = await scheduled(f, id);
       // The default delay is 55 minutes; 50 moves the due time 5 minutes earlier.
@@ -254,6 +256,7 @@ export const scenarios = [
   {
     name: 'global, provider and conversation switches control automation independently',
     async run({ fixture: f, id }) {
+      useConversations(id);
       await f.settings({ enabled: false });
       assert.equal((await f.row(id)).status, 'disabled');
       await f.settings({ enabled: true, disabledProviders: ['claude'] });
@@ -268,6 +271,7 @@ export const scenarios = [
   {
     name: 'Skip and Undo keep the same deadline; new input cancels the previous reservation',
     async run({ fixture: f, model, id }) {
+      useConversations(id);
       const row = await scheduled(f, id);
       assert.equal((await f.rpc('skip', { agentId: id, revision: row.revision })).changed, true);
       const skipped = await f.row(id);
@@ -288,6 +292,7 @@ export const scenarios = [
   {
     name: 'real automatic timer compacts once in the same native session without a manual RPC',
     async run({ fixture: f, id, sessionId }) {
+      useConversations(id);
       const before = boundaries(await f.timeline(id)).length;
       await f.settings({ idleMinutes: 1 });
       await scheduled(f, id);
@@ -309,6 +314,7 @@ export const scenarios = [
   {
     name: 'explicit Compact now completes and keeps the native session',
     async run({ fixture: f, id, sessionId }) {
+      useConversations(id);
       await f.settings({ idleMinutes: 50 });
       await f.turn(id, 'MANUAL_READY: reply without tools.');
       const row = await scheduled(f, id);
@@ -523,6 +529,7 @@ export const scenarios = [
   {
     name: 'input during compaction keeps its own reply and cannot be mistaken for compact success',
     async run({ fixture: f, model, id }) {
+      useConversations(id);
       await f.turn(id, 'RACE_READY: reply without tools.');
       const row = await scheduled(f, id);
       const compact = model.holdNext();
@@ -706,6 +713,7 @@ export const scenarios = [
   {
     name: 'new responses re-detect five-minute and mixed TTL, then recover to one hour',
     async run({ fixture: f, model, id }) {
+      useConversations(id);
       await f.settings({ idleMinutes: 55 });
       for (const ttl of ['5m', 'mixed']) {
         model.setTtl(ttl);
@@ -955,6 +963,7 @@ export const scenarios = [
   {
     name: 'plugin reload preserves settings, conversation OFF and existing session without replay',
     async run({ fixture: f, model, id, sessionId }) {
+      useConversations(id);
       await f.rpc('toggle', { agentId: id, enabled: false });
       const settings = await f.settings(), requests = model.count;
       assert.equal((await f.client.reloadPlugin('auto-compact-for-claude')).status, 'running');
@@ -993,6 +1002,7 @@ export const scenarios = [
   {
     name: 'an overdue reservation is expired after plugin downtime instead of replayed',
     async run({ fixture: f, model, id, fallbackId, settingsId, envId }) {
+      useConversations(id, fallbackId, settingsId, envId);
       for (const other of [id, fallbackId, settingsId, envId])
         await f.rpc('toggle', { agentId: other, enabled: false });
       await f.settings({ idleMinutes: 1 });
@@ -1113,6 +1123,7 @@ export const scenarios = [
   {
     name: 'daemon restart preserves OFF; reopening the same conversation permits a fresh reservation',
     async run({ fixture: f, model, id, sessionId }) {
+      useConversations(id);
       const settings = await f.settings(), requests = model.count;
       await f.restart();
       assert.deepEqual(await f.settings(), settings);

@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { readFile, access } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { diagnoseConversations } from './check-conversations.mjs';
 import { runChecks } from './checks.mjs';
 import { startFixture } from './fixture.mjs';
 import { startModel } from './model.mjs';
@@ -87,11 +88,5 @@ await runChecks({
   // A scenario may return what the host did, for checks that accept more than
   // one host behavior.
   checks: [...scenarios, logCheck],
-  // What the conversation looked like when a check failed, read while the
-  // daemon is still up.
-  async diagnose({ fixture, id }) {
-    if (!id) return undefined;
-    return { row: await fixture.row(id),
-      lastAssistant: (await fixture.timeline(id)).findLast(e => e.item.type === 'assistant_message')?.item.text };
-  },
+  diagnose: diagnoseConversations,
 });

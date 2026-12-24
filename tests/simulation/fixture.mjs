@@ -8,6 +8,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { PLUGIN, pluginLogOfRun } from '../e2e/common.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
+import { useConversations } from './check-conversations.mjs';
 import { daemonOwner } from './daemon.mjs';
 import { runCommand, stopTree } from './process-tree.mjs';
 import { bounded, waitFor } from './scope.mjs';
@@ -386,6 +387,7 @@ export async function startFixture({ scope, root, install, cliPackage, appVersio
       }
       const result = await client.createAgent({ provider, cwd, workspaceId,
         model: 'claude-sonnet-4-6[1m]', modeId: 'default', title: 'Auto Compact simulation' });
+      useConversations(result.id);
       if (ownWorkspace) own.set(result.id, workspaceId);
       return result.id;
     },

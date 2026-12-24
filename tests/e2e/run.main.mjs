@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { access, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { diagnoseConversations, useConversations } from '../simulation/check-conversations.mjs';
 import { runChecks } from '../simulation/checks.mjs';
 import { claudeIn } from '../simulation/execution.mjs';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
@@ -119,6 +120,7 @@ checks.push({ name: `${FROM} records settings, a reservation, a conversation OFF
 // ---- 3. update to the version under test -----------------------------------------------------------
 checks.push({ name: `update to ${TO} keeps state v1, settings, policy, reservation and compaction history`, async run(context, { scope }) {
   const { fixture, model } = context;
+  useConversations(legacy.off, legacy.reserved, legacy.compacted);
   await moveTo(context, scope, TO, 'to');
   const state = await waitFor(async () => { const s = await readState(fixture); return Array.isArray(s.operations) ? s : null; }, 'operation history', STEP_MS, fixture.waits);
   assert.equal(state.version, 1, 'additive fields keep the version the release reads');
@@ -178,6 +180,7 @@ checks.push(...selected);
 // ---- 5. rollback and roll forward ----------------------------------------------------------------
 checks.push({ name: `rollback to ${FROM} keeps working on this state and sees what was compacted`, async run(context, { scope }) {
   const { fixture, model } = context;
+  useConversations(legacy.off, legacy.compacted, legacy.fresh);
   // Scenario reservations could legitimately fall due during the rollback; keep the host quiet.
   await fixture.settings({ enabled: false });
   const requests = model.count;
@@ -193,6 +196,7 @@ checks.push({ name: `rollback to ${FROM} keeps working on this state and sees wh
 } });
 checks.push({ name: `updating to ${TO} again restores operation without replay`, async run(context, { scope }) {
   const { fixture, model } = context;
+  useConversations(legacy.off, legacy.fresh);
   const requests = model.count;
   await moveTo(context, scope, TO, 'forward');
   assert(Array.isArray((await fixture.rpc('list')).rows), 'list after roll forward');
@@ -243,11 +247,5 @@ await runChecks({
     return { fixture, model, expectedReports: [] };
   },
   checks,
-  // What the conversation looked like when a scenario failed, read while the
-  // daemon is still up.
-  async diagnose({ fixture, id }) {
-    if (!id) return undefined;
-    return { row: await fixture.row(id),
-      lastAssistant: (await fixture.timeline(id)).findLast(e => e.item.type === 'assistant_message')?.item.text };
-  },
+  diagnose: diagnoseConversations,
 });
