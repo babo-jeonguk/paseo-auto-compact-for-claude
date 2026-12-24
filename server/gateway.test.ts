@@ -4,7 +4,7 @@ import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { HostTimeout, INSPECT_TIMEOUT_MS, local, LocalTimeout, mapped, type HostStep, type LocalStep, type Pending, WindowEnded, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "./deadline";
-import { ObserverFileFault, Refusal, targetOf, type AttemptEvidence, type CompactOutcome, type ExecutionContext, type Observation, type OperationEvidence, type State,
+import { ObserverFileFault, Refusal, targetOf, type AttemptEvidence, type CompactOutcome, type ExecutionContext, type NativeFacts, type Observation, type OperationEvidence, type State,
   type StoredOperation } from "./model";
 import { createGateway, HostNotAttached, SendWindowPassed, TimelineViewFailed } from "./gateway";
 import { createObserver } from "./observer";
@@ -301,11 +301,9 @@ type Receipt = CompactOutcome;
 function observer(result: Receipt | null) {
   const operation = preparedRequest({ id: 'operation-1', preparedAt: START, expiresAt: START + 30000 });
   const native = observerFake({
-    read: async () => ({ kind: 'ledger' as const, directory: '/unused', ledger: {
-      version: 1 as const, launchId: 'launch', generation: 'generation', sessionId: 'native-a',
-      updatedAt: START, revision: 1, activeTurns: [], pendingInputs: 0, ordinaryEndedAt: 1000,
-      ordinaryRevision: 1, cacheDeadline: START + 300000, cache: null, compact: null, closed: false,
-      clockEpoch: 0, cacheRequest: null, transcriptPath: null,
+    read: async () => ({ kind: 'live' as const, facts: {
+      launch: 'launch', session: 'native-a', working: false, hasInput: false, inputOnlySince: null,
+      activityKey: 'launch:generation:1', endedAt: 1000, cache: null,
     } }),
     prepare: (_agent: unknown, _cache: boolean, _expires: number, id = operation.id) =>
       preparation(async () => ({ ...operation, id })),
@@ -768,12 +766,10 @@ test('idle pending input is distinguished from an active reply without allowing 
   const scope = cleanupScope(t);
   const native = observer(null);
   const read = native.read;
-  let pendingInputs = 3;
-  let activeTurns: string[] = [];
+  let activity: Partial<NativeFacts> = { working: true, hasInput: true, inputOnlySince: 1000 };
   native.read = async (id) => {
     const current = await read(id);
-    return current.kind === 'ledger' ? { ...current, ledger: { ...current.ledger, pendingInputs, activeTurns,
-      ordinaryEndedAt: 1000 } } : current;
+    return current.kind === 'live' ? { ...current, facts: { ...current.facts, ...activity } } : current;
   };
   const host = fixture(scope, [], undefined, false, [], { observer: native });
   const stuck = (await observation(host.gateway, "a"));
@@ -782,10 +778,17 @@ test('idle pending input is distinguished from an active reply without allowing 
   assert.equal(stuck.inputIdleSince, 1000);
   await assert.rejects(host.gateway.automatic(stuck), Refusal);
   assert.equal(host.sendCount(), 0);
-  activeTurns = ['ordinary-reply'];
+  // The host's own turn or permission request means the input is not all that is left.
+  host.setAgent({ status: 'running' });
   assert.equal((await host.gateway.refresh("a").result)?.inputIdleSince, null);
-  activeTurns = [];
-  pendingInputs = 0;
+  host.setAgent({ status: 'idle', attentionReason: 'permission' });
+  const asking = (await observation(host.gateway, "a"));
+  assert.equal(asking.inputIdleSince, null);
+  assert.equal(asking.busyReason, 'permission', 'a permission request is named before waiting input');
+  host.setAgent({ attentionReason: null });
+  activity = { working: true, hasInput: true, inputOnlySince: null };
+  assert.equal((await host.gateway.refresh("a").result)?.inputIdleSince, null);
+  activity = {};
   assert.equal((await host.gateway.refresh("a").result)?.idle, true);
   assert.equal((await host.gateway.refresh("a").result)?.inputIdleSince, null);
   host.stop();
@@ -1344,29 +1347,29 @@ test("recovery requires both the native receipt and the exact message's command 
   assert.equal(await host.inspect(operation), null, "late completion cannot extend the observation deadline");
 });
 
-test('native activity identity survives compaction without restoring its scheduling window', async (t) => {
+test('facts of another Claude session say nothing of this conversation but that its launch is stale', async (t) => {
   const scope = cleanupScope(t);
   const native = observer(null);
-  const initial = await native.read('a');
-  assert.ok(initial.kind === 'ledger');
-  let ledger = initial.ledger;
-  native.read = async () => ({ kind: 'ledger', directory: initial.directory, ledger });
+  const read = native.read;
+  const cache = { ttlMinutes: 60, source: 'default' as const, deadline: START + 300_000 };
+  let session: string | null = 'native-a';
+  native.read = async (id) => {
+    const current = await read(id);
+    return current.kind === 'live' ? { ...current, facts: { ...current.facts, session, working: true, hasInput: true, cache } } : current;
+  };
+  const asked: string[] = [];
+  native.startedHere = (_id, launch) => { asked.push(launch); return false; };
   const host = fixture(scope, [], undefined, false, [], { observer: native });
-  const before = await host.gateway.refresh('a').result;
-  assert(before?.activityKey);
-  for (const status of ['running', 'completed', 'failed', 'unknown'] as const) {
-    ledger = { ...ledger, ordinaryRevision: null, ordinaryEndedAt: null, cacheDeadline: null,
-      compact: { id: 'operation', revision: 1, status } };
-    const after = await host.gateway.refresh('a').result;
-    assert.equal(after?.activityKey, before.activityKey);
-    assert.equal(after?.observedEndedAt, null, 'compaction cannot create an ordinary reservation');
+  const own = (await observation(host.gateway, "a"));
+  assert.deepEqual([own.idle, own.busyReason, own.activityKey, own.observedEndedAt, own.cache, own.resumeRequired],
+    [false, 'input', 'launch:generation:1', 1000, cache, true]);
+  for (session of ['another-session', null]) {
+    const other = (await observation(host.gateway, "a"));
+    assert.deepEqual([other.idle, other.busyReason, other.activityKey, other.observedEndedAt, other.cache, other.resumeRequired],
+      [true, 'reply', null, null, null, true], String(session));
+    assert.equal(other.sessionId, 'native-a', 'the session is the one the host names');
   }
-  ledger = { ...ledger, revision: 2 };
-  assert.equal((await host.gateway.refresh('a').result)?.activityKey, null, 'old compact evidence cannot name new input');
-  ledger = { ...ledger, ordinaryRevision: 2, ordinaryEndedAt: 2000 };
-  assert.notEqual((await host.gateway.refresh('a').result)?.activityKey, before.activityKey);
-  ledger = { ...ledger, sessionId: 'another-session' };
-  assert.equal((await host.gateway.refresh('a').result)?.activityKey, null);
+  assert.deepEqual(asked, ['launch', 'launch', 'launch'], 'the launch asked about is the one running');
   host.stop();
 });
 
@@ -1417,7 +1420,7 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
     if (slowReads && slow.includes(id)) await slowReads.promise;
     await holdRead(id);
     const current = await read(id);
-    return current.kind === 'ledger' ? { ...current, ledger: { ...current.ledger, sessionId: `native-${id}` } } : current;
+    return current.kind === 'live' ? { ...current, facts: { ...current.facts, session: `native-${id}` } } : current;
   };
   // It lists and reads conversations only, so its clock and timers never
   // need to move.

@@ -1,6 +1,7 @@
 import { MINUTE_MS, SECOND_MS } from '../shared/units';
 import { isRecord } from '../shared/records';
 import type { Files } from './files';
+import type { CacheWindow } from './model';
 
 // Claude's two cache-write lifetimes.
 const SHORT_TTL_MINUTES = 5;
@@ -11,14 +12,6 @@ const TRANSCRIPT_LOOKBACK_MS = LONG_TTL_MINUTES * MINUTE_MS;
 // of or behind the observer's and the server's.
 const TRANSCRIPT_CLOCK_TOLERANCE_MS = SECOND_MS;
 
-export type CacheSource = 'transcript' | 'settings' | 'environment' | 'default';
-export interface CacheWindow {
-  ttlMinutes: number;
-  source: CacheSource;
-  deadline: number;
-  observedAt?: number;
-  mixed?: boolean;
-}
 export interface CacheRequest {
   startedAt: number;
   model: string | null;
@@ -125,7 +118,7 @@ export function createCacheReader(files: Files) {
       ? evidence : null;
     const ttlMinutes = current ? current.ttlMinutes
       : policy?.ttl === '5m' ? SHORT_TTL_MINUTES : LONG_TTL_MINUTES;
-    const source: CacheSource = current ? 'transcript' : policy?.ttl ? policy.source : 'default';
+    const source: CacheWindow['source'] = current ? 'transcript' : policy?.ttl ? policy.source : 'default';
     const deadline = startedAt + ttlMinutes * MINUTE_MS;
     return { ...(current ?? { ttlMinutes }), source, deadline };
   };

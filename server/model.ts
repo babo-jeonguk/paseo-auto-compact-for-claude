@@ -2,11 +2,41 @@ import { join } from "node:path";
 import { z } from "zod";
 import { BLOCKED_REASONS, CompactOperationSchema, operationRowStatus, StatusSchema, type Blocked, type CompactOperation,
   type CompactReason, type CompactTarget, type Row } from "../shared/rpc";
-import type { CacheWindow } from './cache';
 import { observationEndBy, type Pending } from "./deadline";
-import type { ObserverReading } from './observer';
 
 export type Status = Row["status"];
+export type CacheWindow = NonNullable<Row["cache"]>;
+// What the running observer says of Claude's activity, as facts a decision can
+// use without knowing the ledger they were read from.
+export interface NativeFacts {
+  // The launch that is running, which need not be the newest one prepared.
+  launch: string;
+  // The Claude session the observer sees; the host may name another.
+  session: string | null;
+  working: boolean;
+  // Input waiting for Claude, which a turn in progress does not rule out.
+  hasInput: boolean;
+  // When Claude's last reply ended, while waiting input is the only work left.
+  inputOnlySince: number | null;
+  // The activity an ordinary reply or a compaction accounts for; null once
+  // newer activity has begun.
+  activityKey: string | null;
+  // When the last ordinary reply ended.
+  endedAt: number | null;
+  cache: CacheWindow | null;
+}
+// What reading a conversation's observer found. `none`: no usable observer (no
+// launch, an incompatible, closed or stale one, or no ledger yet); `setup`: the
+// observer could not be set up when this instance last opened the session;
+// `placeholder`: the ledger session open wrote, not yet replaced; `torn`: the
+// ledger was caught mid-write; `fault`: the read failed, with its error.
+export type ObserverReading =
+  | { kind: "none" }
+  | { kind: "setup" }
+  | { kind: "torn"; directory: string }
+  | { kind: "placeholder"; preparedAt: number }
+  | { kind: "live"; facts: NativeFacts }
+  | { kind: "fault"; error: unknown };
 export interface Observation {
   agentId: string;
   title: string | null;

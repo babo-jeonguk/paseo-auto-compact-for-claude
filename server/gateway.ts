@@ -1,10 +1,9 @@
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
 import type { GatewayPaseo } from "./host";
-import { makeActivityKey } from "./activity-key";
 import { createCommandView, pinnedCommand } from "./command-view";
-import { deadlineOf, Refusal, readable, targetOf, unchanged, type AttemptEvidence, type CompactOutcome, type Gateway, type Observation, type DispatchGuard,
+import { deadlineOf, Refusal, readable, targetOf, unchanged, type AttemptEvidence, type CompactOutcome, type Gateway, type Observation, type ObserverReading, type DispatchGuard,
   type ExecutionContext, type LeftoverDecision, type StoredOperation } from "./model";
-import { claudeWorking, type createObserver, type ObserverReading } from "./observer";
+import type { createObserver } from "./observer";
 import { capped, CLEANUP_TIMEOUT_MS, host, INSPECT_TIMEOUT_MS, LIVE_OBSERVATION_MS, local, LocalTimeout,
   mapped, MARKER_SAVE_TIMEOUT_MS, observationEndBy, pause, pending, readWithin, SEND_TIMEOUT_MS, staged, Stopped,
   waitEnded, waitWindow, watch, type Pending, type Step, type Timers } from "./deadline";
@@ -126,31 +125,26 @@ export function createGateway(options: {
       try { reading = await observer.read(agent.id); }
       catch (error) { reading = { kind: "fault", error }; }
     }
-    const native = reading?.kind === "ledger" ? reading.ledger : undefined;
-    const matched = native?.sessionId === agent.persistence?.sessionId ? native : undefined;
+    const live = reading?.kind === "live" ? reading.facts : undefined;
+    // Only facts of the session the host names describe this conversation.
+    const matched = live?.session === agent.persistence?.sessionId ? live : undefined;
     const permission = agent.pendingPermissions.length > 0 || agent.attentionReason === 'permission';
-    const inputIdleSince = agent.status === 'idle' && !agent.activeTurn && !permission &&
-      matched && !matched.activeTurns.length && matched.pendingInputs > 0 &&
-      matched.compact?.status !== 'running' ? matched.ordinaryEndedAt : null;
+    const inputIdleSince = agent.status === 'idle' && !agent.activeTurn && !permission
+      ? matched?.inputOnlySince ?? null : null;
     return {
       agentId: agent.id, title: agent.title, workspace: agent.cwd, provider: agent.provider,
       revision: agent.lastUserMessageAt,
       tokens: typeof tokens === "number" && Number.isFinite(tokens) && tokens >= 0 ? tokens : null,
       eligible,
       idle: agent.status === "idle" && !agent.activeTurn && agent.pendingPermissions.length === 0 &&
-        agent.attentionReason !== "permission" && (!matched || !claudeWorking(matched)),
-      busyReason: permission ? 'permission' : matched?.pendingInputs ? 'input' : 'reply',
+        agent.attentionReason !== "permission" && !matched?.working,
+      busyReason: permission ? 'permission' : matched?.hasInput ? 'input' : 'reply',
       inputIdleSince,
       sessionId: agent.persistence?.sessionId ?? null,
-      // Compaction consumes the ordinary scheduling window, but is still an
-      // attempt for that native activity. Keep its identity even when Paseo
-      // advances lastUserMessageAt for /compact and ordinaryRevision is cleared.
-      activityKey: matched && (matched.ordinaryRevision === matched.revision ||
-          matched.compact?.revision === matched.revision)
-        ? makeActivityKey(matched.launchId, matched.generation, matched.revision) : null,
-      observedEndedAt: matched?.ordinaryEndedAt ?? null,
+      activityKey: matched?.activityKey ?? null,
+      observedEndedAt: matched?.endedAt ?? null,
       cache: matched?.cache ?? null,
-      ...(native && staleLaunch(agent.id, native.launchId) ? { resumeRequired: true } : {}),
+      ...(live && staleLaunch(agent.id, live.launch) ? { resumeRequired: true } : {}),
       ...(reading ? { observer: reading } : {}),
     };
   }

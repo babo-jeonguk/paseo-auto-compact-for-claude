@@ -4,7 +4,7 @@ import { join, delimiter, sep, dirname, basename } from 'node:path';
 import { z } from 'zod';
 import { observerAsset } from './observer-assets.generated';
 import { missing, OBSERVER_FAULT, observerFaulted, ObserverFileFault, Refusal, samePreparation, unusableObserver, type NativeOperation,
-  type Observation } from './model';
+  type CacheWindow, type NativeFacts, type Observation, type ObserverReading } from './model';
 import type { Blocked } from '../shared/rpc';
 import { CACHE_DEADLINE_MARGIN_MS, CLOCK_STEP_TOLERANCE_MS, QUERY_RESTARTED_REFUSAL,
   parseCheckedState, parseModFaults, parseObserverRequest,
@@ -19,6 +19,7 @@ import { DAY_MS, MINUTE_MS } from '../shared/units';
 import { failureOf, waitAll } from './group';
 import { conversationSubject, SubjectFailure } from './report';
 import type { ModFaultIntake } from './mod-faults';
+import { makeActivityKey } from './activity-key';
 import { dataLayout } from './data-layout';
 import { readObserverFile, readObserverText, type ObserverFile } from './observer-file';
 import { createReceiptFiles, PreparedIdentitySchema, RECEIPTS_DIRECTORY } from './receipt-files';
@@ -45,24 +46,54 @@ export const LedgerSchema = z.object({
     preparation: z.string().optional(),
     prepared: PreparedIdentitySchema.nullable().optional() }).nullable(),
 });
-export type Ledger = z.infer<typeof LedgerSchema> & { cache: Awaited<ReturnType<ReturnType<typeof createCacheReader>>>;
+type Ledger = z.infer<typeof LedgerSchema> & { cache: Awaited<ReturnType<ReturnType<typeof createCacheReader>>>;
   cacheDeadline: number | null };
-// What reading a conversation's observer found. `none`: no usable observer (no
-// launch, an incompatible, closed or stale one, or no ledger yet); `setup`: the
-// observer could not be set up when this instance last opened the session;
-// `placeholder`: the ledger session open wrote, not yet replaced; `torn`: the
-// ledger was caught mid-write. A real fault is thrown with its cause instead.
-export type ObserverRead =
-  | { kind: 'none' }
-  | { kind: 'setup' }
+// One reading of a conversation's observer, as this module acts on it: what
+// callers are told (readingOf), with the folder and the ledger kept.
+type RawRead =
+  | Extract<ObserverReading, { kind: 'none' | 'setup' | 'torn' }>
   | { kind: 'placeholder'; directory: string; preparedAt: number }
-  | { kind: 'torn'; directory: string }
   | { kind: 'ledger'; directory: string; ledger: Ledger };
-// What an observation carries: the read, or the fault that read threw.
-export type ObserverReading = ObserverRead | { kind: 'fault'; error: unknown };
 // The one rule for "Claude is still working" in a ledger.
-export const claudeWorking = (ledger: Pick<Ledger, 'activeTurns' | 'pendingInputs' | 'compact'>): boolean =>
+const claudeWorking = (ledger: Pick<Ledger, 'activeTurns' | 'pendingInputs' | 'compact'>): boolean =>
   ledger.activeTurns.length > 0 || ledger.pendingInputs > 0 || ledger.compact?.status === 'running';
+function factsOf(ledger: Ledger): NativeFacts {
+  const hasInput = ledger.pendingInputs > 0;
+  return {
+    launch: ledger.launchId,
+    session: ledger.sessionId,
+    working: claudeWorking(ledger),
+    hasInput,
+    inputOnlySince: hasInput && !ledger.activeTurns.length && ledger.compact?.status !== 'running'
+      ? ledger.ordinaryEndedAt : null,
+    // Compaction consumes the ordinary scheduling window, but is still an
+    // attempt for that native activity. Keep its identity even when Paseo
+    // advances lastUserMessageAt for /compact and ordinaryRevision is cleared.
+    activityKey: ledger.ordinaryRevision === ledger.revision || ledger.compact?.revision === ledger.revision
+      ? makeActivityKey(ledger.launchId, ledger.generation, ledger.revision) : null,
+    endedAt: ledger.ordinaryEndedAt,
+    cache: ledger.cache,
+  };
+}
+// What callers are told of a read. It reads nothing and asks no clock.
+function readingOf(read: RawRead): Exclude<ObserverReading, { kind: 'fault' }> {
+  switch (read.kind) {
+    case 'placeholder': return { kind: 'placeholder', preparedAt: read.preparedAt };
+    case 'ledger': return { kind: 'live', facts: factsOf(read.ledger) };
+    default: return read;
+  }
+}
+const keepRaw = (read: RawRead): RawRead => read;
+// Why the cache window rules out a compaction asked for at `at`, or one due at
+// `dueAt`; null when it does not.
+function cacheBlock(cache: CacheWindow | null, at: number, dueAt?: number): Blocked | null {
+  if (cache === null) return { reason: 'waiting_for_reply', detail: 'Waiting for an ordinary reply' };
+  const cutoff = cache.deadline - CACHE_DEADLINE_MARGIN_MS;
+  if (at >= cutoff) return { reason: 'cache_window_passed', detail: 'Cache window passed' };
+  if ((dueAt ?? at) >= cutoff) return { reason: 'idle_delay_exceeds_cache',
+    detail: `Idle delay exceeds the ${cache.ttlMinutes}-minute cache window (${cache.source})` };
+  return null;
+}
 // The record a receipt or the live ledger carries, as matchNativeRecord
 // compares it with the operation that sent it.
 type NativeRecord = {
@@ -313,7 +344,7 @@ export function createObserver(options: { home: string; now: () => number; files
   // that launch, not closed, and refreshed within the last minute. It is read
   // with its cache window; anything else is null.
   async function running(directory: string, launchId: string, ledger: z.output<typeof LedgerSchema>,
-    at: number): Promise<ObserverRead | null> {
+    at: number): Promise<RawRead | null> {
     if (ledger.launchId !== launchId || ledger.closed ||
         at < ledger.updatedAt - CLOCK_STEP_TOLERANCE_MS || at - ledger.updatedAt > LEDGER_STALE_MS)
       return null;
@@ -325,7 +356,7 @@ export function createObserver(options: { home: string; now: () => number; files
   // build this release cannot read is never reached; a fault is thrown, as any
   // observer read fault is, and anything not live falls through to the caller.
   async function readPrevious(parent: string, manifest: z.infer<typeof ManifestSchema>,
-    at: number): Promise<ObserverRead | null> {
+    at: number): Promise<RawRead | null> {
     const previous = manifest.previous;
     if (!previous || !compatibleBuilds.has(previous.build)) return null;
     const directory = join(parent, previous.launchId);
@@ -338,13 +369,15 @@ export function createObserver(options: { home: string; now: () => number; files
   // or a heartbeat older than a minute. Failing to read one is different and is
   // thrown, so nothing treats a busy or half-written file as proof that the
   // observer is gone (see readObserverFile).
-  async function read(agentId: string): Promise<ObserverRead> {
+  // Every caller's reading goes through here; `finish` gives it the form that
+  // caller needs.
+  async function readAs<T>(agentId: string, finish: (read: RawRead) => T): Promise<T> {
     // Before touching any file, so a failed setup wins over an earlier launch
     // still on disk.
-    if (setupFailed.has(agentId)) return { kind: 'setup' };
+    if (setupFailed.has(agentId)) return finish({ kind: 'setup' });
     const parent = agentDirectory(agentId);
     const manifest = await readManifest(files, parent);
-    if (!manifest) return { kind: 'none' };
+    if (!manifest) return finish({ kind: 'none' });
     // One reading decides every launch considered, previous included.
     const at = now();
     const directory = join(parent, manifest.launchId);
@@ -352,27 +385,27 @@ export function createObserver(options: { home: string; now: () => number; files
     // its ledger format; only a launch that never wrote can defer to `previous`,
     // so without one its ledger is not read at all.
     if (!compatibleBuilds.has(manifest.build)) {
-      if (!manifest.previous || !compatibleBuilds.has(manifest.previous.build)) return { kind: 'none' };
+      if (!manifest.previous || !compatibleBuilds.has(manifest.previous.build)) return finish({ kind: 'none' });
       const newest = await readLedger(directory, RawLedgerSchema);
-      if (newest.kind !== 'placeholder') return { kind: 'none' };
-      return await readPrevious(parent, manifest, at) ?? { kind: 'none' as const };
+      if (newest.kind !== 'placeholder') return finish({ kind: 'none' });
+      return finish(await readPrevious(parent, manifest, at) ?? { kind: 'none' });
     }
     const ledgerFile = await readLedger(directory, LedgerSchema);
-    if (ledgerFile.kind === 'absent') return { kind: 'none' };
-    if (ledgerFile.kind === 'torn') return { kind: 'torn', directory };
+    if (ledgerFile.kind === 'absent') return finish({ kind: 'none' });
+    if (ledgerFile.kind === 'torn') return finish({ kind: 'torn', directory });
     // Launches from earlier releases recorded no preparation time; the
     // placeholder is written then and never touched until the observer writes.
     const preparedAt = manifest.preparedAt ?? ledgerFile.modifiedAt;
-    const placeholder: ObserverRead = { kind: 'placeholder', directory, preparedAt };
+    const placeholder: RawRead = { kind: 'placeholder', directory, preparedAt };
     if (ledgerFile.kind === 'placeholder')
-      return await readPrevious(parent, manifest, at) ?? placeholder;
+      return finish(await readPrevious(parent, manifest, at) ?? placeholder);
     const ledger = ledgerFile.value;
     // Prepared over a generation that has since closed, with no process writing
     // here after: Paseo has not started this launch, so it reads as prepared.
     if (ledger.launchId === manifest.launchId && ledger.closed &&
         typeof manifest.preparedOver === 'string' && ledger.generation === manifest.preparedOver)
-      return placeholder;
-    return await running(directory, manifest.launchId, ledger, at) ?? { kind: 'none' };
+      return finish(placeholder);
+    return finish(await running(directory, manifest.launchId, ledger, at) ?? { kind: 'none' });
   }
   // Whether a launch other than the active one is due for removal: closed, or
   // idle for a day by its ledger's file time. A ledger that cannot be read is
@@ -401,17 +434,6 @@ export function createObserver(options: { home: string; now: () => number; files
     }
     if (ledger.kind === 'value' && ledger.value.closed) return { due: true, failures };
     return { due: ledger.kind === 'absent' ? await folderIdle() : idle(ledger.modifiedAt), failures };
-  }
-  function reason(ledger: Ledger | undefined, agent: Observation, at: number, dueAt?: number): Blocked | null {
-    if (!ledger || ledger.sessionId !== agent.sessionId)
-      return { reason: 'observer_missing', detail: 'Claude observer unavailable; start a new conversation session' };
-    if (claudeWorking(ledger)) return { reason: 'claude_working', detail: 'Claude is still working' };
-    if (ledger.cacheDeadline === null) return { reason: 'waiting_for_reply', detail: 'Waiting for an ordinary reply' };
-    const cutoff = ledger.cacheDeadline - CACHE_DEADLINE_MARGIN_MS;
-    if (at >= cutoff) return { reason: 'cache_window_passed', detail: 'Cache window passed' };
-    if ((dueAt ?? at) >= cutoff) return { reason: 'idle_delay_exceeds_cache',
-      detail: `Idle delay exceeds the ${ledger.cache?.ttlMinutes}-minute cache window (${ledger.cache?.source})` };
-    return null;
   }
   // One retirement path for a launch directory's request.json, under durable
   // writes but without taking the request queue: the caller already holds it.
@@ -631,7 +653,7 @@ export function createObserver(options: { home: string; now: () => number; files
     });
   }
   return {
-    read,
+    read: (agentId: string) => readAs(agentId, readingOf),
     removeReceipt: receiptFiles.remove,
     sweepReceipts: receiptFiles.sweep,
     // The open begins synchronously, before the open hook's first await, so a
@@ -736,7 +758,11 @@ export function createObserver(options: { home: string; now: () => number; files
       if (current?.kind === 'torn')
         return { reason: 'observer_unreadable', detail: 'Claude observer status unavailable; retrying' };
       if (current?.kind === 'placeholder') return placeholderReason(current.preparedAt, agent);
-      return reason(current?.kind === 'ledger' ? current.ledger : undefined, agent, now(), dueAt);
+      const at = now();
+      if (current?.kind !== 'live' || current.facts.session !== agent.sessionId)
+        return { reason: 'observer_missing', detail: 'Claude observer unavailable; start a new conversation session' };
+      if (current.facts.working) return { reason: 'claude_working', detail: 'Claude is still working' };
+      return cacheBlock(current.facts.cache, at, dueAt);
     },
     // Preparing a conversation's native request: `ready` is its outcome, and
     // `retire(sent)` retires exactly this preparation once its file work has
@@ -752,8 +778,8 @@ export function createObserver(options: { home: string; now: () => number; files
       // left nothing on disk to retire.
       let target: { directory: string } | null = null;
       const ready = requests.run(key, async () => {
-        const current = await read(agent.agentId);
-        const unusable = unusableObserver(current);
+        const current = await readAs(agent.agentId, keepRaw);
+        const unusable = current.kind === 'ledger' ? null : unusableObserver(current);
         if (unusable) throw unusable.error;
         if (current.kind === 'placeholder') {
           const placeholder = placeholderReason(current.preparedAt, agent);
@@ -767,7 +793,7 @@ export function createObserver(options: { home: string; now: () => number; files
         const { ledger, directory } = current;
         if (claudeWorking(ledger)) throw new Refusal('Claude is still working', 'claude_working');
         const at = now();
-        if (requireCache) { const blocked = reason(ledger, agent, at); if (blocked) throw new Refusal(blocked.detail, blocked.reason); }
+        if (requireCache) { const blocked = cacheBlock(ledger.cache, at); if (blocked) throw new Refusal(blocked.detail, blocked.reason); }
         const request = { id, preparation, launchId: ledger.launchId, generation: ledger.generation,
           sessionId: ledger.sessionId, revision: ledger.revision, preparedAt: at, expiresAt,
           requireCache, cacheDeadline: ledger.cacheDeadline, clockEpoch: ledger.clockEpoch, status: 'prepared' };
@@ -801,7 +827,7 @@ export function createObserver(options: { home: string; now: () => number; files
       return matched ? { ...matched, observedAt: file.observedAt } : null;
     },
     async result(agentId: string, operation: NativeOperation) {
-      const current = await read(agentId);
+      const current = await readAs(agentId, keepRaw);
       // No ledger (or a torn one) is no answer yet; a fault is the caller's.
       if (current.kind !== 'ledger') return null;
       const { ledger } = current;
