@@ -227,10 +227,12 @@ test('one sweep removes a hundred receipts over all conversations, and still del
       const id = `${agentId}-${String(index).padStart(2, '0')}`;
       await f.save(agentId, `${id}.json`, receipt(id));
     }
+  await f.save('c', 'c-00.json', receipt('c-00'));
   const damaged = await f.save('a', 'damaged.json', receipt('damaged', { revision: 'one' }));
   assertSame(failuresOf(await rejection(f.receipts.sweep([], CUTOFF))), [[null, anInstanceOf(ObserverFileFault, { path: damaged })]]);
   assert.deepEqual((await readdir(f.directory('a'))).sort(), ['a-00.json', 'damaged.json']);
   assert.equal((await readdir(f.directory('b'))).length, 19, '59 went from the first folder and 41 from this one');
+  assert.deepEqual(await readdir(f.directory('c')), ['c-00.json'], 'nothing past the hundredth');
   assertSame(failuresOf(await rejection(f.receipts.sweep([], CUTOFF))), [[null, anInstanceOf(ObserverFileFault, { path: damaged })]]);
-  assert.deepEqual(await readdir(f.directory('b')), [], 'the next sweep goes on');
+  assert.deepEqual([await readdir(f.directory('b')), await readdir(f.directory('c'))], [[], []], 'the next sweep goes on');
 });
