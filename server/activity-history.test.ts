@@ -49,7 +49,8 @@ test("only an expired request, or a failure without the dispatch marker, lets Co
   ];
   for (const [name, partial, again] of cases) {
     const state = stateWith([operation("one", partial)]);
-    assert.equal(compactNowHistory(state, agent)?.operationId, again ? undefined : "one", name);
+    const answer = compactNowHistory(state, agent);
+    assert.equal(answer && answer.operationId, again ? null : "one", name);
     assert.equal(automaticHistory(state, agent), "one", `${name}: automatic work never repeats an activity`);
   }
 });
@@ -62,6 +63,7 @@ test("an activity is told by its key when both sides have one, else by the host 
     ["record without a key, same revision", target("s1", null), {}, true],
     ["record without a key, later revision", target("s1", null), { revision: "r2" }, false],
     ["conversation without a key, same revision", {}, { activityKey: null }, true],
+    ["record with an empty key, same revision", target("s1", ""), {}, true],
     ["record without a session", target(null, "g1"), {}, true],
     ["other session, same key and revision", {}, { sessionId: "s2" }, false],
   ];
@@ -72,7 +74,8 @@ test("an activity is told by its key when both sides have one, else by the host 
     // The job that outlives the operation is matched by the same rule.
     const outlived = job({ attemptedAt: 50, revision: kept.revision,
       sessionId: kept.target.sessionId ?? undefined, activityKey: kept.target.activityKey ?? undefined });
-    assert.equal(compactNowHistory(stateWith([], [outlived]), observed)?.code, same ? "existing" : undefined, `${name}, after expiry`);
+    const answer = compactNowHistory(stateWith([], [outlived]), observed);
+    assert.equal(answer && answer.code, same ? "existing" : null, `${name}, after expiry`);
   }
 });
 
@@ -80,6 +83,7 @@ test("a job answers only for an attempt whose operation is gone", () => {
   const attempted = job({ attemptedAt: 0, status: "unknown" });
   assert.deepEqual(compactNowHistory(stateWith([], [attempted]), agent),
     { status: "unknown", detail: attempted.detail, operationId: null, operation: null, code: "existing" });
+  assert.equal(compactNowHistory(stateWith([], [{ ...attempted, operationId: "gone" }]), agent)?.operationId, "gone");
   assert.equal(compactNowHistory(stateWith([], [job()]), agent), null, "nothing was attempted");
   assert.equal(compactNowHistory(stateWith([], [{ ...attempted, agentId: "b" }]), agent), null, "another conversation's");
   // The linked operation is still there and proves that nothing was sent.
@@ -127,6 +131,9 @@ test("Compact now gets the same decision before and after the activity's operati
     assert.deepEqual([before !== null, after !== null], [answered, answered], name);
     if (!before || !after) continue;
     assert.equal(after.status, before.status, name);
+    assert.equal(after.detail, state.jobs[0].detail, name);
+    assert.notEqual(after.detail, before.detail, `${name}: the outcome's text goes with its record`);
+    assert.equal(automaticHistory(state, agent), undefined, `${name}: automatic work reads operations only`);
     assert.deepEqual([before.operationId, after.operationId, after.operation], ["one", null, null], name);
     assert.equal(compactNowHistory(state, { ...agent, activityKey: "g2" }), null, `${name}: new activity is free`);
   }

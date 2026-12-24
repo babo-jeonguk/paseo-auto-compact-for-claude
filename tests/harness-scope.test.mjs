@@ -568,24 +568,31 @@ function machineSlot() {
 
 test('the native slot goes back once, after the releases, the drain and the leak checks and before the root is removed', async (t) => {
   const cleanup = cleanupScope(t);
-  const answering = gate(cleanup);
+  const drained = drainer();
+  const answering = gate(cleanup), dialled = held(cleanup);
   const order = [];
   const { done } = start(async scope => {
     const root = await scope.run.tempRoot('compact-run-test-');
     cleanup.defer(() => removeFolder(root));
-    await scope.run.takeNativeSlot(async clock => {
+    assert.equal(await scope.run.takeNativeSlot(async clock => {
       assert.equal(clock, scope.run.clock);
       return async () => { order.push('slot returned'); };
-    });
+    }), undefined, 'only the run can give it back');
     scope.add('daemon stop', () => { order.push('daemon stopped'); });
-    scope.run.leaks.push({ child: { pid: 4242, child: { signalCode: null, get exitCode() { order.push('leaks checked'); return 0; } } } });
+    scope.run.port(4242, 'daemon');
     scope.run.track('model request', async () => { await answering.pass(); order.push('drained'); });
-  }, { remove: async path => { await removeFolder(path); order.push('root removed'); } });
+  }, { connect: () => { const socket = new EventEmitter(); dialled.resolve(socket); return Object.assign(socket, { destroy() {} }); },
+    remove: async path => { await removeFolder(path); order.push('root removed'); } });
   await answering.reached;
-  await drainer()();
+  await drained();
+  assert.deepEqual(order, ['daemon stopped']);
   answering.release();
+  const socket = await dialled.promise;
+  await drained();
+  assert.deepEqual(order, ['daemon stopped', 'drained'], 'the last leak check has no answer yet');
+  socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
   assertSame(summary(await done), { result: 'passed', interrupted: null, failures: [] });
-  assert.deepEqual(order.filter((step, at) => step !== order[at - 1]), ['daemon stopped', 'drained', 'leaks checked', 'slot returned', 'root removed']);
+  assert.deepEqual(order, ['daemon stopped', 'drained', 'slot returned', 'root removed']);
 });
 
 test('a failed run or an interrupt gives the native slot back when its end leaves nothing running', async (t) => {
@@ -632,26 +639,50 @@ test('the native slot stays when something the run started may still be running,
   }
 });
 
-test('the native slot stays when a work outlasts the drain, also when it ends during the leak checks', async (t) => {
+test('the native slot stays when a work outlasts the drain, also when it ends during the leak checks, or starts then and goes on', async (t) => {
   const drained = drainer();
-  for (const endsMeanwhile of [false, true]) {
-    const hanging = held(cleanupScope(t));
+  const cases = [
+    { early: true, ends: false, failures: ['unsettled'] },
+    { early: true, ends: true, failures: [] },
+    { early: false, ends: false, failures: ['tracked', 'unsettled'] },
+  ];
+  for (const { early, ends, failures } of cases) {
+    const cleanup = cleanupScope(t);
+    const hanging = held(cleanup), dialled = held(cleanup);
     const slot = machineSlot();
+    let hang;
     const { done, timers } = start(async scope => {
       await slot.take(scope);
-      scope.run.track('plugin approval', () => hanging.promise);
+      hang = () => { scope.run.track('plugin approval', () => hanging.promise); };
+      if (early) hang();
       scope.run.port(4242, 'daemon');
     }, { drainMs: 1000, connect: () => {
       const socket = Object.assign(new EventEmitter(), { destroy() {} });
-      if (endsMeanwhile) hanging.resolve();
-      drained().then(() => socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' })));
+      if (!early) hang();
+      dialled.resolve(socket);
       return socket;
     } });
     await drained();
-    await timers.tick(1000);
-    assert.deepEqual((await done).failures.map(({ phase }) => phase), endsMeanwhile ? [] : ['unsettled']);
+    if (early) await timers.tick(1000);
+    const socket = await dialled.promise;
+    if (ends) hanging.resolve();
+    await drained();
+    socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+    assert.deepEqual((await done).failures.map(({ phase }) => phase), failures);
     assert.equal(slot.returned, 0);
   }
+});
+
+test('a return of the native slot that outlasts its limit may still end before the reports', async (t) => {
+  const drained = drainer();
+  const returning = gate(cleanupScope(t));
+  const { done, timers, published } = start(scope => scope.run.takeNativeSlot(async () => () => returning.pass()));
+  await returning.reached;
+  await timers.tick(30_000);
+  await drained();
+  assert.deepEqual(published, []);
+  returning.release();
+  assertSame((await done).failures, [{ phase: 'release', name: 'native slot', error: anInstanceOf(TimedOut, { ms: 30_000 }) }]);
 });
 
 test('a native slot that cannot be given back fails the run and keeps the root; one that was not taken gives nothing back', async (t) => {

@@ -50,6 +50,12 @@ test("a change saves the values and revision of its own render, once, with only 
     at.change(change);
     assert.deepEqual(at.trace.filter(step => step.save), [{ save: { ...VALUES, ...changed }, against: "r1" }], change.key);
   }
+  // A second change does not wait for the first of the same render.
+  const twice = screen(t);
+  twice.change(threshold(5));
+  twice.change({ key: "enabled", value: false });
+  assert.deepEqual(twice.trace.filter(step => step.save), [{ save: { ...VALUES, threshold: 5 }, against: "r1" },
+    { save: { ...VALUES, enabled: false }, against: "r1" }]);
   // A control of an earlier render still saves against what it showed, and the
   // host's refusal is not answered with another try.
   const drained = drainer();
@@ -79,6 +85,7 @@ test("a provider switched on leaves the off list as it was without it; one switc
 });
 
 test("a number field shows it is saving until the host answers, then closes with a notice or stays open with the refusal", async (t) => {
+  const drained = drainer();
   for (const change of [threshold(5), { key: "idleMinutes", value: 5, label: "Idle delay" }]) {
     const sent = [{ saving: true }, { save: { ...VALUES, [change.key]: 5 }, against: "r1" }];
     const saved = screen(t), refused = screen(t);
@@ -86,6 +93,8 @@ test("a number field shows it is saving until the host answers, then closes with
       at.change(change);
       assert.deepEqual(at.trace, sent, "sent in the gesture's own step");
     }
+    await drained();
+    for (const at of [saved, refused]) assert.deepEqual(at.trace, sent, "nothing more until the host answers");
     saved.saves[0].resolve(true);
     refused.saves[0].resolve(false);
     await saved.until(5);
@@ -98,9 +107,11 @@ test("a number field shows it is saving until the host answers, then closes with
 
 test("a switch gives a notice once it is saved and nothing when it is refused", async (t) => {
   const drained = drainer();
-  for (const change of [{ key: "enabled", value: false }, provider("a", true), provider("a", false)]) {
+  for (const change of [{ key: "enabled", value: false }, { key: "enabled", value: true }, provider("a", true), provider("a", false)]) {
     const saved = screen(t), refused = screen(t);
     for (const at of [saved, refused]) at.change(change);
+    await drained();
+    assert.deepEqual([saved, refused].map(at => at.trace.length), [1, 1], "nothing more until the host answers");
     saved.saves[0].resolve(true);
     refused.saves[0].resolve(false);
     await drained();

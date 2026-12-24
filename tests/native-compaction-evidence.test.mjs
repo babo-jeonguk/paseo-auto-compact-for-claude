@@ -65,8 +65,11 @@ test('a receipt that is not Claude\'s record of the request, or a command that i
   const { rows, receipt } = COMPACTED;
   for (const changed of [{ receipt: { ...receipt, id: 'other' } }, { receipt: {} }, { receipt: { ...receipt, status: 'dispatching' } },
     { rows: rows.slice(2) }, { rows: [...rows, message('op', 't3')] }, { rows: [message('op', undefined), compaction(undefined)] }]) {
-    for (const state of ['succeeded', 'failed', 'unknown'])
-      await assert.rejects(nativeOutcome(conversation(changed), 'a', 'op', state), rejected, JSON.stringify(changed));
+    for (const state of ['succeeded', 'failed', 'unknown']) {
+      const f = conversation(changed);
+      await assert.rejects(nativeOutcome(f, 'a', 'op', state), rejected, JSON.stringify(changed));
+      assert.equal(f.reads.length, 'receipt' in changed ? 1 : 2, 'the timeline is read only for a receipt of the request');
+    }
   }
   const unreadable = new SyntaxError('torn');
   await assert.rejects(nativeOutcome({ ...conversation(), receipt: async () => { throw unreadable; } }, 'a', 'op', 'failed'), sameAs(unreadable));
@@ -83,6 +86,7 @@ test('one compaction in the same session with one model request passes; any sing
     ['another operation\'s receipt', { receipt: { ...receipt, id: 'other' } }],
     ['another session', { session: 's2' }],
     ['a session that was never known', { session: undefined }, { sessionId: undefined }],
+    ['an operation without an ID', { rows: [message(undefined, 't2'), compaction('t2')], receipt: { status: 'completed' } }, { operation: { id: undefined } }],
     ['no model request', {}, { requestsNow: 3 }],
     ['a second model request', {}, { requestsNow: 5 }],
     ['an operation that did not succeed', { receipt: { ...receipt, status: 'failed' } }, { operation: { state: 'failed' } }],

@@ -40,8 +40,8 @@ export async function nativeOutcome(f, agentId, operationId, state) {
 // that evidence, in the session it had before and with one model request.
 export async function assertSingleNativeCompaction(f, agentId, operation, { sessionId, requestsBefore, requestsNow }) {
   assert.equal(requestsNow, requestsBefore + 1);
-  assert(sessionId, 'the session before the compaction is known');
   assert.equal((await f.refresh(agentId)).persistence.sessionId, sessionId);
+  assert(sessionId && operation.id, 'the session and the operation are known');
   assert.equal(operation.state, 'succeeded');
   assert.equal((await nativeOutcome(f, agentId, operation.id, operation.state)).boundaries, 1);
 }
