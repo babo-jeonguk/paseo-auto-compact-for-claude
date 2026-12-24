@@ -24,7 +24,7 @@ const product = ["index.server.ts", "index.client.tsx", "client/**", "server/**"
 const server = ["server/**", "shared/**"];
 // What runs inside Claude's Mod sandbox: the observer and the shared modules
 // scripts/build-observer.mjs embeds into it.
-const mod = ["server/observer-source.mjs", "shared/observer.ts", "shared/queue.ts"];
+const mod = ["server/observer-source.mjs", "shared/observer.ts", "shared/queue.ts", "shared/ordinary-turn.ts"];
 // The globals Claude's Mod runtime provides beyond the ECMAScript built-ins,
 // measured on Claude Code 2.1.337. Every other Node global is absent there.
 const modGlobals = new Set(["Temporal", "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController",

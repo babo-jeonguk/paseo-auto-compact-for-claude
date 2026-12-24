@@ -67,17 +67,28 @@ test('a follow-up stays waiting until a turn whose later step took it answers', 
   const { ledger, turns } = accounting();
   turns.started({ turnId: 'main', text: 'hello' });
   modelStep(turns, { turnId: 'main' });
+  for (const waiting of [1, 2]) {
+    turns.submitted(followUp('main'));
+    turns.step({ turnId: 'main' });
+    assert.equal(ledger.pendingInputs, waiting, 'taken, not yet answered');
+  }
+  // After its last step, so the turn cannot have taken it; a child's step takes nothing.
   turns.submitted(followUp('main'));
   modelStep(turns, { turnId: 'child', agentId: 'agent' });
-  turns.submitted(followUp('main'));
-  assert.equal(ledger.pendingInputs, 2);
-  turns.step({ turnId: 'main' });
-  assert.equal(ledger.pendingInputs, 2, 'taken, not yet answered');
-  // After the last step, so the turn cannot have taken it.
-  turns.submitted(followUp('main'));
   const finish = turns.completed(answered('main'));
   assert.equal(ledger.pendingInputs, 1, 'before the end time is read');
   assert.equal(typeof finish, 'function');
+});
+
+test('a report delivered into the running turn is not waiting, and one that asks to wait is', () => {
+  for (const kind of ['task-notification', 'peer', 'peer-send-message'])
+    for (const [wait, pendingInputs] of [[false, 0], [undefined, 0], [true, 1]]) {
+      const { ledger, turns } = accounting();
+      turns.started({ turnId: 'main', text: 'hello' });
+      turns.submitted({ text: 'report', turnId: 'main', wait, origin: { kind } });
+      assert.equal(ledger.pendingInputs, pendingInputs, `${kind}, wait: ${wait}`);
+      assert.equal(ledger.revision, 2, 'activity either way');
+    }
 });
 
 test('an input that arrives while the end time is read still waits, and is part of the revision that is idle', () => {
@@ -89,13 +100,14 @@ test('an input that arrives while the end time is read still waits, and is part 
     modelStep(turns, { turnId: 'main' });
     const finish = turns.completed(answered('main'));
     assert.equal(ledger.ordinaryEndedAt, null);
-    // The turn is no longer active, so this belongs to the next one.
+    // The turn is no longer active, so these belong to the next one, a report too.
     turns.submitted(followUp('main'));
+    turns.submitted({ text: 'report', turnId: 'main', wait: false, origin: { kind: 'peer' } });
     finish(endedAt);
-    assert.equal(ledger.pendingInputs, 1);
-    assert.equal(ledger.revision, 3);
+    assert.equal(ledger.pendingInputs, 2);
+    assert.equal(ledger.revision, 4);
     assert.equal(ledger.ordinaryEndedAt, endedAt);
-    assert.equal(ledger.ordinaryRevision, endedAt === null ? null : 3);
+    assert.equal(ledger.ordinaryRevision, endedAt === null ? null : 4);
   }
 });
 

@@ -153,7 +153,9 @@ const compatibleBuilds = new Set([observerAsset.version,
   // v1.2.2
   '61b60834478e92325dc73fdb2b9235805997f990fe5ab8664bfef7ccc8f06d61',
   // main before the observer was built from shared code (#78)
-  '5a63cf937b60c41787f011a1384a22e8cabb02a67249d86b17f22fa6c1f2afe6']);
+  '5a63cf937b60c41787f011a1384a22e8cabb02a67249d86b17f22fa6c1f2afe6',
+  // main before one module accounted for ordinary turns
+  '8133edd13facc417b236ef1a9b23fdd7189fdfc84e4180ac4edb5f09e4b4e628']);
 
 // The session's observer has not written yet and may still be starting, so
 // the send is retried until its deadline; `path` is the launch directory.
