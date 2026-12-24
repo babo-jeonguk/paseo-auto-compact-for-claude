@@ -75,6 +75,8 @@ Some rows are grouped into one scenario. Stable Paseo versions from 0.19.0 on re
 
 The retention scenario deliberately edits only the isolated fixture state while the plugin is stopped; it verifies cleanup through actual startup/RPC and native receipt files, without waiting seven real days. The fast suite covers the exact seven-day boundary, pending protection, bounded batches, deletion/commit failures, restart, clock rollback, receipt directory links and unchanged-activity guards.
 
+The suites locate observer evidence independently of the installed plugin and read what its version wrote. A scenario that changes a request or seeds a receipt chooses when and what to write.
+
 This does not measure Anthropic's real cache lifetime, billing savings or summary quality. The default native matrix does not open a browser. The optional browser check below covers the web client; Electron/mobile rendering remains outside that check. Passing controlled input-overlap cases does not prove every possible race in Paseo's public send API is eliminated.
 
 ## Install and upgrade E2E
