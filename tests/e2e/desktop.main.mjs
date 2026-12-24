@@ -17,11 +17,11 @@ import { pluginSources } from '../simulation/plugin-sources.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
 import { TimedOut, bounded } from '../simulation/scope.mjs';
 import { runChecks } from '../simulation/checks.mjs';
-import { claudeIn } from '../simulation/execution.mjs';
+import { claudeIn, resolveCli } from '../simulation/execution.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
-import { checkPluginReports, cliPackagePath, installedPlugin, parseOptions, PLUGIN, refusingProxy, revisionOf,
+import { checkPluginReports, installedPlugin, parseOptions, PLUGIN, refusingProxy, revisionOf,
   SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 import { desktopLog } from './desktop-log.mjs';
 import { awaitDesktopReady, desktopScreen } from './desktop-start.mjs';
@@ -387,9 +387,8 @@ await runChecks({
     const tools = createRequire(join(resolve(arg('--tools')), 'package.json'));
     const loaded = await import(pathToFileURL(tools.resolve('playwright-core')));
     playwright = loaded.chromium ? loaded : loaded.default;
-    const cliPackage = cliPackagePath(tools, PASEO);
-    extra.paseo = JSON.parse(await readFile(cliPackage, 'utf8')).version;
-    assert.equal(extra.paseo, PASEO);
+    const cli = await resolveCli(tools, PASEO, 'alias-only');
+    extra.paseo = cli.version;
     const runtime = JSON.parse((await runCommand(scope.run, 'app runtime versions', join(appDir, isWin ? 'Paseo.exe' : 'Paseo.bin'), ['-e',
       'console.log(JSON.stringify({ electron: process.versions.electron, node: process.versions.node }))'],
       { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, timeout: RUNTIME_QUERY_MS, signal: scope.signal })).stdout);
@@ -405,7 +404,7 @@ await runChecks({
     model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     desktop = createDesktop(scope);
-    fixture = await startFixture({ scope, root, install, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
+    fixture = await startFixture({ scope, root, install, cliPackage: cli.cliPackage, appVersion: cli.version, binary, model, reportDir,
       readyTimeoutMs: APP_STARTUP_TIMEOUT_MS, launcher: desktop.launcher, providerEnv: proxy.env });
     return {};
   },

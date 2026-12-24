@@ -6,6 +6,7 @@ import {
   parseCheckedState, parseModFaults, parseObserverRequest,
 } from '../shared/observer.ts';
 import { createQueue } from '../shared/queue.ts';
+import { createOrdinaryTurn } from '../shared/ordinary-turn.ts';
 
 // The fixed texts the observer answers with (design record §2.3 Terms).
 const VERIFY = 'Auto Compact could not verify the reservation';
@@ -41,6 +42,7 @@ class SaveFailed extends Error {
 }
 
 let state;
+let turns;
 let configuration;
 // One serial queue of saves per generation (shared/queue.ts).
 let writes;
@@ -63,13 +65,6 @@ const invocations = new WeakMap();
 const nestedCalls = new WeakMap();
 // Records whose downstream has run (Terms: `downstreamRan`); never persisted.
 const downstreamRan = new WeakSet();
-// Loop state of the hooks other than the guarded ones.
-let requestStartedAt = null;
-let ordinaryTurnId = null;
-// A later main step proves that an SDK follow-up was folded into this turn.
-// Keep that evidence ephemeral until a successful completion commits it.
-let pendingCurrentTurnInputs = 0;
-let absorbedCurrentTurnInputs = 0;
 
 const messageOf = error => error instanceof Error ? error.message : String(error);
 const isPlainRecord = value => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -398,13 +393,6 @@ function supersede() {
   closeConfirmation();
 }
 
-// The cache clock and the ordinary evidence a new admission row starts without.
-function clearEvidence() {
-  state.cacheRequest = null;
-  state.ordinaryEndedAt = null;
-  state.ordinaryRevision = null;
-}
-
 function decide(invocation, parsed, now) {
   const manual = invocation.trigger !== 'auto';
   supersede();
@@ -424,7 +412,7 @@ function decide(invocation, parsed, now) {
     return false;
   }
   // Every other row clears the cache clock and the ordinary evidence.
-  clearEvidence();
+  turns.discardEvidence();
   if (parsed.kind === 'unreadable') {
     if (manual) {
       install(unattributedRecord('failed', REOPEN), REOPEN);
@@ -629,7 +617,7 @@ async function failureSettlement($, e, next, invocation, changed) {
     // whatever was current, as A1 would.
     if (!invocation.owned) {
       supersede();
-      clearEvidence();
+      turns.discardEvidence();
       invocation.owned = unattributedRecord('running', null);
       state.compact = invocation.owned;
       changed = true;
@@ -765,10 +753,6 @@ export function registerObserver(on, config) {
   confirming = null;
   heartbeat = undefined;
   command = null;
-  requestStartedAt = null;
-  ordinaryTurnId = null;
-  pendingCurrentTurnInputs = 0;
-  absorbedCurrentTurnInputs = 0;
   state = {
     version: 1, launchId: configuration.launchId, generation: crypto.randomUUID(),
     sessionId: null, updatedAt: 0, revision: 0, activeTurns: [], pendingInputs: 0,
@@ -782,9 +766,8 @@ export function registerObserver(on, config) {
     faults: [], faultsDropped: 0, faultsDroppedSince: null,
   };
   state.faultsDroppedSince = state.generation;
+  turns = createOrdinaryTurn(state);
 
-  const isActiveOrdinaryTurn = e => ordinaryTurnId !== null && e.turnId === ordinaryTurnId &&
-    state.activeTurns.includes(e.turnId);
   on('session.start', async ($, e, next) => {
     try {
       state.sessionId = await $.session.id();
@@ -814,21 +797,7 @@ export function registerObserver(on, config) {
     return next(e);
   });
   on('prompt.submit', async ($, e, next) => {
-    if (!/^\/compact(?:\s|$)/.test(e.text.trim())) {
-      state.revision++;
-      // These engine deliveries already enter the running main turn. A user's
-      // prompt can carry the same turnId while still waiting for its next turn.
-      const activeOrdinaryTurn = isActiveOrdinaryTurn(e);
-      const delivered = activeOrdinaryTurn && e.wait !== true &&
-        ['task-notification', 'peer', 'peer-send-message'].includes(e.origin?.kind);
-      if (!e.text.trim().startsWith('/') && !delivered) {
-        state.pendingInputs++;
-        if (activeOrdinaryTurn && e.origin?.kind === 'sdk')
-          pendingCurrentTurnInputs++;
-      }
-      state.cacheRequest = null;
-      state.ordinaryEndedAt = null;
-      state.ordinaryRevision = null;
+    if (turns.submitted(e)) {
       // C12: a record being confirmed is left to the window.
       if (!beingConfirmed()) settleCurrent('unknown', state.compact?.reason ?? null);
       await persist($);
@@ -836,17 +805,7 @@ export function registerObserver(on, config) {
     return next(e);
   });
   on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined && !/^\/compact(?:\s|$)/.test(e.text.trim())) {
-      ordinaryTurnId = e.turnId;
-      requestStartedAt = null;
-      pendingCurrentTurnInputs = 0;
-      absorbedCurrentTurnInputs = 0;
-      if (state.pendingInputs === 0) state.revision++;
-      // Claude can batch several submitted inputs (including task notifications)
-      // into one main turn. Child turns and /compact do not consume that batch.
-      state.pendingInputs = 0;
-    }
-    if (!state.activeTurns.includes(e.turnId)) state.activeTurns.push(e.turnId);
+    turns.started(e);
     await persist($);
     return next(e);
   });
@@ -860,11 +819,7 @@ export function registerObserver(on, config) {
       closeConfirmation();
       startPersist($);
     }
-    if (!state.activeTurns.includes(e.turnId)) state.activeTurns.push(e.turnId);
-    if (main && e.turnId === ordinaryTurnId) {
-      absorbedCurrentTurnInputs += pendingCurrentTurnInputs;
-      pendingCurrentTurnInputs = 0;
-    }
+    const step = turns.step(e);
     let startedAt = null;
     let clockFailed = false;
     try {
@@ -875,41 +830,23 @@ export function registerObserver(on, config) {
       clockFailed = true;
     }
     const policy = main ? await readPolicy($) : null;
-    if (main) {
-      requestStartedAt = clockFailed ? null : startedAt;
-      state.cacheRequest = null;
-    }
+    step.requested(clockFailed ? null : startedAt, policy);
     await persist($);
-    const epoch = state.clockEpoch;
+    step.sending();
     const result = yield* next(e);
-    if (main && !clockFailed && epoch === state.clockEpoch)
-      state.cacheRequest = { startedAt, model: result?.usage?.model ?? null, policy };
+    step.returned(result);
     await persist($);
     return result;
   });
   on('turn.complete', async ($, e, next) => {
-    state.activeTurns = state.activeTurns.filter(id => id !== e.turnId);
-    if (e.agentId === undefined) {
-      const ordinaryCompletion = e.turnId === ordinaryTurnId;
-      if (e.isAborted || e.reason !== 'answer') state.cacheRequest = null;
-      // Without a model-request observation, completion is not a cache clock.
-      if (requestStartedAt === null) state.cacheRequest = null;
-      if (ordinaryCompletion && !e.isAborted && e.reason === 'answer') {
-        state.pendingInputs = Math.max(0, state.pendingInputs - absorbedCurrentTurnInputs);
-        try {
-          state.ordinaryEndedAt = await $.clock.now();
-          state.ordinaryRevision = state.revision;
-        } catch (error) {
-          // D5: no idle start is recorded from this turn.
-          recordFault('turn.clock', 'rejected', messageOf(error));
-          state.ordinaryEndedAt = null;
-          state.ordinaryRevision = null;
-        }
-        ordinaryTurnId = null;
-      }
-      if (ordinaryCompletion) {
-        pendingCurrentTurnInputs = 0;
-        absorbedCurrentTurnInputs = 0;
+    const answered = turns.completed(e);
+    if (answered !== null) {
+      try {
+        answered(await $.clock.now());
+      } catch (error) {
+        // D5: no idle start is recorded from this turn.
+        recordFault('turn.clock', 'rejected', messageOf(error));
+        answered(null);
       }
     }
     await persist($);
@@ -922,10 +859,7 @@ export function registerObserver(on, config) {
     return result;
   });
   on('classic.PostModelSwitch', async ($, e, next) => {
-    state.revision++;
-    state.cacheRequest = null;
-    state.ordinaryEndedAt = null;
-    state.ordinaryRevision = null;
+    turns.modelSwitched();
     // C13: the reason is unchanged; the window closes (E10).
     settleCurrent('unknown', state.compact?.reason ?? null);
     closeConfirmation();

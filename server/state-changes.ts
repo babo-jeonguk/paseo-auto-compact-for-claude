@@ -22,15 +22,33 @@ function shownOperation(operation: StoredOperation) {
   return shown;
 }
 
-function shown(state: State, agentId: string): string {
+// What one state holds of a conversation. The arrays are the group's own.
+type Group = { disabled: boolean; jobs: State["jobs"]; operations: State["operations"] };
+const nothingStored = (): Group => ({ disabled: false, jobs: [], operations: [] });
+
+// Every save compares two whole states, so each is walked once here instead of
+// once per conversation.
+function groupByConversation(state: State): Map<string, Group> {
+  const groups = new Map<string, Group>();
+  const groupOf = (agentId: string) => {
+    const known = groups.get(agentId);
+    if (known) return known;
+    const group = nothingStored();
+    groups.set(agentId, group);
+    return group;
+  };
+  for (const agentId of state.disabled) groupOf(agentId).disabled = true;
+  for (const job of state.jobs) groupOf(job.agentId).jobs.push(job);
+  for (const operation of state.operations) groupOf(operation.agentId).operations.push(operation);
+  return groups;
+}
+
+function shown({ disabled, jobs, operations }: Group = nothingStored()): string {
   return canonical({
-    disabled: state.disabled.includes(agentId),
+    disabled,
     // A conversation's reservation is shown as a whole, so every field counts.
-    jobs: state.jobs.filter(job => job.agentId === agentId),
-    operations: state.operations
-      .filter(operation => operation.agentId === agentId)
-      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-      .map(shownOperation),
+    jobs,
+    operations: operations.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map(shownOperation),
   });
 }
 
@@ -38,13 +56,9 @@ function shown(state: State, agentId: string): string {
 // null when what was saved before is not known.
 export function changedConversations(before: State | null, after: State): string[] | null {
   if (!before) return null;
-  const ids = new Set<string>();
-  for (const state of [before, after]) {
-    for (const id of state.disabled) ids.add(id);
-    for (const job of state.jobs) ids.add(job.agentId);
-    for (const operation of state.operations) ids.add(operation.agentId);
-  }
-  return [...ids].filter(id => shown(before, id) !== shown(after, id)).sort();
+  const old = groupByConversation(before), saved = groupByConversation(after);
+  return [...new Set([...old.keys(), ...saved.keys()])]
+    .filter(id => shown(old.get(id)) !== shown(saved.get(id))).sort();
 }
 
 type StateEvent = { agentId: string | null; revision: number };

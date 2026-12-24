@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runChecks } from './checks.mjs';
-import { claudeIn } from './execution.mjs';
+import { claudeIn, resolveCli } from './execution.mjs';
 import { readOptions } from './options.mjs';
 import { startFixture, waitFor } from './fixture.mjs';
 import { startModel } from './model.mjs';
@@ -26,8 +26,7 @@ const playwright=value('--playwright'), executablePath=value('--browser');
 assert(playwright && executablePath, 'Specify --playwright /path/to/playwright-core/index.mjs and --browser /path/to/chromium');
 const req=createRequire(join(plugin,'tests/simulation/package.json'));
 const version=value('--paseo','0.16.2');
-const alias=paseoPackages.get(version);
-assert(alias, `Unsupported Paseo version: ${version}`);
+assert(paseoPackages.has(version), `Unsupported Paseo version: ${version}`);
 const reportDir=join(resolve(value('--report-dir',join(plugin,'test-results'))),`browser-${version}`);
 // The run's clock: every wait and stamp of this run reads it.
 const clock = realClock;
@@ -40,7 +39,7 @@ const STEP_MS = 45 * SECOND_MS;
 // settle, on a loaded CI runner.
 const COMPACTION_MS = 2 * MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
-const extra = { version, chromium: null, requests: [] };
+const extra = { version: null, chromium: null, requests: [] };
 // Opens the conversation by the sidebar row of its own workspace.
 async function openConversation(page, fixture, id) {
   await page.getByTestId(fixture.workspaceRow(id)).click();
@@ -54,11 +53,12 @@ await runChecks({
     // The tools are found here, inside the loop, so one that is missing is
     // this run's setup failure in its report.
     const { chromium }=await import(pathToFileURL(resolve(playwright)));
-    const cliPackage=req.resolve(`${alias}/package.json`);
+    const cli=await resolveCli(req,version,'alias-only');
+    extra.version=cli.version;
     const binary=claudeIn(req);
     const model=await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    const fixture=await startFixture({scope,root:temp,install,cliPackage,appVersion:version,binary,model,reportDir,webUi:true});
+    const fixture=await startFixture({scope,root:temp,install,cliPackage:cli.cliPackage,appVersion:cli.version,binary,model,reportDir,webUi:true});
     const id=await fixture.agent('claude', { ownWorkspace: true }); await fixture.turn(id,'UI_READY: reply without tools.');
     await waitFor(async()=> (await fixture.row(id)).status==='scheduled', 'UI reservation', STEP_MS, fixture.waits);
     // The run owns the signals, so the browser's own handlers stay off.

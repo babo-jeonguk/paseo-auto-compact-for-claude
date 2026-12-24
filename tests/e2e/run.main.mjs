@@ -10,7 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { diagnoseConversations, useConversations } from '../simulation/check-conversations.mjs';
 import { runChecks } from '../simulation/checks.mjs';
-import { claudeIn } from '../simulation/execution.mjs';
+import { claudeIn, resolveCli } from '../simulation/execution.mjs';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { requiredPaseoChecks } from '../simulation/paseo-versions.mjs';
@@ -19,7 +19,7 @@ import { runCommand } from '../simulation/process-tree.mjs';
 import { pluginSources } from '../simulation/plugin-sources.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
-import { cliPackagePath, checkPluginReports, installedPlugin, parseOptions, PLUGIN, refusingProxy,
+import { checkPluginReports, installedPlugin, parseOptions, PLUGIN, refusingProxy,
   revisionOf, SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 import { checkInstalledRevision } from './revision.mjs';
 
@@ -229,9 +229,8 @@ await runChecks({
     assert(Number(process.versions.node.split('.')[0]) >= 24, 'Use Node 24 or later');
     assert.equal(process.platform, arg('--expect-platform'), 'Native OS mismatch: run this using that OS\'s Node executable');
     const tools = createRequire(join(resolve(arg('--tools')), 'package.json'));
-    const cliPackage = cliPackagePath(tools, PASEO);
-    extra.paseo = JSON.parse(await readFile(cliPackage, 'utf8')).version;
-    assert.equal(extra.paseo, PASEO);
+    const cli = await resolveCli(tools, PASEO, 'alias-only');
+    extra.paseo = cli.version;
     let binary = arg('--claude');
     if (!binary) binary = claudeIn(tools);
     await access(binary);
@@ -242,7 +241,7 @@ await runChecks({
     const proxy = await scope.use('refusing proxy', () => refusingProxy(scope.run, extra.blocked), started => started.close());
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    const fixture = await startFixture({ scope, root: temp, install, cliPackage, appVersion: extra.paseo, binary, model, reportDir,
+    const fixture = await startFixture({ scope, root: temp, install, cliPackage: cli.cliPackage, appVersion: cli.version, binary, model, reportDir,
       readyTimeoutMs: DAEMON_READY_MS, providerEnv: proxy.env });
     return { fixture, model, expectedReports: [] };
   },

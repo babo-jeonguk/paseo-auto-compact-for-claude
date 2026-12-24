@@ -3,14 +3,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join, delimiter, sep, dirname, basename } from 'node:path';
 import { z } from 'zod';
 import { observerAsset } from './observer-assets.generated';
-import { filesystemErrorCode, missing, OBSERVER_FAULT, observerFaulted, ObserverFileFault, Refusal, samePreparation, unusableObserver, type NativeOperation,
-  type Observation, type StoredOperation } from './model';
+import { missing, OBSERVER_FAULT, observerFaulted, ObserverFileFault, Refusal, samePreparation, unusableObserver, type NativeOperation,
+  type Observation } from './model';
 import type { Blocked } from '../shared/rpc';
-import { CACHE_DEADLINE_MARGIN_MS, CLOCK_STEP_TOLERANCE_MS, OBSERVER_FILE_MAX_BYTES, QUERY_RESTARTED_REFUSAL,
+import { CACHE_DEADLINE_MARGIN_MS, CLOCK_STEP_TOLERANCE_MS, QUERY_RESTARTED_REFUSAL,
   parseCheckedState, parseModFaults, parseObserverRequest,
   type ParsedObserverRequest } from '../shared/observer';
 import { createCacheReader } from './cache';
-import { isRecord } from '../shared/records';
 import { Stopped } from './deadline';
 import type { DurableWrites } from './durable';
 import type { Files } from './files';
@@ -21,15 +20,13 @@ import { failureOf, waitAll } from './group';
 import { conversationSubject, SubjectFailure } from './report';
 import type { ModFaultIntake } from './mod-faults';
 import { dataLayout } from './data-layout';
+import { readObserverFile, readObserverText, type ObserverFile } from './observer-file';
+import { createReceiptFiles, PreparedIdentitySchema, RECEIPTS_DIRECTORY } from './receipt-files';
 
 const QUERY_RESTARTED_DETAIL = 'Claude query restarted before compaction ran';
 
-const PreparedIdentitySchema = z.object({
-  launchId: z.string(), generation: z.string(), sessionId: z.string().nullable(),
-  revision: z.number().int(),
-});
-// The ledger and receipt as the server reads them; the observer's tests read
-// every value the Mod writes with these.
+// The ledger as the server reads it; the observer's tests read every value the
+// Mod writes with this.
 export const LedgerSchema = z.object({
   version: z.literal(1), launchId: z.string(), generation: z.string(),
   sessionId: z.string().nullable(), updatedAt: z.number(), revision: z.number().int().nonnegative(),
@@ -66,14 +63,6 @@ export type ObserverReading = ObserverRead | { kind: 'fault'; error: unknown };
 // The one rule for "Claude is still working" in a ledger.
 export const claudeWorking = (ledger: Pick<Ledger, 'activeTurns' | 'pendingInputs' | 'compact'>): boolean =>
   ledger.activeTurns.length > 0 || ledger.pendingInputs > 0 || ledger.compact?.status === 'running';
-export const ReceiptSchema = z.object({
-  id: z.string(), launchId: z.string(), generation: z.string(), sessionId: z.string().nullable(),
-  revision: z.number().int(), status: z.enum(['completed', 'failed', 'unknown']),
-  reason: z.string().nullable(), observedAt: z.number(),
-  refusal: z.string().nullable().optional(),
-  preparation: z.string().optional(),
-  prepared: PreparedIdentitySchema.nullable().optional(),
-});
 // The record a receipt or the live ledger carries, as matchNativeRecord
 // compares it with the operation that sent it.
 type NativeRecord = {
@@ -164,7 +153,9 @@ const compatibleBuilds = new Set([observerAsset.version,
   // v1.2.2
   '61b60834478e92325dc73fdb2b9235805997f990fe5ab8664bfef7ccc8f06d61',
   // main before the observer was built from shared code (#78)
-  '5a63cf937b60c41787f011a1384a22e8cabb02a67249d86b17f22fa6c1f2afe6']);
+  '5a63cf937b60c41787f011a1384a22e8cabb02a67249d86b17f22fa6c1f2afe6',
+  // main before one module accounted for ordinary turns
+  '8133edd13facc417b236ef1a9b23fdd7189fdfc84e4180ac4edb5f09e4b4e628']);
 
 // The session's observer has not written yet and may still be starting, so
 // the send is retried until its deadline; `path` is the launch directory.
@@ -191,75 +182,10 @@ export function placeholderReason(preparedAt: number, agent: Pick<Observation, '
     : { reason: 'observer_starting', detail: 'Claude observer starting; waiting for a completed reply' };
 }
 
-// What reading one of the observer's files found. `placeholder` and `torn` are
-// states normal operation produces; everything else that goes wrong is thrown
-// with the cause that explains it.
-type ObserverFile<T> =
-  | { kind: 'absent' }
-  | { kind: 'placeholder'; modifiedAt: number }
-  | { kind: 'torn'; modifiedAt: number }
-  | { kind: 'value'; value: T; modifiedAt: number };
-type ObserverText = { kind: 'absent' } | { kind: 'text'; text: string; modifiedAt: number };
 // A request as its retirement and recovery paths read it: absent, or one state
 // the shared parser understands. A record it cannot read is a fault, thrown by
 // readRequest, so no caller rewrites a request this release cannot understand.
 type ObserverRequestRead = { kind: 'absent' } | Exclude<ParsedObserverRequest, { kind: 'unreadable' }>;
-// The reader under every observer file: it applies the link, regular-file and
-// size rules and wraps read faults, so each file type adds only its own format.
-async function readObserverText(files: Files, path: string): Promise<ObserverText> {
-  const unreadable = (cause: unknown, modifiedAt?: number) =>
-    new ObserverFileFault("Claude observer file could not be read", path, { cause, modifiedAt });
-  let info: Awaited<ReturnType<Files["lstat"]>>;
-  try { info = await files.lstat(path); }
-  catch (error) {
-    if (missing(error)) return { kind: 'absent' };
-    throw unreadable(error);
-  }
-  // From here the file's time is known, and every fault carries it.
-  const modifiedAt = info.mtimeMs;
-  // Nothing in normal operation makes a link or an oversized file of ours.
-  if (!info.isFile() || info.isSymbolicLink())
-    throw new ObserverFileFault("Claude observer file is not a regular file", path, { code: "not_a_file", modifiedAt });
-  if (info.size > OBSERVER_FILE_MAX_BYTES)
-    throw new ObserverFileFault(`Claude observer file is over ${OBSERVER_FILE_MAX_BYTES} bytes`, path,
-      { code: "over_size_limit", modifiedAt });
-  let text: string;
-  try { text = await files.readFile(path, 'utf8'); }
-  catch (error) {
-    if (missing(error)) return { kind: 'absent' };
-    throw unreadable(error, modifiedAt);
-  }
-  return { kind: 'text', text, modifiedAt };
-}
-// The one reader of the observer's JSON files. A fault keeps its cause so
-// nothing treats a permission error, a schema drift or a defect as "not written
-// yet", and names the file it concerns. `onValue` runs on any non-empty record
-// before the schema check, so a ledger's diagnostics are decoded even when its
-// core fails this release's schema.
-async function readObserverFile<S extends z.ZodType>(files: Files, path: string, schema: S,
-  { inPlace, placeholder, onValue }: { inPlace: boolean; placeholder: boolean;
-    onValue?: (value: Record<string, unknown>) => void }): Promise<ObserverFile<z.output<S>>> {
-  const file = await readObserverText(files, path);
-  if (file.kind === 'absent') return { kind: 'absent' };
-  const { text, modifiedAt } = file;
-  const unreadable = (cause: unknown) =>
-    new ObserverFileFault("Claude observer file could not be read", path, { cause, modifiedAt });
-  let raw: unknown;
-  try { raw = JSON.parse(text); }
-  catch (error) {
-    // A file the Mod rewrites in place can be caught mid-write; the others are
-    // replaced whole, so a parse error there is a real fault.
-    if (inPlace && error instanceof SyntaxError) return { kind: 'torn', modifiedAt };
-    throw unreadable(error);
-  }
-  if (isRecord(raw)) {
-    if (Object.keys(raw).length > 0) onValue?.(raw);
-    else if (placeholder) return { kind: 'placeholder', modifiedAt };
-  }
-  const parsed = schema.safeParse(raw);
-  if (!parsed.success) throw unreadable(parsed.error);
-  return { kind: 'value', value: parsed.data, modifiedAt };
-}
 // A request file as its retirement paths read it, through the shared parser.
 // The parser's own `unreadable` becomes the file's fault, with the parser's
 // SyntaxError or InvalidObserverRequest as its cause.
@@ -332,6 +258,7 @@ export function createObserver(options: { home: string; now: () => number; files
     conversationOf.set(hash, id);
     return join(base, hash);
   };
+  const receiptFiles = createReceiptFiles({ files, observers: base, conversationDirectory: agentDirectory });
   const ledgerSubject = (directory: string) => {
     const hash = basename(dirname(directory));
     const agentId = conversationOf.get(hash);
@@ -355,22 +282,6 @@ export function createObserver(options: { home: string; now: () => number; files
           : { launchId, generation, faults: [], faultsDropped: 0, faultsDroppedSince: null, invalid: true });
       },
     });
-  const receiptName = (id: string) => encodeURIComponent(id) + '.json';
-  const receiptPath = (agentId: string, id: string) => join(agentDirectory(agentId), 'receipts', receiptName(id));
-  async function receiptDirectory(parent: string) {
-    // Never traverse a linked agent/receipt directory during cleanup.
-    for (const path of [base, parent, join(parent, 'receipts')]) {
-      try {
-        const info = await files.lstat(path);
-        if (!info.isDirectory() || info.isSymbolicLink())
-          throw new ObserverFileFault('Unsafe observer receipt directory', path, { code: 'not_a_directory' });
-      } catch (error) {
-        if (missing(error)) return null;
-        throw error;
-      }
-    }
-    return join(parent, 'receipts');
-  }
   // The record a retired request leaves: the identity it retired and its
   // outcome. A preparation is named only when the request had one.
   const retiredRecord = (id: string, preparation: string | undefined, status: 'settled' | 'cancelled') =>
@@ -392,10 +303,9 @@ export function createObserver(options: { home: string; now: () => number; files
     // A durable receipt also proves Claude already consumed this request, even
     // if later activity overwrote ledger.compact before release ran.
     try {
-      const recorded = await readObserverFile(files, join(directory, '..', 'receipts', receiptName(id)), ReceiptSchema,
-        { inPlace: true, placeholder: true });
-      consumed ||= recorded.kind === 'value' && recorded.value.id === id &&
-        samePreparation(recorded.value.preparation, preparation);
+      const recorded = await receiptFiles.read(join(directory, '..'), id);
+      consumed ||= recorded !== null && recorded.id === id &&
+        samePreparation(recorded.preparation, preparation);
     } catch (error) { failures.push(error); }
     return { status: consumed ? 'settled' : 'cancelled', failures };
   }
@@ -577,21 +487,7 @@ export function createObserver(options: { home: string; now: () => number; files
       }
       try {
         const prepared = await writes.run(async () => {
-          // Before anything is created: a link here would make the observer
-          // write through it, so the open fails alone. A missing or non-folder
-          // path falls through to mkdir, whose failure is the open's alone.
-          for (const path of [base, parent, join(parent, 'receipts')]) {
-            try {
-              if ((await files.lstat(path)).isSymbolicLink())
-                throw new ObserverFileFault('Unsafe observer folder', path, { code: 'not_a_directory' });
-            } catch (error) {
-              if (error instanceof ObserverFileFault) throw error;
-              const code = filesystemErrorCode(error);
-              if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
-            }
-          }
-          const receipts = join(parent, 'receipts');
-          await files.mkdir(receipts, { recursive: true, mode: 0o700 });
+          const receipts = await receiptFiles.directoryForOpen(parent);
           // One reading of the newest launch decides reuse, the next launch's
           // `previous`, and `preparedOver`. A manifest or ledger fault makes
           // the launch unusable and is reported with the open that follows.
@@ -736,55 +632,8 @@ export function createObserver(options: { home: string; now: () => number; files
   }
   return {
     read,
-    async removeReceipt(agentId: string, operationId: string) {
-      const directory = await receiptDirectory(agentDirectory(agentId));
-      if (directory) await files.rm(join(directory, receiptName(operationId)), { force: true });
-    },
-    async sweepReceipts(retained: readonly StoredOperation[], cutoff: number) {
-      // Retained records protect even empty/partial receipts and old pending
-      // work. This also finds receipts orphaned before the native checkpoint,
-      // or recreated by a late save from an already-open older observer.
-      const protectedFiles = new Set(retained.map(operation => receiptPath(operation.agentId, operation.id)));
-      const parents = await files.readdir(base, { withFileTypes: true }).catch((error: unknown) => {
-        if (missing(error)) return [];
-        throw error;
-      });
-      // A fault (a link, an oversized or unreadable file) is collected so the
-      // other orphans still go; the sweep hands every failure over at its end.
-      const failures: unknown[] = [];
-      let removed = 0;
-      sweep: for (const parent of parents) {
-        if (!parent.isDirectory() || !/^[a-f0-9]{64}$/.test(parent.name)) continue;
-        // A folder that cannot be checked or listed is delivered like a
-        // receipt that cannot be read, and the other folders are still swept.
-        let directory: string | null, names: string[];
-        try {
-          directory = await receiptDirectory(join(base, parent.name));
-          if (!directory) continue;
-          names = await files.readdir(directory);
-        } catch (error) { failures.push(error); continue; }
-        for (const name of names) {
-          if (!name.endsWith('.json')) continue;
-          const path = join(directory, name);
-          if (protectedFiles.has(path)) continue;
-          let receipt;
-          try { receipt = await readObserverFile(files, path, ReceiptSchema, { inPlace: true, placeholder: true }); }
-          catch (error) { failures.push(error); continue; }
-          // A placeholder, torn or misnamed receipt has only its file's time.
-          const timestamp = receipt.kind === 'value' && receiptName(receipt.value.id) === name
-            ? receipt.value.observedAt : receipt.kind === 'absent' ? null : receipt.modifiedAt;
-          if (timestamp === null || timestamp > cutoff) continue;
-          try { await files.rm(path, { force: true }); }
-          catch (error) {
-            if (!missing(error)) failures.push(error);
-            continue;
-          }
-          // At most this many removals per pass; the next pass goes on.
-          if (++removed >= 100) break sweep;
-        }
-      }
-      if (failures.length) throw failureOf(failures);
-    },
+    removeReceipt: receiptFiles.remove,
+    sweepReceipts: receiptFiles.sweep,
     // The open begins synchronously, before the open hook's first await, so a
     // delayed send cannot reach a launch an open in progress may replace. What
     // it gives ends this open, by how its host config read went.
@@ -847,7 +696,7 @@ export function createObserver(options: { home: string; now: () => number; files
             }
           }
           for (const launch of await files.readdir(parent, { withFileTypes: true })) {
-            if (!launch.isDirectory() || launch.name === 'receipts' || launch.name === active ||
+            if (!launch.isDirectory() || launch.name === RECEIPTS_DIRECTORY || launch.name === active ||
                 launch.name === previous || openingLaunches.has(launch.name)) continue;
             const directory = join(parent, launch.name);
             const decision = await dueForRemoval(directory);
@@ -922,13 +771,9 @@ export function createObserver(options: { home: string; now: () => number; files
         const request = { id, preparation, launchId: ledger.launchId, generation: ledger.generation,
           sessionId: ledger.sessionId, revision: ledger.revision, preparedAt: at, expiresAt,
           requireCache, cacheDeadline: ledger.cacheDeadline, clockEpoch: ledger.clockEpoch, status: 'prepared' };
-        const receipts = join(key, 'receipts');
         const path = join(directory, 'request.json');
         await writes.run(async () => {
-          await files.mkdir(receipts, { recursive: true, mode: 0o700 });
-          // Pre-create the file for the Mod filesystem capability. Never erase a receipt.
-          await files.writeFile(receiptPath(agent.agentId, id), '{}', { mode: 0o600, flag: 'wx' })
-            .catch(error => { if (filesystemErrorCode(error) !== 'EEXIST') throw error; });
+          await receiptFiles.reserve(key, id);
           // The request queue already holds this conversation, so no retirement
           // or recovery asked for before or after this can split the
           // publication, and once it lands, a recovery scan tells this
@@ -949,12 +794,11 @@ export function createObserver(options: { home: string; now: () => number; files
       return { ready, retire, settled: () => requests.idle(key) };
     },
     async receipt(agentId: string, operation: NativeOperation) {
-      const file = await readObserverFile(files, receiptPath(agentId, operation.id), ReceiptSchema,
-        { inPlace: true, placeholder: true });
+      const file = await receiptFiles.read(agentDirectory(agentId), operation.id);
       // Absent, not yet written, or caught mid-write: no answer yet.
-      if (file.kind !== 'value') return null;
-      const matched = matchNativeRecord(file.value, operation);
-      return matched ? { ...matched, observedAt: file.value.observedAt } : null;
+      if (file === null) return null;
+      const matched = matchNativeRecord(file, operation);
+      return matched ? { ...matched, observedAt: file.observedAt } : null;
     },
     async result(agentId: string, operation: NativeOperation) {
       const current = await read(agentId);
