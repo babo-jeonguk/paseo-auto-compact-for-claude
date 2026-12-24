@@ -1,5 +1,6 @@
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
 import type { GatewayPaseo } from "./host";
+import { makeActivityKey } from "./activity-key";
 import { createCommandView, pinnedCommand } from "./command-view";
 import { deadlineOf, Refusal, readable, targetOf, unchanged, type AttemptEvidence, type CompactOutcome, type Gateway, type Observation, type DispatchGuard,
   type ExecutionContext, type LeftoverDecision, type StoredOperation } from "./model";
@@ -146,7 +147,7 @@ export function createGateway(options: {
       // advances lastUserMessageAt for /compact and ordinaryRevision is cleared.
       activityKey: matched && (matched.ordinaryRevision === matched.revision ||
           matched.compact?.revision === matched.revision)
-        ? `${matched.launchId}:${matched.generation}:${matched.revision}` : null,
+        ? makeActivityKey(matched.launchId, matched.generation, matched.revision) : null,
       observedEndedAt: matched?.ordinaryEndedAt ?? null,
       cache: matched?.cache ?? null,
       ...(native && staleLaunch(agent.id, native.launchId) ? { resumeRequired: true } : {}),
