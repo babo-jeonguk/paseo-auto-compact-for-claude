@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
-import { HISTORY_RETENTION_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
+import { createHistorySweep, HISTORY_RETENTION_MS, type OperationReceipts } from "./retention";
 import { createScheduler } from "./scheduler";
 import { createStore } from "./store";
 import { host, local, pending } from "./deadline";
 import { DEFAULT_SETTINGS } from "../shared/settings";
+import { DAY_MS, HOUR_MS } from "../shared/units";
 import type { Gateway, Observation, State, StoredOperation } from "./model";
 import { fakeTimers } from "../tests/support/timers";
 import { recorder, testClock, type Call } from "../tests/support/test-clock";
 import { diskOf } from "../tests/support/recorded-files";
+import { failuresOf } from "../tests/support/failures";
+import { present } from "../tests/support/present";
 import { assertSame } from "../tests/support/same";
 import { testReporter } from "../tests/support/report";
 import { cleanupScope, type CleanupScope } from "../tests/support/scope";
@@ -23,30 +26,136 @@ const operation = (id: string, state: StoredOperation["state"] = "succeeded", up
 });
 const stateWith = (...operations: StoredOperation[]): State => ({ version: 1, disabled: ["a"], jobs: [], operations });
 
-test("retention uses terminal age inclusively, never pending age or last-N eviction", async () => {
-  const state = stateWith(...["succeeded", "failed", "unknown", "expired"].map(s => operation(s, s as StoredOperation["state"])),
-    ...["requested", "dispatching", "observing"].map(s => operation(s, s as StoredOperation["state"], 0)),
-    operation("recent", "succeeded", 1001), operation("future", "succeeded", now + 1));
-  const removed: string[] = [];
-  const receipts: OperationReceipts = { remove: async (_agent, id) => { removed.push(id); }, sweep: async () => {} };
-  assert.deepEqual((await pruneOperationHistory(state, now, receipts)).failed, []);
-  assert.deepEqual(removed, ["succeeded", "failed", "unknown", "expired"]);
-  assert.deepEqual(state.operations.map(op => op.id), ["requested", "dispatching", "observing", "recent", "future"]);
-  const bulk = stateWith(...Array.from({ length: 105 }, (_, i) => operation(`old-${i}`)), operation("young", "succeeded", now));
-  assert.equal((await pruneOperationHistory(bulk, now, receipts)).backlog, true);
-  assert.equal(bulk.operations.length, 6);
-  await pruneOperationHistory(bulk, now, receipts);
-  assert.deepEqual(bulk.operations.map(op => op.id), ["young"]);
+// One scheduler's sweep over a state that is stored as it is written. `steps`
+// holds each clock reading and effect in order. What a test puts in `during`
+// runs inside the step of that name, before the step takes effect: it moves a
+// clock, or throws so the step fails.
+function sweeping(initial: State, options: { receipts: boolean } = { receipts: true }) {
+  let stored = structuredClone(initial);
+  const clocks = { wall: now, elapsed: 0 };
+  const during = new Map<string, () => void>();
+  const sweeps: Array<{ retained: string[]; cutoff: number }> = [];
+  let steps: string[] = [];
+  const step = (name: string) => { steps.push(name); during.get(name)?.(); };
+  const sweep = createHistorySweep({
+    store: {
+      read: async () => { step("read"); return structuredClone(stored); },
+      write: async next => { step("write"); stored = structuredClone(next); },
+    },
+    receipts: options.receipts ? {
+      remove: async (agentId, id) => step(`remove ${agentId}/${id}`),
+      sweep: async (retained, cutoff) => {
+        sweeps.push({ retained: retained.map(entry => entry.id), cutoff });
+        step("sweep");
+      },
+    } : undefined,
+    now: () => { steps.push("wall"); return clocks.wall; },
+    elapsed: () => { steps.push("elapsed"); return clocks.elapsed; },
+  });
+  return { sweep, clocks, during, sweeps,
+    stored: () => stored.operations.map(entry => entry.id),
+    // The steps since the last call.
+    steps() { const taken = steps; steps = []; return taken; } };
+}
+const failing = (error: Error) => () => { throw error; };
+
+test("a sweep retires the finished operations a week old, and no pending or younger one", async () => {
+  const f = sweeping(stateWith(
+    operation("succeeded"), { ...operation("failed", "failed"), agentId: "b" }, operation("unknown", "unknown"), operation("expired", "expired"),
+    operation("requested", "requested", 0), operation("dispatching", "dispatching", 0), operation("observing", "observing", 0),
+    operation("recent", "succeeded", 1001), operation("future", "succeeded", now + 1),
+    { ...operation("created recently", "succeeded", 0), createdAt: 1001 }));
+  const retained = ["requested", "dispatching", "observing", "recent", "future", "created recently"];
+  assert.equal(await f.sweep(), null);
+  assert.deepEqual(f.steps(), ["elapsed", "wall", "read",
+    "remove a/succeeded", "remove b/failed", "remove a/unknown", "remove a/expired", "write", "sweep"]);
+  assert.deepEqual(f.stored(), retained);
+  assert.deepEqual(f.sweeps, [{ retained, cutoff: 1000 }]);
 });
 
-test("receipt deletion failure preserves the operation while other expired records progress, and comes back in the result", async () => {
-  const state = stateWith(operation("blocked"), operation("clean"));
-  const denied = new Error("permission denied");
-  const receipts: OperationReceipts = { remove: async (_agent, id) => { if (id === "blocked") throw denied; }, sweep: async () => {} };
-  const result = await pruneOperationHistory(state, now, receipts);
-  assert.deepEqual(state.operations.map(op => op.id), ["blocked"]);
-  assert.equal(result.backlog, true);
-  assertSame(result.failed, [denied], "the cleanup's owner reports it; the pass itself reports nothing");
+test("a full batch leaves the next sweep due at once, even when nothing is left", async () => {
+  const ids = (count: number) => Array.from({ length: count }, (_, index) => `old-${index}`);
+  const removals = (from: string[]) => from.map(id => `remove a/${id}`);
+  const more = sweeping(stateWith(...ids(105).map(id => operation(id)), operation("young", "succeeded", now)));
+  assert.equal(await more.sweep(), null);
+  assert.deepEqual(more.steps(), ["elapsed", "wall", "read", ...removals(ids(105).slice(0, 100)), "write", "sweep"]);
+  assert.deepEqual(more.stored(), [...ids(105).slice(100), "young"]);
+  assert.equal(await more.sweep(), null);
+  assert.deepEqual(more.steps(), ["elapsed", "wall", "read", ...removals(ids(105).slice(100)), "write", "sweep"]);
+  assert.deepEqual(more.stored(), ["young"]);
+  assert.equal(await more.sweep(), null);
+  assert.deepEqual(more.steps(), ["elapsed"]);
+
+  const exact = sweeping(stateWith(...ids(100).map(id => operation(id))));
+  assert.equal(await exact.sweep(), null);
+  assert.deepEqual(exact.stored(), []);
+  exact.steps();
+  assert.equal(await exact.sweep(), null);
+  assert.deepEqual(exact.steps(), ["elapsed", "wall", "read", "sweep"], "nothing removed, nothing written");
+  assert.equal(await exact.sweep(), null);
+  assert.deepEqual(exact.steps(), ["elapsed"]);
+});
+
+test("a failed removal keeps its record, and comes back before the failure of the orphan sweep", async () => {
+  const f = sweeping(stateWith(operation("blocked"), operation("clean"), operation("busy")));
+  const blocked = new Error("permission denied"), busy = new Error("receipt busy"), lost = new Error("folder gone");
+  f.during.set("remove a/blocked", failing(blocked)).set("remove a/busy", failing(busy)).set("sweep", failing(lost));
+  assertSame(failuresOf(present(await f.sweep(), "the pass's failures").error), [blocked, busy, lost]);
+  assert.deepEqual(f.steps(), ["elapsed", "wall", "read", "remove a/blocked", "remove a/clean", "remove a/busy", "write", "sweep"]);
+  assert.deepEqual(f.stored(), ["blocked", "busy"]);
+  assert.deepEqual(f.sweeps, [{ retained: ["blocked", "busy"], cutoff: 1000 }], "the receipts of failed removals stay protected");
+
+  f.during.delete("sweep");
+  assertSame(failuresOf(present(await f.sweep(), "the pass's failures").error), [blocked, busy]);
+  assert.deepEqual(f.steps(), ["elapsed", "wall", "read", "remove a/blocked", "remove a/busy", "sweep"], "nothing removed, nothing written");
+  f.during.clear();
+  assert.equal(await f.sweep(), null, "a failed removal is due again at once");
+  assert.deepEqual(f.steps(), ["elapsed", "wall", "read", "remove a/blocked", "remove a/busy", "write", "sweep"]);
+  assert.deepEqual(f.stored(), []);
+});
+
+for (const { step, done, stored, again } of [
+  { step: "read", done: ["read"], stored: ["later"], again: ["read", "remove a/later", "write", "sweep"] },
+  { step: "write", done: ["read", "remove a/later", "write"], stored: ["later"], again: ["read", "remove a/later", "write", "sweep"] },
+  { step: "sweep", done: ["read", "remove a/later", "write", "sweep"], stored: [], again: ["read", "sweep"] },
+]) test(`a failed ${step} leaves the same sweep due`, async () => {
+  const f = sweeping(stateWith(operation("later", "succeeded", 1000 + HOUR_MS)));
+  assert.equal(await f.sweep(), null);
+  assert.deepEqual(f.steps(), ["elapsed", "wall", "read", "sweep"]);
+  f.clocks.wall += HOUR_MS;
+  f.clocks.elapsed += HOUR_MS;
+  const failure = new Error("disk failed");
+  f.during.set(step, failing(failure));
+  assertSame(await f.sweep(), { error: failure });
+  assert.deepEqual(f.steps(), ["elapsed", "wall", ...done]);
+  assert.deepEqual(f.stored(), stored);
+  f.during.clear();
+  assert.equal(await f.sweep(), null);
+  assert.deepEqual(f.steps(), ["elapsed", "wall", ...again]);
+  assert.equal(await f.sweep(), null);
+  assert.deepEqual(f.steps(), ["elapsed"]);
+});
+
+test("a sweep decides on the clocks as it began, and its hour counts from there", async () => {
+  const f = sweeping(stateWith(operation("recent", "succeeded", 1001)));
+  f.during.set("read", () => { f.clocks.wall += DAY_MS; }).set("sweep", () => { f.clocks.elapsed += HOUR_MS / 2; });
+  assert.equal(await f.sweep(), null);
+  assert.deepEqual(f.steps(), ["elapsed", "wall", "read", "sweep"]);
+  assert.deepEqual(f.sweeps, [{ retained: ["recent"], cutoff: 1000 }]);
+  f.during.clear();
+  f.clocks.elapsed = HOUR_MS - 1;
+  assert.equal(await f.sweep(), null);
+  assert.deepEqual(f.steps(), ["elapsed"]);
+  f.clocks.elapsed = HOUR_MS;
+  assert.equal(await f.sweep(), null);
+  assert.deepEqual(f.steps(), ["elapsed", "wall", "read", "remove a/recent", "write", "sweep"]);
+});
+
+test("without receipts a sweep reads nothing, not even a clock", async () => {
+  const f = sweeping(stateWith(operation("old")), { receipts: false });
+  assert.equal(await f.sweep(), null);
+  assert.deepEqual(f.steps(), []);
+  assert.deepEqual(f.stored(), ["old"]);
 });
 
 test("a failed history save still delivers the removal failures the pass already met, under the cleanup", async (t) => {

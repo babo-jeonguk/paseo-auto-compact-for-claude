@@ -9,13 +9,25 @@ import {
 } from "../shared/settings";
 import { formatTokenThreshold } from "./format";
 
-export type NumberField = { min: number; max: number; outOfRange: string };
+export type NumberField = {
+  min: number;
+  max: number;
+  readonly keyboardType: "default" | "number-pad";
+  readonly outOfRange: string;
+  format(value: number): string;
+  parse(text: string): number | null;
+};
+const notImplemented = {
+  keyboardType: "default" as const,
+  format(_value: number): string { throw new TypeError("not implemented"); },
+  parse(_text: string): number | null { throw new TypeError("not implemented"); },
+};
 
 export function settingsFields(): { threshold: NumberField; idleMinutes: NumberField; resetHint: string } {
   // Why en-US: the screen is English, and a fixed locale gives the same text
   // on every device.
-  const threshold = { min: THRESHOLD_MIN, max: THRESHOLD_MAX };
-  const idleMinutes = { min: IDLE_MINUTES_MIN, max: IDLE_MINUTES_MAX };
+  const threshold = { ...notImplemented, min: THRESHOLD_MIN, max: THRESHOLD_MAX };
+  const idleMinutes = { ...notImplemented, min: IDLE_MINUTES_MIN, max: IDLE_MINUTES_MAX };
   return {
     threshold: {
       ...threshold,

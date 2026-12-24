@@ -1,7 +1,7 @@
 import { operationPending } from "../shared/rpc";
 import { DAY_MS, HOUR_MS } from "../shared/units";
 import { retireOperations } from "./activity-history";
-import type { State, StoredOperation } from "./model";
+import type { State, StateStore, StoredOperation } from "./model";
 
 // An operation's outcome and receipt stay readable for a week, so a screen
 // reopened or a request ID retried after a long absence still finds what
@@ -43,4 +43,13 @@ export async function pruneOperationHistory(
     backlog: expired.length === BATCH_SIZE || removed.size < expired.length,
     failed,
   };
+}
+
+export function createHistorySweep(_options: {
+  store: StateStore;
+  receipts: OperationReceipts | undefined;
+  now: () => number;
+  elapsed: () => number;
+}): () => Promise<{ error: unknown } | null> {
+  return () => { throw new TypeError("not implemented"); };
 }
