@@ -80,7 +80,7 @@ function readingOf(read: RawRead): Exclude<ObserverReading, { kind: 'fault' }> {
   switch (read.kind) {
     case 'placeholder': return { kind: 'placeholder', preparedAt: read.preparedAt };
     case 'ledger': return { kind: 'live', facts: factsOf(read.ledger) };
-    default: return read;
+    case 'none': case 'setup': case 'torn': return read;
   }
 }
 const keepRaw = (read: RawRead): RawRead => read;
