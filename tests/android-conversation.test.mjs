@@ -70,6 +70,20 @@ const COMMANDS = [
   ['clear', ['shell', 'input', 'keyevent', 'KEYCODE_MOVE_END', ...Array(24).fill('KEYCODE_DEL')]],
   ...['127.0.0.1', '6767'].map(value => [`type ${value}`, ['shell', 'input', 'text', value]]),
 ];
+// Touchable bounds from the form above and the captured XML, independent of
+// the driver's coordinate calculation. Only the foreground responds to taps.
+const menu = [['menu-button', 32, 165, 147, 280]];
+const approval = [['plugin-execution-approval-allow', 551, 1810, 1017, 1925]];
+const stalled = [['android:id/aerr_wait', 70, 1332, 1010, 1458]];
+const targets = {
+  start: [['Direct connection', 0, 0, 11, 10]],
+  form: [['Host field', 0, 20, 10, 30], ['Port field', 0, 60, 10, 70], ['Connect', 0, 80, 10, 90]],
+  newChat: menu, conversation: menu,
+  drawer: [[ROW, 21, 496, 1059, 611]],
+  oldDrawer: [[OLD_ROW, 21, 892, 1059, 1007], ['sidebar-close', 944, 149, 1059, 265]],
+  sheet: approval, sheetBare: approval,
+  systemUiStalled: stalled, stalledOverSheet: stalled,
+};
 // A device that shows `device.screen` (a name in SCREENS, or a function that
 // gives one at each read) and names each command it is sent, with its time, in
 // `sent`. `device.on[name]` is what the command does: it may change the screen,
@@ -89,9 +103,12 @@ function setup({ expected = 'optional', row = ROW, afterConnect = 'conversation'
   const nameOf = (args) => {
     const known = COMMANDS.find(([, argv]) => isDeepStrictEqual(args, argv));
     if (known) return known[0];
-    const target = [...allNodes(uiTree(shown))].find(({ x, y }) => isDeepStrictEqual(args, ['shell', 'input', 'tap', String(x), String(y)]));
-    assert(target, `unexpected command: ${JSON.stringify(args)}`);
-    return `tap ${target.resourceId || target.desc || target.text}${target.cls === 'android.widget.EditText' ? ' field' : ''}`;
+    const [, , , x, y] = args;
+    assert.deepEqual(args, ['shell', 'input', 'tap', x, y]);
+    const target = targets[shown]?.find(([, left, top, right, bottom]) =>
+      left <= Number(x) && Number(x) < right && top <= Number(y) && Number(y) < bottom);
+    assert(target, `missed tap on ${shown}: ${x},${y}`);
+    return `tap ${target[0]}`;
   };
   const adb = async (args, { signal }) => {
     signal.throwIfAborted();
@@ -102,8 +119,8 @@ function setup({ expected = 'optional', row = ROW, afterConnect = 'conversation'
       const screen = typeof device.screen === 'function' ? device.screen() : device.screen;
       const read = saw(screen);
       if (!isDeepStrictEqual(read, history.at(-1))) history.push(read);
-      shown = SCREENS[screen];
-      return shown;
+      shown = screen;
+      return SCREENS[screen];
     }
     const name = nameOf(args);
     sent.push([timers.now(), name]);

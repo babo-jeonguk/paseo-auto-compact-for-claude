@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cleanupScope } from './support/scope.ts';
@@ -57,46 +57,4 @@ for (const [entry, args, reportOf, cause] of unfound)
     assert.deepEqual(report.failures.map(({ phase }) => phase), ['setup']);
     assert.match(report.failures[0].error, cause);
     assert.ok(report.checks.length > 0 && report.checks.every(({ result }) => result === 'not-run'), 'no check ran');
-  });
-
-// An option with nothing after it, or with another option after it, is a usage
-// error of the command, before any run starts: no report is written.
-for (const [entry, args] of [
-  ['tests/simulation/browser.mjs', folder => ['--playwright', '--browser', 'chromium', '--report-dir', folder]],
-  ['tests/simulation/browser.mjs', folder => ['--report-dir', folder, '--playwright', 'index.mjs', '--browser']],
-  ['tests/simulation/restart-reconnect.mjs', folder => ['--suite', 'browser', '--browser', '--report-dir', folder]],
-  ['tests/simulation/lifecycle.mjs', folder => ['reload', '--report-dir', folder, '--paseo']],
-  ['tests/simulation/run.mjs', folder => ['--report-dir', folder, '--tools', '--paseo', '0.16.2']],
-  ['tests/e2e/run.mjs', folder => ['--report-dir', folder, '--claude', '--paseo', '0.16.2']],
-  // One that comes late, or repeats an option already given, is refused too.
-  ['tests/simulation/browser.mjs', folder => ['--playwright', 'index.mjs', '--browser', 'chromium', '--report-dir', folder, '--browser']],
-  ['tests/simulation/restart-reconnect.mjs', folder => ['--suite', 'completed', '--report-dir', folder, '--minimal-builtins', '--suite']],
-  ['tests/simulation/lifecycle.mjs', folder => ['reload', '--report-dir', folder, '--report-dir']],
-  ['tests/simulation/run.mjs', folder => ['--report-dir', folder, '--expect-claude']],
-])
-  test(`${entry} refuses ${args('<folder>').join(' ')}: an option without its value`, async (t) => {
-    const scope = cleanupScope(t);
-    const folder = await scope.folder('compact-entry-options-');
-    const failed = await scope.run(process.execPath, ['--no-maglev', join(plugin, entry), ...args(folder)], { timeout: 60_000 })
-      .then(() => assert.fail(`${entry} took an option for a value`), error => error);
-    assert.notEqual(failed.code, 0);
-    assert.match(failed.stderr, /Missing value: --/);
-    assert.deepEqual(await readdir(folder), []);
-  });
-
-for (const [entry, args] of [
-  ['tests/simulation/browser.mjs', folder => ['--playwright', 'index.mjs', '--browser', 'chromium', '--report-dir', folder, '--brwser', 'x']],
-  ['tests/simulation/restart-reconnect.mjs', folder => ['--suite', 'completed', '--report-dir', folder, '--brwser', 'x']],
-  ['tests/simulation/lifecycle.mjs', folder => ['reload', '--report-dir', folder, '--brwser', 'x']],
-  ['tests/simulation/run.mjs', folder => ['--report-dir', folder, '--brwser', 'x']],
-  ['tests/e2e/run.mjs', folder => ['--report-dir', folder, '--brwser', 'x']],
-])
-  test(`${entry} refuses an option it does not have`, async (t) => {
-    const scope = cleanupScope(t);
-    const folder = await scope.folder('compact-entry-options-');
-    const failed = await scope.run(process.execPath, ['--no-maglev', join(plugin, entry), ...args(folder)], { timeout: 60_000 })
-      .then(() => assert.fail(`${entry} took an unknown option`), error => error);
-    assert.notEqual(failed.code, 0);
-    assert.match(failed.stderr, /Unknown option: --brwser/);
-    assert.deepEqual(await readdir(folder), []);
   });

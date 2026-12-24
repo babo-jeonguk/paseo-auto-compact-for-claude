@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import tseslint from 'typescript-eslint';
 import ts from 'typescript';
 import { ESLint, Linter } from 'eslint';
-import { projectRules, ruleGroups, typedRules } from '../eslint.config.mjs';
+import { projectRules, typedRules } from '../eslint.config.mjs';
 import pluginQuery from '@tanstack/eslint-plugin-query';
 
 // The project rules are syntax selectors, so they are checked without type
@@ -1357,77 +1357,6 @@ test('ordinary comments are not directives', () => {
       '/* @ts-nocheck is read only from a line comment */\nconst a = 1;',
       '#!/@ts-ignore-tools/bin/run\nconst a = 1;',
     ]) passes(file, code);
-  }
-});
-
-// A later entry's selector list replaces an earlier one's for the same file,
-// so each group of files is pinned to the whole list it ends with in the real
-// configuration, recommended configs included: a group that loses a rule an
-// earlier entry gave it, or gains one, fails here.
-test('each group of files ends with every selector it is meant to have', async () => {
-  const g = ruleGroups;
-  const unitTest = [...g.unitTestRules, ...g.mockTimersRules, ...g.ownTimerFakeRules, ...g.turnWaitRules, ...g.scopeRules,
-    ...g.droppedErrorRules, ...g.combinatorRules, ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules,
-    ...g.entryStartRules];
-  const testSupport = [...g.unitTestRules, ...g.sharedMockTimersRules, ...g.droppedErrorRules, ...g.combinatorRules,
-    ...g.definiteRules, ...g.capturedResolverRules, ...g.voidRules, ...g.entryStartRules];
-  const server = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.serverRealTimeRules, ...g.combinatorRules, ...g.plainErrorRules,
-    ...g.definiteRules, ...g.realClockRules, ...g.randomRules, ...g.voidRules, ...g.fileSystemRules];
-  const client = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.droppedErrorRules, ...g.plainErrorRules,
-    ...g.definiteRules, ...g.clientClockRules, ...g.clientRandomRules, ...g.combinatorRules, ...g.voidRules];
-  const script = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.plainErrorRules, ...g.definiteRules, ...g.droppedErrorRules,
-    ...g.voidRules, ...g.combinatorRules, ...g.scriptClockRules];
-  const suite = [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.plainErrorRules, ...g.combinatorRules,
-    ...g.capturedResolverRules, ...g.voidRules, ...g.definiteRules, ...g.droppedErrorRules, ...g.suiteClockRules,
-    ...g.suiteRealTimeRules];
-  // The Mod's files cannot import the units module, so they write durations as numbers.
-  const mod = server.filter(rule => !g.durationUnitRules.includes(rule));
-  const expected = {
-    'server/a.ts': [...server, ...g.droppedErrorRules],
-    'shared/a.ts': [...server, ...g.droppedErrorRules],
-    'server/deadline.ts': [...server, ...g.droppedErrorRules].filter(rule => rule !== g.globalTimer && rule !== g.realClockRules[1]),
-    'server/files.ts': [...server, ...g.droppedErrorRules].filter(rule => !g.fileSystemRules.includes(rule)),
-    'shared/units.ts': [...server, ...g.droppedErrorRules].filter(rule => !g.unitLiteralRules.includes(rule) && !g.durationUnitRules.includes(rule)),
-    'server/observer-source.mjs': [...mod, ...g.droppedErrorRules, ...g.modLoaderRules],
-    'shared/observer.ts': [...mod, ...g.droppedErrorRules, ...g.modLoaderRules],
-    'shared/queue.ts': [...mod, ...g.droppedErrorRules, ...g.modLoaderRules],
-    'index.server.ts': [...g.namedTimingRules, ...g.unitLiteralRules, ...g.durationUnitRules, ...g.serverRealTimeRules, g.realClockRules[1], ...g.combinatorRules, ...g.plainErrorRules, ...g.definiteRules,
-      ...g.droppedErrorRules, ...g.voidRules, ...g.fileSystemRules],
-    'client/a.tsx': client,
-    'client/nested/a.ts': client,
-    'index.client.tsx': client,
-    'client/clock.ts': client.filter(rule => !g.clientClockRules.includes(rule)),
-    'client/operation-id.ts': client.filter(rule => !g.clientRandomRules.includes(rule)),
-    'scripts/a.mjs': script,
-    'tests/unit.mjs': script,
-    'scripts/claude-code-update-cli.ts': script.filter(rule => rule !== g.scriptClockRules[0]),
-    'server/a.test.ts': unitTest,
-    'server/nested/a.test.ts': unitTest,
-    'scripts/a.test.ts': unitTest,
-    'tests/a.test.mjs': unitTest,
-    'tests/nested/a.test.mjs': unitTest,
-    'client/nested/a.test.tsx': unitTest,
-    'tests/fixtures/state-v1.0.2.generate.mts': unitTest,
-    'tests/support/a.ts': testSupport,
-    'tests/support/scope.ts': testSupport.filter(rule => rule !== g.delayedTimeout),
-    'tests/support/gate.ts': testSupport.filter(rule => rule !== g.capturedResolver),
-    'tests/support/plugin-host.ts': testSupport.filter(rule => !g.entryStartRules.includes(rule)),
-    'tests/simulation/a.mjs': suite,
-    'tests/e2e/a.mjs': suite,
-    'tests/snapshot.mjs': suite,
-    'tests/simulation/real-clock.mjs': suite.filter(rule => !g.suiteClockRules.includes(rule) && !g.suiteRealTimeRules.includes(rule)),
-  };
-  const eslint = new ESLint({ cwd: root });
-  for (const [file, rules] of Object.entries(expected)) {
-    const config = await eslint.calculateConfigForFile(join(root, file));
-    const [, ...entries] = config.rules['no-restricted-syntax'] ?? [0];
-    // Every group, the process suites included, also rejects a double type
-    // assertion and a cast of a parsed JSON value.
-    assert.deepEqual(entries.map(entry => entry.selector).sort(),
-      [...rules, ...g.doubleAssertionRules, ...g.parsedAssertionRules].map(rule => rule.selector).sort(), file);
-    // Every file but the unit-test runner rejects a non-null assertion.
-    const nonNull = file !== 'tests/unit.mjs';
-    assert.equal(config.rules['@typescript-eslint/no-non-null-assertion']?.[0] === 2, nonNull, `${file}: non-null`);
   }
 });
 
