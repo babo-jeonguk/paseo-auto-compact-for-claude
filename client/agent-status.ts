@@ -1,7 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { AgentChanges } from "./discovery";
+import { sessionKey } from "./query-keys";
 import type { ClientReport } from "./report";
-import { sessionKey } from "./session-state";
 import { refetchChanged } from "./state-events";
 
 export function bindAgentStatus(

@@ -5,14 +5,6 @@ import { HOUR_MS, MINUTE_MS, SECOND_MS } from "../shared/units";
 import { countdownUnitMs, nextRenderAt, STATUS_FRESH_MS } from "./cadence";
 import { formatTokenThreshold } from "./format";
 
-export const sessionKey = (hostId: string, agentId: string) =>
-  ["auto-compact", hostId, "session", agentId] as const;
-
-// Under the session key, so reading a conversation's status again also reads
-// the operation its controls track.
-export const operationKey = (hostId: string, agentId: string, operationId: string | null) =>
-  [...sessionKey(hostId, agentId), "operation", operationId] as const;
-
 // The kind is the presentation's structure: decisions read it, never the label
 // or the pill. The pill is the short form Paseo's composer shows, where a label
 // is cut off at 160px; the controls keep the full label as their title.

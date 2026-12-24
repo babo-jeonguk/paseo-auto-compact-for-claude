@@ -17,8 +17,9 @@ import { operationRowStatus, operationPending, compactRpc, operationRpc, session
 import { compactSettings } from "../shared/settings";
 import { hostDisconnected } from "../shared/host";
 import { tokenLabel } from "./format";
+import { operationKey, sessionKey } from "./query-keys";
 import { commandFailureText, commandNotice, compactCompletionNotice, compactOutcomeNotice,
-  compactReasonText, compactReplyOutcome, controlsModel, conversationStatus, operationKey, sessionKey,
+  compactReasonText, compactReplyOutcome, controlsModel, conversationStatus,
   type StatusMemory } from "./session-state";
 import { compactSubmissions } from "./compact-submission";
 import { sessionFailures, sessionPollDelay } from "./cadence";

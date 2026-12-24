@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { settingsListQuery } from "../client/settings-list.ts";
 import { changedQueries, refetchChanged } from "../client/state-events.ts";
-import { listKey } from "../client/format.ts";
+import { listKey } from "../client/query-keys.ts";
 import { SESSION_POLL_MS } from "../client/cadence.ts";
 import { stateChangedSubscription } from "../shared/rpc.ts";
 import { cleanupScope } from "./support/scope.ts";

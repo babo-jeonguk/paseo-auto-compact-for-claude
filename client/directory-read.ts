@@ -1,4 +1,7 @@
-import type { DiscoveredAgent } from "./discovery";
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+
+type Paseo = PluginClientContext["paseo"];
+export type DiscoveredAgent = NonNullable<ReturnType<ReturnType<Paseo["agents"]["ref"]>["current"]>>;
 
 type Entries = Iterable<{ readonly agent: DiscoveredAgent }>;
 

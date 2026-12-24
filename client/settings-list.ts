@@ -2,7 +2,7 @@ import type { UseQueryOptions } from "@tanstack/react-query";
 import type { z } from "zod";
 import { listRpc } from "../shared/rpc";
 import { listPollDelay } from "./cadence";
-import { listKey } from "./format";
+import { listKey } from "./query-keys";
 
 type ListResult = z.output<typeof listRpc.output>;
 

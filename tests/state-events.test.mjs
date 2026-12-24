@@ -7,8 +7,7 @@ import { assertSame } from "./support/same.ts";
 import { waitAll } from '../server/group.ts';
 import { cleanupScope } from "./support/scope.ts";
 import { gate, held } from "./support/gate.ts";
-import { listKey } from "../client/format.ts";
-import { operationKey, sessionKey } from "../client/session-state.ts";
+import { listKey, operationKey, sessionKey } from "../client/query-keys.ts";
 import { stateChangedSubscription } from "../shared/rpc.ts";
 
 const event = agentId => stateChangedSubscription.event.parse({ agentId, revision: 1 });
@@ -20,13 +19,6 @@ test("a conversation's surface reads again what a change to it or to everything 
   assert.deepEqual(changedQueries(event(null), view), { queryKey: sessionKey("h", "a") });
   assert.deepEqual(changedQueries(event("a"), view), { queryKey: sessionKey("h", "a") });
   assert.equal(changedQueries(event("b"), view), null);
-});
-
-test("reading a conversation's status again also reads the operation it tracks, and no other conversation's", () => {
-  const prefix = sessionKey("h", "a");
-  assert.deepEqual(operationKey("h", "a", "op").slice(0, prefix.length), [...prefix]);
-  assert.notDeepEqual(operationKey("h", "b", "op").slice(0, prefix.length), [...prefix]);
-  assert.notDeepEqual(sessionKey("h", "b").slice(0, prefix.length), [...prefix]);
 });
 
 test("the conversation list reads again for any change, without reading each conversation's status", () => {

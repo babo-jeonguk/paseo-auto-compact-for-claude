@@ -2,8 +2,7 @@ import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useSubscription } from "@getpaseo/plugin/client";
 import { stateChangedSubscription } from "../shared/rpc";
 import { waitAll } from "../shared/wait-all";
-import { listKey } from "./format";
-import { sessionKey } from "./session-state";
+import { listKey, sessionKey } from "./query-keys";
 import { useReport, type ClientReport } from "./report";
 
 export interface StateChangeEvent {

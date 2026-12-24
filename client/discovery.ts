@@ -4,7 +4,7 @@ import { compactionEligible } from "../shared/eligibility";
 import { createQueue } from "../shared/queue";
 import { directoryRefreshDelay, type DirectoryTrigger, type SessionSignals } from "./cadence";
 import type { ClockTimers } from "./clock";
-import { directoryRead, type DirectoryRead, type DirectorySelection } from "./directory-read";
+import { directoryRead, type DirectoryRead, type DirectorySelection, type DiscoveredAgent } from "./directory-read";
 import type { ClientReport } from "./report";
 
 type Paseo = PluginClientContext["paseo"];
@@ -13,7 +13,6 @@ type DirectorySubscription = NonNullable<AgentPage["subscription"]>;
 type DirectoryObserver = Parameters<DirectorySubscription["subscribe"]>[0];
 type DirectoryMessage = Parameters<DirectoryObserver["update"]>[0];
 type PaseoAgentUpdate = Extract<DirectoryMessage, { type: "agent_update" }>["payload"];
-export type DiscoveredAgent = NonNullable<ReturnType<ReturnType<Paseo["agents"]["ref"]>["current"]>>;
 type StatusListener = (lifetimes: readonly AbortSignal[]) => void;
 type StatusSubscription = { listener: StatusListener };
 export type AgentChanges = (agentId: string, listener: StatusListener) => () => void;
