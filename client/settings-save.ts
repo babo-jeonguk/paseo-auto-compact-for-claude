@@ -11,16 +11,16 @@ export interface ReadySettings {
 export type NumberKey = "threshold" | "idleMinutes";
 // The open number field, which shows its own saving and refusal. A switch has
 // neither: Paseo shows a refused save's error on the screen.
-export interface NumberEditor {
+interface NumberEditor {
   setSaving(on: boolean): void;
-  setEditing(on: boolean): void;
+  setEditing(on: false): void;
   setError(message: string): void;
 }
-export type SettingChange =
+type SettingChange =
   | { key: "enabled"; value: boolean }
   | { key: "provider"; id: string; label: string; value: boolean }
   | { key: NumberKey; value: number; label: string; editor: NumberEditor };
-export interface SuccessToast {
+interface SuccessToast {
   show(message: string, options: { variant: "success" }): void;
 }
 

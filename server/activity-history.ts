@@ -49,7 +49,7 @@ export function automaticHistory(state: State, agent: Activity): string | undefi
 
 // Jobs keep the fields v1.0.2 reads, so a rollback neither replays an attempted
 // reservation nor blocks a retry of one that sent nothing. The scheduler applies
-// this to every state it writes; nothing else writes these job fields.
+// this to every state it writes.
 export function syncJobs(state: State) {
   for (const job of state.jobs) {
     const operation = job.operationId ? state.operations.find(entry => entry.id === job.operationId) : undefined;

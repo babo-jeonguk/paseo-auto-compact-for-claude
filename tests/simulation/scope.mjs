@@ -508,7 +508,7 @@ export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drai
       root = await mkdtemp(join(tmpdir(), prefix));
       return root;
     },
-    takeNativeSlot: acquire => slotScope.use("native slot", () => acquire(clock), release => release()),
+    async takeNativeSlot(acquire) { await slotScope.use("native slot", () => acquire(clock), release => release()); },
   };
   const rootScope = new Scope(run, remains);
   const slotScope = new Scope(run, remains);
@@ -575,7 +575,11 @@ export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drai
     failures.push({ phase: "leak", error: leak });
     remains();
   }
-  if (!mayRemain && works.open().length === 0) await slotScope.release(failure => failures.push(failure));
+  if (!mayRemain && works.open().length === 0) {
+    await slotScope.release(failure => failures.push(failure));
+    // A return that outlasted its limit gets the drain every other release has.
+    await step("tracked", () => works.drain(drainMs));
+  }
   // A work still running may still need the root.
   if (root !== null && interrupted === null && failures.length === 0 && works.open().length === 0) {
     const removingRoot = root;
