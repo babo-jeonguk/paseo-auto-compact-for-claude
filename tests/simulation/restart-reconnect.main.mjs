@@ -67,7 +67,7 @@ const STALE_COUNTDOWN_MS = STATUS_FRESH_MS + SESSION_POLL_MS;
 // How long the page may take for one action or one element it waits for.
 const UI_MS = MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
-const extra = { version, suite, claude: null, chromium: null,
+const extra = { version: null, suite, claude: null, chromium: null,
   bundledPlugins: minimalBuiltins ? 'omitted by test-only loader; default bundled-plugin coexistence not tested' : 'stock defaults',
   model: 'synthetic loopback only', requests: [] };
 let fixture;
@@ -329,7 +329,8 @@ await runChecks({
     // version holds the plain package; the pinned tools hold an alias.
     // The browser and Playwright are only for a suite with the browser checks.
     if (run('browser')) await access(resolve(executablePath));
-    const cliPackage = resolveCli(tools, version, { prefer: 'plain' });
+    const cli = await resolveCli(tools, version, 'plain-first');
+    extra.version = cli.version;
     const binary = claudeIn(nativeTools);
     let chromium = null;
     if (run('browser')) {
@@ -342,7 +343,7 @@ await runChecks({
     extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: VERSION_MS, signal: scope.signal })).stdout.trim();
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    fixture = await startFixture({ scope, root: temp, install, cliPackage, appVersion: version, binary, model, reportDir,
+    fixture = await startFixture({ scope, root: temp, install, cliPackage: cli.cliPackage, appVersion: cli.version, binary, model, reportDir,
       webUi: true, readyTimeoutMs: DAEMON_READY_MS,
       daemonEnv: minimalBuiltins ? { NODE_OPTIONS: `--experimental-loader=${pathToFileURL(join(here, 'minimal-builtins-loader.mjs')).href}` } : {},
       recoverySettings: { resumeOnStartup: true, resumePrompt: 'RESTART_RECOVERY: reply without tools.' } });

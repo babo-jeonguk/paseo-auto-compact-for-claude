@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { readFile, access } from 'node:fs/promises';
+import { access } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { diagnoseConversations } from './check-conversations.mjs';
@@ -57,9 +57,9 @@ await runChecks({
     requireMatch('platform', process.platform, expected, 'run this using that OS\'s Node executable');
     await scope.run.takeNativeSlot(acquireNativeSlot);
     const requireTools = createRequire(join(tools, 'package.json'));
-    let cliPackage;
+    let cli;
     try {
-      cliPackage = resolveCli(requireTools, paseoRequested);
+      cli = await resolveCli(requireTools, paseoRequested);
     } catch (error) {
       if (!(error instanceof ToolsAbsent)) throw error;
       // Only the pinned tools folder installs itself, and only through the npm
@@ -69,10 +69,9 @@ await runChecks({
       console.log('Installing pinned simulation tools (first run)...');
       await runCommand(scope.run, 'npm ci', process.execPath, [npm, 'ci', '--prefix', here, '--ignore-scripts', '--no-audit', '--no-fund'],
         { signal: scope.signal, timeout: TOOLS_INSTALL_MS });
-      cliPackage = resolveCli(requireTools, paseoRequested);
+      cli = await resolveCli(requireTools, paseoRequested);
     }
-    extra.paseo = JSON.parse(await readFile(cliPackage, 'utf8')).version;
-    assert.equal(extra.paseo, paseoRequested, 'Resolved Paseo version does not match the requested version');
+    extra.paseo = cli.version;
     let binary = value('--claude', process.env.SIMULATION_CLAUDE_BINARY);
     if (!binary) binary = claudeIn(requireTools);
     binary = resolve(binary); await access(binary);
@@ -81,7 +80,7 @@ await runChecks({
     console.log(`Native ${process.platform}/${process.arch}; Node ${process.version}; Paseo ${extra.paseo}; Claude ${extra.claude}`);
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    const fixture = await startFixture({ scope, root: temp, install, cliPackage, appVersion: extra.paseo,
+    const fixture = await startFixture({ scope, root: temp, install, cliPackage: cli.cliPackage, appVersion: cli.version,
       binary, model, reportDir, readyTimeoutMs: DAEMON_READY_MS });
     return { fixture, model, expectedReports: [] };
   },

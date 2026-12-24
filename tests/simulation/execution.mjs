@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -17,8 +18,8 @@ export class NativeSlotOwned extends Error {
   }
 }
 
-// The lane runs on another OS or another native Claude Code than the job asked
-// for; the report keeps which check failed and both values, not only the message.
+// The lane runs on another OS, Paseo CLI or native Claude Code than the job
+// asked for; the report keeps which check failed and both values, not only the message.
 export class PreflightMismatch extends Error {
   name = 'PreflightMismatch';
   constructor(check, found, expected, hint) {
@@ -82,30 +83,31 @@ export class ToolsAbsent extends Error {
 export const claudeIn = requireTools => join(dirname(requireTools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
   process.platform === 'win32' ? 'claude.exe' : 'claude');
 
-// The path of the `package.json` of the Paseo CLI for `version` in a tools
-// folder, through that folder's `require`. The pinned tools install each
-// release under an alias, and a folder made for one run holds the plain
-// package; `prefer` says which to look for first. A package that is not there
-// is the only failure that moves on to the other name; the plain package must
-// be the version asked for.
-export function resolveCli(requireTools, version, { prefer = 'alias' } = {}) {
-  const alias = paseoPackages.get(version);
-  const plain = '@getpaseo/cli/package.json';
-  const names = [...(alias ? [`${alias}/package.json`] : []), plain];
-  if (prefer === 'plain') names.reverse();
+// The Paseo CLI of `version` in a tools folder, through that folder's
+// `require`: the path of its `package.json` and the version read from it, which
+// is the one asked for. The pinned tools install each release under an alias,
+// and a folder made for one run holds the ordinary package; `names` says which
+// are looked for and in what order. A name that is not installed is the only
+// failure that moves on to the next: an installed CLI of another version is
+// refused, not passed over.
+export async function resolveCli(requireTools, version, names = 'alias-first') {
+  const alias = paseoPackages.get(version), plain = '@getpaseo/cli';
+  if (names === 'alias-only') assert(alias, `Paseo ${version} is not pinned in tests/simulation/paseo-versions.mjs`);
+  const candidates = names === 'alias-only' ? [alias] : names === 'plain-first' ? [plain, alias] : [alias, plain];
   const causes = [];
-  for (const name of names) {
-    let found;
+  for (const name of candidates.filter(candidate => candidate !== undefined)) {
+    let cliPackage;
     try {
-      found = requireTools.resolve(name);
+      cliPackage = requireTools.resolve(`${name}/package.json`);
     } catch (error) {
       // resolve() loads nothing, so this code can only mean the name is not installed.
       if (error.code !== 'MODULE_NOT_FOUND') throw error;
       causes.push(error);
       continue;
     }
-    if (name === plain) requireMatch('Paseo CLI', requireTools(found).version, version);
-    return found;
+    const installed = JSON.parse(await readFile(cliPackage, 'utf8')).version;
+    requireMatch('Paseo CLI', installed, version);
+    return { cliPackage, version: installed };
   }
   throw new ToolsAbsent(version, causes);
 }

@@ -3,7 +3,6 @@
 // Their check loop and report are the simulation's (tests/simulation/checks.mjs).
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { paseoPackages } from '../simulation/paseo-versions.mjs';
 import { listenLoopback } from '../simulation/scope.mjs';
 import { readOptions } from '../simulation/options.mjs';
 
@@ -26,14 +25,6 @@ export function parseOptions(script, defaults, required = []) {
   const read = name => given(name, options.get(name));
   for (const [name, hint] of required) assert(read(name), `Specify ${name} with ${hint} (see README.md)`);
   return read;
-}
-
-// The pinned simulation tools install each Paseo release under an alias; the simulation's
-// version map is the one list of them.
-export function cliPackagePath(tools, version) {
-  const alias = paseoPackages.get(version);
-  assert(alias, `Paseo ${version} is not pinned in tests/simulation/paseo-versions.mjs`);
-  return tools.resolve(`${alias}/package.json`);
 }
 
 // A proxy that refuses every request and lists each one in `blocked`: where

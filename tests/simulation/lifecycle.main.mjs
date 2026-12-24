@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { runChecks } from './checks.mjs';
-import { claudeIn } from './execution.mjs';
+import { claudeIn, resolveCli } from './execution.mjs';
 import { readOptions } from './options.mjs';
 import { notYetWritten, startFixture, waitFor } from './fixture.mjs';
 import { realClock } from './real-clock.mjs';
@@ -26,8 +26,7 @@ assert(new Set(['reload', 'automatic', 'cleanup']).has(scenario),
   'Usage: node --no-maglev tests/simulation/lifecycle.mjs <reload|automatic|cleanup>');
 const option = readOptions(process.argv.slice(3), { values: ['--paseo', '--report-dir'] });
 const version = option('--paseo', '0.16.2');
-const cliAlias = paseoPackages.get(version);
-assert(cliAlias, `Unsupported Paseo lifecycle version: ${version}`);
+assert(paseoPackages.has(version), `Unsupported Paseo lifecycle version: ${version}`);
 const reportDir = resolve(option('--report-dir', join(plugin, 'test-results', `lifecycle-${version}`, scenario)));
 // The run's clock: every wait and stamp of this run reads it.
 const clock = realClock;
@@ -47,7 +46,7 @@ const AUTOMATIC_MS = 100 * SECOND_MS;
 // fresh start on a loaded CI runner; every scenario takes the same limit.
 const DAEMON_READY_MS = 3 * MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
-const extra = { version, scenario, requests: [] };
+const extra = { version: null, scenario, requests: [] };
 const scheduled = (fixture, id) => waitFor(async () => { const row = await fixture.row(id); return row.status === 'scheduled' && row.dueAt ? row : null; }, 'scheduled', STEP_MS, fixture.waits);
 // Each check keeps what it saw at each step as its evidence.
 const checks = {
@@ -170,12 +169,13 @@ await runChecks({
   async setup(scope, { temp, install }) {
     // The tools are found here, inside the loop, so one that is missing is
     // this run's setup failure in its report.
-    const cliPackage = require.resolve(`${cliAlias}/package.json`);
+    const cli = await resolveCli(require, version, 'alias-only');
+    extra.version = cli.version;
     const binary = claudeIn(require);
     const marker = join(temp, 'cleanup');
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    const fixture = await startFixture({ scope, root: temp, install, cliPackage, appVersion: version, binary, model, reportDir, readyTimeoutMs: DAEMON_READY_MS,
+    const fixture = await startFixture({ scope, root: temp, install, cliPackage: cli.cliPackage, appVersion: cli.version, binary, model, reportDir, readyTimeoutMs: DAEMON_READY_MS,
       daemonEnv: scenario !== 'cleanup' ? {} : { NODE_OPTIONS: `--experimental-loader=${join(here, 'lifecycle-loader.mjs')}`, LIFECYCLE_CLEANUP_MARKER: marker } });
     await fixture.settings({ idleMinutes: 50 });
     return { fixture, model, marker };
