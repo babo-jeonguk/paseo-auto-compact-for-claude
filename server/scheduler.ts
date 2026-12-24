@@ -2,13 +2,14 @@ import { randomUUID } from "node:crypto";
 import { createLifetime, host, INSPECT_TIMEOUT_MS, local, mapped, pending, readWithin, SEND_DEADLINE_MS, Stopped,
   waitEnded, type Pending, type Timers } from "./deadline";
 import type { Settings } from "../shared/settings";
-import { knownBlockedReason, operationPending, operationRowStatus, SESSION_RESUME_REQUIRED, type Blocked,
+import { knownBlockedReason, operationPending, SESSION_RESUME_REQUIRED, type Blocked,
   type BlockedReason, type CommandResult, type CompactReason, type CompactResult, type CompactTarget, type Row } from "../shared/rpc";
 import { OBSERVER_FAULT, observerFaulted, targetOf, terminal, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
   type StoredOperation } from "./model";
 import { createObservedReplies, type ObservedTurn } from "./observed-replies";
-import { createOperationWorker, leftoverRetirement, recoverOperations, inputFingerprint, mayHaveSent,
-  publicOperation, sameActivity, syncJobs } from "./operations";
+import { createOperationWorker, existingResult, leftoverRetirement, recoverOperations, inputFingerprint,
+  publicOperation } from "./operations";
+import { automaticHistory, compactNowHistory, syncJobs } from "./activity-history";
 import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "./policy";
 import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
 import { afterActivity, afterInspection, createReservationSkips, type InspectionDisposition, type SkipRequest } from "./reservation-skips";
@@ -24,8 +25,6 @@ const stopOnly = (failure: unknown): boolean =>
 // What a collection that met failures ends with: the plugin's own stop when
 // that is all it met, else every failure, even beside a stop.
 const delivered = (failures: unknown[]): unknown => failures.every(stopOnly) ? new Stopped() : failureOf(failures);
-const jobTarget = (job: { sessionId?: string | null; activityKey?: string | null }): CompactTarget =>
-  ({ sessionId: job.sessionId ?? null, activityKey: job.activityKey ?? null });
 const UNAVAILABLE = "This conversation is unavailable for compaction";
 const POLICY_CHANGED = "Automation policy or idle delay changed before dispatch";
 const LATE_DURING_INSPECTION = "Delivery window passed during inspection";
@@ -562,7 +561,7 @@ export function createScheduler(options: {
       if (phaseBlock === "off") return null;
       if (
         !agent ||
-        !unchanged({ revision: candidate.revision, target: jobTarget(candidate) }, agent) ||
+        !unchanged({ revision: candidate.revision, target: targetOf(candidate) }, agent) ||
         phaseBlock === "ineligible"
       ) {
         return { candidate, outcome: { kind: "skipped",
@@ -623,9 +622,9 @@ export function createScheduler(options: {
             changed = true;
           } else if (!block) {
             // Automatic work never repeats an activity, even one whose attempt sent nothing.
-            const attempted = state.operations.find(entry => sameActivity(entry, outcome.agent));
+            const attempted = automaticHistory(state, outcome.agent);
             if (attempted) {
-              job.operationId = attempted.id;
+              job.operationId = attempted;
               changed = true;
             } else {
               const operation = newOperation(job, outcome.agent, "automatic", at, {
@@ -657,10 +656,6 @@ export function createScheduler(options: {
       if (reserved) await reconciled(connected);
     }));
   }
-  const existingResult = (operation: StoredOperation) => ({
-    status: operationRowStatus(operation), detail: operation.result?.message ?? "Compaction requested",
-    operationId: operation.id, operation: publicOperation(operation), code: "existing" as const,
-  });
   // Conversation controls remain available below the automatic token threshold.
   // Only the state read is queued: host reads and readiness checks run outside
   // the queue so one slow conversation cannot delay another's state changes.
@@ -797,9 +792,8 @@ export function createScheduler(options: {
       // slow inspection must not delay another conversation's state changes.
       const [config, agent] = await waitAll([settings(), refresh(agentId)]);
       type CompactAnswer = NonNullable<ReturnType<typeof storedAnswer>> |
-        { status: "blocked"; detail: string; reason: CompactReason; operationId: null; operation: null; code: "blocked" } |
-        { status: Job["status"]; detail: string; operationId: string | null;
-          operation: null; code: "existing" };
+        NonNullable<ReturnType<typeof compactNowHistory>> |
+        { status: "blocked"; detail: string; reason: CompactReason; operationId: null; operation: null; code: "blocked" };
       // A blocked answer names its reason and its detail together, one object
       // per condition.
       const blockedAnswer = (answer: { reason: CompactReason; detail: string }): CompactAnswer =>
@@ -824,19 +818,9 @@ export function createScheduler(options: {
         if (unidentified) return { result: blockedAnswer(unidentified) };
         // Then what already happened to that activity. History sends nothing, so
         // it is answered whatever the live state, such as a session that must
-        // resume first. An explicit request repeats only work that sent nothing.
-        const attempted = state.operations.find(entry => sameActivity(entry, agent) && mayHaveSent(entry));
-        if (attempted) return { result: existingResult(attempted) };
-        let job = state.jobs.find((job) => job.agentId === agentId);
-        // After its history expires, the job's attemptedAt still guards the activity.
-        if (
-          job?.attemptedAt !== undefined &&
-          !state.operations.some(entry => entry.id === job?.operationId) &&
-          sameActivity({ agentId: job.agentId, revision: job.revision, target: jobTarget(job) }, agent)
-        ) {
-          return { result: { status: job.status, detail: job.detail,
-            operationId: job.operationId ?? null, operation: null, code: "existing" as const } };
-        }
+        // resume first.
+        const history = compactNowHistory(state, agent);
+        if (history) return { result: history };
         // Last, whether sending may start now. An explicit request is independent
         // of automation switches, like the threshold.
         const refused = !config
@@ -850,7 +834,7 @@ export function createScheduler(options: {
           : null;
         if (refused) return { result: blockedAnswer(refused) };
         const at = now();
-        job = {
+        const job: Job = {
           agentId,
           revision,
           endedAt: at,

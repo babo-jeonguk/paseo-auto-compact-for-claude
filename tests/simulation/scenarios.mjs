@@ -4,6 +4,7 @@ import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promise
 import { join } from 'node:path';
 import { matchPluginReports, PLUGIN, stderrOf } from '../e2e/common.mjs';
 import { notYetWritten, pause, torn, waitFor } from './fixture.mjs';
+import { commandTrace, completedBoundaries as boundaries, nativeOutcome } from './native-compaction-evidence.mjs';
 import { connectionProxy } from './proxy.mjs';
 import { providerSwitching, timelineRewind } from './paseo-versions.mjs';
 import { DAY_MS, HOUR_MS, MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
@@ -41,38 +42,18 @@ const scheduled = (f, id, source) => waitFor(async () => {
   const row = await f.row(id);
   return row.status === 'scheduled' && row.dueAt && (!source || row.cache?.source === source) ? row : null;
 }, `scheduled reservation${source ? ` (${source})` : ''}`, STEP_MS, f.waits);
-const boundaries = rows => rows.filter(row => row.item.type === 'compaction' && row.item.status === 'completed');
 // Waits until Paseo has closed the conversation's turn. An operation can settle
 // before that, and a plugin stopped in between fails the turn's end hook, which
 // Paseo logs as the plugin's error.
 const turnClosed = (f, id) => waitFor(async () => (await f.row(id)).status !== 'busy', 'the /compact turn closed', STEP_MS, f.waits);
 // Waits for the plugin's outcome of `operationId`, then checks it against what
-// Claude and Paseo recorded themselves, read apart from the plugin: Claude's
-// receipt for that request, and a completed manual compaction boundary in the
-// /compact message's own turn. Both mean success; anything less never does.
-// The returned evidence says which way it went, for the caller to check, with
-// what one read of the timeline showed: how many completed compactions the
-// conversation has, and the trigger of each one in the command's own turn.
+// Claude and Paseo recorded themselves. Every caller dispatched the command.
 async function settledAgainstEvidence(f, id, operationId) {
   const operation = await waitFor(async () => {
     const current = (await f.rpc('operation', { operationId })).operation;
     return ['succeeded', 'failed', 'unknown'].includes(current?.state) ? current : null;
   }, 'settled compaction outcome', STEP_MS, f.waits);
-  // Every caller dispatched the command, so Claude recorded an outcome for it and Paseo one
-  // command row. The plugin pre-creates an empty receipt file, which is not a record.
-  const receipt = await f.receipt(id, operationId);
-  assert.equal(receipt.id, operationId, `Claude recorded the request: ${JSON.stringify(receipt)}`);
-  assert(['completed', 'failed', 'unknown'].includes(receipt.status), JSON.stringify(receipt));
-  const rows = await f.timeline(id);
-  const commands = rows.filter(row => row.item.type === 'user_message' && row.item.clientMessageId === operationId);
-  assert.equal(commands.length, 1, '/compact is sent exactly once');
-  const { turnId } = commands[0];
-  assert(turnId, 'the command row names its turn');
-  const turnTriggers = boundaries(rows).filter(row => row.turnId === turnId).map(row => row.item.trigger);
-  const evidence = { outcome: operation.state, native: receipt.status, boundary: turnTriggers.includes('manual'),
-    boundaries: boundaries(rows).length, turnTriggers };
-  assert.equal(operation.state === 'succeeded', receipt.status === 'completed' && evidence.boundary, JSON.stringify(evidence));
-  return { ...evidence, receipt };
+  return nativeOutcome(f, id, operationId, operation.state);
 }
 // Starts Compact now on a conversation whose reply is scheduled and holds
 // Claude's compaction request at the model; `next` holds the request after it.
@@ -401,12 +382,10 @@ export const scenarios = [
       const receipt = await f.receipt(id, operationId);
       assert.equal(receipt.id, operationId);
       assert.equal(receipt.status, 'completed');
-      const timeline = await f.timeline(id);
-      const command = timeline.find(entry => entry.item.type === 'user_message' && entry.item.clientMessageId === operationId);
-      assert(command?.turnId, 'operation ID must identify the compaction command turn');
-      const completed = boundaries(timeline);
+      const { commands, completed, onTurn } = commandTrace(await f.timeline(id), operationId);
+      assert(commands[0]?.turnId, 'operation ID must identify the compaction command turn');
       assert.equal(completed.length, 1);
-      assert.equal(completed[0].turnId, command.turnId);
+      assert.equal(onTurn.length, 1);
       await f.rpc('toggle', { agentId: id, enabled: false });
     },
   },
@@ -461,11 +440,10 @@ export const scenarios = [
         assert.equal(receipt.id, operationId);
         assert.equal(receipt.status, 'completed');
         const timeline = await f.timeline(id);
-        const command = timeline.find(entry => entry.item.type === 'user_message' && entry.item.clientMessageId === operationId);
-        assert(command?.turnId, 'the operation ID must identify its own compaction command turn');
-        const completed = boundaries(timeline);
+        const { commands, completed, onTurn } = commandTrace(timeline, operationId);
+        assert(commands[0]?.turnId, 'the operation ID must identify its own compaction command turn');
         assert.equal(completed.length, 1, 'only this conversation\'s compaction boundary may complete');
-        assert.equal(completed[0].turnId, command.turnId, 'the receipt and boundary must belong to the same command');
+        assert.equal(onTurn.length, 1, 'the receipt and boundary must belong to the same command');
         assert(!JSON.stringify(timeline).includes(otherOperationId),
           'another conversation\'s operation must not appear on this timeline');
         assert.equal((await f.refresh(id)).persistence.sessionId, sessionId,

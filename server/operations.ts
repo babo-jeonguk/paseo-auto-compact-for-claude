@@ -26,19 +26,13 @@ export function publicOperation(operation: StoredOperation): CompactOperation {
   return { id, agentId, revision, target, kind, state, createdAt, updatedAt, result };
 }
 
-export function sameActivity(operation: Pick<CompactOperation, "agentId" | "revision" | "target">, agent: {
-  agentId: string; revision: string | null; sessionId: string | null; activityKey?: string | null;
-}) {
-  if (operation.agentId !== agent.agentId) return false;
-  // Missing legacy identities are conservative: retain the old revision guard.
-  if (operation.target.sessionId && operation.target.sessionId !== agent.sessionId) return false;
-  return operation.target.activityKey && agent.activityKey
-    ? operation.target.activityKey === agent.activityKey
-    : operation.revision === agent.revision;
+export function existingResult(operation: StoredOperation) {
+  return {
+    status: operationRowStatus(operation), detail: operation.result?.message ?? "Compaction requested",
+    operationId: operation.id, operation: publicOperation(operation), code: "existing" as const,
+  };
 }
 
-// Only an expired request, or a failure without the persisted dispatch marker,
-// proves that nothing was sent. Legacy history never recorded the marker.
 // The plugin's settings could not be read before sending: a fault the worker
 // retries until the send deadline.
 export class SettingsUnavailable extends Error {
@@ -64,8 +58,6 @@ export function retryDelay(operationId: string, attempt: number): number {
     .readUInt32BE(0) % RETRY_JITTER_MS;
   return Math.min(RETRY_BASE_MS * 2 ** Math.max(0, attempt - 1) + jitter, MAX_RETRY_DELAY_MS);
 }
-export const mayHaveSent = (operation: StoredOperation) => operation.kind === "legacy" ||
-  !(operation.state === "expired" || (operation.state === "failed" && operation.evidence?.dispatchStartedAt === undefined));
 
 export function leftoverRetirement(request: LeftoverRequest, operation: StoredOperation | undefined): { sent: boolean } | null {
   // An operation no longer retained ended at least the retention period ago.
@@ -82,21 +74,6 @@ export function leftoverRetirement(request: LeftoverRequest, operation: StoredOp
   }
   // Finished: retired as the worker's release would, sent once the marker exists.
   return { sent: operation.evidence?.dispatchStartedAt !== undefined };
-}
-
-// Jobs keep the fields v1.0.2 reads, so a rollback neither replays an attempted
-// reservation nor blocks a retry of one that sent nothing. The scheduler applies
-// this to every state it writes; nothing else writes these job fields.
-export function syncJobs(state: State) {
-  for (const job of state.jobs) {
-    const operation = job.operationId ? state.operations.find(entry => entry.id === job.operationId) : undefined;
-    if (!operation) continue;
-    job.status = operationRowStatus(operation);
-    job.detail = operation.result?.message ?? "Compaction requested; waiting for completed compaction boundary";
-    if (mayHaveSent(operation)) job.attemptedAt ??= operation.createdAt;
-    else delete job.attemptedAt;
-  }
-  return state;
 }
 
 // Retries of a fault before the marker; the send deadline bounds how many.
