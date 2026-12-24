@@ -1,5 +1,4 @@
 import { MINUTE_MS, SECOND_MS } from "../shared/units";
-import type { StoredOperation } from "./model";
 
 // A wait that reached its limit. What that says depends on the wait: see the
 // three kinds below.
@@ -102,18 +101,10 @@ export const systemTimers: Timers = {
   now: elapsedNow,
 };
 
-// An operation stored without a send deadline, an older record, has already
-// passed it.
-export const sendByOf = (operation: Pick<StoredOperation, "sendBy">): number =>
-  operation.sendBy ?? 0;
-// The deadline that applies to the operation's current phase.
-export const deadlineOf = (operation: Pick<StoredOperation, "sendBy" | "evidence">) =>
-  operation.evidence?.dispatchStartedAt !== undefined
-    ? operation.evidence.dispatchStartedAt + OBSERVATION_MS
-    : sendByOf(operation);
-// No observation of work that must start sending by `sendBy` ends later than
-// this, so Claude may admit its compaction until then.
-export const observationEndBy = (sendBy: number) => sendBy + OBSERVATION_MS;
+// When an observation that starts at `startedAt` ends. No observation of work
+// ends later than the one its send deadline would start, so Claude may admit
+// its compaction until then.
+export const observationEndBy = (startedAt: number) => startedAt + OBSERVATION_MS;
 
 // One wait's deadline and stop: `deadline` or `stopped` settles it once, unless
 // it has already ended. `Infinity` arms no timer. A wait that starts after

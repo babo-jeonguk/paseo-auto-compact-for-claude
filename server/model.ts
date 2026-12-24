@@ -1,9 +1,9 @@
 import { join } from "node:path";
 import { z } from "zod";
-import { BLOCKED_REASONS, CompactOperationSchema, StatusSchema, type Blocked, type CompactReason, type CompactTarget,
-  type Row } from "../shared/rpc";
+import { BLOCKED_REASONS, CompactOperationSchema, operationRowStatus, StatusSchema, type Blocked, type CompactOperation,
+  type CompactReason, type CompactTarget, type Row } from "../shared/rpc";
 import type { CacheWindow } from './cache';
-import type { Pending } from "./deadline";
+import { observationEndBy, type Pending } from "./deadline";
 import type { ObserverReading } from './observer';
 
 export type Status = Row["status"];
@@ -242,6 +242,28 @@ export const StoredOperationSchema = CompactOperationSchema.extend({
   evidence: OperationEvidenceSchema.optional(),
 });
 export type StoredOperation = z.infer<typeof StoredOperationSchema>;
+// An operation stored without a send deadline, an older record, has already
+// passed it.
+export const sendByOf = (operation: Pick<StoredOperation, "sendBy">): number =>
+  operation.sendBy ?? 0;
+// The deadline that applies to the operation's current phase.
+export const deadlineOf = (operation: Pick<StoredOperation, "sendBy" | "evidence">): number =>
+  operation.evidence?.dispatchStartedAt !== undefined
+    ? observationEndBy(operation.evidence.dispatchStartedAt)
+    : sendByOf(operation);
+// What the operation RPC returns of a stored operation: the fields kept only
+// for the worker are left out.
+export function publicOperation(operation: StoredOperation): CompactOperation {
+  const { id, agentId, revision, target, kind, state, createdAt, updatedAt, result } = operation;
+  return { id, agentId, revision, target, kind, state, createdAt, updatedAt, result };
+}
+// The answer a repeated request gets for work already accepted.
+export function existingResult(operation: StoredOperation) {
+  return {
+    status: operationRowStatus(operation), detail: operation.result?.message ?? "Compaction requested",
+    operationId: operation.id, operation: publicOperation(operation), code: "existing" as const,
+  };
+}
 // Version 1 with additive fields: v1.0.2 drops what it does not know and keeps
 // working. Bump the version only for a change older readers would misread.
 export interface State {

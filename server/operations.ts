@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { operationRowStatus, operationPending, type CompactOperation, type CompactTarget } from "../shared/rpc";
-import { readable, refusalReason, samePreparation, unchanged, type AttemptEvidence, type CompactOutcome,
+import { operationPending, type CompactTarget } from "../shared/rpc";
+import { deadlineOf, readable, refusalReason, samePreparation, sendByOf, unchanged, type AttemptEvidence, type CompactOutcome,
   type ExecutionContext, type Gateway, type InspectionRead, type LeftoverRequest, type Observation,
   type State, type StateStore, type StoredOperation } from "./model";
 import type { Settings } from "../shared/settings";
-import { createLifetime, deadlineOf, INSPECT_TIMEOUT_MS, local, mapped, pending, readWithin,
-  sendByOf, Stopped, waitEnded, type Pending, type Timers } from "./deadline";
+import { createLifetime, INSPECT_TIMEOUT_MS, local, mapped, pending, readWithin, Stopped, waitEnded, type Pending,
+  type Timers } from "./deadline";
 import { waitAll } from "./group";
 import { createOperationFailures } from "./operation-failures";
 import { createOperationTransitions, expiredUnsent, inspectionRecord, MAX_RETRY_DELAY_MS, pendingRetryAt,
@@ -19,18 +19,6 @@ export function inputFingerprint(agentId: string, revision: string, target?: Com
   return createHash("sha256").update(JSON.stringify([
     "manual", agentId, revision, target ? [target.sessionId, target.activityKey] : null,
   ])).digest("hex");
-}
-
-export function publicOperation(operation: StoredOperation): CompactOperation {
-  const { id, agentId, revision, target, kind, state, createdAt, updatedAt, result } = operation;
-  return { id, agentId, revision, target, kind, state, createdAt, updatedAt, result };
-}
-
-export function existingResult(operation: StoredOperation) {
-  return {
-    status: operationRowStatus(operation), detail: operation.result?.message ?? "Compaction requested",
-    operationId: operation.id, operation: publicOperation(operation), code: "existing" as const,
-  };
 }
 
 // The plugin's settings could not be read before sending: a fault the worker

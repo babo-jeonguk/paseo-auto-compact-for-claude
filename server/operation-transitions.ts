@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { finishedState, operationPending, type CompactReason, type ResultCode } from "../shared/rpc";
 import { SECOND_MS } from "../shared/units";
-import { deadlineOf, sendByOf, Stopped } from "./deadline";
-import type { AttemptEvidence, CompactOutcome, OperationEvidence, Refusal, State, StoredOperation } from "./model";
+import { Stopped } from "./deadline";
+import { deadlineOf, sendByOf, type AttemptEvidence, type CompactOutcome, type OperationEvidence, type Refusal, type State,
+  type StoredOperation } from "./model";
 
 export type Ending = CompactOutcome | "expired";
 type RequestToPrepare = Pick<StoredOperation, "id" | "agentId" | "kind" | "revision" | "target" |

@@ -4,10 +4,10 @@ import { createLifetime, host, INSPECT_TIMEOUT_MS, local, mapped, pending, readW
 import type { Settings } from "../shared/settings";
 import { knownBlockedReason, operationPending, SESSION_RESUME_REQUIRED, type Blocked,
   type BlockedReason, type CommandResult, type CompactReason, type CompactResult, type CompactTarget, type Row } from "../shared/rpc";
-import { OBSERVER_FAULT, observerFaulted, targetOf, terminal, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
+import { existingResult, OBSERVER_FAULT, observerFaulted, publicOperation, targetOf, terminal, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
   type StoredOperation } from "./model";
 import { createObservedReplies, type ObservedTurn } from "./observed-replies";
-import { createOperationWorker, existingResult, leftoverRetirement, inputFingerprint, publicOperation } from "./operations";
+import { createOperationWorker, leftoverRetirement, inputFingerprint } from "./operations";
 import { recoverOperations } from "./operation-transitions";
 import { automaticHistory, compactNowHistory, syncJobs } from "./activity-history";
 import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "./policy";

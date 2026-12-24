@@ -1,10 +1,10 @@
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
 import type { GatewayPaseo } from "./host";
 import { createCommandView, pinnedCommand } from "./command-view";
-import { Refusal, readable, targetOf, unchanged, type AttemptEvidence, type CompactOutcome, type Gateway, type Observation, type DispatchGuard,
+import { deadlineOf, Refusal, readable, targetOf, unchanged, type AttemptEvidence, type CompactOutcome, type Gateway, type Observation, type DispatchGuard,
   type ExecutionContext, type LeftoverDecision, type StoredOperation } from "./model";
 import { claudeWorking, type createObserver, type ObserverReading } from "./observer";
-import { capped, CLEANUP_TIMEOUT_MS, deadlineOf, host, INSPECT_TIMEOUT_MS, LIVE_OBSERVATION_MS, local, LocalTimeout,
+import { capped, CLEANUP_TIMEOUT_MS, host, INSPECT_TIMEOUT_MS, LIVE_OBSERVATION_MS, local, LocalTimeout,
   mapped, MARKER_SAVE_TIMEOUT_MS, observationEndBy, pause, pending, readWithin, SEND_TIMEOUT_MS, staged, Stopped,
   waitEnded, waitWindow, watch, type Pending, type Step, type Timers } from "./deadline";
 import { compactionEligible } from "../shared/eligibility";
