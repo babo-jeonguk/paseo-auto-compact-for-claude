@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { lstat, mkdir, readFile, readdir, symlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { cleanupScope, type CleanupScope } from '../tests/support/scope';
@@ -11,8 +11,7 @@ import type { Files } from './files';
 import { ObserverFileFault } from './model';
 import { createReceiptFiles, RECEIPTS_DIRECTORY } from './receipt-files';
 
-const posix = process.platform !== 'win32';
-const folderLink = posix ? 'dir' : 'junction';
+const folderLink = process.platform === 'win32' ? 'junction' : 'dir';
 const CUTOFF = 1_000_000;
 const fileError = (code: string) => Object.assign(new Error(code), { code });
 // A conversation's folder name is a hash; here its one letter repeated.
@@ -37,13 +36,37 @@ async function fixture(scope: CleanupScope, wrap: (files: Files) => Files = file
 }
 const receipt = (id: string, changes: Record<string, unknown> = {}) => JSON.stringify({ id, launchId: 'launch',
   generation: 'generation', sessionId: 'native', revision: 1, status: 'completed', reason: null, observedAt: 1, ...changes });
+// The same files, each folder listed in reverse name order: an order of its own
+// that no sorting gives, so what a sweep did first shows.
+const nameOf = (entry: unknown) => typeof entry === 'object' && entry !== null && 'name' in entry ? String(entry.name) : String(entry);
+const listedBackwards = (files: Files): Files => ({ ...files, readdir: new Proxy(files.readdir, {
+  apply: async (readdir, _self, args) => {
+    const listed: unknown = await Reflect.apply(readdir, files, args);
+    assert.ok(Array.isArray(listed));
+    const entries: unknown[] = listed;
+    return entries.sort((left, right) => nameOf(right).localeCompare(nameOf(left)));
+  } }) });
+// The same files, with what each folder and file was asked to be made as.
+function madeWith(made: unknown[]) {
+  return (files: Files): Files => ({ ...files,
+    mkdir: new Proxy(files.mkdir, { apply: (mkdir, _self, args) => {
+      made.push(args);
+      const result: unknown = Reflect.apply(mkdir, files, args);
+      return result;
+    } }),
+    writeFile: (path, data, options) => {
+      made.push([path, data, options]);
+      return files.writeFile(path, data, options);
+    } });
+}
 const rejection = (work: Promise<unknown>) => work.then(() => null, (error: unknown) => error);
 
 test('an open gets the conversation\'s receipts folder, made private, and an existing one is kept', async (t) => {
-  const f = await fixture(cleanupScope(t));
+  const made: unknown[] = [];
+  const f = await fixture(cleanupScope(t), madeWith(made));
   const parent = f.conversationDirectory('a');
   assert.equal(await f.receipts.directoryForOpen(parent), f.directory('a'));
-  if (posix) assert.equal((await lstat(f.directory('a'))).mode & 0o777, 0o700);
+  assert.deepEqual(made, [[f.directory('a'), { recursive: true, mode: 0o700 }]]);
   await f.save('a', 'kept.json', receipt('kept'));
   assert.equal(await f.receipts.directoryForOpen(parent), f.directory('a'));
   assert.deepEqual(await readdir(f.directory('a')), ['kept.json']);
@@ -72,16 +95,14 @@ test('a file where a folder belongs fails the open with the file system\'s own e
 });
 
 test('a receipt is reserved once under its encoded name, and evidence already there is kept', async (t) => {
-  const f = await fixture(cleanupScope(t));
+  const made: unknown[] = [];
+  const f = await fixture(cleanupScope(t), madeWith(made));
   const parent = f.conversationDirectory('a'), id = 'folder/50%';
   await f.receipts.reserve(parent, id);
   assert.deepEqual(await readdir(f.directory('a')), ['folder%2F50%25.json']);
   const path = join(f.directory('a'), 'folder%2F50%25.json');
   assert.equal(await readFile(path, 'utf8'), '{}');
-  if (posix) {
-    assert.equal((await lstat(path)).mode & 0o777, 0o600);
-    assert.equal((await lstat(f.directory('a'))).mode & 0o777, 0o700);
-  }
+  assert.deepEqual(made, [[f.directory('a'), { recursive: true, mode: 0o700 }], [path, '{}', { mode: 0o600, flag: 'wx' }]]);
   await writeFile(path, receipt(id));
   await f.receipts.reserve(parent, id);
   assert.equal(await readFile(path, 'utf8'), receipt(id));
@@ -132,6 +153,7 @@ test('a removal takes the one receipt, needs none to be there, and never follows
   await writeFile(target, 'valuable');
   await symlink(target, join(f.directory('a'), 'linked.json'));
   await f.receipts.remove('a', 'linked');
+  assert.deepEqual(await readdir(f.directory('a')), ['other.json']);
   assert.equal(await readFile(target, 'utf8'), 'valuable');
   await writeFile(f.conversationDirectory('b'), 'not a folder');
   await assert.rejects(f.receipts.remove('b', 'one'),
@@ -179,27 +201,31 @@ test('a sweep never reads a retained receipt, and leaves alone what is not a rec
   assert.equal(await readFile(foreign, 'utf8'), receipt('gone'));
 });
 
-test('a sweep goes on past what it cannot read or remove, and then delivers each failure', async (t) => {
-  const busy = fileError('EBUSY');
-  const f = await fixture(cleanupScope(t), files => ({ ...files, rm: (path, options) =>
-    String(path).endsWith('busy.json') ? Promise.reject(busy) : files.rm(path, options) }));
-  const damaged = await f.save('a', 'damaged.json', receipt('damaged', { revision: 'one' }));
-  await f.save('a', 'gone.json', receipt('gone'));
+test('a sweep goes on past what it cannot check, list, read or remove, and delivers each failure in the order met', async (t) => {
+  const busy = fileError('EBUSY'), unlisted = fileError('EACCES');
+  const f = await fixture(cleanupScope(t), files => {
+    const listed = listedBackwards(files);
+    return { ...listed,
+      readdir: new Proxy(listed.readdir, { apply: (readdir, _self, args) => {
+        const result: unknown = String(args[0]) === f.directory('c') ? Promise.reject(unlisted) : Reflect.apply(readdir, listed, args);
+        return result;
+      } }),
+      rm: (path, options) => String(path).endsWith('busy.json') ? Promise.reject(busy) : files.rm(path, options) };
+  });
+  await mkdir(f.conversationDirectory('d'), { recursive: true });
+  await writeFile(f.directory('d'), 'not a folder');
+  await f.save('c', 'kept.json', receipt('kept'));
   await f.save('b', 'busy.json', receipt('busy'));
-  await f.save('b', 'gone.json', receipt('gone'));
-  await mkdir(f.conversationDirectory('c'), { recursive: true });
-  await writeFile(f.directory('c'), 'not a folder');
-  const delivered = failuresOf(await rejection(f.receipts.sweep([], CUTOFF)));
-  // The folders are listed in no fixed order.
-  const rank = ([, failure]: readonly [unknown, unknown]) =>
-    failure === busy ? 1 : failure instanceof ObserverFileFault && failure.path === damaged ? 0 : 2;
-  assertSame(delivered.sort((left, right) => rank(left) - rank(right)), [
-    [null, anInstanceOf(ObserverFileFault, { path: damaged, cause: anInstanceOf(z.ZodError) })],
+  await f.save('b', 'a-gone.json', receipt('a-gone'));
+  const damaged = await f.save('a', 'damaged.json', receipt('damaged', { revision: 'one' }));
+  await f.save('a', 'a-gone.json', receipt('a-gone'));
+  assertSame(failuresOf(await rejection(f.receipts.sweep([], CUTOFF))), [
+    [null, anInstanceOf(ObserverFileFault, { path: f.directory('d'), code: 'not_a_directory' })],
+    [null, unlisted],
     [null, busy],
-    [null, anInstanceOf(ObserverFileFault, { path: f.directory('c'), code: 'not_a_directory' })],
+    [null, anInstanceOf(ObserverFileFault, { path: damaged, cause: anInstanceOf(z.ZodError) })],
   ]);
-  assert.deepEqual(await readdir(f.directory('a')), ['damaged.json']);
-  assert.deepEqual(await readdir(f.directory('b')), ['busy.json']);
+  assert.deepEqual([await readdir(f.directory('b')), await readdir(f.directory('a'))], [['busy.json'], ['damaged.json']]);
 });
 
 test('a sweep with no observers folder does nothing, and one that cannot be listed fails at once', async (t) => {
@@ -210,29 +236,24 @@ test('a sweep with no observers folder does nothing, and one that cannot be list
   await assert.rejects(f.receipts.sweep([], CUTOFF), sameAs(failure));
 });
 
-test('one sweep removes a hundred receipts over all conversations, and still delivers the failures it met', async (t) => {
-  const named = (entry: unknown) => typeof entry === 'object' && entry !== null && 'name' in entry ? String(entry.name) : String(entry);
-  const f = await fixture(cleanupScope(t), files => ({ ...files,
-    // Listed by name, so which folder comes first is known.
-    readdir: new Proxy(files.readdir, { apply: async (readdir, _self, args) => {
-      const listed: unknown = await Reflect.apply(readdir, files, args);
-      assert.ok(Array.isArray(listed));
-      const entries: unknown[] = listed;
-      return entries.sort((left, right) => named(left).localeCompare(named(right)));
-    } }),
+test('one sweep removes a hundred receipts over all conversations as they are listed, and still delivers the failures it met', async (t) => {
+  const f = await fixture(cleanupScope(t), files => ({ ...listedBackwards(files),
     // A file already gone is no removal of this sweep.
-    rm: (path, options) => String(path).endsWith('a-00.json') ? Promise.reject(fileError('ENOENT')) : files.rm(path, options) }));
-  for (const agentId of ['a', 'b'])
-    for (let index = 0; index < 60; index++) {
-      const id = `${agentId}-${String(index).padStart(2, '0')}`;
-      await f.save(agentId, `${id}.json`, receipt(id));
-    }
-  await f.save('c', 'c-00.json', receipt('c-00'));
-  const damaged = await f.save('a', 'damaged.json', receipt('damaged', { revision: 'one' }));
-  assertSame(failuresOf(await rejection(f.receipts.sweep([], CUTOFF))), [[null, anInstanceOf(ObserverFileFault, { path: damaged })]]);
-  assert.deepEqual((await readdir(f.directory('a'))).sort(), ['a-00.json', 'damaged.json']);
-  assert.equal((await readdir(f.directory('b'))).length, 19, '59 went from the first folder and 41 from this one');
-  assert.deepEqual(await readdir(f.directory('c')), ['c-00.json'], 'nothing past the hundredth');
-  assertSame(failuresOf(await rejection(f.receipts.sweep([], CUTOFF))), [[null, anInstanceOf(ObserverFileFault, { path: damaged })]]);
-  assert.deepEqual([await readdir(f.directory('b')), await readdir(f.directory('c'))], [[], []], 'the next sweep goes on');
+    rm: (path, options) => String(path).endsWith('c-59.json') ? Promise.reject(fileError('ENOENT')) : files.rm(path, options) }));
+  const names = (agentId: string, count: number) =>
+    Array.from({ length: count }, (_, index) => `${agentId}-${String(index).padStart(2, '0')}`);
+  for (const [agentId, count] of [['a', 1], ['b', 60], ['c', 60]] as const)
+    for (const id of names(agentId, count)) await f.save(agentId, `${id}.json`, receipt(id));
+  const damaged = await f.save('c', 'damaged.json', receipt('damaged', { revision: 'one' }));
+  const left = async () => {
+    const all = [];
+    for (const agentId of ['a', 'b', 'c']) all.push(...(await readdir(f.directory(agentId))).sort());
+    return all;
+  };
+  const failure = [[null, anInstanceOf(ObserverFileFault, { path: damaged })]];
+  assertSame(failuresOf(await rejection(f.receipts.sweep([], CUTOFF))), failure);
+  // 59 went from the first folder listed, 41 from the end of the next, and none after the hundredth.
+  assert.deepEqual(await left(), [...names('a', 1), ...names('b', 19), 'c-59', 'damaged'].map(name => `${name}.json`));
+  assertSame(failuresOf(await rejection(f.receipts.sweep([], CUTOFF))), failure);
+  assert.deepEqual(await left(), ['c-59.json', 'damaged.json'], 'the next sweep goes on');
 });

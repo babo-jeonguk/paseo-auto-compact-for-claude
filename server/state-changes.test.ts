@@ -188,6 +188,8 @@ test("a conversation known to only one side, or only to one collection, is named
   assert.deepEqual(changedConversations(mixed, empty), ["a", "b", "c", "d"]);
   assert.deepEqual(changedConversations(mixed, { ...mixed, disabled: ["b", "d"] }), [], "the switch is membership, not order");
   assert.deepEqual(changedConversations(mixed, { ...mixed, disabled: ["d", "b", "d"] }), []);
+  assert.deepEqual(changedConversations(empty, state({ disabled: ["a", "B"], jobs: [], operations: [] })), ["B", "a"],
+    "in the order of their characters, on every machine");
 });
 
 test("every stored reservation of a conversation counts, in its own order", () => {
@@ -209,6 +211,11 @@ test("the order operations are stored in is not a change, and a comparison leave
   assert.deepEqual(changedConversations(before, after), []);
   assert.deepEqual([before, after], copies);
   assert.deepEqual(changedConversations(before, state({ operations: [other, { ...early, state: "failed" }, late] })), ["a"]);
+  // Also when the whole list is one conversation's.
+  const sole = state({ operations: [late, early] }), sorted = state({ operations: [early, late] });
+  const wholes = structuredClone([sole, sorted]);
+  assert.deepEqual([changedConversations(sole, sorted), changedConversations(sorted, sole)], [[], []]);
+  assert.deepEqual([sole, sorted], wholes);
   // Each call reads the states as they are then.
   after.operations = [early, late, { ...other, state: "failed" }];
   assert.deepEqual(changedConversations(before, after), ["b"]);
@@ -227,8 +234,9 @@ test("the order a record's fields are written in is not a change", () => {
   const after = state({ jobs: before.jobs.map(reversed), operations: before.operations.map(reversed) });
   assert.notEqual(JSON.stringify(after), JSON.stringify(before));
   assert.deepEqual(changedConversations(before, after), []);
+  const moved = after.operations.map(entry => ({ ...entry, target: { ...entry.target, activityKey: "k2" } }));
+  assert.deepEqual(changedConversations(before, { ...after, operations: moved }), ["a"], "a field inside a record still counts");
 });
-
 
 test("a push that fails while the subscription is open ends it with one fixed message, and the cause is logged", async (t) => {
   for (const when of ["throws at once", "rejects later"] as const) {

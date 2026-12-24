@@ -26,7 +26,6 @@ type Receipt = z.output<typeof ReceiptSchema>;
 
 // At most this many removals per pass; the next pass goes on.
 const SWEEP_REMOVAL_LIMIT = 100;
-const receiptReadOptions = { inPlace: true, placeholder: true };
 
 // The receipt files of every conversation under `observers`. `parent` is a
 // conversation's own folder. What a receipt proves is its reader's decision.
@@ -39,6 +38,7 @@ export function createReceiptFiles(options: {
   const receiptName = (id: string) => encodeURIComponent(id) + '.json';
   const receiptPath = (agentId: string, id: string) =>
     join(conversationDirectory(agentId), RECEIPTS_DIRECTORY, receiptName(id));
+  const readAt = (path: string) => readObserverFile(files, path, ReceiptSchema, { inPlace: true, placeholder: true });
   async function receiptDirectory(parent: string) {
     // Never traverse a linked agent/receipt directory during cleanup.
     for (const path of [observers, parent, join(parent, RECEIPTS_DIRECTORY)]) {
@@ -79,8 +79,7 @@ export function createReceiptFiles(options: {
         .catch(error => { if (filesystemErrorCode(error) !== 'EEXIST') throw error; });
     },
     async read(parent: string, id: string): Promise<Receipt | null> {
-      const file = await readObserverFile(files, join(parent, RECEIPTS_DIRECTORY, receiptName(id)), ReceiptSchema,
-        receiptReadOptions);
+      const file = await readAt(join(parent, RECEIPTS_DIRECTORY, receiptName(id)));
       return file.kind === 'value' ? file.value : null;
     },
     async remove(agentId: string, operationId: string): Promise<void> {
@@ -115,7 +114,7 @@ export function createReceiptFiles(options: {
           const path = join(directory, name);
           if (protectedFiles.has(path)) continue;
           let receipt;
-          try { receipt = await readObserverFile(files, path, ReceiptSchema, receiptReadOptions); }
+          try { receipt = await readAt(path); }
           catch (error) { failures.push(error); continue; }
           // A placeholder, torn or misnamed receipt has only its file's time.
           const timestamp = receipt.kind === 'value' && receiptName(receipt.value.id) === name

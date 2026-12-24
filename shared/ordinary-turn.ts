@@ -19,7 +19,10 @@ const ordinaryTurnClearEvidence = (ledger: TurnLedger): void => {
 
 // An ordinary turn's accounting on one ledger: its ID, its last main model
 // request, and the follow-ups waiting in it and taken by a later step. The
-// hooks order the clock, the policy, the saves and the request itself.
+// hooks order the clock, the policy, the saves and the request itself: a step
+// is `requested` once its time and policy are read, `sending` after the save
+// that follows, and `returned` only with an answer. What `completed` gives is
+// called once the end time is read, or with null when it could not be.
 export function createOrdinaryTurn(ledger: TurnLedger): {
   submitted(e: { text: string; turnId?: string; wait?: boolean; origin?: { kind?: string } }): boolean;
   started(e: { turnId: string; agentId?: string; text: string }): void;
@@ -39,6 +42,9 @@ export function createOrdinaryTurn(ledger: TurnLedger): {
   // Keep that evidence ephemeral until a successful completion commits it.
   let pendingCurrentTurnInputs = 0;
   let absorbedCurrentTurnInputs = 0;
+  const activate = (turnId: string) => {
+    if (!ledger.activeTurns.includes(turnId)) ledger.activeTurns.push(turnId);
+  };
 
   return {
     submitted(e) {
@@ -69,11 +75,11 @@ export function createOrdinaryTurn(ledger: TurnLedger): {
         // into one main turn. Child turns and /compact do not consume that batch.
         ledger.pendingInputs = 0;
       }
-      if (!ledger.activeTurns.includes(e.turnId)) ledger.activeTurns.push(e.turnId);
+      activate(e.turnId);
     },
     step(e) {
       const main = e.agentId === undefined;
-      if (!ledger.activeTurns.includes(e.turnId)) ledger.activeTurns.push(e.turnId);
+      activate(e.turnId);
       if (main && e.turnId === ordinaryTurnId) {
         absorbedCurrentTurnInputs += pendingCurrentTurnInputs;
         pendingCurrentTurnInputs = 0;

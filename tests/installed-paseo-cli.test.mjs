@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { PreflightMismatch, ToolsAbsent, resolveCli } from './simulation/execution.mjs';
 import { paseoPackages } from './simulation/paseo-versions.mjs';
-import { anInstanceOf, sameAs } from './support/same.ts';
+import { anInstanceOf, assertSame, sameAs } from './support/same.ts';
 import { cleanupScope } from './support/scope.ts';
 
 const VERSION = '0.16.2';
@@ -14,7 +14,10 @@ const PLAIN = '@getpaseo/cli';
 const UNPINNED = '0.16.999';
 
 // A tools folder of its own that holds the packages in `installed`, each
-// name's `package.json` fields (its version alone when a string).
+// name's `package.json` fields (its version alone when a string). `misses` is
+// every lookup in it that failed, as [name, error]. Node also looks in folders
+// above and in those the environment names, so a name this folder does not hold
+// must not be found at all.
 async function toolsWith(t, installed) {
   const folder = await realpath(await cleanupScope(t).folder('compact-tools-'));
   await writeFile(join(folder, 'package.json'), '{}');
@@ -23,9 +26,15 @@ async function toolsWith(t, installed) {
     await mkdir(join(manifest(name), '..'), { recursive: true });
     await writeFile(manifest(name), JSON.stringify(typeof fields === 'string' ? { name, version: fields } : { name, ...fields }));
   }
-  return { tools: createRequire(join(folder, 'package.json')), manifest };
+  const tools = createRequire(join(folder, 'package.json'));
+  for (const name of [ALIAS, PLAIN].filter(name => !(name in installed)))
+    assert.throws(() => tools.resolve(`${name}/package.json`), { code: 'MODULE_NOT_FOUND' }, `${name} is installed outside the test's folder`);
+  const misses = [];
+  const resolve = (path) => {
+    try { return tools.resolve(path); } catch (error) { misses.push([path, error]); throw error; }
+  };
+  return { tools: { resolve }, manifest, misses };
 }
-const notInstalled = anInstanceOf(Error, { code: 'MODULE_NOT_FOUND' });
 
 test('each order takes the first name installed, and gives its path with the version read from it', async (t) => {
   const both = await toolsWith(t, { [ALIAS]: VERSION, [PLAIN]: VERSION });
@@ -39,13 +48,14 @@ test('each order takes the first name installed, and gives its path with the ver
 });
 
 test('a folder without the CLI says so, with one failed lookup for each name it tried', async (t) => {
-  const empty = await toolsWith(t, {});
-  for (const names of ['alias-first', 'plain-first'])
-    await assert.rejects(resolveCli(empty.tools, VERSION, names),
-      sameAs(anInstanceOf(ToolsAbsent, { version: VERSION, causes: [notInstalled, notInstalled] })), names);
-  const plainOnly = await toolsWith(t, { [PLAIN]: VERSION });
-  await assert.rejects(resolveCli(plainOnly.tools, VERSION, 'alias-only'),
-    sameAs(anInstanceOf(ToolsAbsent, { version: VERSION, causes: [notInstalled] })), 'the ordinary package is no pinned tool');
+  // The last also shows that the ordinary package is no pinned tool.
+  for (const [installed, names, tried] of [[{}, 'alias-first', [ALIAS, PLAIN]], [{}, 'plain-first', [PLAIN, ALIAS]],
+    [{ [PLAIN]: VERSION }, 'alias-only', [ALIAS]]]) {
+    const { tools, misses } = await toolsWith(t, installed);
+    const failure = await resolveCli(tools, VERSION, names).then(() => null, error => error);
+    assert.deepEqual(misses.map(([path]) => path), tried.map(name => `${name}/package.json`), names);
+    assertSame(failure, anInstanceOf(ToolsAbsent, { version: VERSION, causes: misses.map(([, error]) => error) }), names);
+  }
 });
 
 test('an installed CLI of another version is refused, even when the other name holds the right one', async (t) => {

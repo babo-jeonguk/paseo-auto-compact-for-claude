@@ -236,15 +236,34 @@ test('a model switch is activity, a discard is not, and neither forgets the inpu
   }
 });
 
-test('two ledgers are accounted for apart, and work begun on one ends on it', () => {
-  const old = accounting(), current = accounting();
-  old.turns.started({ turnId: 'main', text: 'hello' });
-  const step = old.turns.step({ turnId: 'main' });
-  step.requested(100, POLICY);
-  step.sending();
-  current.turns.started({ turnId: 'main', text: 'hello' });
-  step.returned({ usage: { model: 'opus' } });
-  old.turns.completed(answered('main'))(900);
-  assert.equal(old.ledger.ordinaryEndedAt, 900);
-  assert.deepEqual(current.ledger, ledgerOf({ revision: 1, activeTurns: ['main'] }));
+test('an end time that cannot be read ends the turn, and leaves nothing of an earlier idle start', () => {
+  const { ledger, turns } = accounting();
+  turns.started({ turnId: 'first', text: 'hello' });
+  turns.completed(answered('first'))(900);
+  // Claude starts this one itself, so no input cleared the first one's idle start.
+  turns.started({ turnId: 'second', text: 'hello' });
+  assert.deepEqual([ledger.ordinaryEndedAt, ledger.ordinaryRevision], [900, 1]);
+  turns.completed(answered('second'))(null);
+  assert.deepEqual([ledger.ordinaryEndedAt, ledger.ordinaryRevision], [null, null]);
+  assert.equal(turns.completed(answered('second')), null);
+});
+
+test('work begun on one ledger ends on it, though another was made meanwhile', () => {
+  for (const endedAt of [900, null]) {
+    const old = accounting({ ordinaryEndedAt: 5, ordinaryRevision: 0 });
+    old.turns.started({ turnId: 'main', text: 'hello' });
+    const step = old.turns.step({ turnId: 'main' });
+    step.requested(100, POLICY);
+    step.sending();
+    const finish = old.turns.completed(answered('main'));
+    const idle = { ordinaryEndedAt: 7, ordinaryRevision: 7, revision: 7 };
+    const current = accounting(idle);
+    current.turns.started({ turnId: 'main', text: 'hello' });
+    step.returned({ usage: { model: 'opus' } });
+    finish(endedAt);
+    assert.deepEqual(old.ledger, ledgerOf({ revision: 1, cacheRequest: { startedAt: 100, model: 'opus', policy: POLICY },
+      ordinaryEndedAt: endedAt, ordinaryRevision: endedAt === null ? null : 1 }));
+    assert.deepEqual(current.ledger, ledgerOf({ ...idle, revision: 8, activeTurns: ['main'] }));
+    assert.equal(typeof current.turns.completed(answered('main')), 'function', 'its own turn is still the ordinary one');
+  }
 });
