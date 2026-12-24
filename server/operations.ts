@@ -1,17 +1,19 @@
-import { createHash, randomUUID } from "node:crypto";
-import { finishedState, operationRowStatus, operationPending, type CompactOperation, type CompactReason,
-  type CompactTarget, type ResultCode } from "../shared/rpc";
-import { Refusal, readable, refusalReason, samePreparation, unchanged, type AttemptEvidence, type CompactOutcome,
+import { createHash } from "node:crypto";
+import { operationRowStatus, operationPending, type CompactOperation, type CompactTarget } from "../shared/rpc";
+import { readable, refusalReason, samePreparation, unchanged, type AttemptEvidence, type CompactOutcome,
   type ExecutionContext, type Gateway, type InspectionRead, type LeftoverRequest, type Observation,
-  type OperationEvidence, type State, type StateStore, type StoredOperation } from "./model";
+  type State, type StateStore, type StoredOperation } from "./model";
 import type { Settings } from "../shared/settings";
-import { SECOND_MS } from "../shared/units";
 import { createLifetime, deadlineOf, INSPECT_TIMEOUT_MS, local, mapped, pending, readWithin,
   sendByOf, Stopped, waitEnded, type Pending, type Timers } from "./deadline";
 import { waitAll } from "./group";
 import { createOperationFailures } from "./operation-failures";
+import { createOperationTransitions, expiredUnsent, inspectionRecord, MAX_RETRY_DELAY_MS, pendingRetryAt,
+  type Ending } from "./operation-transitions";
 import { automaticBlock } from "./policy";
 import { operationSubject, type Reporter } from "./report";
+
+export { OwnershipExpired, recoverOperations, retryDelay } from "./operation-transitions";
 
 export function inputFingerprint(agentId: string, revision: string, target?: CompactTarget) {
   // Preserve omitted legacy target as part of caller intent. Never re-fingerprint
@@ -39,25 +41,6 @@ export class SettingsUnavailable extends Error {
   override readonly name = "SettingsUnavailable";
   constructor() { super("Compact settings could not be read"); }
 }
-// A checkpoint from a worker that no longer holds `operationId`, or whose
-// phase deadline has passed: its evidence is not saved.
-export class OwnershipExpired extends Error {
-  override readonly name = "OwnershipExpired";
-  readonly operationId: string;
-  constructor(operationId: string) {
-    super("Compaction worker ownership expired");
-    this.operationId = operationId;
-  }
-}
-// The backoff before a request's next attempt, by the attempt that failed. Its
-// jitter is read from the request and attempt, so one request's retry is the
-// same every time, while requests whose faults began together do not all retry
-// at once.
-export function retryDelay(operationId: string, attempt: number): number {
-  const jitter = createHash("sha256").update(`${operationId}:${attempt}`).digest()
-    .readUInt32BE(0) % RETRY_JITTER_MS;
-  return Math.min(RETRY_BASE_MS * 2 ** Math.max(0, attempt - 1) + jitter, MAX_RETRY_DELAY_MS);
-}
 
 export function leftoverRetirement(request: LeftoverRequest, operation: StoredOperation | undefined): { sent: boolean } | null {
   // An operation no longer retained ended at least the retention period ago.
@@ -76,47 +59,6 @@ export function leftoverRetirement(request: LeftoverRequest, operation: StoredOp
   return { sent: operation.evidence?.dispatchStartedAt !== undefined };
 }
 
-// Retries of a fault before the marker; the send deadline bounds how many.
-const MAX_RETRY_DELAY_MS = 30 * SECOND_MS;
-// The first retry waits a second, doubling with each attempt.
-const RETRY_BASE_MS = SECOND_MS;
-// Spreads requests whose faults began together, such as several conversations
-// after one outage, by up to half a second, as the random value did.
-const RETRY_JITTER_MS = 500;
-
-type Ending = CompactOutcome | "expired";
-function resultOf(ending: Ending, dispatched: boolean): { code: ResultCode; message: string; reason: CompactReason } {
-  if (ending === "expired")
-    return { code: "expired_before_dispatch", message: "Compaction request expired before dispatch", reason: "expired" };
-  const code = ending.status === "completed" ? "completed" : ending.status === "unknown" ? "unknown"
-    : dispatched ? "failed_after_dispatch" : "failed_before_dispatch";
-  return { code, message: ending.detail, reason: ending.reason };
-}
-const stateOf = (ending: Ending): StoredOperation["state"] =>
-  finishedState(ending === "expired" ? "expired" : ending.status);
-
-export function recoverOperations(state: State, now: number) {
-  for (const operation of state.operations) {
-    if (!operationPending(operation)) continue;
-    operation.state = operation.evidence?.dispatchStartedAt !== undefined ? "observing" : "requested";
-    delete operation.owner;
-    operation.updatedAt = now;
-  }
-}
-
-// A record's evidence with what an attempt found: the stored evidence, then the
-// attempt's, with invalidation either already holds. The dispatch marker's
-// time is never what an attempt brings: the stored one is kept, or its
-// absence, and only dispatch's own transaction ever sets it.
-function merge(stored: StoredOperation["evidence"], incoming: AttemptEvidence): OperationEvidence {
-  const merged: OperationEvidence = { ...stored, ...incoming,
-    invalidated: !!stored?.invalidated || !!incoming.invalidated };
-  if (incoming.boundary === false && incoming.turnId === undefined) delete merged.turnId;
-  if (stored?.dispatchStartedAt === undefined) delete merged.dispatchStartedAt;
-  else merged.dispatchStartedAt = stored.dispatchStartedAt;
-  return merged;
-}
-
 // This module owns execution/recovery; the scheduler supplies its one state
 // transaction queue, so claims, checkpoints and completions of concurrent
 // conversations cannot race.
@@ -130,7 +72,7 @@ export function createOperationWorker(options: {
   reporter: Reporter;
 }) {
   const { store, gateway, settings, now, timers } = options;
-  const owner = randomUUID();
+  const transitions = createOperationTransitions(now);
   // A failure about one request names that operation; one about this worker's
   // shared work (its lifetime, a retry pass, the scan of pending work) names
   // "operations". A stopped worker's run can still meet a fault of work it
@@ -183,28 +125,11 @@ export function createOperationWorker(options: {
   // One retry wake-up per operation: another conversation's fault cannot cancel
   // or delay this operation's retry.
   const retries = new Map<string, unknown>();
-  // Pending work this worker claimed and still holds.
-  const held = (operation: StoredOperation | undefined): operation is StoredOperation =>
-    !!operation && operationPending(operation) && operation.owner === owner;
-  function settle(operation: StoredOperation, ending: Ending) {
-    operation.state = stateOf(ending);
-    operation.result = resultOf(ending, operation.evidence?.dispatchStartedAt !== undefined);
-    operation.updatedAt = now();
-    delete operation.owner;
-  }
-  // Sending must start by sendBy, and automatic work within its delivery window.
-  const expiredUnsent = (operation: StoredOperation, at: number) =>
-    at >= sendByOf(operation) || at > (operation.deliveryExpiresAt ?? Infinity);
   // `owner` takes a failure of the terminal write that outlived its wait, and
   // `fault` a failure of the release, both the run's.
   async function finish(id: string, ending: Ending, owner: (error: unknown) => void, fault: (error: unknown) => void) {
     outcomes.set(id, ending);
-    const finished = await update(state => {
-      const operation = state.operations.find(entry => entry.id === id);
-      if (held(operation)) settle(operation, ending);
-      else if (!operation || operationPending(operation)) return null;
-      return structuredClone(operation);
-    }, owner);
+    const finished = await update(state => transitions.finish(state, id, ending), owner);
     outcomes.delete(id);
     found.delete(id);
     failures.terminalWriteReturned(id, finished && ending === "expired" ? "expired" : "forget");
@@ -251,7 +176,7 @@ export function createOperationWorker(options: {
     await waitAll(started);
   }
   async function run(candidate: StoredOperation, connected: boolean) {
-    let claimed: StoredOperation | undefined;
+    let claimed = false;
     const subject = operationSubject(candidate.id);
     const reportError = (error: unknown) => options.reporter.report(subject, error);
     const runFailures = failures.attempt(candidate.id);
@@ -263,8 +188,7 @@ export function createOperationWorker(options: {
     // Claimed marked work and a live attempt that ended unknown at its deadline
     // both settle through here.
     async function reconcileMarked(stored: StoredOperation) {
-      const attempt = found.get(stored.id);
-      const operation = attempt ? { ...stored, evidence: merge(stored.evidence, attempt) } : stored;
+      const operation = inspectionRecord(stored, found.get(stored.id));
       const last = now() >= deadlineOf(operation);
       let result: CompactOutcome | null = null;
       const inspect = gateway.inspect;
@@ -292,8 +216,9 @@ export function createOperationWorker(options: {
     }
     try {
       {
-        const at = now(), due = candidate.nextAttemptAt ?? 0;
-        if (!outcomes.has(candidate.id) && at < due && at < deadlineOf(candidate)) {
+        const at = now();
+        const due = pendingRetryAt(candidate, outcomes.has(candidate.id), at);
+        if (due !== null) {
           // The saved record says when the retry is due, also when no wake-up
           // was armed for it: its save may have landed without this worker
           // knowing, or an earlier instance may have written it.
@@ -303,32 +228,15 @@ export function createOperationWorker(options: {
         // Expiry and retained local outcomes can progress even before host attach.
         if (!connected && !outcomes.has(candidate.id) && !candidate.evidence?.boundary && at < deadlineOf(candidate)) return;
       }
-      // Startup recovery clears owners, so a claim only ever replaces an earlier
-      // worker of this process; that worker's later checkpoints then fail.
-      const operation = await update(state => {
-        const current = state.operations.find(entry => entry.id === candidate.id);
-        if (!current) return null;
-        if (!operationPending(current)) return outcomes.has(current.id) ? structuredClone(current) : null;
-        const at = now();
-        // A snapshot read before a fault must not skip the wait that fault wrote.
-        if (!outcomes.has(current.id) && at < (current.nextAttemptAt ?? 0) &&
-            at < deadlineOf(current)) return null;
-        current.owner = owner;
-        current.updatedAt = at;
-        if (current.evidence?.dispatchStartedAt === undefined && !outcomes.has(current.id)) {
-          current.state = "dispatching";
-          current.attempt = (current.attempt ?? 0) + 1;
-        }
-        return structuredClone(current);
-      }, late);
-      if (!operation) return;
-      claimed = operation;
-      const remembered = outcomes.get(operation.id);
-      if (remembered) return await finishRun(operation.id, remembered);
-      if (operation.evidence?.dispatchStartedAt !== undefined) {
-        await reconcileMarked(operation);
+      const claim = await update(state => transitions.claim(state, candidate.id, outcomes.get(candidate.id)), late);
+      if (claim.kind === "none") return;
+      claimed = true;
+      if (claim.kind === "finish") return await finishRun(candidate.id, claim.ending);
+      if (claim.kind === "inspect") {
+        await reconcileMarked(claim.record);
         return;
       }
+      const operation = claim.request;
       // Sending must start by this time; observation then has its own deadline.
       const sendBy = sendByOf(operation);
       const at = now();
@@ -376,17 +284,7 @@ export function createOperationWorker(options: {
       let observeUntil: number | null = null;
       const checkpoint = async (evidence: AttemptEvidence) => {
           found.set(operation.id, evidence);
-          await update(state => {
-            const current = state.operations.find(entry => entry.id === operation.id);
-            const at = now();
-            // The time fence protects unsent work only: once marked, holding
-            // the request is enough to save a revocation or final verification.
-            if (!held(current) ||
-                (current.evidence?.dispatchStartedAt === undefined && at >= sendByOf(current)))
-              throw new OwnershipExpired(operation.id);
-            current.evidence = merge(current.evidence, evidence);
-            current.updatedAt = at;
-          }, late);
+          await update(state => transitions.checkpoint(state, operation.id, evidence), late);
       };
       const execution = {
         id: operation.id, sendBy: sendBy,
@@ -397,24 +295,9 @@ export function createOperationWorker(options: {
         fault: late,
         cleanupFault: reportError,
         checkpoint,
-        // The dispatch marker's one owner: admitted and stamped in one
-        // transaction, from the one time that transaction reads.
-        // The attempt is then current until the marked record's own deadline,
-        // the one recovery and reconciliation also use.
         dispatch: async (evidence: AttemptEvidence, abandoned: AbortSignal) => {
-          observeUntil = await update(state => {
-            if (abandoned.aborted) throw new Stopped();
-            const current = state.operations.find(entry => entry.id === operation.id);
-            const at = now();
-            if (!held(current) || current.evidence?.dispatchStartedAt !== undefined || at >= deadlineOf(current))
-              throw new OwnershipExpired(operation.id);
-            current.evidence = { ...merge(current.evidence, evidence), dispatchStartedAt: at };
-            current.state = "observing";
-            // Retry timing belongs to unsent work.
-            delete current.nextAttemptAt;
-            current.updatedAt = at;
-            return deadlineOf(current);
-          }, late);
+          observeUntil = await update(state =>
+            transitions.mark(state, operation.id, evidence, abandoned), late);
           return observeUntil;
         },
       };
@@ -439,43 +322,29 @@ export function createOperationWorker(options: {
       // written during this run is not ours to expire, and is never resent.
       const caught = runFailures.caught(error);
       const refusal = caught.refusal;
-      if (!claimed || outcomes.has(claimed.id)) return caught.conclude("report");
-      const id = claimed.id;
+      if (!claimed || outcomes.has(candidate.id)) return caught.conclude("report");
+      const id = candidate.id;
       // A refusal among the causes is the classification itself.
-      let next: "not-classified" | Refusal | "expired" | number;
+      let next: ReturnType<typeof transitions.afterFault>;
       try {
-        next = await update(state => {
-          const current = state.operations.find(entry => entry.id === id);
-          if (!held(current) || current.evidence?.dispatchStartedAt !== undefined) return "not-classified" as const;
-          if (refusal) return refusal;
-          const at = now();
-          if (expiredUnsent(current, at)) return "expired" as const;
-          // Never wait past the send deadline. Once this is saved, the wake-up
-          // is armed for what is left until the saved time, at once if it has
-          // passed, and the periodic pass checks the saved time again.
-          const delay = Math.min(retryDelay(current.id, current.attempt ?? 1), sendByOf(current) - at);
-          current.state = "requested";
-          current.nextAttemptAt = at + delay;
-          delete current.owner;
-          current.updatedAt = at;
-          return current.nextAttemptAt;
-        }, late);
+        next = await update(state => transitions.afterFault(state, id, refusal), late);
       } catch (writeError) {
         // The classification is not known to be saved, so nothing carries the
         // run's cause on. If it did land, the next pass arms its wake-up.
         reportError(writeError);
         return caught.conclude("report");
       }
-      if (next === "not-classified") return caught.conclude("report");
+      if (next.kind === "not-classified") return caught.conclude("report");
       try {
-        if (next instanceof Refusal) {
+        if (next.kind === "refused") {
           caught.conclude("refused");
-          return await finishRun(id, { status: "failed", reason: refusalReason(next.code), detail: next.message });
+          return await finishRun(id, { status: "failed", reason: refusalReason(next.refusal.code),
+            detail: next.refusal.message });
         }
         caught.conclude("carry");
-        if (next === "expired") return await finishRun(id, "expired");
+        if (next.kind === "expired") return await finishRun(id, "expired");
         // This operation wakes itself for its retry; other conversations keep running.
-        armRetry(id, next);
+        armRetry(id, next.at);
       } catch (writeError) { reportError(writeError); }
     } finally {
       runFailures.end();

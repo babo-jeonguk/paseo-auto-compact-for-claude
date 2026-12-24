@@ -11,7 +11,7 @@ import { createOperationWorker, existingResult, leftoverRetirement, recoverOpera
   publicOperation } from "./operations";
 import { automaticHistory, compactNowHistory, syncJobs } from "./activity-history";
 import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "./policy";
-import { HISTORY_RETENTION_MS, HISTORY_SWEEP_INTERVAL_MS, pruneOperationHistory, type OperationReceipts } from "./retention";
+import { createHistorySweep, HISTORY_SWEEP_INTERVAL_MS, type OperationReceipts } from "./retention";
 import { afterActivity, afterInspection, createReservationSkips, type InspectionDisposition, type SkipRequest } from "./reservation-skips";
 import { createGroup, failureOf, waitAll } from "./group";
 import { createQueue } from "../shared/queue";
@@ -122,10 +122,8 @@ export function createScheduler(options: {
       reportAs("cleanup")),
     sweep: (retained, cutoff) => wait(begin(() => receiptFiles.sweep(retained, cutoff)), reportAs("cleanup")),
   };
+  const sweepHistory = createHistorySweep({ store, receipts, now, elapsed });
   const queue = createQueue();
-  // The history sweep's next run, in elapsed time: a wall-clock step moves it
-  // neither way.
-  let nextCleanupAt = -Infinity;
   // Launch pruning has its own hourly clock in elapsed time: it runs outside
   // the state queue, and a failure is reported without bringing the next
   // pruning forward.
@@ -335,25 +333,8 @@ export function createScheduler(options: {
     return store.read();
   }
   async function cleanup() {
-    if (!receipts) return;
-    const sweepAt = elapsed();
-    if (sweepAt < nextCleanupAt) return;
-    // Retention is measured on the wall clock, which the stored times use.
-    const at = now();
-    const failures: unknown[] = [];
-    try {
-      const state = await store.read();
-      const result = await pruneOperationHistory(state, at, receipts);
-      // A history save that fails still delivers the removals already collected.
-      failures.push(...result.failed);
-      if (result.changed) await store.write(state);
-      // Only sweep orphans after the authoritative state commit succeeds.
-      await receipts.sweep(state.operations, at - HISTORY_RETENTION_MS);
-      nextCleanupAt = result.backlog ? -Infinity : sweepAt + HISTORY_SWEEP_INTERVAL_MS;
-    } catch (error) { failures.push(error); }
-    // One pass's failures are one report; a thrown failure above leaves the
-    // next pass due, so the removals it could not save are retried.
-    if (failures.length) report("cleanup", failureOf(failures));
+    const result = await sweepHistory();
+    if (result) report("cleanup", result.error);
   }
   // The worker bounds its own reads on its own lifetime, so it reads the
   // settings directly rather than through the scheduler's bound.

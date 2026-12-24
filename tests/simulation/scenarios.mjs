@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { matchPluginReports, PLUGIN, stderrOf } from '../e2e/common.mjs';
+import { useConversations } from './check-conversations.mjs';
 import { notYetWritten, pause, torn, waitFor } from './fixture.mjs';
 import { commandTrace, completedBoundaries as boundaries, nativeOutcome } from './native-compaction-evidence.mjs';
 import { connectionProxy } from './proxy.mjs';
@@ -229,6 +230,7 @@ export const scenarios = [
   {
     name: '50-minute automatic delay is preserved; manual compaction works below the token threshold',
     async run({ fixture: f, id, baseline }) {
+      useConversations(id);
       await f.settings({ idleMinutes: 50 });
       const row = await scheduled(f, id);
       // The default delay is 55 minutes; 50 moves the due time 5 minutes earlier.
@@ -254,6 +256,7 @@ export const scenarios = [
   {
     name: 'global, provider and conversation switches control automation independently',
     async run({ fixture: f, id }) {
+      useConversations(id);
       await f.settings({ enabled: false });
       assert.equal((await f.row(id)).status, 'disabled');
       await f.settings({ enabled: true, disabledProviders: ['claude'] });
@@ -268,6 +271,7 @@ export const scenarios = [
   {
     name: 'Skip and Undo keep the same deadline; new input cancels the previous reservation',
     async run({ fixture: f, model, id }) {
+      useConversations(id);
       const row = await scheduled(f, id);
       assert.equal((await f.rpc('skip', { agentId: id, revision: row.revision })).changed, true);
       const skipped = await f.row(id);
@@ -288,6 +292,7 @@ export const scenarios = [
   {
     name: 'real automatic timer compacts once in the same native session without a manual RPC',
     async run({ fixture: f, id, sessionId }) {
+      useConversations(id);
       const before = boundaries(await f.timeline(id)).length;
       await f.settings({ idleMinutes: 1 });
       await scheduled(f, id);
@@ -309,6 +314,7 @@ export const scenarios = [
   {
     name: 'explicit Compact now completes and keeps the native session',
     async run({ fixture: f, id, sessionId }) {
+      useConversations(id);
       await f.settings({ idleMinutes: 50 });
       await f.turn(id, 'MANUAL_READY: reply without tools.');
       const row = await scheduled(f, id);
@@ -464,8 +470,8 @@ export const scenarios = [
       await waitFor(async () => (await f.rpc('operation', { operationId })).operation?.state === 'succeeded', 'retention compaction', STEP_MS, f.waits);
       const receipt = await f.receipt(id, operationId);
       const statePath = join(f.home, 'plugin-data/auto-compact-for-claude/state.json');
-      const receiptPath = (agentId, receiptId) => join(f.home, 'plugin-data/auto-compact-for-claude/observers',
-        createHash('sha256').update(agentId).digest('hex'), 'receipts', `${encodeURIComponent(receiptId)}.json`);
+      const files = f.observerFiles(id), recentFiles = f.observerFiles('retention-recent-fixture');
+      const pendingFiles = f.observerFiles('retention-pending-fixture');
       const recentId = randomUUID(), orphanId = randomUUID(), recentOrphanId = randomUUID();
       await turnClosed(f, id);
       // Age and clone records only while the plugin is stopped. These are
@@ -477,19 +483,19 @@ export const scenarios = [
       old.createdAt = old.updatedAt = f.clock.wallNow() - 8 * DAY_MS;
       state.operations.push({ ...structuredClone(old), id: recentId, agentId: 'retention-recent-fixture',
         createdAt: f.clock.wallNow(), updatedAt: f.clock.wallNow() });
-      await mkdir(join(receiptPath('retention-recent-fixture', recentId), '..'), { recursive: true });
-      await writeFile(receiptPath('retention-recent-fixture', recentId), JSON.stringify({ ...receipt, id: recentId }));
-      await writeFile(receiptPath(id, orphanId), JSON.stringify({ ...receipt, id: orphanId, observedAt: f.clock.wallNow() - 8 * DAY_MS }));
-      await writeFile(receiptPath(id, recentOrphanId), JSON.stringify({ ...receipt, id: recentOrphanId, observedAt: f.clock.wallNow() }));
+      await mkdir(dirname(recentFiles.receiptPath(recentId)), { recursive: true });
+      await writeFile(recentFiles.receiptPath(recentId), JSON.stringify({ ...receipt, id: recentId }));
+      await writeFile(files.receiptPath(orphanId), JSON.stringify({ ...receipt, id: orphanId, observedAt: f.clock.wallNow() - 8 * DAY_MS }));
+      await writeFile(files.receiptPath(recentOrphanId), JSON.stringify({ ...receipt, id: recentOrphanId, observedAt: f.clock.wallNow() }));
       await writeFile(statePath, JSON.stringify(state));
       const requests = model.count;
       assert.equal((await f.client.enablePlugin('auto-compact-for-claude')).status, 'running');
       await waitFor(async () => !(await f.rpc('operation', { operationId })).operation, 'old operation cleanup', STEP_MS, f.waits);
-      await assert.rejects(access(receiptPath(id, operationId)), { code: 'ENOENT' });
-      await assert.rejects(access(receiptPath(id, orphanId)), { code: 'ENOENT' });
-      await access(receiptPath(id, recentOrphanId));
+      await assert.rejects(access(files.receiptPath(operationId)), { code: 'ENOENT' });
+      await assert.rejects(access(files.receiptPath(orphanId)), { code: 'ENOENT' });
+      await access(files.receiptPath(recentOrphanId));
       assert((await f.rpc('operation', { operationId: recentId })).operation);
-      await access(receiptPath('retention-recent-fixture', recentId));
+      await access(recentFiles.receiptPath(recentId));
       const latest = await f.row(id);
       const guarded = await f.rpc('now', { agentId: id, revision: latest.revision, target: latest.target, operationId: randomUUID() });
       assert.equal(guarded.code, 'existing', `pruning must preserve the same-activity guard: ${guarded.detail}`);
@@ -501,13 +507,13 @@ export const scenarios = [
       // Work not sent yet, so its retry time keeps it untouched for this check.
       pendingState.operations.push({ ...structuredClone(old), id: pendingId, agentId: 'retention-pending-fixture',
         state: 'requested', result: null, evidence: undefined, sendBy: future, nextAttemptAt: future });
-      await mkdir(join(receiptPath('retention-pending-fixture', pendingId), '..'), { recursive: true });
+      await mkdir(dirname(pendingFiles.receiptPath(pendingId)), { recursive: true });
       // Old enough to be pruned, so only its pending record keeps it.
-      await writeFile(receiptPath('retention-pending-fixture', pendingId), JSON.stringify({ ...receipt, id: pendingId, observedAt: f.clock.wallNow() - 8 * DAY_MS }));
+      await writeFile(pendingFiles.receiptPath(pendingId), JSON.stringify({ ...receipt, id: pendingId, observedAt: f.clock.wallNow() - 8 * DAY_MS }));
       await writeFile(statePath, JSON.stringify(pendingState));
       assert.equal((await f.client.enablePlugin('auto-compact-for-claude')).status, 'running');
       assert.equal((await f.rpc('operation', { operationId: pendingId })).operation?.state, 'requested', 'pending record must survive as it was');
-      await access(receiptPath('retention-pending-fixture', pendingId));
+      await access(pendingFiles.receiptPath(pendingId));
       assert.equal(model.count, requests, 'pending recovery must not resend');
       // Remove only the synthetic pending record while stopped so it cannot
       // block unrelated later scenarios.
@@ -515,7 +521,7 @@ export const scenarios = [
       const finalState = JSON.parse(await readFile(statePath, 'utf8'));
       finalState.operations = finalState.operations.filter(entry => entry.id !== pendingId);
       await writeFile(statePath, JSON.stringify(finalState));
-      await rm(receiptPath('retention-pending-fixture', pendingId));
+      await rm(pendingFiles.receiptPath(pendingId));
       assert.equal((await f.client.enablePlugin('auto-compact-for-claude')).status, 'running');
       await f.rpc('toggle', { agentId: id, enabled: false });
     },
@@ -523,6 +529,7 @@ export const scenarios = [
   {
     name: 'input during compaction keeps its own reply and cannot be mistaken for compact success',
     async run({ fixture: f, model, id }) {
+      useConversations(id);
       await f.turn(id, 'RACE_READY: reply without tools.');
       const row = await scheduled(f, id);
       const compact = model.holdNext();
@@ -706,6 +713,7 @@ export const scenarios = [
   {
     name: 'new responses re-detect five-minute and mixed TTL, then recover to one hour',
     async run({ fixture: f, model, id }) {
+      useConversations(id);
       await f.settings({ idleMinutes: 55 });
       for (const ttl of ['5m', 'mixed']) {
         model.setTtl(ttl);
@@ -792,20 +800,19 @@ export const scenarios = [
       await f.turn(id, 'LEFTOVER_READY: reply without tools.');
       // Off, so no reservation of the plugin's own runs in between.
       await f.rpc('toggle', { agentId: id, enabled: false });
-      const parent = join(f.home, 'plugin-data/auto-compact-for-claude/observers',
-        createHash('sha256').update(id).digest('hex'));
-      const { launchId } = JSON.parse(await readFile(join(parent, 'current.json'), 'utf8'));
-      const requestPath = join(parent, launchId, 'request.json');
+      const files = f.observerFiles(id);
+      const { launchId } = await files.current();
+      const request = files.requestFile(launchId);
       // An expired request for an operation the state does not hold, as an
       // interrupted earlier instance can leave it in a running launch.
       const leave = async () => {
         const ledger = await f.ledger(id);
-        const request = { id: randomUUID(), preparation: randomUUID(), launchId, generation: ledger.generation,
+        const prepared = { id: randomUUID(), preparation: randomUUID(), launchId, generation: ledger.generation,
           sessionId: ledger.sessionId, revision: ledger.revision, preparedAt: f.clock.wallNow() - LEFT_PREPARED_AGO_MS,
           expiresAt: f.clock.wallNow() - LEFT_EXPIRED_AGO_MS, requireCache: false, cacheDeadline: null, clockEpoch: ledger.clockEpoch,
           status: 'prepared' };
-        await writeFile(requestPath, JSON.stringify(request));
-        return request;
+        await writeFile(request.path, JSON.stringify(prepared));
+        return prepared;
       };
       const compactions = async () => boundaries(await f.timeline(id)).length;
       const idle = async () => (await f.row(id)).status !== 'busy';
@@ -835,8 +842,8 @@ export const scenarios = [
       const stranded = await leave();
       assert.equal((await f.client.reloadPlugin('auto-compact-for-claude')).status, 'running');
       const retired = await waitFor(async () => {
-        const request = JSON.parse(await readFile(requestPath, 'utf8'));
-        return request.status !== 'prepared' ? request : null;
+        const { value } = await request.read();
+        return value.status !== 'prepared' ? value : null;
       }, 'leftover request retired after reload', STEP_MS, f.waits);
       assert.deepEqual(retired, { id: stranded.id, preparation: stranded.preparation, status: 'settled' });
     },
@@ -847,9 +854,7 @@ export const scenarios = [
       // The one fixed instruction a blocked /compact gives the user.
       const REOPEN = 'Auto Compact could not read its reservation. Reopen this conversation, then run /compact again.';
       const id = await f.agent();
-      const hash = createHash('sha256').update(id).digest('hex');
-      const parent = join(f.home, 'plugin-data/auto-compact-for-claude/observers', hash);
-      const manifest = async () => JSON.parse(await readFile(join(parent, 'current.json'), 'utf8'));
+      const files = f.observerFiles(id);
       // A live probe of the running daemon's log, waiting for one report; the run's
       // final check matches the whole log.
       const pluginLines = async () => stderrOf(await f.client.getPluginLogs(PLUGIN));
@@ -872,16 +877,16 @@ export const scenarios = [
       scope.add('compaction off', () => f.rpc('toggle', { agentId: id, enabled: false }));
       // A healthy Compact now: one public command, one compaction, an attributable receipt.
       await f.turn(id, 'UNREADABLE_READY: reply without tools.');
-      const { launchId } = await manifest();
+      const { launchId } = await files.current();
       const first = await compactNow('the first Compact now');
       assert.equal(first.receipt.launchId, launchId);
       // Once that operation's request is retired, it is overwritten with text no parser reads.
-      const requestPath = join(parent, launchId, 'request.json');
+      const request = files.requestFile(launchId);
       const retired = await waitFor(async () => {
-        const text = await readFile(requestPath, 'utf8');
-        return ['settled', 'cancelled'].includes(JSON.parse(text).status) ? text : null;
+        const { text, value } = await request.read();
+        return ['settled', 'cancelled'].includes(value.status) ? text : null;
       }, 'the operation\'s request retired', STEP_MS, f.waits);
-      await writeFile(requestPath, '{ not json');
+      await writeFile(request.path, '{ not json');
       // A manual /compact is blocked with the reopen instruction, and nothing compacts.
       await f.turn(id, 'UNREADABLE_BLOCKED: reply without tools.');
       const before = await compactions();
@@ -913,7 +918,7 @@ export const scenarios = [
         'the reuse fault in the plugin log');
       // The old launch's request is put back as it was retired, so the startup recovery
       // the plugin reload below runs, which reads it, finds nothing to retire.
-      await writeFile(requestPath, retired);
+      await writeFile(request.path, retired);
       // An ordinary reply, which runs in the new launch, then Compact now compacts normally.
       await f.turn(id, 'UNREADABLE_REOPENED: reply without tools.');
       // Claude showed the user the instruction as the blocked command's output, which its
@@ -923,7 +928,7 @@ export const scenarios = [
       assert.ok(next.texts.some(text => /^<local-command-stdout>[^<]*: (.*)<\/local-command-stdout>\s*$/.exec(text)?.[1] === REOPEN),
         `the blocked /compact gave the fixed instruction: ${JSON.stringify(next.texts)}`);
       const reopened = await waitFor(async () => {
-        const current = await manifest();
+        const current = await files.current();
         if (current.launchId === launchId) return null;
         const ledger = await f.ledger(id);
         return ledger.launchId === current.launchId ? current : null;
@@ -934,16 +939,16 @@ export const scenarios = [
       // pruning it, and removes it. That instance reports under the
       // conversation if it has already opened or observed it (Paseo 0.16.2
       // reopens every session after a reload), else under the observer folder.
-      await waitFor(async () => JSON.parse(await readFile(join(parent, launchId, 'ledger.json'), 'utf8')).closed === true,
+      await waitFor(async () => (await files.ledgerOf(launchId)).closed === true,
         'the old launch closed', STEP_MS, { ...f.waits, retry: torn });
       await turnClosed(f, id);
       // The report must come from the next instance: Paseo logs that the old one stopped
       // once its process has closed, so only what follows that entry is the new one's.
       const reloadedAfter = (await f.client.getPluginLogs(PLUGIN)).at(-1).sequence;
-      const again = { subject: [`conversation ${id}`, `observer folder ${hash}`], ...parseFault };
+      const again = { subject: [`conversation ${id}`, `observer folder ${files.folderKey}`], ...parseFault };
       expectedReports.push(again);
       assert.equal((await f.client.reloadPlugin('auto-compact-for-claude')).status, 'running');
-      await waitFor(async () => !(await readdir(parent)).includes(launchId), 'the old launch pruned', STEP_MS, f.waits);
+      await waitFor(async () => !(await files.entries()).includes(launchId), 'the old launch pruned', STEP_MS, f.waits);
       await waitFor(async () => {
         const entries = (await f.client.getPluginLogs(PLUGIN)).filter(entry => entry.sequence > reloadedAfter);
         const stopped = entries.findIndex(entry => entry.message === '[paseo] Plugin stopped');
@@ -955,6 +960,7 @@ export const scenarios = [
   {
     name: 'plugin reload preserves settings, conversation OFF and existing session without replay',
     async run({ fixture: f, model, id, sessionId }) {
+      useConversations(id);
       await f.rpc('toggle', { agentId: id, enabled: false });
       const settings = await f.settings(), requests = model.count;
       assert.equal((await f.client.reloadPlugin('auto-compact-for-claude')).status, 'running');
@@ -968,12 +974,11 @@ export const scenarios = [
     name: 'a plugin restart keeps observing a live Claude session, and its next reply is scheduled',
     async run({ fixture: f }, { scope }) {
       const id = await f.agent();
-      const manifest = async () => JSON.parse(await readFile(join(f.home, 'plugin-data/auto-compact-for-claude/observers',
-        createHash('sha256').update(id).digest('hex'), 'current.json'), 'utf8'));
+      const files = f.observerFiles(id);
       scope.add('compaction off', () => f.rpc('toggle', { agentId: id, enabled: false }));
       await f.turn(id, 'RESTART_T1: reply without tools.');
       const first = await scheduled(f, id);
-      const before = await f.ledger(id), launchId = (await manifest()).launchId;
+      const before = await f.ledger(id), launchId = (await files.current()).launchId;
       await f.client.disablePlugin('auto-compact-for-claude');
       assert.equal((await f.client.enablePlugin('auto-compact-for-claude')).status, 'running');
       await f.turn(id, 'RESTART_T2: reply without tools.');
@@ -982,7 +987,7 @@ export const scenarios = [
         return row.status === 'scheduled' && row.dueAt && row.revision !== first.revision ? row : null;
       }, 'a reservation for the reply after the restart', STEP_MS, f.waits);
       const after = await f.ledger(id);
-      assert.equal((await manifest()).launchId, launchId, 'the session keeps its observer folder');
+      assert.equal((await files.current()).launchId, launchId, 'the session keeps its observer folder');
       assert.equal(after.launchId, before.launchId);
       assert(next.dueAt > first.dueAt);
       // Paseo 0.16.2 reopens every session after a plugin restart, which starts
@@ -993,7 +998,9 @@ export const scenarios = [
   {
     name: 'an overdue reservation is expired after plugin downtime instead of replayed',
     async run({ fixture: f, model, id, fallbackId, settingsId, envId }) {
-      for (const other of [id, fallbackId, settingsId, envId])
+      const conversations = [id, fallbackId, settingsId, envId];
+      useConversations(...conversations);
+      for (const other of conversations)
         await f.rpc('toggle', { agentId: other, enabled: false });
       await f.settings({ idleMinutes: 1 });
       await f.turn(id, 'MISSED_WINDOW: reply without tools.');
@@ -1113,6 +1120,7 @@ export const scenarios = [
   {
     name: 'daemon restart preserves OFF; reopening the same conversation permits a fresh reservation',
     async run({ fixture: f, model, id, sessionId }) {
+      useConversations(id);
       const settings = await f.settings(), requests = model.count;
       await f.restart();
       assert.deepEqual(await f.settings(), settings);

@@ -2,44 +2,14 @@
 // then each check in order in its own scope, the run's end, and one report
 // (JSON and JUnit) and one closing screen line for whatever happened.
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { RequiredSkipped, runChecks } from './simulation/checks.mjs';
+import { RequiredSkipped } from './simulation/checks.mjs';
 import { NativeSlotOwned } from './simulation/execution.mjs';
+import { fakeProcess, HARNESS, loop } from './support/check-loop.mjs';
 import { anInstanceOf, assertSame } from './support/same.ts';
-import { cleanupScope, removeFolder } from './support/scope.ts';
-import { fakeHarnessClock } from './support/timers.ts';
 
-// A process stand-in: the test emits its signals, and its exits and stderr are
-// recorded. An exit ends nothing here.
-function fakeProcess() {
-  const host = new EventEmitter();
-  Object.assign(host, { exitCode: undefined, exits: [], errors: [] });
-  host.exit = code => { host.exits.push(code); };
-  host.stderr = { write: (text, done) => { if (text) host.errors.push(text); done?.(); } };
-  host.stdout = { write: (text, done) => { done?.(); } };
-  return host;
-}
-// Runs the loop on fakes into a report folder of the test's: what it printed,
-// and the report and JUnit it wrote.
-async function loop(t, options) {
-  const reportDir = await cleanupScope(t).folder('compact-checks-');
-  const clock = fakeHarnessClock(1_800_000_000_000);
-  const host = fakeProcess();
-  const lines = [];
-  const outcome = await runChecks({ name: 'simulation', reportDir, clock, process: host, signals: [],
-    screen: line => { lines.push(line); }, inventory: async () => ({ sources: { harness: HARNESS }, install: async () => {} }),
-    rootPrefix: 'compact-checks-root-', ...options });
-  const report = JSON.parse(await readFile(join(reportDir, 'report.json'), 'utf8'));
-  // A failed run keeps its temporary root for inspection; the test removes it.
-  if (report.root) cleanupScope(t).defer(() => removeFolder(report.root));
-  const junit = await readFile(join(reportDir, 'junit.xml'), 'utf8');
-  return { outcome, report, junit, lines, host, reportDir };
-}
-const HARNESS = { 'tests/simulation/checks.mjs': 'bb' };
 const results = report => report.checks.map(({ name, result }) => [name, result]);
 
 test('each check runs in order in its own scope, its detail and evidence are kept, and the report names every check', async (t) => {

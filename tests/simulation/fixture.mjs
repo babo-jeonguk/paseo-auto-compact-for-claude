@@ -4,11 +4,13 @@ import { openSync, closeSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, dirname, delimiter } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { PLUGIN, pluginLogOfRun } from '../e2e/common.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
+import { useConversations } from './check-conversations.mjs';
 import { daemonOwner } from './daemon.mjs';
+import { suiteObserverFiles } from './observer-files.mjs';
 import { runCommand, stopTree } from './process-tree.mjs';
 import { bounded, waitFor } from './scope.mjs';
 
@@ -309,7 +311,9 @@ export async function startFixture({ scope, root, install, cliPackage, appVersio
   const REPLY_MS = 45 * SECOND_MS;
   const RECONNECT_BASE_MS = 200;
   const RECONNECT_MAX_MS = SECOND_MS;
+  const disk = suiteObserverFiles(home);
   const fixture = {
+    ...disk,
     root, home, claude, binary, get client() { return client; },
     // The isolated environment the daemon and the CLI run in.
     env: environment,
@@ -386,6 +390,7 @@ export async function startFixture({ scope, root, install, cliPackage, appVersio
       }
       const result = await client.createAgent({ provider, cwd, workspaceId,
         model: 'claude-sonnet-4-6[1m]', modeId: 'default', title: 'Auto Compact simulation' });
+      useConversations(result.id);
       if (ownWorkspace) own.set(result.id, workspaceId);
       return result.id;
     },
@@ -415,17 +420,8 @@ export async function startFixture({ scope, root, install, cliPackage, appVersio
     async refresh(id) { return (await client.fetchAgent(id)).agent; },
     // The conversation's current ledger, whole: a torn read is read again.
     ledger(id) {
-      const parent = join(home, 'plugin-data/auto-compact-for-claude/observers',
-        createHash('sha256').update(id).digest('hex'));
-      return waitFor(async () => {
-        const manifest = JSON.parse(await readFile(join(parent, 'current.json'), 'utf8'));
-        return JSON.parse(await readFile(join(parent, manifest.launchId, 'ledger.json'), 'utf8'));
-      }, `the whole ledger of ${id}`, TORN_MS, { retry: torn, signal: run.signal, clock: run.clock, owner: run });
-    },
-    async receipt(id, operationId) {
-      const parent = join(home, 'plugin-data/auto-compact-for-claude/observers',
-        createHash('sha256').update(id).digest('hex'));
-      return JSON.parse(await readFile(join(parent, 'receipts', `${encodeURIComponent(operationId)}.json`), 'utf8'));
+      return waitFor(disk.observerFiles(id).currentLedgerOnce, `the whole ledger of ${id}`, TORN_MS,
+        { retry: torn, signal: run.signal, clock: run.clock, owner: run });
     },
     async claudeSettings(values) { await writeFile(join(claude, 'settings.json'), JSON.stringify(values)); },
     // A daemon this fixture started keeps its plugin log in memory, so its log is read

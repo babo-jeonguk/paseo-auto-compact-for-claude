@@ -2,10 +2,10 @@
 // cleanup against a real daemon and native Claude, run as one check.
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { writeFile, readFile, rm, readdir } from 'node:fs/promises';
+import { writeFile, readFile, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomUUID, createHash } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { runChecks } from './checks.mjs';
 import { claudeIn } from './execution.mjs';
 import { readOptions } from './options.mjs';
@@ -124,8 +124,7 @@ const checks = {
         return job?.status === 'blocked' && job.blockedReason === 'resume_required' ? {job,state} : null;
       }, 'automatic due tick blocks stale observer', AUTOMATIC_MS, fixture.waits);
       const row = await fixture.row(id), timeline = await fixture.timeline(id);
-      const receiptDir = join(fixture.home,'plugin-data/auto-compact-for-claude/observers',createHash('sha256').update(id).digest('hex'),'receipts');
-      const receipts = await readdir(receiptDir).catch(error=> { if (error.code === 'ENOENT') return []; throw error; });
+      const receipts = await fixture.observerFiles(id).receiptNames();
       assert.equal(model.count,before); assert.equal(persisted.state.operations.filter(op=>op.agentId===id).length,0);
       assert.equal(timeline.filter(e=>e.item.type==='user_message' && e.item.text==='/compact').length,0);
       assert.equal(timeline.filter(e=>e.item.type==='compaction').length,0); assert.deepEqual(receipts,[]);

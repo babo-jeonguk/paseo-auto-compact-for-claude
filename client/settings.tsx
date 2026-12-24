@@ -21,7 +21,6 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { compactSettings } from "../shared/settings";
 import { listRpc } from "../shared/rpc";
-import { formatTokenThreshold, parseTokenThreshold } from "./format";
 import { useReport } from "./report";
 import { settingsFields } from "./settings-fields";
 import { changeSetting, type NumberKey, type ReadySettings } from "./settings-save";
@@ -37,7 +36,6 @@ function NumberSetting({
   name,
   current,
   unit,
-  tokenCount = false,
   disabled,
   theme,
 }: {
@@ -46,14 +44,13 @@ function NumberSetting({
   name: NumberKey;
   current: ReadySettings;
   unit?: string;
-  tokenCount?: boolean;
   disabled: boolean;
   theme: PluginSurfaceProps["theme"];
 }) {
   const value = current.values[name];
   const field = fields[name];
   const [editing, setEditing] = useState(false);
-  const formatted = tokenCount ? formatTokenThreshold(value) : String(value);
+  const formatted = field.format(value);
   const [text, setText] = useState(formatted);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -62,23 +59,14 @@ function NumberSetting({
   useEffect(() => {
     if (!editing) setText(formatted);
   }, [formatted, editing]);
-  const parsed = tokenCount
-    ? parseTokenThreshold(text)
-    : /^\d+$/.test(text)
-    ? Number(text)
-    : null;
-  const valid =
-    parsed !== null &&
-    Number.isSafeInteger(parsed) &&
-    parsed >= field.min &&
-    parsed <= field.max;
+  const parsed = field.parse(text);
   const { colors } = theme;
   const cancel = () => {
     setEditing(false);
     setError(null);
   };
   function commit() {
-    if (!valid || parsed === null || disabled || saving) return;
+    if (parsed === null || disabled || saving) return;
     if (parsed === value) {
       cancel();
       return;
@@ -102,7 +90,7 @@ function NumberSetting({
     <SettingsRow
       label={label}
       hint={hint}
-      error={error ?? (editing && !valid ? field.outOfRange : null)}
+      error={error ?? (editing && parsed === null ? field.outOfRange : null)}
     >
       {editing ? (
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -113,7 +101,7 @@ function NumberSetting({
               setText(next);
               setError(null);
             }}
-            keyboardType={tokenCount ? "default" : "number-pad"}
+            keyboardType={field.keyboardType}
             autoCapitalize="none"
             autoCorrect={false}
             returnKeyType="done"
@@ -151,7 +139,7 @@ function NumberSetting({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`Save ${label}`}
-            disabled={!valid || disabled || saving}
+            disabled={parsed === null || disabled || saving}
             onPress={() => {
               commit();
             }}
@@ -159,7 +147,7 @@ function NumberSetting({
               iconButton,
               {
                 backgroundColor: colors.accent,
-                opacity: !valid || disabled || saving ? 0.4 : 1,
+                opacity: parsed === null || disabled || saving ? 0.4 : 1,
               },
             ]}
           >
@@ -258,7 +246,6 @@ export function CompactSettingsScreen({ theme, host }: PluginSurfaceProps) {
               />
               <NumberSetting
                 label="Token threshold"
-                tokenCount
                 name="threshold"
                 current={settings}
                 disabled={settings.saving}

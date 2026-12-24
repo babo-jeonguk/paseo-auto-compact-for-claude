@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import { SECOND_MS } from '../../shared/units.ts';
+import { withinCheckConversations } from './check-conversations.mjs';
 import { NativeSlotOwned, PreflightMismatch, ToolsAbsent } from './execution.mjs';
 import { pluginSources } from './plugin-sources.mjs';
 import { Interrupted, reported, runHarness, writeReport } from './scope.mjs';
@@ -123,7 +124,7 @@ export async function runChecks({ name, reportDir, clock, setup, checks, diagnos
       const entry = { name: check.name };
       const started = clock.now();
       try {
-        const detail = await root.within(async scope => {
+        const detail = await root.within(scope => withinCheckConversations(async () => {
           try {
             const value = await check.run(context, { scope, root, evidence: seen => { entry.evidence = seen; } });
             if (value?.skipped && required.has(check.capability)) throw new RequiredSkipped(check.name, check.capability, value.skipped);
@@ -139,7 +140,7 @@ export async function runChecks({ name, reportDir, clock, setup, checks, diagnos
             }
             throw error;
           }
-        });
+        }));
         const skipped = Boolean(detail?.skipped);
         report.checks.push({ ...entry, result: skipped ? 'skipped' : 'passed', durationMs: clock.now() - started,
           ...(detail === undefined ? {} : { detail }) });
