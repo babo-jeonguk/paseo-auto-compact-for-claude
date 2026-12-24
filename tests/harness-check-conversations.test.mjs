@@ -14,8 +14,9 @@ import { cleanupScope } from './support/scope.ts';
 const reply = text => ({ item: { type: 'assistant_message', text } });
 const shell = { item: { type: 'tool_call' } };
 // A fixture whose reads give what the test sets for a conversation, or throw
-// it, and which names each conversation it creates, as the real one does.
-function reading({ rows = {}, timelines = {} } = {}) {
+// it, and which names each conversation it creates, as the real one does; one
+// it is told to refuse gets no name.
+function reading({ rows = {}, timelines = {}, refused = {} } = {}) {
   const reads = [];
   const read = (name, values, otherwise) => async id => {
     reads.push(`${name} ${id}`);
@@ -24,7 +25,11 @@ function reading({ rows = {}, timelines = {} } = {}) {
     return value === undefined ? otherwise : value;
   };
   return { reads, row: read('row', rows, { status: 'idle' }), timeline: read('timeline', timelines, []),
-    async agent(id) { useConversations(id); return id; } };
+    async agent(id) {
+      if (refused[id]) throw refused[id];
+      useConversations(id);
+      return id;
+    } };
 }
 const named = async () => (await diagnoseConversations({ fixture: reading() }))?.conversations.map(({ id }) => id);
 
@@ -118,6 +123,17 @@ test('a failed check reports the conversations it created or took, not those of 
     { id: 'taken', row: null }, { id: 'created', row: { status: 'idle' }, lastAssistant: 'done' }] } }]);
   assert.deepEqual(report.checks[1].evidence, { requests: 1 });
   assert.deepEqual(order, ['row taken', 'timeline taken', 'row created', 'timeline created', 'check released', 'daemon stopped']);
+});
+
+test('a check whose second creation is refused reports the first conversation alone', async (t) => {
+  const refusal = new Error('creation refused');
+  const { outcome } = await loop(t, {
+    setup: async () => ({ fixture: reading({ refused: { second: refusal } }) }),
+    diagnose: diagnoseConversations,
+    checks: [{ name: 'two at once', run: async ({ fixture: f }) => { await f.agent('first'); await f.agent('second'); } }],
+  });
+  assertSame(outcome.failures, [{ phase: 'work', name: 'two at once', error: refusal }]);
+  assert.deepEqual(outcome.evidence.diagnostics.map(({ read }) => read.conversations.map(({ id }) => id)), [['first']]);
 });
 
 test('a conversation whose reads fail is reported with its error, beside the check\'s own failure', async (t) => {

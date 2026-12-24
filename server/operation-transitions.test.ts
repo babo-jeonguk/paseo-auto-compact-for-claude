@@ -49,6 +49,16 @@ function claimed(fields: Partial<StoredOperation> = {}, time = 1000) {
   return f;
 }
 
+// Changes the draft's record in every nested part: what a method gave stays as it was.
+function assertDetached(given: StoredOperation, stored: StoredOperation) {
+  const before = structuredClone(given);
+  stored.target.sessionId = "changed";
+  if (stored.evidence?.native) stored.evidence.native.launchId = "changed";
+  if (stored.evidence) stored.evidence.turnId = "changed";
+  if (stored.result) stored.result.code = "changed";
+  assert.deepEqual(given, before);
+}
+
 test("recovery gives pending work its phase and no owner, and keeps everything else", () => {
   const unsent = operation({ id: "unsent", state: "dispatching", owner: "earlier", attempt: 2, nextAttemptAt: 5000, evidence: { native } });
   const sent = operation({ id: "sent", state: "dispatching", owner: "earlier", attempt: 1, evidence: { native, dispatchStartedAt: 0, turnId: "turn" } });
@@ -102,9 +112,9 @@ test("a claim of marked work inspects it as stored", () => {
   const claim = f.transitions.claim(f.state, "op", undefined);
   assert(claim.kind === "inspect");
   assert.deepEqual(claim.record, f.find());
-  assert.notEqual(claim.record.evidence, f.find().evidence, "the record is not the draft's own");
   assert.deepEqual(f.record(), { ...before, updatedAt: 1000 });
   assert.equal(f.clock.readings, 1);
+  assertDetached(claim.record, f.find());
 });
 
 test("a remembered ending is finished whatever the record's phase, and counts no attempt", () => {
@@ -287,18 +297,18 @@ for (const { ending, marked, state, code, reason } of [
     if (ending !== "expired") assert.equal(result?.message, ending.detail);
     assert.deepEqual(without(record, "result"), { ...before, state, updatedAt: 2000 });
     assert.deepEqual(f.find(), record);
-    assert.notEqual(f.find(), record, "the record is not the draft's own");
     assert.equal(f.clock.readings, 1);
     f.othersUntouched();
+    assertDetached(record, f.find());
   });
 
 test("an operation already finished keeps its own result", () => {
   const f = draftOf(finished()), before = f.copy();
-  const record = f.transitions.finish(f.state, "op", completed);
+  const record = present(f.transitions.finish(f.state, "op", completed), "the finished record");
   assert.deepEqual(record, finished());
-  assert.notEqual(record, f.find(), "the record is not the draft's own");
   assert.deepEqual(f.state, before);
   assert.equal(f.clock.readings, 0);
+  assertDetached(record, f.find());
 });
 
 test("a missing operation, or pending work nobody claimed, has nothing to finish", () => {
