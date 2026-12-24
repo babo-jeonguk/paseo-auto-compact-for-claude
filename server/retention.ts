@@ -1,5 +1,6 @@
 import { operationPending } from "../shared/rpc";
 import { DAY_MS, HOUR_MS } from "../shared/units";
+import { retireOperations } from "./activity-history";
 import type { State, StoredOperation } from "./model";
 
 // An operation's outcome and receipt stay readable for a week, so a screen
@@ -36,20 +37,7 @@ export async function pruneOperationHistory(
       removed.add(operation.id);
     } catch (error) { failed.push(error); }
   }
-  state.operations = state.operations.filter(operation => !removed.has(operation.id));
-  for (const operation of expired) {
-    if (!removed.has(operation.id)) continue;
-    for (const job of state.jobs) {
-      if (job.operationId !== operation.id) continue;
-      // Keep the last activity's guard, not an indefinitely queryable operation
-      // ID/outcome. syncJobs has already set attemptedAt only if it may have sent.
-      // New native activity replaces this projection.
-      job.sessionId ??= operation.target.sessionId ?? undefined;
-      job.activityKey ??= operation.target.activityKey ?? undefined;
-      delete job.operationId;
-      job.detail = "Compaction history for this activity expired";
-    }
-  }
+  retireOperations(state, expired.filter(operation => removed.has(operation.id)));
   return {
     changed: removed.size > 0,
     backlog: expired.length === BATCH_SIZE || removed.size < expired.length,
