@@ -24,7 +24,7 @@ const product = ["index.server.ts", "index.client.tsx", "client/**", "server/**"
 const server = ["server/**", "shared/**"];
 // What runs inside Claude's Mod sandbox: the observer and the shared modules
 // scripts/build-observer.mjs embeds into it.
-const mod = ["server/observer-source.mjs", "shared/observer.ts", "shared/queue.ts", "shared/ordinary-turn.ts"];
+const mod = ["server/observer/observer-source.mjs", "shared/observer.ts", "shared/queue.ts", "shared/ordinary-turn.ts"];
 // The globals Claude's Mod runtime provides beyond the ECMAScript built-ins,
 // measured on Claude Code 2.1.337. Every other Node global is absent there.
 const modGlobals = new Set(["Temporal", "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "AbortController",
@@ -69,7 +69,7 @@ const turnWait = 'A unit test does not wait for a bare event-loop turn: work can
   'promise of the call, on a fake\'s change, or with drained() from tests/support/drained.ts, which takes the turn ' +
   'and then fails if Node still lists a real timer, immediate or I/O request as pending (CODING_STANDARDS.md "Tests").';
 const serverRealTime = 'Server code waits on time only through the injected timers (Timers), whose one real ' +
-  'implementation is systemTimers in server/deadline.ts, so a unit test drives every wait and can tell when ' +
+  'implementation is systemTimers in server/runtime/deadline.ts, so a unit test drives every wait and can tell when ' +
   'processing has ended (CODING_STANDARDS.md "Decisions apart from effects").';
 const combinedWait = 'Product code, unit tests and the suites wait on several works through waitAll in shared/wait-all.ts, ' +
   'which waits for every work and delivers every failure. A fail-fast combinator consumes the rejection of a work ' +
@@ -326,7 +326,7 @@ const turnWaitRules = [
 const namedTimingRules = [{
   selector: [
     literal(`CallExpression:matches([callee.name=${timer}], [callee.property.name=${timer}])`, 2),
-    // The waits and a component's waits on its lifetime (server/deadline.ts):
+    // The waits and a component's waits on its lifetime (server/runtime/deadline.ts):
     // a limit, and what is left of the caller's time.
     literal("CallExpression[callee.name=/^(watch|waitWindow|window|capped|readWithin)$/]", 2),
     literal("CallExpression[callee.name='capped']", 3),
@@ -425,7 +425,7 @@ const definiteRules = [{
 // The real clock and a random number in server code: the wall and elapsed
 // clock, and `Math.random` called or taken as a value, by name or through the
 // global object with a written key. The plugin's entry point wires the wall
-// clock in, and server/deadline.ts reads elapsed time for the real Timers.
+// clock in, and server/runtime/deadline.ts reads elapsed time for the real Timers.
 const realClockRules = clockRules(ambient);
 const randomSelector = `MemberExpression${globalObject("Math")}${writtenKey("random")}`;
 const randomRules = [{
@@ -603,13 +603,13 @@ const entryStartRules = [{
 }];
 
 // Server code reaches the disk only through the Files it is given, whose one
-// real implementation is systemFiles in server/files.ts, so a test records
+// real implementation is systemFiles in server/runtime/files.ts, so a test records
 // every disk call the code under test makes and moves fake time only once that
 // work has ended. The rule rejects these forms naming the file system module,
 // its source matched as written: imports (type-only ones included),
 // re-exports, import(), require, process.getBuiltinModule and import-equals.
 const fileSystem = 'Server code reaches the disk only through the Files it is given, whose one real implementation ' +
-  'is systemFiles in server/files.ts, so a test records every disk call and moves fake time only once that work has ' +
+  'is systemFiles in server/runtime/files.ts, so a test records every disk call and moves fake time only once that work has ' +
   'ended (CODING_STANDARDS.md "Decisions apart from effects").';
 const fileSystemModule = "/^(node:)?fs(\\/promises)?$/";
 const fileSystemSource = written("source.", fileSystemModule);
@@ -774,7 +774,7 @@ export const projectRules = [
     // wall clock are options it defaults to the one real implementation, so it
     // waits on time only through them, and it combines server work and throws
     // as server code does. It reads no elapsed time: that is the server timers
-    // file's (server/deadline.ts).
+    // file's (server/runtime/deadline.ts).
     files: ["index.server.ts"],
     rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...serverRealTimeRules,
       realClockRules[1], ...combinatorRules,
@@ -810,13 +810,13 @@ export const projectRules = [
   {
     // systemTimers, the one real implementation of the injected Timers
     // (CODING_STANDARDS.md "Decisions apart from effects").
-    files: ["server/deadline.ts"],
+    files: ["server/runtime/deadline.ts"],
     rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], globalTimer, realClockRules[1])] },
   },
   {
     // systemFiles, the one real implementation of the injected Files
     // (CODING_STANDARDS.md "Decisions apart from effects").
-    files: ["server/files.ts"],
+    files: ["server/runtime/files.ts"],
     rules: { "no-restricted-syntax": ["error", ...without([...serverSyntax, ...droppedErrorRules], fileSystemRules[0])] },
   },
   {
@@ -861,8 +861,8 @@ export default defineConfig([
   globalIgnores([
     "**/node_modules/",
     "test-results/",
-    // Generated from server/observer-source.mjs, which is linted instead.
-    "server/observer-assets.generated.ts",
+    // Generated from server/observer/observer-source.mjs, which is linted instead.
+    "server/observer/observer-assets.generated.ts",
   ]),
   js.configs.recommended,
   tseslint.configs.recommended,

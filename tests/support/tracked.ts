@@ -1,5 +1,5 @@
-import { Stopped, waitWindow, WindowEnded, type Timers } from "../../server/deadline";
-import { createGroup } from "../../server/group";
+import { Stopped, waitWindow, WindowEnded, type Timers } from "../../server/runtime/deadline";
+import { createGroup } from "../../server/runtime/group";
 
 // The clock a wait, a join, a drain and the list of open works read: elapsed
 // time and the timers that run on it (the harness clock, or fake timers).
@@ -77,7 +77,7 @@ function honours(error: unknown, gaveUp: unknown) {
 // gets one registration at its start and keeps it until it settles; only the
 // route of its outcome changes, from its waiting starter to the owner once the
 // starter gives up (Table W). The count and the idle rule are the product's
-// group (server/group.ts); the registrations are kept beside it, and each is
+// group (server/runtime/group.ts); the registrations are kept beside it, and each is
 // closed before the group can go idle.
 //
 // The work's result is held as a value that never rejects, and every route

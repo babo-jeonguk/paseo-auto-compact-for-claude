@@ -1,5 +1,5 @@
-import { Stopped, WindowEnded } from "../../server/deadline";
-import { attributedCauses, type Reporter } from "../../server/report";
+import { Stopped, WindowEnded } from "../../server/runtime/deadline";
+import { attributedCauses, type Reporter } from "../../server/runtime/report";
 import { causeChain } from "../../shared/causes";
 import { TestEndedHolding, type CleanupScope } from "./scope";
 import { assertSame } from "./same";
@@ -8,7 +8,7 @@ export type Report = { subject: string; error: unknown };
 
 // The reporter a unit test gives the code under test. It records every cause
 // reported to it under the subject it belongs to, taking a group apart as the
-// plugin's reporter does (server/report.ts); the plugin's own stop and a wait's
+// plugin's reporter does (server/runtime/report.ts); the plugin's own stop and a wait's
 // time running out are never a report. `reports` and `errors` show what was reported so far, for a wait or
 // a computation, and acknowledge nothing. A test acknowledges reports only by
 // asserting every one reported so far, each with its subject (`assertReports`,

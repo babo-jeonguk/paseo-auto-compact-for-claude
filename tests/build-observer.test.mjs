@@ -23,8 +23,8 @@ const realFolder = async (scope) => realpathSync(await scope.folder('compact-bui
 // A small Mod source with the shape of the real one: it imports the shared
 // queue and shared values by name, and registers with `on` and its configuration.
 const SOURCE = [
-  "import { createQueue } from '../shared/queue.ts';",
-  "import { SHARED_VALUE } from '../shared/observer.ts';",
+  "import { createQueue } from '../../shared/queue.ts';",
+  "import { SHARED_VALUE } from '../../shared/observer.ts';",
   'export function registerObserver(on, configuration) {',
   '  const queue = createQueue();',
   "  on('session.start', { queue: typeof queue.run, value: SHARED_VALUE, configuration });",
@@ -37,13 +37,13 @@ const GENERATOR = '// The generator as the inputs see it.\n';
 
 // The four inputs under `root`, as the repository lays them out.
 async function inputs(root, { source = SOURCE, queue = QUEUE, shared = SHARED } = {}) {
-  for (const folder of ['scripts', 'server', 'shared']) await mkdir(join(root, folder), { recursive: true });
-  await writeFile(join(root, 'server', 'observer-source.mjs'), source);
+  for (const folder of ['scripts', 'server/observer', 'shared']) await mkdir(join(root, folder), { recursive: true });
+  await writeFile(join(root, 'server', 'observer', 'observer-source.mjs'), source);
   await writeFile(join(root, 'shared', 'queue.ts'), queue);
   await writeFile(join(root, 'shared', 'observer.ts'), shared);
   await writeFile(join(root, 'scripts', 'build-observer.mjs'), GENERATOR);
 }
-const bundlePath = root => join(root, 'server', 'observer-assets.generated.ts');
+const bundlePath = root => join(root, 'server', 'observer', 'observer-assets.generated.ts');
 const build = (scope, root, ...args) =>
   scope.run(process.execPath, [script, '--root', root, ...args], { timeout: BUILD_MS });
 const failure = (scope, root, ...args) => build(scope, root, ...args).then(() => null, (error) => error);
@@ -87,7 +87,7 @@ test('a change to any input, even one that leaves the Mod the same, fails the ch
   const scope = cleanupScope(t);
   const root = await realFolder(scope);
   const changes = {
-    'the Mod source': ['server/observer-source.mjs', SOURCE + '// a comment\n'],
+    'the Mod source': ['server/observer/observer-source.mjs', SOURCE + '// a comment\n'],
     'the shared queue': ['shared/queue.ts', QUEUE + '// a comment\n'],
     // A type annotation leaves nothing in the Mod.
     'a shared value': ['shared/observer.ts', SHARED.replace(': number', '')],
@@ -162,11 +162,11 @@ test('a Mod source that imports anything but named shared code is refused with i
   const scope = cleanupScope(t);
   const sources = {
     'a Node module': "import { readFile } from 'node:fs/promises';\n",
-    'a module outside shared': "import { missing } from '../server/model.ts';\n",
-    'a renamed import': "import { createQueue as queue } from '../shared/queue.ts';\n",
-    'a namespace import': "import * as queue from '../shared/queue.ts';\n",
-    'a default import': "import queue from '../shared/queue.ts';\n",
-    'a name the module does not export': "import { createKeyedQueue } from '../shared/queue.ts';\n",
+    'a module outside shared': "import { missing } from '../state/model.ts';\n",
+    'a renamed import': "import { createQueue as queue } from '../../shared/queue.ts';\n",
+    'a namespace import': "import * as queue from '../../shared/queue.ts';\n",
+    'a default import': "import queue from '../../shared/queue.ts';\n",
+    'a name the module does not export': "import { createKeyedQueue } from '../../shared/queue.ts';\n",
   };
   const registration = 'export function registerObserver() {}\n';
   const modSources = { ...Object.fromEntries(Object.entries(sources).map(([what, imports]) => [what, imports + registration])),

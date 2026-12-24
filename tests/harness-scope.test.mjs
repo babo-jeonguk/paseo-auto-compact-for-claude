@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
-import { HostTimeout, LocalTimeout, Stopped, WindowEnded } from '../server/deadline.ts';
+import { HostTimeout, LocalTimeout, Stopped, WindowEnded } from '../server/runtime/deadline.ts';
 import { Interrupted, Leaked, MissingDependency, RunEnded, RunEndedHolding, TimedOut, bounded, pause, reported, runHarness, waitFor } from './simulation/scope.mjs';
 import { EndedHolding } from './support/gate.ts';
 import { TrackedAfterRelease, Unsettled, trackedWorks } from './support/tracked.ts';

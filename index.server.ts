@@ -1,17 +1,17 @@
 import type { PluginServerContribution } from "@getpaseo/plugin/server";
-import type { HandlerContext, HookContext, ServerHost } from "./server/host";
-import { createGateway } from "./server/gateway";
-import { createScheduler, TICK_INTERVAL_MS } from "./server/scheduler";
+import type { HandlerContext, HookContext, ServerHost } from "./server/paseo/host";
+import { createGateway } from "./server/paseo/gateway";
+import { createScheduler, TICK_INTERVAL_MS } from "./server/reservation/scheduler";
 import { homedir } from "node:os";
-import { createCachedStore, createStore } from "./server/store";
-import { dataLayout, paseoHome } from "./server/data-layout";
-import { createStateChanges } from "./server/state-changes";
-import { createObserver } from "./server/observer";
-import { createDurableWrites } from "./server/durable";
-import { createReporter, clientDefect, clientSubject, conversationSubject, logLine } from "./server/report";
-import { systemTimers, type Timers } from "./server/deadline";
-import { systemFiles, type Files } from "./server/files";
-import { failureOf } from "./server/group";
+import { createCachedStore, createStore } from "./server/state/store";
+import { dataLayout, paseoHome } from "./server/state/data-layout";
+import { createStateChanges } from "./server/state/state-changes";
+import { createObserver } from "./server/observer/observer";
+import { createDurableWrites } from "./server/runtime/durable";
+import { createReporter, clientDefect, clientSubject, conversationSubject, logLine } from "./server/runtime/report";
+import { systemTimers, type Timers } from "./server/runtime/deadline";
+import { systemFiles, type Files } from "./server/runtime/files";
+import { failureOf } from "./server/runtime/group";
 import { claudeProvider } from "./shared/providers";
 import {
   clientDefectRpc,
@@ -25,7 +25,7 @@ import {
   toggleRpc,
 } from "./shared/rpc";
 import { compactSettings } from "./shared/settings";
-import { createModFaultIntake } from "./server/mod-faults";
+import { createModFaultIntake } from "./server/observer/mod-faults";
 
 // The plugin's one log sink: the error object itself, printed with its stack and causes.
 const consoleLog = (subject: string, error: unknown) => console.error(logLine(subject, error));
@@ -65,7 +65,7 @@ export default function contribute(server: ServerHost,
   // it, so their files cannot end up under two different homes.
   const home = paseoHome(process.env.PASEO_HOME, homedir());
   // Work cut off by shutdown recovers from durable state on next start; see
-  // server/report.ts for how its errors are told apart from real ones. The
+  // server/runtime/report.ts for how its errors are told apart from real ones. The
   // reporter is created first because it owns every release failure.
   const reporter = createReporter(options.log ?? consoleLog, { now: timers.now });
   const reportAs = (subject: string) => (error: unknown) => reporter.report(subject, error);

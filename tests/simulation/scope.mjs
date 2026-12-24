@@ -16,7 +16,7 @@ import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspect } from "node:util";
-import { Stopped, pause as pauseFor } from "../../server/deadline.ts";
+import { Stopped, pause as pauseFor } from "../../server/runtime/deadline.ts";
 import { MINUTE_MS, SECOND_MS } from "../../shared/units.ts";
 import { failureOf } from "../../shared/wait-all.ts";
 import { EndedHolding } from "../support/gate.ts";

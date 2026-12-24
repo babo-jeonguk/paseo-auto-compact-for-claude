@@ -367,8 +367,8 @@ test('server code waits on time only through injected timers', () => {
 // records every disk call the code under test makes and moves fake time only
 // once that work has ended.
 test('server code reaches the disk only through the files it is given', () => {
-  const disk = /systemFiles in server\/files\.ts[^]*CODING_STANDARDS\.md "Decisions apart from effects"/;
-  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'index.server.ts', 'server/deadline.ts', 'shared/units.ts']) {
+  const disk = /systemFiles in server\/runtime\/files\.ts[^]*CODING_STANDARDS\.md "Decisions apart from effects"/;
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'index.server.ts', 'server/runtime/deadline.ts', 'shared/units.ts']) {
     for (const code of [
       "import { readFile } from 'node:fs/promises';",
       "import * as fs from 'node:fs';",
@@ -393,9 +393,9 @@ test('server code reaches the disk only through the files it is given', () => {
   }
   flags('server/a.ts', "import fs = require('node:fs');", disk);
   for (const code of ["import * as fs from 'node:fs/promises';", "import type { FileHandle } from 'node:fs/promises';"])
-    passes('server/files.ts', code);
+    passes('server/runtime/files.ts', code);
   // The boundary keeps every other server rule.
-  flags('server/files.ts', 'setTimeout(fire, POLL_MS);', /CODING_STANDARDS\.md "Decisions apart from effects"/);
+  flags('server/runtime/files.ts', 'setTimeout(fire, POLL_MS);', /CODING_STANDARDS\.md "Decisions apart from effects"/);
   for (const file of ['scripts/a.ts', 'scripts/a.mjs', 'server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts', 'client/a.ts'])
     passes(file, "import { readFile } from 'node:fs/promises';");
 });
@@ -405,7 +405,7 @@ test('server code reaches the disk only through the files it is given', () => {
 // so product code, the unit tests and the suites wait on several works only
 // through waitAll in shared/wait-all.ts.
 test('product code, scripts, unit tests and the suites combine waits only through waitAll', () => {
-  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'index.server.ts', 'server/deadline.ts',
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'index.server.ts', 'server/runtime/deadline.ts',
     'client/a.tsx', 'client/nested/a.ts', 'index.client.tsx', 'scripts/a.ts', 'scripts/a.mjs', 'tests/unit.mjs',
     'server/a.test.ts', 'tests/a.test.mjs', 'client/nested/a.test.tsx', 'tests/support/a.ts', 'tests/support/scope.ts',
     'tests/fixtures/a.generate.mts', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
@@ -457,7 +457,7 @@ test('product code, unit tests and the process suites drop no error', () => {
     "emitter.prependListener('error', () => {});",
   ];
   const files = ['client/a.ts', 'client/nested/a.tsx', 'index.client.tsx', 'server/a.ts', 'shared/a.ts', 'scripts/a.mjs',
-    'index.server.ts', 'server/deadline.ts', 'server/a.test.ts', 'server/nested/a.test.ts', 'scripts/a.test.ts',
+    'index.server.ts', 'server/runtime/deadline.ts', 'server/a.test.ts', 'server/nested/a.test.ts', 'scripts/a.test.ts',
     'tests/a.test.mjs', 'tests/nested/a.test.mjs', 'client/nested/a.test.tsx', 'tests/support/a.ts',
     'tests/support/scope.ts', 'tests/fixtures/a.generate.mts', 'tests/unit.mjs', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs'];
   for (const file of files) {
@@ -475,8 +475,8 @@ test('product code, unit tests and the process suites drop no error', () => {
   }
   // The observer inside Claude drops none either; its hook catch takes the
   // runtime's arguments, so it is a handler that takes them.
-  for (const code of shapes) flags('server/observer-source.mjs', code, dropped);
-  passes('server/observer-source.mjs', "on('command.run', run).catch(async ($, e, next) => refuse(next.error));");
+  for (const code of shapes) flags('server/observer/observer-source.mjs', code, dropped);
+  passes('server/observer/observer-source.mjs', "on('command.run', run).catch(async ($, e, next) => refuse(next.error));");
 });
 
 // An error told apart only by its wording can be classified, tested and
@@ -494,7 +494,7 @@ test('product code and the suites throw no plain Error', () => {
     "throw globalThis['Error']('Plugin stopped');",
   ];
   for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'scripts/a.ts', 'scripts/a.mjs', 'index.server.ts',
-    'server/deadline.ts', 'client/a.ts', 'client/nested/a.tsx', 'client/clock.ts', 'index.client.tsx', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs'])
+    'server/runtime/deadline.ts', 'client/a.ts', 'client/nested/a.tsx', 'client/clock.ts', 'index.client.tsx', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs'])
     for (const code of plain) flags(file, code, plainError);
   for (const code of [
     'throw new StateUnreadable(path, error);',
@@ -512,7 +512,7 @@ test('product code and the suites throw no plain Error', () => {
 test('product code asserts no value present', () => {
   const nonNull = /Forbidden non-null assertion/;
   const definite = /handle the case where it is not[^]*CODING_STANDARDS\.md "General path first"/;
-  for (const file of ['server/a.ts', 'shared/a.ts', 'scripts/a.ts', 'index.server.ts', 'server/deadline.ts', 'client/a.ts',
+  for (const file of ['server/a.ts', 'shared/a.ts', 'scripts/a.ts', 'index.server.ts', 'server/runtime/deadline.ts', 'client/a.ts',
     'client/nested/a.tsx', 'client/clock.ts', 'index.client.tsx']) {
     for (const code of [
       'const sendBy = operation.sendBy!;',
@@ -621,7 +621,7 @@ test('unit tests and their support start the plugin entry only through startEntr
 // type, narrow it, or type the seam instead.
 test('product code and every test reject a double type assertion', () => {
   const double = /double type assertion[^]*CODING_STANDARDS\.md "General path first"/;
-  for (const file of ['server/a.ts', 'shared/a.ts', 'scripts/a.ts', 'index.server.ts', 'server/deadline.ts',
+  for (const file of ['server/a.ts', 'shared/a.ts', 'scripts/a.ts', 'index.server.ts', 'server/runtime/deadline.ts',
     'client/a.tsx', 'index.client.tsx', 'server/a.test.ts', 'scripts/a.test.ts', 'client/nested/a.test.tsx',
     'tests/a.test.mjs', 'tests/support/a.ts', 'tests/support/scope.ts', 'tests/support/gate.ts',
     'tests/fixtures/a.generate.mts', 'tests/simulation/a.mjs', 'tests/e2e/a.mjs']) {
@@ -717,7 +717,7 @@ test('unit tests and the suites hold a step only through the shared helpers, nev
 // A promise discarded with void has no owner: its failure goes nowhere.
 test('no code discards a value with void', () => {
   const discarded = /void[^]*owner/;
-  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'server/deadline.ts', 'index.server.ts',
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'server/runtime/deadline.ts', 'index.server.ts',
     'client/a.tsx', 'client/nested/a.ts', 'index.client.tsx', 'scripts/a.ts', 'scripts/a.mjs', 'tests/unit.mjs',
     'server/a.test.ts', 'scripts/a.test.ts', 'tests/a.test.mjs', 'client/nested/a.test.tsx',
     'tests/support/a.ts', 'tests/support/scope.ts', 'tests/support/gate.ts', 'tests/fixtures/a.generate.mts', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
@@ -739,7 +739,7 @@ test('no code discards a value with void', () => {
 // clock it is given and derives what it needs to vary.
 test('server code reads neither the real clock nor a random number', () => {
   const ambient = /takes its clock as a required option[^]*CODING_STANDARDS\.md "Decisions apart from effects"/;
-  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'server/deadline.ts']) {
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'server/runtime/deadline.ts']) {
     for (const code of [
       'const delay = base + Math.floor(Math.random() * 500);',
       'const now = options.now ?? Date.now;',
@@ -765,7 +765,7 @@ test('server code reads neither the real clock nor a random number', () => {
     for (const code of ['const at = performance.now();', 'const now = performance.now;', "const at = globalThis.performance['now']();"])
       flags(file, code, ambient);
   }
-  passes('server/deadline.ts', 'export const elapsedNow = () => performance.now();');
+  passes('server/runtime/deadline.ts', 'export const elapsedNow = () => performance.now();');
   // The entry point wires the real clock in; the scripts and the suites have
   // their own rules, and the client's follows.
   for (const code of ['const now = Date.now;', 'const id = Math.random();']) passes('index.server.ts', code);
@@ -1087,7 +1087,7 @@ test('product and suite timer and deadline arguments are named constants', () =>
 // product or suite file holds the numbers of a second, a minute or an hour, in
 // any spelling. The module itself names them; unit tests keep their own values.
 test('product code and the suites write durations and token counts through the units module', () => {
-  for (const file of ['server/a.ts', 'shared/a.ts', 'server/deadline.ts', 'server/observer-source.mjs',
+  for (const file of ['server/a.ts', 'shared/a.ts', 'server/runtime/deadline.ts', 'server/observer/observer-source.mjs',
     'shared/observer.ts', 'shared/queue.ts', 'index.server.ts', 'scripts/a.ts', 'scripts/a.mjs', 'tests/unit.mjs',
     'client/a.ts', 'client/a.tsx', 'index.client.tsx', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs']) {
     for (const code of [
@@ -1184,7 +1184,7 @@ test('product code, scripts and the suites write a duration where one goes throu
   passes('shared/units.ts', 'export const SECOND_MS = 1000; export const MINUTE_MS = 60 * SECOND_MS;');
   // The Mod embeds what it shares with the server and imports nothing
   // (scripts/build-observer.mjs), so the units module cannot reach it.
-  for (const file of ['server/observer-source.mjs', 'shared/observer.ts', 'shared/queue.ts'])
+  for (const file of ['server/observer/observer-source.mjs', 'shared/observer.ts', 'shared/queue.ts'])
     passes(file, 'const HEARTBEAT_MS = 5_000;');
   for (const file of ['server/a.test.ts', 'tests/a.test.mjs', 'tests/support/a.ts'])
     for (const code of ['const STEP_MS = 5_000;', 'await run(command, { timeout: 30_000 });', 'function wait(limitMs = 10_000) {}'])
@@ -1260,8 +1260,8 @@ test('the timing rule leaves unit tests alone', () => {
 // its module may call the global setTimeout and setInterval, and every other
 // server rule still applies to it.
 test('the real Timers module may call only the global setTimeout and setInterval', () => {
-  passes('server/deadline.ts', 'const timer = setTimeout(callback, milliseconds);');
-  passes('server/deadline.ts', 'const interval = setInterval(callback, milliseconds);');
+  passes('server/runtime/deadline.ts', 'const timer = setTimeout(callback, milliseconds);');
+  passes('server/runtime/deadline.ts', 'const interval = setInterval(callback, milliseconds);');
   for (const code of [
     'setTimeout(fire, 50);',
     'timers.setTimeout(fire, 50);',
@@ -1271,7 +1271,7 @@ test('the real Timers module may call only the global setTimeout and setInterval
     'AbortSignal.timeout(REGISTRY_TIMEOUT_MS);',
     "import { setTimeout } from 'node:timers/promises';",
     "await import('node:timers');",
-  ]) flags('server/deadline.ts', code, /CODING_STANDARDS\.md "(Decisions apart from effects|Named timings)"/);
+  ]) flags('server/runtime/deadline.ts', code, /CODING_STANDARDS\.md "(Decisions apart from effects|Named timings)"/);
   flags('server/a.ts', 'const timer = setTimeout(callback, milliseconds);', /CODING_STANDARDS\.md "Decisions apart from effects"/);
   flags('server/a.ts', 'const interval = setInterval(callback, milliseconds);', /CODING_STANDARDS\.md "Decisions apart from effects"/);
 });
@@ -1371,7 +1371,7 @@ test('ordinary comments are not directives', () => {
 // names one any other way (measured on Claude Code 2.1.337).
 test('the observer names each environment variable and hook it registers literally, as Claude\'s Mod loader requires', () => {
   const loader = /Claude's Mod loader/;
-  for (const file of ['server/observer-source.mjs', 'shared/observer.ts', 'shared/queue.ts']) {
+  for (const file of ['server/observer/observer-source.mjs', 'shared/observer.ts', 'shared/queue.ts']) {
     for (const code of ['$.env.get(name);', '$.env.get(`CLAUDE_${name}`);', "$.env.get('CLAUDE_' + name);",
       '$.env.get(names.ttl);', '$.env.get();', '$.env.get(...names);', '$.env.get(1);', "$.env.set(name, '1');",
       'on(name, hook);', 'on(`hook.${name}`, hook);', "on(names.start, hook);", 'on();',
@@ -1393,7 +1393,7 @@ test('the observer names each environment variable and hook it registers literal
 // built-ins and a measured set of globals; Node's others are absent there.
 test('the observer and the shared modules it embeds use only the globals Claude\'s Mod runtime has', () => {
   const absent = /Claude's Mod runtime has no such global/;
-  for (const file of ['server/observer-source.mjs', 'shared/observer.ts', 'shared/queue.ts']) {
+  for (const file of ['server/observer/observer-source.mjs', 'shared/observer.ts', 'shared/queue.ts']) {
     for (const code of ['process.env.HOME;', 'Buffer.from(text);', "await fetch('https://example.com');",
       "require('node:fs');", 'queueMicrotask(run);', "new Event('x');", 'new EventTarget();',
       "new DOMException('x');", 'setTimeout(run, POLL_MS);'])

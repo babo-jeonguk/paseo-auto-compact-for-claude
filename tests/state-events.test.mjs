@@ -4,7 +4,7 @@ import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { changedQueries, refetchChanged, stateChangeHandler } from "../client/state-events.ts";
 import { changes } from "./support/changes.ts";
 import { assertSame } from "./support/same.ts";
-import { waitAll } from '../server/group.ts';
+import { waitAll } from '../server/runtime/group.ts';
 import { cleanupScope } from "./support/scope.ts";
 import { gate, held } from "./support/gate.ts";
 import { listKey, operationKey, sessionKey } from "../client/query-keys.ts";

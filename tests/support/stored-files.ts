@@ -7,8 +7,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { LegacyStateSchema, StateSchema } from "../../server/store";
-import { LedgerSchema, ManifestSchema } from "../../server/observer";
+import { LegacyStateSchema, StateSchema } from "../../server/state/store";
+import { LedgerSchema, ManifestSchema } from "../../server/observer/observer";
 import { parseObserverRequest, type ParsedObserverRequest } from "../../shared/observer";
 import { isRecord } from "../../shared/records";
 

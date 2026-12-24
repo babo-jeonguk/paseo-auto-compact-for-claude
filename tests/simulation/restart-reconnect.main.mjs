@@ -16,7 +16,7 @@ import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
 import { bounded } from './scope.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
-import { OBSERVATION_MS } from '../../server/deadline.ts';
+import { OBSERVATION_MS } from '../../server/runtime/deadline.ts';
 import { SESSION_POLL_MS, STATUS_FRESH_MS } from '../../client/cadence.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
 

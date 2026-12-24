@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { State } from "../../server/model";
+import type { State } from "../../server/state/model";
 import type { Call, TestClock } from "./test-clock";
 
 // A retry's save, as a fixture notes it when the state it lands commits: the
