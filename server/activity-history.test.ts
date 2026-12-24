@@ -103,20 +103,23 @@ test("a write gives each linked job its operation's status and whether it may ha
 });
 
 test("retiring operations keeps in each linked job what still identifies the activity, and touches nothing else", () => {
-  const retired = [operation("one"), operation("two", { agentId: "b", target: { sessionId: null, activityKey: null } })];
-  const jobs = [job({ operationId: "one", sessionId: undefined, activityKey: undefined, attemptedAt: 50 }),
+  // The third one's job has since been replaced by a later reservation.
+  const retired = [operation("one"), operation("two", { agentId: "b", target: { sessionId: null, activityKey: null } }),
+    operation("three", { agentId: "d" })];
+  const skip = { id: "skip", dueAt: 90, sessionId: "s1" };
+  const jobs = [job({ operationId: "one", sessionId: undefined, activityKey: undefined, attemptedAt: 50, skip }),
     job({ operationId: "one", sessionId: "s0", activityKey: "g0" }),
     job({ agentId: "b", operationId: "two", sessionId: undefined, activityKey: undefined }),
-    job({ agentId: "c", operationId: "kept" })];
+    job({ agentId: "c", operationId: "kept" }), job({ agentId: "d", status: "scheduled", activityKey: "g2" })];
   const state = stateWith([...retired, operation("kept", { agentId: "c" })], structuredClone(jobs));
   retireOperations(state, retired);
   assert.deepEqual(state.operations.map(entry => entry.id), ["kept"]);
   assert.deepEqual(state.jobs.map(entry => [entry.operationId, entry.sessionId, entry.activityKey, entry.attemptedAt]), [
     [undefined, "s1", "g1", 50], [undefined, "s0", "g0", undefined], [undefined, undefined, undefined, undefined],
-    ["kept", "s1", "g1", undefined]]);
-  assert.deepEqual(state.jobs.map(entry => [entry.status, entry.revision, entry.endedAt]),
-    jobs.map(entry => [entry.status, entry.revision, entry.endedAt]));
-  assert.deepEqual(state.jobs[3], jobs[3]);
+    ["kept", "s1", "g1", undefined], [undefined, "s1", "g2", undefined]]);
+  assert.deepEqual(state.jobs.map(entry => [entry.status, entry.revision, entry.endedAt, entry.skip]),
+    jobs.map(entry => [entry.status, entry.revision, entry.endedAt, entry.skip]));
+  assert.deepEqual(state.jobs.slice(3), jobs.slice(3));
 });
 
 test("Compact now gets the same decision before and after the activity's operation expires", () => {
