@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { createLifetime, host, INSPECT_TIMEOUT_MS, local, mapped, pending, readWithin, SEND_DEADLINE_MS, Stopped,
   waitEnded, type Pending, type Timers } from "./deadline";
 import type { Settings } from "../shared/settings";
-import { knownBlockedReason, operationPending, SESSION_RESUME_REQUIRED, type Blocked,
-  type BlockedReason, type CommandResult, type CompactReason, type CompactResult, type CompactTarget, type Row } from "../shared/rpc";
-import { existingResult, OBSERVER_FAULT, observerFaulted, publicOperation, targetOf, terminal, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
+import { operationPending, SESSION_RESUME_REQUIRED, type BlockedReason,
+  type CommandResult, type CompactReason, type CompactResult, type CompactTarget, type Row } from "../shared/rpc";
+import { existingResult, publicOperation, targetOf, terminal, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
   type StoredOperation } from "./model";
 import { createObservedReplies, type ObservedTurn } from "./observed-replies";
 import { createOperationWorker, leftoverRetirement, inputFingerprint } from "./operations";
@@ -13,6 +13,7 @@ import { automaticHistory, compactNowHistory, syncJobs } from "./activity-histor
 import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "./policy";
 import { createHistorySweep, HISTORY_SWEEP_INTERVAL_MS, type OperationReceipts } from "./retention";
 import { afterActivity, afterInspection, createReservationSkips, type InspectionDisposition, type SkipRequest } from "./reservation-skips";
+import { statusRow } from "./status-row";
 import { createGroup, failureOf, waitAll } from "./group";
 import { createQueue } from "../shared/queue";
 import { MINUTE_MS, SECOND_MS } from "../shared/units";
@@ -300,7 +301,6 @@ export function createScheduler(options: {
     queuedPass = entry;
     return entry.promise;
   };
-  const due = (job: Job, config: Settings) => dueAt(job.endedAt, config);
   async function recover() {
     const state = await store.read();
     // A stop ends recovery; the host not answering means the settings are not
@@ -320,7 +320,7 @@ export function createScheduler(options: {
     const at = now();
     recoverOperations(state, at);
     for (const job of state.jobs) {
-      if (config && !terminal(job) && job.status !== "running" && at >= due(job, config)) {
+      if (config && !terminal(job) && job.status !== "running" && at >= dueAt(job.endedAt, config)) {
         job.status = "expired";
         job.detail =
           "Reservation elapsed while plugin was stopped; waiting for new conversation activity";
@@ -366,101 +366,10 @@ export function createScheduler(options: {
     recovery).catch(recovery);
   });
 
-  async function view(
-    agent: Observation,
-    state: State,
-    config: Settings | null
-  ): Promise<Row> {
-    const job = state.jobs.find((job) => job.agentId === agent.agentId);
-    const operations = state.operations.filter(operation => operation.agentId === agent.agentId);
-    const latestOperation = operations.at(-1) ?? null;
-    const activeOperation = operations.find(operationPending) ?? null;
-    // The observer's own read failed; a status row says so unless a compaction
-    // is running, which keeps its own explanation.
-    const observerFault = observerFaulted(agent.observer);
-    const enabled = !state.disabled.includes(agent.agentId);
-    let status: Row["status"] = "blocked";
-    let detail = "Waiting for an observed ordinary turn to finish";
-    let reason: BlockedReason | undefined = "waiting_for_turn";
-    const block = (blocked: Blocked) => { status = "blocked"; detail = blocked.detail; reason = blocked.reason; };
-    if (
-      job &&
-      (job.revision === agent.revision ||
-        terminal(job) ||
-        job.status === "running")
-    ) {
-      status = job.status;
-      detail = job.detail;
-      reason = knownBlockedReason(job.blockedReason);
-    }
-    if (
-      status === "scheduled" ||
-      status === "blocked" ||
-      status === "disabled" ||
-      status === "busy" ||
-      (observerFault && !activeOperation &&
-        (status === "expired" || status === "skipped" || status === "completed"))
-    ) {
-      if (!config) {
-        block({ reason: "settings_unreadable", detail: "Settings unreadable" });
-      } else if (observerFault) {
-        block(OBSERVER_FAULT);
-      } else if (agent.tokens === null) {
-        block({ reason: "context_usage_unknown", detail: "Context usage unknown; no compaction will be sent" });
-      } else if (
-        !config.enabled ||
-        !enabled ||
-        config.disabledProviders.includes(agent.provider)
-      ) {
-        status = "disabled";
-        detail = "Automation off";
-      } else if (!agent.idle) {
-        status = "busy";
-        detail = "Session running or waiting for permission";
-      } else if (agent.resumeRequired) {
-        block({ reason: "resume_required", detail: SESSION_RESUME_REQUIRED });
-      } else if (gateway.readiness) {
-        // The observation already holds what was read, so this reads nothing.
-        const blocked = gateway.readiness(agent, job && config ? due(job, config) : undefined);
-        if (blocked) block(blocked);
-      }
-    }
-    if (!agent.idle && status !== "running") {
-      status = "busy";
-      detail = "Session running or waiting for permission";
-    }
-    if (activeOperation) {
-      status = "running";
-      detail = "Waiting for completed compaction boundary";
-    }
-    if (status === 'scheduled' && agent.cache) {
-      const { ttlMinutes, source } = agent.cache;
-      detail += `; ${ttlMinutes}-minute cache ${source === 'default' ? 'assumed (TTL unavailable)' : `from ${source}`}`;
-    }
-    // The row carries what the screen shows. The observer's reading stays on
-    // the server: a fault in it can hold a file system error and its path.
-    const shown: Observation = { ...agent };
-    delete shown.observer;
-    return {
-      ...shown,
-      enabled,
-      target: targetOf(agent),
-      activeOperation: activeOperation ? publicOperation(activeOperation) : null,
-      latestOperation: latestOperation ? publicOperation(latestOperation) : null,
-      ...skips.row(job, agent, config, status, activeOperation !== null),
-      dueAt:
-        !activeOperation && job &&
-        config &&
-        job.revision === agent.revision &&
-        !terminal(job) &&
-        job.status !== "running"
-          ? due(job, config)
-          : null,
-      status,
-      detail,
-      ...(status === "blocked" && reason ? { blockedReason: reason } : {}),
-      operationId: activeOperation?.id ?? job?.operationId ?? null,
-    };
+  // Async so that a row that cannot be built rejects on its own, and a listing
+  // still builds, and reports, every other row.
+  async function view(agent: Observation, state: State, config: Settings | null): Promise<Row> {
+    return statusRow(agent, state, config, gateway, skips);
   }
 
   async function reserve(job: Job, state: State, operation: StoredOperation) {
