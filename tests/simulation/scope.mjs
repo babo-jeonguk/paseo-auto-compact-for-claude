@@ -227,14 +227,17 @@ export async function waitFor(fn, label, timeout, { retry, signal, clock, owner 
 class Scope {
   #releases = [];
 
-  constructor(run) {
+  #releaseFailed;
+
+  // `releaseFailed` tells the run of any release that failed, here or in a
+  // scope within this one, whoever takes the failure itself.
+  constructor(run, releaseFailed) {
     this.run = run;
     this.signal = run.signal;
+    this.#releaseFailed = releaseFailed;
   }
 
-  // Registers the release of something that already exists. The release is
-  // told whether a release before it in this scope's end failed (`failed`),
-  // for one that guards what the others leave behind.
+  // Registers the release of something that already exists.
   add(name, release, { ms = RELEASE_MS } = {}) {
     this.#releases.push({ name, release, ms });
   }
@@ -246,7 +249,7 @@ class Scope {
   async use(name, acquire, release, options) {
     this.signal.throwIfAborted();
     const value = await acquire(this.signal);
-    this.add(name, state => release(value, state), options);
+    this.add(name, () => release(value), options);
     return value;
   }
 
@@ -254,7 +257,7 @@ class Scope {
   // its value or throws its failure together with every release failure.
   async within(work) {
     this.signal.throwIfAborted();
-    const child = new Scope(this.run);
+    const child = new Scope(this.run, this.#releaseFailed);
     const failures = [];
     let value;
     try {
@@ -275,10 +278,11 @@ class Scope {
     const failures = [];
     for (const { name, release, ms } of this.#releases.splice(0).reverse()) {
       try {
-        await bounded(`release ${name}`, () => release({ failed: failures.length > 0 }), { ms, clock: this.run.clock, owner: this.run });
+        await bounded(`release ${name}`, () => release(), { ms, clock: this.run.clock, owner: this.run });
       } catch (error) {
         const failure = { phase: "release", name, error };
         failures.push(failure);
+        this.#releaseFailed();
         keep?.(failure);
       }
     }
@@ -431,6 +435,12 @@ async function portRefuses(run, { port, what }, connect) {
 //   temporary root is removed, as one work the run owns (`removal of
 //   <root>`), only after a run with no failure, no interrupt and no work
 //   still open; `remove` is the host's (a fake in a test).
+// - `run.takeNativeSlot(acquire)` takes this machine's slot for native runs
+//   (`acquireNativeSlot` in execution.mjs), so the next run does not start
+//   beside what this one left. It goes back after the leak checks, and stays
+//   when a release, a held step or a process stop failed, a work outlasted the
+//   drain or something leaked. A failed check or an interrupt alone gives it
+//   back.
 // - A failure of any step is kept and the next step still runs; the outcome is
 //   `failed` when there is any failure or an interrupt, and the exit code
 //   follows it. A work still open when the reports are written is named once,
@@ -466,7 +476,11 @@ export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drai
   // removal is awaited: a signal from then on is late and does not abort it.
   let removing = false;
   let lateSignal = null;
+  // Set once something this run started may still be running.
+  let mayRemain = false;
+  const remains = () => { mayRemain = true; };
   const note = failure => {
+    if (failure.phase === "stop") remains();
     if (outcome === null) {
       failures.push(failure);
       return;
@@ -494,8 +508,10 @@ export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drai
       root = await mkdtemp(join(tmpdir(), prefix));
       return root;
     },
+    takeNativeSlot: acquire => slotScope.use("native slot", () => acquire(clock), release => release()),
   };
-  const rootScope = new Scope(run);
+  const rootScope = new Scope(run, remains);
+  const slotScope = new Scope(run, remains);
   for (const name of signals) {
     proc.on(name, () => {
       if (interrupted !== null || outcome !== null || lateSignal !== null) {
@@ -533,6 +549,8 @@ export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drai
       await fn();
     } catch (error) {
       failures.push({ phase, error });
+      // The work can fail and leave nothing; a step of the end that failed may not have ended what it was to end.
+      if (phase !== "work") remains();
     }
   };
 
@@ -550,11 +568,14 @@ export async function runHarness(work, { publish, teardownMs = TEARDOWN_MS, drai
   await rootScope.release(failure => failures.push(failure));
   works.close();
   // What is still open after the drain stays open: it is named at publication.
-  await step("tracked", () => works.drain(drainMs));
+  await step("tracked", async () => { if ((await works.drain(drainMs)).length > 0) remains(); });
   for (const target of run.leaks) {
     const leak = await leakOf(run, proc, target, connect);
-    if (leak) failures.push({ phase: "leak", error: leak });
+    if (!leak) continue;
+    failures.push({ phase: "leak", error: leak });
+    remains();
   }
+  if (!mayRemain && works.open().length === 0) await slotScope.release(failure => failures.push(failure));
   // A work still running may still need the root.
   if (root !== null && interrupted === null && failures.length === 0 && works.open().length === 0) {
     const removingRoot = root;

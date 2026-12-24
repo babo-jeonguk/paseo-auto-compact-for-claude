@@ -54,9 +54,7 @@ await runChecks({
     const expected = value('--expect-platform', process.platform);
     const expectedClaude = value('--expect-claude');
     requireMatch('platform', process.platform, expected, 'run this using that OS\'s Node executable');
-    // The slot is kept when anything this run started could not be stopped, so
-    // the next run does not start beside it.
-    await scope.use('native slot', () => acquireNativeSlot(clock), (release, { failed }) => (failed ? undefined : release()));
+    await scope.run.takeNativeSlot(acquireNativeSlot);
     const requireTools = createRequire(join(tools, 'package.json'));
     let cliPackage;
     try {

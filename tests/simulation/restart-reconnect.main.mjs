@@ -336,7 +336,7 @@ await runChecks({
       const loaded = await import(pathToFileURL(nativeTools.resolve('playwright-core')));
       ({ chromium } = loaded.chromium ? loaded : loaded.default);
     }
-    await scope.use('native slot', () => acquireNativeSlot(clock), (release, { failed }) => (failed ? undefined : release()));
+    await scope.run.takeNativeSlot(acquireNativeSlot);
     if (run('interrupted') || run('recovery')) assert.equal(process.platform, 'linux',
       'This restart suite distinguishes Linux graceful shutdown and process-group SIGKILL; use --suite browser|hooks on other systems');
     extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: VERSION_MS, signal: scope.signal })).stdout.trim();

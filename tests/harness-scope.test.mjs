@@ -66,16 +66,6 @@ test('releases run in reverse registration order, a failed release does not stop
   assert.deepEqual(host.exits, [1]);
 });
 
-test('a release is told whether a release before it failed', async () => {
-  const seen = [];
-  await start(async scope => {
-    await scope.use('slot', async () => 'slot', (value, state) => { seen.push([value, state]); });
-    scope.add('daemon', state => { seen.push(['daemon', state]); throw new Error('stop failed'); });
-    scope.add('client', state => { seen.push(['client', state]); });
-  }).done;
-  assert.deepEqual(seen, [['client', { failed: false }], ['daemon', { failed: false }], ['slot', { failed: true }]]);
-});
-
 test('a run with no failure passes, publishes once and exits 0', async () => {
   const { done, host, published } = start(async scope => { scope.add('a', () => {}); });
   const outcome = await done;
@@ -412,7 +402,7 @@ test('an interrupt during a release leaves that release, the later stop, the lea
   const ran = [];
   let root, witness;
   const { done, host, published } = start(async scope => {
-    scope.add('daemon stop', signalState => { ran.push(['daemon stop', signalState]); });
+    scope.add('daemon stop', () => { ran.push('daemon stop'); });
     scope.add('browser close', async () => { await releasing.pass(); ran.push('browser closed'); });
     root = await scope.run.tempRoot('compact-run-test-');
     cleanup.defer(() => removeFolder(root));
@@ -424,7 +414,7 @@ test('an interrupt during a release leaves that release, the later stop, the lea
   assert.deepEqual(host.exits, [], 'the interrupt does not end the run while a release runs');
   releasing.release();
   const outcome = await done;
-  assert.deepEqual(ran, ['browser closed', ['daemon stop', { failed: false }]]);
+  assert.deepEqual(ran, ['browser closed', 'daemon stop']);
   assertSame(summary(outcome), { result: 'failed', interrupted: 'SIGINT',
     failures: [{ phase: 'leak', error: anInstanceOf(Leaked, { kind: 'child', id: 4242 }) }] });
   assert.equal(existsSync(root), true);
@@ -567,6 +557,127 @@ test('B15: an interrupt during the drain does not cut it; the leak check still r
   assertSame(summary(outcome), { result: 'failed', interrupted: 'SIGINT',
     failures: [{ phase: 'leak', error: anInstanceOf(Leaked, { kind: 'child', id: 4242 }) }] });
   assert.equal(existsSync(root), true);
+});
+
+// A machine slot as a runner hands it to the run; `returned` counts how often it
+// was given back.
+function machineSlot() {
+  const slot = { returned: 0, take: scope => scope.run.takeNativeSlot(async () => async () => { slot.returned += 1; }) };
+  return slot;
+}
+
+test('the native slot goes back once, after the releases, the drain and the leak checks and before the root is removed', async (t) => {
+  const cleanup = cleanupScope(t);
+  const answering = gate(cleanup);
+  const order = [];
+  const { done } = start(async scope => {
+    const root = await scope.run.tempRoot('compact-run-test-');
+    cleanup.defer(() => removeFolder(root));
+    await scope.run.takeNativeSlot(async clock => {
+      assert.equal(clock, scope.run.clock);
+      return async () => { order.push('slot returned'); };
+    });
+    scope.add('daemon stop', () => { order.push('daemon stopped'); });
+    scope.run.leaks.push({ child: { pid: 4242, child: { signalCode: null, get exitCode() { order.push('leaks checked'); return 0; } } } });
+    scope.run.track('model request', async () => { await answering.pass(); order.push('drained'); });
+  }, { remove: async path => { await removeFolder(path); order.push('root removed'); } });
+  await answering.reached;
+  await drainer()();
+  answering.release();
+  assertSame(summary(await done), { result: 'passed', interrupted: null, failures: [] });
+  assert.deepEqual(order.filter((step, at) => step !== order[at - 1]), ['daemon stopped', 'drained', 'leaks checked', 'slot returned', 'root removed']);
+});
+
+test('a failed run or an interrupt gives the native slot back when its end leaves nothing running', async (t) => {
+  const failure = new Error('check failed');
+  const failed = machineSlot();
+  const outcome = await start(async scope => {
+    await failed.take(scope);
+    scope.run.track('model request', async () => { throw failure; });
+    await scope.within(async () => { throw failure; });
+  }).done;
+  assertSame(outcome.failures.map(({ phase, error }) => ({ phase, error })), [{ phase: 'work', error: failure }, { phase: 'tracked', error: failure }]);
+  assert.equal(failed.returned, 1);
+
+  // The slot is still being taken when the signal comes.
+  const taking = gate(cleanupScope(t));
+  let returned = 0;
+  const interrupted = start(async scope => {
+    await scope.run.takeNativeSlot(async () => { await taking.pass(); return async () => { returned += 1; }; });
+    scope.signal.throwIfAborted();
+  });
+  await taking.reached;
+  interrupted.host.emit('SIGINT');
+  taking.release();
+  assert.equal((await interrupted.done).interrupted, 'SIGINT');
+  assert.equal(returned, 1);
+});
+
+test('the native slot stays when something the run started may still be running, and that adds no failure of its own', async () => {
+  const failure = new Error('stop failed');
+  const fail = () => { throw failure; };
+  const cases = {
+    'a release of the run': [scope => { scope.add('daemon', fail); }, ['release']],
+    'a release of a check, whose failure the check took': [scope => assert.rejects(scope.within(async check => { check.add('daemon', fail); }), sameAs(failure)), []],
+    'a release of a scope within a check': [scope => assert.rejects(scope.within(check => check.within(async inner => { inner.add('daemon', fail); })), sameAs(failure)), []],
+    'a held step that did not end': [scope => { scope.run.hold(fail); }, ['hold']],
+    'a process that could not be stopped': [scope => { scope.run.note({ phase: 'stop', name: 'claude', error: failure }); }, ['stop']],
+    'a leak': [scope => { leakWitness(scope.run); }, ['leak']],
+  };
+  for (const [name, [work, phases]] of Object.entries(cases)) {
+    const slot = machineSlot();
+    const outcome = await start(async scope => { await slot.take(scope); await work(scope); }).done;
+    assert.equal(slot.returned, 0, name);
+    assert.deepEqual(outcome.failures.map(({ phase }) => phase), phases, name);
+  }
+});
+
+test('the native slot stays when a work outlasts the drain, also when it ends during the leak checks', async (t) => {
+  const drained = drainer();
+  for (const endsMeanwhile of [false, true]) {
+    const hanging = held(cleanupScope(t));
+    const slot = machineSlot();
+    const { done, timers } = start(async scope => {
+      await slot.take(scope);
+      scope.run.track('plugin approval', () => hanging.promise);
+      scope.run.port(4242, 'daemon');
+    }, { drainMs: 1000, connect: () => {
+      const socket = Object.assign(new EventEmitter(), { destroy() {} });
+      if (endsMeanwhile) hanging.resolve();
+      drained().then(() => socket.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' })));
+      return socket;
+    } });
+    await drained();
+    await timers.tick(1000);
+    assert.deepEqual((await done).failures.map(({ phase }) => phase), endsMeanwhile ? [] : ['unsettled']);
+    assert.equal(slot.returned, 0);
+  }
+});
+
+test('a native slot that cannot be given back fails the run and keeps the root; one that was not taken gives nothing back', async (t) => {
+  const cleanup = cleanupScope(t);
+  const failure = new Error('EACCES'), occupied = new Error('occupied');
+  let root;
+  const kept = await start(async scope => {
+    root = await scope.run.tempRoot('compact-run-test-');
+    cleanup.defer(() => removeFolder(root));
+    await scope.run.takeNativeSlot(async () => async () => { throw failure; });
+  }).done;
+  assertSame(kept.failures, [{ phase: 'release', name: 'native slot', error: failure }]);
+  assert.equal(existsSync(root), true);
+
+  const refused = await start(scope => scope.run.takeNativeSlot(async () => { throw occupied; })).done;
+  assertSame(refused.failures, [{ phase: 'work', error: occupied }]);
+
+  const starting = gate(cleanup);
+  const { done, host } = start(async scope => {
+    await starting.pass();
+    await scope.run.takeNativeSlot(() => assert.fail('an interrupted run takes no slot'));
+  });
+  await starting.reached;
+  host.emit('SIGINT');
+  starting.release();
+  assertSame((await done).failures, [{ phase: 'work', error: anInstanceOf(Interrupted, { signal: 'SIGINT' }) }]);
 });
 
 test('the run\'s evidence is filled as things happen and published, also when the work fails', async () => {
