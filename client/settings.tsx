@@ -23,8 +23,8 @@ import { compactSettings } from "../shared/settings";
 import { listRpc } from "../shared/rpc";
 import { formatTokenThreshold, parseTokenThreshold } from "./format";
 import { useReport } from "./report";
-import { settingsFields, type NumberField } from "./settings-fields";
-import { saveSetting } from "./settings-save";
+import { settingsFields } from "./settings-fields";
+import { changeSetting, type NumberKey, type ReadySettings } from "./settings-save";
 import { settingsListQuery } from "./settings-list";
 import { useStateChanges } from "./state-events";
 import { useSurfaceActive } from "./surface";
@@ -34,24 +34,24 @@ const fields = settingsFields();
 function NumberSetting({
   label,
   hint,
-  value,
-  field,
+  name,
+  current,
   unit,
   tokenCount = false,
   disabled,
   theme,
-  save,
 }: {
   label: string;
   hint?: string;
-  value: number;
-  field: NumberField;
+  name: NumberKey;
+  current: ReadySettings;
   unit?: string;
   tokenCount?: boolean;
   disabled: boolean;
   theme: PluginSurfaceProps["theme"];
-  save(value: number): Promise<boolean>;
 }) {
+  const value = current.values[name];
+  const field = fields[name];
   const [editing, setEditing] = useState(false);
   const formatted = tokenCount ? formatTokenThreshold(value) : String(value);
   const [text, setText] = useState(formatted);
@@ -84,15 +84,12 @@ function NumberSetting({
       return;
     }
     setError(null);
-    saveSetting({
-      save: () => save(parsed),
-      saving: setSaving,
-      saved: () => {
-        setEditing(false);
-        toast.show(`${label} updated`, { variant: "success" });
-      },
-      refused: () => setError("Couldn’t save. Try again."),
-    }, report);
+    changeSetting(current, {
+      key: name,
+      value: parsed,
+      label,
+      editor: { setSaving, setEditing, setError },
+    }, toast, report);
   }
   const iconButton = {
     width: 32,
@@ -251,48 +248,30 @@ export function CompactSettingsScreen({ theme, host }: PluginSurfaceProps) {
                 value={settings.values.enabled}
                 disabled={settings.saving}
                 onValueChange={(enabled) => {
-                  saveSetting({
-                    save: () =>
-                      settings.save(
-                        { ...settings.values, enabled },
-                        settings.revision
-                      ),
-                    saved: () =>
-                      toast.show(
-                        `Auto compact turned ${enabled ? "on" : "off"}`,
-                        { variant: "success" }
-                      ),
-                  }, report);
+                  changeSetting(
+                    settings,
+                    { key: "enabled", value: enabled },
+                    toast,
+                    report
+                  );
                 }}
               />
               <NumberSetting
                 label="Token threshold"
                 tokenCount
-                value={settings.values.threshold}
-                field={fields.threshold}
+                name="threshold"
+                current={settings}
                 disabled={settings.saving}
                 theme={theme}
-                save={(threshold) =>
-                  settings.save(
-                    { ...settings.values, threshold },
-                    settings.revision
-                  )
-                }
               />
               <NumberSetting
                 label="Idle delay"
                 hint="After the last reply"
-                value={settings.values.idleMinutes}
-                field={fields.idleMinutes}
+                name="idleMinutes"
+                current={settings}
                 unit="min"
                 disabled={settings.saving}
                 theme={theme}
-                save={(idleMinutes) =>
-                  settings.save(
-                    { ...settings.values, idleMinutes },
-                    settings.revision
-                  )
-                }
               />
             </SettingsCard>
           </SettingsSection>
@@ -326,28 +305,17 @@ export function CompactSettingsScreen({ theme, host }: PluginSurfaceProps) {
                       value={on}
                       disabled={settings.saving}
                       onValueChange={(enabled) => {
-                        const others = settings.values.disabledProviders.filter(
-                          (id) => id !== provider.id
+                        changeSetting(
+                          settings,
+                          {
+                            key: "provider",
+                            id: provider.id,
+                            label: provider.label,
+                            value: enabled,
+                          },
+                          toast,
+                          report
                         );
-                        saveSetting({
-                          save: () =>
-                            settings.save(
-                              {
-                                ...settings.values,
-                                disabledProviders: enabled
-                                  ? others
-                                  : [...others, provider.id].sort(),
-                              },
-                              settings.revision
-                            ),
-                          saved: () =>
-                            toast.show(
-                              `${provider.label} turned ${
-                                enabled ? "on" : "off"
-                              }`,
-                              { variant: "success" }
-                            ),
-                        }, report);
                       }}
                     />
                   );

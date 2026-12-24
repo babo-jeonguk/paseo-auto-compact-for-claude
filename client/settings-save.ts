@@ -1,27 +1,6 @@
 import type { Settings } from "../shared/settings";
 import type { ClientReport } from "./report";
 
-// What a Settings control does around one save. `saving` and `refused` are
-// for a control that keeps that state itself; Paseo shows a refused save's
-// own error on the screen.
-export interface SaveSteps {
-  save(): Promise<boolean>;
-  saved(): void;
-  refused?(): void;
-  saving?(on: boolean): void;
-}
-
-// Saves one setting and tells the control how it ended.
-export function saveSetting(steps: SaveSteps, report: ClientReport): void {
-  (async () => {
-    steps.saving?.(true);
-    const saved = await steps.save();
-    steps.saving?.(false);
-    if (saved) steps.saved();
-    else steps.refused?.();
-  })().catch(error => report("settings save", error));
-}
-
 // The settings as one render of the screen has them: a change made there is
 // saved against these values and this revision.
 export interface ReadySettings {
@@ -45,7 +24,41 @@ export interface SuccessToast {
   show(message: string, options: { variant: "success" }): void;
 }
 
-export function changeSetting(_settings: ReadySettings, _change: SettingChange, _toast: SuccessToast,
-  _report: ClientReport): void {
-  throw new TypeError("not implemented");
+function changedSettings(settings: ReadySettings, change: SettingChange): Settings {
+  if (change.key === "enabled") return { ...settings.values, enabled: change.value };
+  if (change.key === "provider") {
+    const others = settings.values.disabledProviders.filter(id => id !== change.id);
+    return { ...settings.values,
+      disabledProviders: change.value ? others : [...others, change.id].sort() };
+  }
+  return { ...settings.values, [change.key]: change.value };
+}
+
+function noticeFor(change: SettingChange): string {
+  switch (change.key) {
+    case "enabled":
+      return `Auto compact turned ${change.value ? "on" : "off"}`;
+    case "provider":
+      return `${change.label} turned ${change.value ? "on" : "off"}`;
+    case "threshold":
+    case "idleMinutes":
+      return `${change.label} updated`;
+  }
+}
+
+export function changeSetting(settings: ReadySettings, change: SettingChange, toast: SuccessToast,
+  report: ClientReport): void {
+  (async () => {
+    const next = changedSettings(settings, change);
+    const editor = "editor" in change ? change.editor : undefined;
+    editor?.setSaving(true);
+    const saved = await settings.save(next, settings.revision);
+    editor?.setSaving(false);
+    if (saved) {
+      editor?.setEditing(false);
+      toast.show(noticeFor(change), { variant: "success" });
+    } else {
+      editor?.setError("Couldn’t save. Try again.");
+    }
+  })().catch(error => report("settings save", error));
 }
