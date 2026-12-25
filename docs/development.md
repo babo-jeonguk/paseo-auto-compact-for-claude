@@ -40,12 +40,12 @@ The client's folders follow the same rule, with its tests beside each file:
 
 Imports go one way here too: `conversation` and `settings` → `sync` → `common`. The two screens do not import each other. `index.client.tsx` puts them together.
 
-`shared/` holds what the server and the client, or the server and the Mod, both use, with its tests beside each file. `tests/` holds the tests that belong to no single module, and what tests run on:
+`shared/` holds what the server and the client, or the server and the Mod, both use, with its tests beside each file; those of `shared/observer.ts` are in `tests/observer/`. `tests/` holds the tests that belong to no single module, and what tests run on:
 
 | Folder | Holds |
 | --- | --- |
 | `tests/entry/` | Tests of the whole plugin, started through its entry |
-| `tests/observer/` | Tests of the Mod, on a fake Mod runtime, and of its build |
+| `tests/observer/` | Tests of the Mod, on a fake Mod runtime, of its build, and of the checks in `shared/observer.ts` that it shares with the server |
 | `tests/harness/` | Tests of the simulation and E2E tools |
 | `tests/tools/` | Tests of the CI scripts, lint rules and test commands |
 | `tests/unit-support/` | Tests of the helpers in `tests/support/` |
