@@ -79,7 +79,7 @@ The plugin never shortens the selected delay or changes Claude’s cache policy.
 | Undo skip | Restore the original deadline only for a matching user skip. New activity, a session or delay change, expiry or an attempted operation prevents restoration. |
 | Compact now | Require confirmation and an eligible, authorized, idle session. Ignore automation switches, token threshold and cache window. Context usage may be unknown. |
 
-Skip and undo reject stale revisions with `reservation_changed`. An otherwise matching skip that can no longer be reversed returns `undo_expired`. The controls use the returned state, including the cause of a skip, and never assume a requested change succeeded.
+Skip and undo both return `reservation_changed` for a stale revision. **Undo skip** returns `reservation_changed` for a mismatched skip ID and `undo_expired` for a matching skip that can no longer be reversed. The controls use the returned state, including the cause of a skip, and never assume a requested change succeeded.
 
 ### Input overlap
 
@@ -167,7 +167,7 @@ One plugin instance under one Paseo daemon owns the state. Concurrent writers, a
 - Serialize changes and recheck current state before committing. Reject updates from superseded workers. Slow host calls and observation must not block unrelated state changes.
 - Confirm a save only when the intended state is known to be on disk. A reported write error can still leave a confirmed save. Cleanup failures do not undo it. If the outcome is uncertain, discard cached state and reread before proceeding.
 - Retry failed outcome saves locally. Unreadable state blocks dependent decisions. A pending operation continues to prevent another dispatch for that conversation.
-- On shutdown or failed startup, stop admitting writes and new work, end waits and release resources independently. Already issued work can finish. Normal shutdown waits for durable writes to settle before handoff. Failed startup returns the original error without waiting for outstanding writes to finish.
+- On shutdown or failed startup, stop admitting writes and new work, end waits and release resources independently. In either case, work in flight can finish. A write can publish new state only if the final file replacement was already requested when teardown began. Normal shutdown waits for durable writes to settle before handoff. Failed startup returns the original error without waiting for outstanding writes to finish.
 
 ## Conversation status
 
@@ -191,7 +191,8 @@ Controls use structured state and reason codes. Unknown codes fall back to gener
 
 - Discover eligible conversations while Paseo is visible. Only a complete listing or explicit change can remove a missing conversation’s pill. Older pages cannot override newer changes. Refresh on return to visibility and every five minutes while visible.
 - Refresh affected views after confirmed changes and on subscription or reconnection. Global changes refresh all views. Failed saves publish nothing. Discard stale reads after commands. Changes arriving during a read require a follow-up read without delaying unrelated views.
-- Poll conversation status every ten seconds even with a live subscription. Settings counts need polling only when updates are unavailable or a read failed. Track manual operations until completion or 30 seconds of unsuccessful lookup. Apply backoff on failures and reset it across conversations on recovery.
+- Poll only while the view is active. Check conversation status every ten seconds even with a live subscription. Back off after repeated failures and reset the backoff across conversations on recovery. Poll Settings counts only when updates are unavailable or a read failed.
+- Follow a pending manual operation until it finishes. If the record is missing 30 seconds after tracking begins, stop polling for it. An active operation in the conversation status still counts as in progress.
 - A failed Settings listing offers retry rather than partial counts. Listing and all its reads share five seconds. A stopped installation or obsolete subscription cannot change visible state.
 
 ## Diagnostics
@@ -228,6 +229,6 @@ After deletion, lookup returns `null` and ID deduplication ends. A missing recor
 
 ## Data
 
-Settings, reservations and observer data share `PASEO_HOME`, defaulting to `~/.paseo` when unset or empty. The observer reads a bounded portion of Claude’s transcript for usage metadata. It stores identifiers, timing, request policy, transcript path, derived cache information and outcomes without copying prompts, replies or credentials. It does not read provider authentication or other plugins’ runtime registries. Claude continues sending content to its configured provider.
+Settings, reservations and observer data share `PASEO_HOME`, defaulting to `~/.paseo` when unset or empty. The observer records the transcript path supplied by Claude. The plugin server reads a bounded portion of the transcript for usage metadata. The plugin stores identifiers, timing, request policy, transcript path, derived cache information and outcomes without copying prompts, replies or credentials. It does not read provider authentication or other plugins’ runtime registries. Claude continues sending content to its configured provider.
 
 Prune earlier observer launches independently at startup and hourly when closed or inactive for a day. Use file age if activity is unreadable. Preserve the newest launch, its predecessor until the new launch runs, and any launch being opened. Leave conversations with unreadable launch information intact. A failed removal must not block other conversations.

@@ -88,14 +88,14 @@ These diagnostics run separately from the default CI matrix.
 
 ### Restart and browser reconnect checks
 
-Use the pinned tools and a local Chromium executable to check restart recovery, interrupted operations and reconnection without reloading the page.
+Run the full suite on **Linux** with the pinned tools and a local Chromium executable. It checks graceful shutdown, forced termination and browser reconnection without a page reload.
 
 ```sh
 node --no-maglev tests/simulation/restart-reconnect.mjs \
   --browser /absolute/path/to/chromium
 ```
 
-Use `--suite` to select `restart`, `interrupted`, `recovery`, `hooks` or `browser`. The separate `graceful-recovery` diagnostic tests whether Paseo resumes an ordinary turn after an orderly daemon stop.
+This suite’s interruption and recovery checks require Linux, including `--suite graceful-recovery` for resuming an ordinary turn after an orderly stop. On other platforms, select `--suite browser` or `--suite hooks`. Report forced termination as unverified unless a Linux run exercised it.
 
 ### Optional browser validation
 

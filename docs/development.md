@@ -101,6 +101,6 @@ npm run check:observer
 npm pack --dry-run --ignore-scripts
 ```
 
-Check that the committed observer is current and the package includes the plugin entries, source, documentation and assets. Keep links within the public repository. Skipping package scripts lets you inspect the checkout without regenerating files.
+Check that the committed observer is current and the package includes the plugin entries, source, documentation and assets. Resolve relative links to files and assets within the public repository. Use absolute URLs for external public sources. Skipping package scripts lets you inspect the checkout without regenerating files.
 
 Distribute through GitHub Releases. Keep the version in `package.json` and `package-lock.json` aligned and prefix the release tag with `v`. The private package flag prevents npm publication. Paseo can install a published Git tag using `--ref`.

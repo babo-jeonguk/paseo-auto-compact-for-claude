@@ -89,7 +89,7 @@ Check whether the conversation has reached the token threshold and Claude has fi
 
 ### What if my prompt cache lasts only five minutes?
 
-The default 55-minute delay won’t fit. Choose a shorter **Idle delay** in Settings. Leave time for Claude’s reply, since the cache clock starts before Claude finishes replying. When the cache lifetime is unknown, the plugin assumes one hour.
+In Settings, shorten the **Idle delay**. With a five-minute cache, Claude’s reply time and your delay together must stay [under 4 minutes 30 seconds](docs/runtime.md#cache-evidence). If replies take longer, you may need to shorten the delay again. When the cache lifetime is unknown, the plugin assumes one hour.
 
 ### What should I do if Needs check persists?
 

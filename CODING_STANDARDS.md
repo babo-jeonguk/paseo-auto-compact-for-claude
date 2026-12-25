@@ -100,6 +100,7 @@ Require a test to distinguish correct behavior from a plausible defect. A harmle
 ### Evidence
 
 - Derive expectations independently of the decision under test. Check externally meaningful results. When testing an on-disk format, verify what was written before a reader can normalize away the defect. Pin syntax, wording or serialization only when that representation is itself a contract.
+- Verify error classification by type, code, structured fields or the identity of an injected error. Matching text can prove what a user sees, but cannot distinguish causes that share a message.
 - Establish that the action under test produced the observed result. Rule out preexisting state and later actions that could produce the same evidence. Assert presence before comparing a possibly missing value. Use one consistent snapshot.
 - Exercise the boundary that owns the behavior. Repeat coverage elsewhere only for a distinct integration risk. Test helpers separately when a defect could conceal failures, corrupt evidence or leak resources.
 - Validate doubles against documented or captured external behavior, including failure and release. Keep the real boundary in the test when the double would otherwise implement the behavior being checked. Changes to Paseo or Claude interactions require native coverage.
