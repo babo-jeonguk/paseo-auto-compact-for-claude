@@ -183,15 +183,16 @@ export function createNativeRequests(options: { base: string; now: () => number;
           throw new Refusal(placeholder.detail, placeholder.reason);
         }
         if (current.kind !== 'ledger') throw new Refusal('Claude observer unavailable', 'observer_unavailable');
-        if (current.ledger.sessionId !== agent.sessionId)
-          throw new Refusal('Claude observer unavailable', 'observer_other_session');
         const { ledger, directory } = current;
+        const cache = await current.readCacheWindow();
+        if (ledger.sessionId !== agent.sessionId)
+          throw new Refusal('Claude observer unavailable', 'observer_other_session');
         if (claudeWorking(ledger)) throw new Refusal('Claude is still working', 'claude_working');
         const at = now();
-        if (requireCache) { const blocked = cacheBlock(ledger.cache, at); if (blocked) throw new Refusal(blocked.detail, blocked.reason); }
+        if (requireCache) { const blocked = cacheBlock(cache, at); if (blocked) throw new Refusal(blocked.detail, blocked.reason); }
         const request = { id, preparation, launchId: ledger.launchId, generation: ledger.generation,
           sessionId: ledger.sessionId, revision: ledger.revision, preparedAt: at, expiresAt,
-          requireCache, cacheDeadline: ledger.cacheDeadline, clockEpoch: ledger.clockEpoch, status: 'prepared' };
+          requireCache, cacheDeadline: cache?.deadline ?? null, clockEpoch: ledger.clockEpoch, status: 'prepared' };
         const path = join(directory, 'request.json');
         await writes.run(async () => {
           await receiptFiles.reserve(key, id);

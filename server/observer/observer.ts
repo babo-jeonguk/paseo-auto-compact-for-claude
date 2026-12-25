@@ -9,7 +9,6 @@ import { createNativeRequests } from './native-requests';
 import { cacheBlock, createObserverLedger, placeholderReason, readingOf, type RawRead } from './observer-ledger';
 import { createReceiptFiles } from './receipt-files';
 
-const keepRaw = (read: RawRead): RawRead => read;
 // What Claude is doing in each conversation, and the native request sent to it.
 // Reading, launches and requests each have their module; this one joins them.
 // `intake` takes every ledger's diagnostics (design 2.4, 2.5).
@@ -22,12 +21,11 @@ export function createObserver(options: { home: string; now: () => number; files
   const ledger = createObserverLedger({ base, now, files, intake: options.intake });
   const receiptFiles = createReceiptFiles({ files, observers: base, conversationDirectory: ledger.agentDirectory });
   const launches = createLaunches({ base, now, files, writes, ledger, receiptFiles });
-  const readAs = <T>(agentId: string, finish: (read: RawRead) => T) =>
-    ledger.readAs(agentId, finish, launches.hasSetupFailed);
-  const requests = createNativeRequests({ base, now, files, writes, ledger, receiptFiles,
-    readRaw: agentId => readAs(agentId, keepRaw) });
+  const readRaw = (agentId: string): Promise<RawRead> =>
+    ledger.readRaw(agentId, launches.hasSetupFailed);
+  const requests = createNativeRequests({ base, now, files, writes, ledger, receiptFiles, readRaw });
   return {
-    read: (agentId: string) => readAs(agentId, readingOf),
+    read: async (agentId: string) => readingOf(await readRaw(agentId)),
     removeReceipt: receiptFiles.remove,
     sweepReceipts: receiptFiles.sweep,
     beginInteractiveOpen: launches.beginInteractiveOpen,
