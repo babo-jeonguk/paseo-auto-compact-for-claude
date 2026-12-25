@@ -1,3 +1,4 @@
+import { staleActivity } from "./activity-key";
 import type { Observation, State } from "./model";
 
 // Which finished replies become reservations, when reads overlap and the same
@@ -18,23 +19,6 @@ type ObservedReplies = {
   // saves it. Returns whether it changed.
   apply(state: State, turns: readonly ObservedTurn[]): boolean;
 };
-
-// Native activity keys are `${launchId}:${generation}:${revision}`.
-function splitActivityKey(key: string) {
-  const at = key.lastIndexOf(":");
-  return at < 0
-    ? { epoch: key, revision: Number.NaN }
-    : { epoch: key.slice(0, at), revision: Number(key.slice(at + 1)) };
-}
-
-// Observations are read outside the state transaction, so they can commit out of order.
-function staleActivity(prior: string | undefined, next: string | undefined) {
-  if (!prior || !next) return false;
-  const before = splitActivityKey(prior), after = splitActivityKey(next);
-  return before.epoch === after.epoch &&
-    Number.isFinite(before.revision) && Number.isFinite(after.revision) &&
-    after.revision < before.revision;
-}
 
 // Apply one finished native turn to the state in memory. Returns whether the
 // state changed; the caller decides when to persist it.

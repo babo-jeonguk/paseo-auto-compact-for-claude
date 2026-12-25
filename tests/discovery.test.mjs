@@ -5,7 +5,7 @@ import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { bindAgentStatus } from "../client/agent-status.ts";
 import { installDiscovery } from "../client/discovery.ts";
 import { DIRECTORY_REFRESH_MS, createSessionSignals } from "../client/cadence.ts";
-import { sessionKey } from "../client/session-state.ts";
+import { sessionKey } from "../client/query-keys.ts";
 import { agent, agentDirectory } from "./support/agent-directory.mjs";
 import { changes } from "./support/changes.ts";
 import { drainer } from "./support/drained.ts";

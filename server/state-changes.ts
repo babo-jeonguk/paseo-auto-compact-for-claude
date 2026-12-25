@@ -1,5 +1,4 @@
-import type { State, StoredOperation } from "./model";
-import { publicOperation } from "./operations";
+import { publicOperation, type State, type StoredOperation } from "./model";
 
 // JSON with object keys in sorted order, so two records with the same fields in
 // a different key order serialize alike. The store reads records from a file,

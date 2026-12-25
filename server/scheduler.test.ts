@@ -3017,6 +3017,17 @@ test("the settings list fails with the failures of the conversations it could no
   }
 });
 
+test("a settings list names every row it could not build, not just the first", async (t) => {
+  const f = fixture(t);
+  f.agents.push({ ...f.agents[0], agentId: "b", sessionId: "native-b" });
+  const s = f.make();
+  await s.ready;
+  const failures = new Map(["a", "b"].map((id): [string, Error] => [id, new Error(`row of ${id}`)]));
+  f.gateway.readiness = agent => { throw present(failures.get(agent.agentId), agent.agentId); };
+  assertSame(failuresOf(await failureOf(s.list())), [...failures.values()].map(error => [null, error]));
+  f.reporter.assertReports([]);
+});
+
 test("a settings list whose conversation read outlasts its one deadline fails at it, and reports the read's own failure once", async (t) => {
   const scope = cleanupScope(t);
   const f = fixture(t);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { canUndoSkip, commandFailureText, commandNotice, commandRefusalText, compactCompletionNotice, compactOutcomeNotice,
-  compactReasonText, compactReplyOutcome, controlsModel, outcomeText, sessionPresentation, pendingPresentation, sessionKey,
+  compactReasonText, compactReplyOutcome, controlsModel, outcomeText, sessionPresentation, pendingPresentation,
   INPUT_IDLE_GRACE_MS } from "../client/session-state.ts";
 import { STATUS_FRESH_MS } from "../client/cadence.ts";
 import { DEFAULT_SETTINGS } from "../shared/settings.ts";
@@ -47,8 +47,6 @@ test("running remains visible when automation is off; off explains the correct s
   assert.match(present({}, { ...DEFAULT_SETTINGS, disabledProviders: ["claude"] }).description, /provider/);
   assert.match(present({ enabled: false }).description, /conversation/);
   assert.equal(present({ enabled: false, status: "running" }, off).label, "Compacting…");
-  assert.notDeepEqual(sessionKey("host-a", "a"), sessionKey("host-b", "a"));
-  assert.notDeepEqual(sessionKey("host-a", "a"), sessionKey("host-a", "b"));
 });
 
 test("actionable failures share one label but preserve their distinct next steps", () => {

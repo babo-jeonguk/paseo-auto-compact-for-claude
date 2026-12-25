@@ -41,7 +41,6 @@ export function observerFake(parts: Partial<Observer> = {}): Observer {
     startedHere: parts.startedHere ?? missing("startedHere"),
     readiness: parts.readiness ?? missing("readiness"),
     prepare: parts.prepare ?? missing("prepare"),
-    cancel: parts.cancel ?? missing("cancel"),
     receipt: parts.receipt ?? missing("receipt"),
     result: parts.result ?? missing("result"),
     recoverPrepared: parts.recoverPrepared ?? missing("recoverPrepared"),

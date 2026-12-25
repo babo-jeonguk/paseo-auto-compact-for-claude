@@ -1,7 +1,5 @@
 import { TOKENS_PER_K, TOKENS_PER_M } from "../shared/units";
 
-export const listKey = (hostId: string) => ["auto-compact", hostId] as const;
-
 // The token suffixes the screens show, largest first. A suffix's decimal
 // places are the digits of its unit less one, so 1.001k and 1.000001m are exact.
 const TOKEN_UNITS = [{ suffix: "m", unit: TOKENS_PER_M }, { suffix: "k", unit: TOKENS_PER_K }] as const;

@@ -1,13 +1,42 @@
 import { join } from "node:path";
 import { z } from "zod";
-import { BLOCKED_REASONS, CompactOperationSchema, StatusSchema, type Blocked, type CompactReason, type CompactTarget,
-  type Row } from "../shared/rpc";
-import type { CacheWindow } from './cache';
-import type { Pending } from "./deadline";
-import type { ObserverReading } from './observer';
-import type { ModFault } from "../shared/observer";
+import { BLOCKED_REASONS, CompactOperationSchema, operationRowStatus, StatusSchema, type Blocked, type CompactOperation,
+  type CompactReason, type CompactTarget, type Row } from "../shared/rpc";
+import { observationEndBy, type Pending } from "./deadline";
 
 export type Status = Row["status"];
+export type CacheWindow = NonNullable<Row["cache"]>;
+// What the running observer says of Claude's activity, as facts a decision can
+// use without knowing the ledger they were read from.
+export interface NativeFacts {
+  // The launch that is running, which need not be the newest one prepared.
+  launch: string;
+  // The Claude session the observer sees; the host may name another.
+  session: string | null;
+  working: boolean;
+  // Input waiting for Claude, which a turn in progress does not rule out.
+  hasInput: boolean;
+  // When Claude's last reply ended, while waiting input is the only work left.
+  inputOnlySince: number | null;
+  // The activity an ordinary reply or a compaction accounts for; null once
+  // newer activity has begun.
+  activityKey: string | null;
+  // When the last ordinary reply ended.
+  endedAt: number | null;
+  cache: CacheWindow | null;
+}
+// What reading a conversation's observer found. `none`: no usable observer (no
+// launch, an incompatible, closed or stale one, or no ledger yet); `setup`: the
+// observer could not be set up when this instance last opened the session;
+// `placeholder`: the ledger session open wrote, not yet replaced; `torn`: the
+// ledger was caught mid-write; `fault`: the read failed, with its error.
+export type ObserverReading =
+  | { kind: "none" }
+  | { kind: "setup" }
+  | { kind: "torn"; directory: string }
+  | { kind: "placeholder"; preparedAt: number }
+  | { kind: "live"; facts: NativeFacts }
+  | { kind: "fault"; error: unknown };
 export interface Observation {
   agentId: string;
   title: string | null;
@@ -191,51 +220,6 @@ export class ObserverFileFault extends Error {
   }
 }
 
-// A fault the Claude observer (the Mod) recorded in a launch's ledger, as the
-// Mod fault intake (server/mod-faults.ts) reports it: once per launch and
-// fault ID. Its message names the launch, stage, kind, the Mod's own message,
-// the fault ID and `called`, so two faults never share a reporter signature.
-export class ObserverModFault extends Error {
-  readonly launchId: string;
-  readonly generation: string;
-  readonly faultId: string;
-  readonly stage: string;
-  readonly kind: string;
-  readonly at: number;
-  declare readonly operationId?: string;
-  declare readonly preparation?: string;
-  declare readonly called?: boolean;
-  constructor(launchId: string, fault: ModFault) {
-    // The launch comes from the folder, not the fault, so the same fault under
-    // two launches gets two messages and the reporter keeps both.
-    const called = fault.called === undefined ? "" : `, called: ${fault.called}`;
-    super(`Claude observer fault in launch ${launchId}: ${fault.stage} ${fault.kind}: ${fault.message} (fault ${fault.id}${called})`);
-    this.launchId = launchId;
-    this.generation = fault.generation;
-    this.faultId = fault.id;
-    this.stage = fault.stage;
-    this.kind = fault.kind;
-    this.at = fault.at;
-    if (fault.operationId !== undefined) this.operationId = fault.operationId;
-    if (fault.preparation !== undefined) this.preparation = fault.preparation;
-    if (fault.called !== undefined) this.called = fault.called;
-  }
-}
-// The Mod dropped faults past its limit: `increase` more than the intake had
-// reported for the count the generation `since` started, `total` in all.
-export class ObserverModFaultsDropped extends Error {
-  constructor(readonly launchId: string, readonly since: string, readonly increase: number, readonly total: number) {
-    super(`Claude observer dropped ${increase} of ${total} faults in launch ${launchId} since generation ${since}`);
-  }
-}
-// A launch's ledger carries a fault list that is not valid, found by the
-// server's reader or by the Mod's own restore.
-export class ObserverFaultRecordInvalid extends Error {
-  constructor(readonly launchId: string) {
-    super(`Claude observer fault record in launch ${launchId} is invalid`);
-  }
-}
-
 // The one rule for an observer reading nothing may act on, with why: a torn
 // read or a fault is a fault to retry (the fault itself, so its cause is
 // kept), and an observer that could not be set up is a refusal.
@@ -288,6 +272,28 @@ export const StoredOperationSchema = CompactOperationSchema.extend({
   evidence: OperationEvidenceSchema.optional(),
 });
 export type StoredOperation = z.infer<typeof StoredOperationSchema>;
+// An operation stored without a send deadline, an older record, has already
+// passed it.
+export const sendByOf = (operation: Pick<StoredOperation, "sendBy">): number =>
+  operation.sendBy ?? 0;
+// The deadline that applies to the operation's current phase.
+export const deadlineOf = (operation: Pick<StoredOperation, "sendBy" | "evidence">): number =>
+  operation.evidence?.dispatchStartedAt !== undefined
+    ? observationEndBy(operation.evidence.dispatchStartedAt)
+    : sendByOf(operation);
+// What the operation RPC returns of a stored operation: the fields kept only
+// for the worker are left out.
+export function publicOperation(operation: StoredOperation): CompactOperation {
+  const { id, agentId, revision, target, kind, state, createdAt, updatedAt, result } = operation;
+  return { id, agentId, revision, target, kind, state, createdAt, updatedAt, result };
+}
+// The answer a repeated request gets for work already accepted.
+export function existingResult(operation: StoredOperation) {
+  return {
+    status: operationRowStatus(operation), detail: operation.result?.message ?? "Compaction requested",
+    operationId: operation.id, operation: publicOperation(operation), code: "existing" as const,
+  };
+}
 // Version 1 with additive fields: v1.0.2 drops what it does not know and keeps
 // working. Bump the version only for a change older readers would misread.
 export interface State {
