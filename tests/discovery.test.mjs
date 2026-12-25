@@ -13,7 +13,7 @@ import { gate, held } from "./support/gate.ts";
 import { assertSame } from "./support/same.ts";
 import { cleanupScope } from "./support/scope.ts";
 import { fakeTimers } from "./support/timers.ts";
-import { waitAll } from "../server/group.ts";
+import { waitAll } from "../server/runtime/group.ts";
 
 async function discovery(scope, options) {
   const daemon = agentDirectory(scope, options);

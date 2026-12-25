@@ -1,6 +1,6 @@
-import { createGroup } from "../../server/group";
-import { createDurableWrites, type DurableWrites } from "../../server/durable";
-import { systemFiles, type FileReader, type Files } from "../../server/files";
+import { createGroup } from "../../server/runtime/group";
+import { createDurableWrites, type DurableWrites } from "../../server/runtime/durable";
+import { systemFiles, type FileReader, type Files } from "../../server/runtime/files";
 
 // The files a test gives the code under test: `base` (the real file system
 // unless a test wraps it), with every call recorded by name in `calls` and

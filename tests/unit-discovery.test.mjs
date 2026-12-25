@@ -36,9 +36,9 @@ test('the test command finds every unit test file, nested ones included, and not
 test('the test command runs the plugin\'s own unit tests, this one included', () => {
   const files = unitTestFiles(plugin);
   assert.ok(files.includes('tests/unit-discovery.test.mjs'));
-  const topLevel = globSync(['server/*.test.ts', 'scripts/*.test.ts', 'tests/*.test.mjs'], { cwd: plugin })
+  const present = globSync(['server/**/*.test.ts', 'scripts/*.test.ts', 'tests/*.test.{mjs,ts}'], { cwd: plugin })
     .map(path => path.replaceAll('\\', '/'));
-  for (const file of topLevel) assert.ok(files.includes(file), `${file} is run`);
+  for (const file of present) assert.ok(files.includes(file), `${file} is run`);
 });
 
 // Widening what the test command finds must not widen what ships: the

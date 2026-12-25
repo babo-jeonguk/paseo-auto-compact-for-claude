@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { cleanupScope } from './support/scope.ts';
 import { held } from './support/gate.ts';
-import { Stopped } from '../server/deadline.ts';
+import { Stopped } from '../server/runtime/deadline.ts';
 import { testReporter } from './support/report.ts';
 import { anInstanceOf, assertSame } from './support/same.ts';
 import { failuresOf } from './support/failures.ts';
-import { SubjectFailure } from '../server/report.ts';
+import { SubjectFailure } from '../server/runtime/report.ts';
 
 // A test context as the scope sees it: `end()` runs its hooks the way the
 // runner does when the test ends.

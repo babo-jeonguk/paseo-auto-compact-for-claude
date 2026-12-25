@@ -1,7 +1,7 @@
 import { changes } from "./changes";
 import { gate, type Gate } from "./gate";
 import type { CleanupScope } from "./scope";
-import { systemFiles, type Files } from "../../server/files";
+import { systemFiles, type Files } from "../../server/runtime/files";
 
 // The files the code under test is given, `base` (the real file system unless
 // a test passes the test clock's recorded files), with steps a test can hold.

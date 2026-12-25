@@ -1,5 +1,5 @@
-import { host, local, pending, type Pending, type Step } from "../../server/deadline";
-import type { Gateway, Observation } from "../../server/model";
+import { host, local, pending, type Pending, type Step } from "../../server/runtime/deadline";
+import type { Gateway, Observation } from "../../server/state/model";
 
 // What a fake of the gateway's conversation reads answers with: a plain
 // promise, for a test that does not care which part of the read is running, or

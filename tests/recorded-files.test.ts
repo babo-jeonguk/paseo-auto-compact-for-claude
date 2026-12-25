@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
 import { readFile, writeFile } from "node:fs/promises";
-import { systemFiles, type Files } from "../server/files";
+import { systemFiles, type Files } from "../server/runtime/files";
 import { recordedFiles, type RecordedFiles } from "./support/recorded-files";
 import { cleanupScope, type CleanupScope } from "./support/scope";
 import { held } from "./support/gate";

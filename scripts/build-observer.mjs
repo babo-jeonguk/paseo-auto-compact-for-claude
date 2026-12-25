@@ -39,7 +39,7 @@ const scriptPath = fileURLToPath(import.meta.url);
 // `--root` defaults to the repository folder the script sits under.
 const repositoryRoot = dirname(dirname(scriptPath));
 // The one import shape the Mod may use: named, unrenamed, from `shared/`.
-const SHARED_IMPORT = /^\.\.\/shared\/([A-Za-z0-9_-]+)\.ts$/;
+const SHARED_IMPORT = /^\.\.\/\.\.\/shared\/([A-Za-z0-9_-]+)\.ts$/;
 
 // A checkout's line endings are not part of the bundle.
 const normalized = text => text.replace(/\r\n?/g, '\n');
@@ -114,7 +114,7 @@ function sourceImports(file, sourcePath) {
       throw new InvalidObserverBundle('The Mod source may import only named shared code', { sourcePath, specifier });
     const match = SHARED_IMPORT.exec(specifier);
     if (!match)
-      throw new InvalidObserverBundle('The Mod source may import only from ../shared/<name>.ts', { sourcePath, specifier });
+      throw new InvalidObserverBundle('The Mod source may import only from ../../shared/<name>.ts', { sourcePath, specifier });
     const names = clause.namedBindings.elements.map(element => {
       if (element.propertyName || !ts.isIdentifier(element.name))
         throw new InvalidObserverBundle('The Mod source may not rename a shared import',
@@ -213,9 +213,9 @@ function parseArguments(argv) {
 }
 
 const { root, check } = parseArguments(process.argv.slice(2));
-const sourcePath = join(root, 'server', 'observer-source.mjs');
+const sourcePath = join(root, 'server', 'observer', 'observer-source.mjs');
 const generatorPath = join(root, 'scripts', 'build-observer.mjs');
-const bundlePath = join(root, 'server', 'observer-assets.generated.ts');
+const bundlePath = join(root, 'server', 'observer', 'observer-assets.generated.ts');
 
 const sourceText = await readInput(sourcePath);
 const generatorText = await readInput(generatorPath);

@@ -184,7 +184,7 @@ The fast check installs each newer SDK from its own committed lock in `tests/ci/
 
 `npm run test:bundle` builds the plugin (its manifest, client and server entries) with the compiler of every pinned Paseo version, the 0.17.0 beta included, and loads the server bundle with that version's bundle evaluator, as installing the plugin does; it takes seconds and needs the simulation packages (`npm --prefix tests/simulation ci --ignore-scripts`). Run it after changing the manifest, an entry or what it bundles, `tsconfig.json` or the Paseo pins; CI's `bundle` job runs it on every pull request.
 
-`npm run test:focused -- server/cache.test.ts` runs just the named test file. `npm run test:update` (full fast checks) and `npm run test:release` (fast checks plus the full native matrix from one committed snapshot) are optional local diagnostics, not merge or release requirements.
+`npm run test:focused -- server/observer/cache.test.ts` runs just the named test file. `npm run test:update` (full fast checks) and `npm run test:release` (fast checks plus the full native matrix from one committed snapshot) are optional local diagnostics, not merge or release requirements.
 
 For one native version, run `npm run test:snapshot -- --suite simulation --paseo 0.16.2`. Reports include the full commit SHA in `snapshot.json` and native `report.json`, under `test-results/snapshots/<sha>-<timestamp>/`. Source edits and later pushes do not change that run. Root and simulation dependencies must be installed for the chosen lockfiles. See [development workflow](development.md#packaging-and-releases) for prerequisites and cleanup.
 

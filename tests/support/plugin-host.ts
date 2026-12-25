@@ -7,11 +7,11 @@ import type { CleanupScope } from "./scope";
 import { SettingsSchema, type Settings } from "../../shared/settings";
 import { present } from "./present";
 import contribute from "../../index.server";
-import type { Timers } from "../../server/deadline";
-import type { Files } from "../../server/files";
+import type { Timers } from "../../server/runtime/deadline";
+import type { Files } from "../../server/runtime/files";
 import { testClock, type TestClock } from "./test-clock";
 import type { GatewayAgentHandle, GatewayAgentRefetch, GatewayPaseo, HandlerContext, HookHandlers, HookName, RpcHandler, ServerHost,
-  SubscriptionHandler } from "../../server/host";
+  SubscriptionHandler } from "../../server/paseo/host";
 
 // A Paseo home for the plugin under test. PASEO_HOME points at it until the
 // test ends and then goes back to what the other tests in this process read;

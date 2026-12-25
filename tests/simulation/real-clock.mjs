@@ -1,7 +1,7 @@
 // The harness clock's one real implementation: the simulation and E2E suites
 // and the scripts that run them read real time only through the clock their
 // run is given, and this is the clock a runner gives it (CODING_STANDARDS.md
-// "Tests"). It satisfies the server's `Timers` (server/deadline.ts), so the
+// "Tests"). It satisfies the server's `Timers` (server/runtime/deadline.ts), so the
 // server's bounded waits and pauses run on it too.
 //
 // Unlike the plugin's own timers these are not unref'd: a runner that is

@@ -1,5 +1,5 @@
-import type { createGateway } from "../../server/gateway";
-import type { StoredOperation } from "../../server/model";
+import type { createGateway } from "../../server/paseo/gateway";
+import type { StoredOperation } from "../../server/state/model";
 
 type Observer = NonNullable<Parameters<typeof createGateway>[0]>["observer"];
 

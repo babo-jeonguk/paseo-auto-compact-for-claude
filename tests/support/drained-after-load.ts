@@ -9,6 +9,6 @@ import { drainer } from "./drained";
 
 test("nothing is pending after a TypeScript module is compiled", async () => {
   const drained = drainer();
-  await import("../../server/deadline");
+  await import("../../server/runtime/deadline");
   await drained();
 });
