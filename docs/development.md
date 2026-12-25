@@ -40,6 +40,8 @@ The client's folders follow the same rule, with its tests beside each file:
 
 Imports go one way here too: `conversation` and `settings` → `sync` → `common`. The two screens do not import each other. `index.client.tsx` puts them together.
 
+The server and the client do not import each other, and `shared/` imports neither. Lint rejects an import against any of these directions outside test files; a new folder is added to `folderImports` in `eslint.config.mjs`.
+
 `shared/` holds what the server and the client, or the server and the Mod, both use, with its tests beside each file; those of `shared/observer.ts` are in `tests/observer/`. `tests/` holds the tests that belong to no single module, and what tests run on:
 
 | Folder | Holds |

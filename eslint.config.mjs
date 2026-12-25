@@ -1,3 +1,4 @@
+import { dirname, relative, resolve } from "node:path";
 import js from "@eslint/js";
 import pluginQuery from "@tanstack/eslint-plugin-query";
 import { defineConfig, globalIgnores } from "eslint/config";
@@ -624,6 +625,62 @@ const fileSystemRules = [{
   message: fileSystem,
 }];
 
+// Which folders a product folder may import from, type imports included
+// (docs/development.md "Execution"); every one may import from shared/ too. A
+// folder that is not listed imports from shared/ only, until it is added here.
+const folderImports = {
+  "server/reservation": ["server/compaction", "server/state", "server/runtime"],
+  "server/compaction": ["server/state", "server/runtime"],
+  "server/paseo": ["server/observer", "server/state", "server/runtime"],
+  "server/observer": ["server/state", "server/runtime"],
+  "server/state": ["server/runtime"],
+  "server/runtime": [],
+  "client/conversation": ["client/sync", "client/common"],
+  "client/settings": ["client/sync", "client/common"],
+  "client/sync": ["client/common"],
+  "client/common": [],
+};
+// The folder a path is in: "shared", a folder one below "server" or "client"
+// with all that is nested in it, or "server" or "client" itself for a file
+// directly there. A source may name a listed folder alone, for its index.
+const folderOf = (path) => {
+  const names = relative(import.meta.dirname, path).split(/[\\/]/);
+  const folder = names.slice(0, 2).join("/");
+  return names[0] !== "shared" && (names.length > 2 || folder in folderImports) ? folder : names[0];
+};
+// Compares where a relative source leads, not how it is written, in every form
+// that names a module; a source computed at run time is left to review.
+const folders = {
+  rules: {
+    "import-direction": {
+      meta: {
+        type: "problem",
+        schema: [],
+        messages: {
+          direction: "{{from}} does not import from {{to}}, only from {{open}}: imports between the product's folders " +
+            'go one way (folderImports in eslint.config.mjs, docs/development.md "Execution").',
+        },
+      },
+      create: (context) => {
+        const file = resolve(context.cwd, context.filename);
+        const from = folderOf(file);
+        const open = [...folderImports[from] ?? [], "shared"];
+        const check = (node) => {
+          const source = node?.type === "TemplateLiteral" && !node.expressions.length ? node.quasis[0].value.cooked : node?.value;
+          if (typeof source !== "string" || !/^\.\.?(\/|$)/.test(source)) return;
+          const to = folderOf(resolve(dirname(file), source));
+          if (to !== from && !open.includes(to)) context.report({ node, messageId: "direction", data: { from, to, open: open.join(", ") } });
+        };
+        return {
+          "ImportDeclaration, ExportNamedDeclaration, ExportAllDeclaration, ImportExpression, TSImportType": node => check(node.source),
+          "TSImportEqualsDeclaration > TSExternalModuleReference": node => check(node.expression),
+          "CallExpression[callee.name='require']": node => check(node.arguments[0]),
+        };
+      },
+    },
+  },
+};
+
 // The selectors of each group of files, listed once so a boundary below takes
 // the same list less the one rule it is the boundary for.
 const testSupportSyntax = [...unitTestRules, ...sharedMockTimersRules, ...droppedErrorRules, ...combinatorRules,
@@ -697,6 +754,13 @@ export const projectRules = [
       "@typescript-eslint/ban-ts-comment": "off",
       "directives/typescript-directive": "error",
     },
+  },
+  {
+    // Tests put modules of several folders together, and so do the entry points.
+    files: ["server/**", "client/**", "shared/**"],
+    ignores: tests,
+    plugins: { folders },
+    rules: { "folders/import-direction": "error" },
   },
   {
     files: unitTests,
