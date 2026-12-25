@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { chmod, mkdir, readFile, readdir, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { basename, join, delimiter, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { createObserver, ObserverStarting } from './observer';
+import { createObserver } from './observer';
+import { ObserverStarting } from './native-requests';
 import { CACHE_DEADLINE_MARGIN_MS, CLOCK_STEP_TOLERANCE_MS, InvalidObserverRequest, parseObserverRequest,
   OBSERVER_FILE_MAX_BYTES, QUERY_RESTARTED_REFUSAL, type ModFault } from '../../shared/observer';
 import { pathToFileURL } from 'node:url';
