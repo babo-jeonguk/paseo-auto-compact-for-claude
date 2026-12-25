@@ -292,9 +292,10 @@ test('a request the server publishes or retires reads through the parser the obs
   }
 });
 
-test('a preparation takes the deadline the transcript gave when its launch was read, cache required or not', async (t) => {
+test('a preparation takes the deadline the transcript gave when its launch was read, and holds it to the time it is made', async (t) => {
   const scope = cleanupScope(t);
-  for (const requireCache of [true, false]) {
+  const cutoff = 5 * MINUTE_MS - CACHE_DEADLINE_MARGIN_MS;
+  for (const [requireCache, elapsed] of [[true, cutoff - 1], [true, cutoff], [false, cutoff]] as const) {
     let ledgerRead = () => {};
     const files: Files = { ...systemFiles, lstat: new Proxy(systemFiles.lstat, {
       apply(lstat, _self, args: Parameters<Files['lstat']>) {
@@ -302,35 +303,50 @@ test('a preparation takes the deadline the transcript gave when its launch was r
         return Reflect.apply(lstat, systemFiles, args);
       } }) };
     const f = await fixture(scope, files);
-    const read = f.now(), later = read + 2_000;
+    const read = f.now(), later = read + elapsed;
     // The one-hour write is still to come when the launch is read.
     const wrote = (at: number, creation: object) => JSON.stringify({ type: 'assistant', sessionId: 'native-a',
       timestamp: new Date(at).toISOString(), message: { model: 'claude-sonnet-4-6', usage: { cache_creation: creation } } });
     await writeFile(f.ledger.transcriptPath,
       `${wrote(read, { ephemeral_5m_input_tokens: 10 })}\n${wrote(later, { ephemeral_1h_input_tokens: 10 })}\n`);
     ledgerRead = () => f.advance(later - f.now());
-    const { cacheDeadline, preparedAt } = await f.observer.prepare(f.agent, requireCache, 1_030_000).ready;
-    assert.deepEqual({ cacheDeadline, preparedAt }, { cacheDeadline: read + 5 * MINUTE_MS, preparedAt: later }, `requireCache ${requireCache}`);
+    const { ready } = f.observer.prepare(f.agent, requireCache, later + 30_000);
+    if (requireCache && elapsed === cutoff) {
+      await assert.rejects(ready, sameAs(anInstanceOf(Refusal, { code: 'cache_window_passed' })));
+      continue;
+    }
+    const { cacheDeadline, preparedAt } = await ready;
+    assert.deepEqual({ cacheDeadline, preparedAt }, { cacheDeadline: read + 5 * MINUTE_MS, preparedAt: later },
+      `requireCache ${requireCache}, ${elapsed} ms later`);
   }
 });
 
-test('a transcript that fails to close is a fault of the state and of a preparation, not of a native result', async (t) => {
+test('a transcript that fails to close is a fault of the state and of a preparation, and a native result never opens it', async (t) => {
   const failure = Object.assign(new Error('close EIO'), { code: 'EIO' });
-  let broken = false;
+  let transcript = '', opened = 0, broken = false;
   const files: Files = { ...systemFiles, async open(path, flags) {
     const file = await systemFiles.open(path, flags);
+    if (path !== transcript) return file;
+    opened++;
     return { stat: () => file.stat(), read: (...args) => file.read(...args),
       async close() { await file.close(); if (broken) throw failure; } };
   } };
   const f = await fixture(cleanupScope(t), files);
+  transcript = f.ledger.transcriptPath;
   const operation = await f.observer.prepare(f.agent, false, 1_030_000).ready;
   broken = true;
   await assert.rejects(f.observer.read('a'), sameAs(failure));
-  // The fault comes before any refusal, such as another session's.
-  for (const agent of [f.agent, { ...f.agent, sessionId: 'other' }])
-    await assert.rejects(f.observer.prepare(agent, false, 1_030_000).ready, sameAs(failure));
+  // The fault comes before any refusal: another session's, or a working Claude's.
+  for (const pendingInputs of [0, 1]) {
+    f.ledger.pendingInputs = pendingInputs; await f.save();
+    for (const requireCache of [true, false]) for (const agent of [f.agent, { ...f.agent, sessionId: 'other' }])
+      await assert.rejects(f.observer.prepare(agent, requireCache, 1_030_000).ready, sameAs(failure));
+  }
+  f.ledger.pendingInputs = 0;
   f.ledger.compact = { id: operation.id, revision: 1, status: 'completed' }; await f.save();
+  opened = 0;
   assert.equal((await f.observer.result('a', operation))?.status, 'completed');
+  assert.equal(opened, 0);
 });
 
 test('native receipt must match operation and revision; settling preserves subsequent manual compact', async (t) => {

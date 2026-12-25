@@ -184,6 +184,8 @@ export function createNativeRequests(options: { base: string; now: () => number;
         }
         if (current.kind !== 'ledger') throw new Refusal('Claude observer unavailable', 'observer_unavailable');
         const { ledger, directory } = current;
+        // Before any refusal, so a transcript that cannot be read is a fault
+        // to retry and never hides behind one.
         const cache = await current.readCacheWindow();
         if (ledger.sessionId !== agent.sessionId)
           throw new Refusal('Claude observer unavailable', 'observer_other_session');
