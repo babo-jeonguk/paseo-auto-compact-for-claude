@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { chmod, mkdir, readFile, readdir, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { basename, join, delimiter, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { createObserver, ObserverStarting } from './observer';
+import { createObserver } from './observer';
+import { ObserverStarting } from './native-requests';
 import { CACHE_DEADLINE_MARGIN_MS, CLOCK_STEP_TOLERANCE_MS, InvalidObserverRequest, parseObserverRequest,
   OBSERVER_FILE_MAX_BYTES, QUERY_RESTARTED_REFUSAL, type ModFault } from '../../shared/observer';
 import { pathToFileURL } from 'node:url';
@@ -172,7 +173,7 @@ const READABLE_BUILDS = ['f8a02403e4f6c17e010ddda4d0385109fe8c480dfc379c9bb91d30
 test('the current observer build is listed, so the build it replaces stays checked', () => {
   assert(READABLE_BUILDS.includes(observerAsset.version),
     `The observer source changed. Add its build ${observerAsset.version} to READABLE_BUILDS, and keep ` +
-    'the build it replaces in compatibleBuilds in server/observer/observer.ts unless the ledger contract changed.');
+    'the build it replaces in compatibleBuilds in server/observer/observer-ledger.ts unless the ledger contract changed.');
 });
 
 test('the compatible pre-fix observer stays readable during rollout; unknown builds stay rejected', async (t) => {
