@@ -5,17 +5,16 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
-import { access, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { diagnoseConversations, useConversations } from '../simulation/check-conversations.mjs';
 import { runChecks } from '../simulation/checks.mjs';
-import { claudeIn, resolveCli } from '../simulation/execution.mjs';
+import { resolveClaude, resolveCli, toolVersion } from '../simulation/execution.mjs';
 import { startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { requiredPaseoChecks } from '../simulation/paseo-versions.mjs';
 import { scenarios } from '../simulation/scenarios.mjs';
-import { runCommand } from '../simulation/process-tree.mjs';
 import { pluginSources } from '../simulation/plugin-sources.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
@@ -44,8 +43,6 @@ const STEP_MS = 45 * SECOND_MS;
 // How long a plugin update may take to run the new revision: Paseo fetches
 // it from GitHub, installs its dependencies and restarts the plugin.
 const UPDATE_MS = 2 * MINUTE_MS;
-// How long a tool may take to print its version.
-const VERSION_MS = 30 * SECOND_MS;
 // A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
 const DAEMON_READY_MS = 4 * MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
@@ -231,17 +228,14 @@ await runChecks({
     const tools = createRequire(join(resolve(arg('--tools')), 'package.json'));
     const cli = await resolveCli(tools, PASEO, 'alias-only');
     extra.paseo = cli.version;
-    let binary = arg('--claude');
-    if (!binary) binary = claudeIn(tools);
-    await access(binary);
-    const version = (name, command) => runCommand(scope.run, name, command, ['--version'], { timeout: VERSION_MS, signal: scope.signal });
-    extra.claude = (await version('claude --version', binary)).stdout.trim();
-    extra.git = (await version('git --version', 'git')).stdout.trim();
+    const claude = await resolveClaude(scope, tools, arg('--claude'));
+    extra.claude = claude.version;
+    extra.git = await toolVersion(scope, 'git --version', 'git');
     console.log(`E2E ${process.platform}/${process.arch}; Node ${process.version}; Paseo ${extra.paseo}; Claude ${extra.claude}; ${FROM} -> ${TO}`);
     const proxy = await scope.use('refusing proxy', () => refusingProxy(scope.run, extra.blocked), started => started.close());
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    const fixture = await startFixture({ scope, root: temp, install, cliPackage: cli.cliPackage, appVersion: cli.version, binary, model, reportDir,
+    const fixture = await startFixture({ scope, root: temp, install, cliPackage: cli.cliPackage, appVersion: cli.version, binary: claude.binary, model, reportDir,
       readyTimeoutMs: DAEMON_READY_MS, providerEnv: proxy.env });
     return { fixture, model, expectedReports: [] };
   },

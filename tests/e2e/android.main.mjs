@@ -11,7 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { runChecks } from '../simulation/checks.mjs';
-import { claudeIn, resolveCli } from '../simulation/execution.mjs';
+import { resolveClaude, resolveCli, toolVersion } from '../simulation/execution.mjs';
 import { WaitTimedOut, startFixture, waitFor } from '../simulation/fixture.mjs';
 import { startModel } from '../simulation/model.mjs';
 import { assertSingleNativeCompaction } from '../simulation/native-compaction-evidence.mjs';
@@ -74,8 +74,6 @@ const DEVICE_COMPACTION_MS = 3 * MINUTE_MS;
 // How long the SDK may take to list the virtual devices, and to create one.
 const AVD_LIST_MS = MINUTE_MS;
 const AVD_CREATE_MS = 5 * MINUTE_MS;
-// How long a tool may take to print its version.
-const VERSION_MS = 30 * SECOND_MS;
 // A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
 const DAEMON_READY_MS = 4 * MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
@@ -270,19 +268,15 @@ await runChecks({
     const tools = createRequire(join(resolve(arg('--tools')), 'package.json'));
     const cli = await resolveCli(tools, PASEO, 'alias-only');
     extra.paseo = cli.version;
-    let binary = arg('--claude');
-    if (!binary) binary = claudeIn(tools);
-    await access(binary);
-    const version = (name, command, args, env) =>
-      runCommand(scope.run, name, command, args, { env, timeout: VERSION_MS, signal: scope.signal });
-    extra.claude = (await version('claude --version', binary, ['--version'])).stdout.trim();
-    extra.emulatorVersion = (await version('emulator -version', tool('emulator', 'emulator'), ['-version'], androidEnv))
-      .stdout.split('\n')[0].trim();
+    const claude = await resolveClaude(scope, tools, arg('--claude'));
+    extra.claude = claude.version;
+    extra.emulatorVersion = (await toolVersion(scope, 'emulator -version', tool('emulator', 'emulator'),
+      { args: ['-version'], env: androidEnv })).split('\n')[0].trim();
     console.log(`Android E2E on ${process.platform}/${process.arch}; Paseo ${PASEO} app ${apk}; ${extra.emulatorVersion}; Claude ${extra.claude}; ${TO}`);
     const proxy = await scope.use('refusing proxy', () => refusingProxy(scope.run, extra.blocked), started => started.close());
     model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
-    fixture = await startFixture({ scope, root: temp, install, cliPackage: cli.cliPackage, appVersion: cli.version, binary, model, reportDir,
+    fixture = await startFixture({ scope, root: temp, install, cliPackage: cli.cliPackage, appVersion: cli.version, binary: claude.binary, model, reportDir,
       readyTimeoutMs: DAEMON_READY_MS, providerEnv: proxy.env });
     // The device is part of what the run needs: an image, a tool or a boot
     // that fails is this run's setup failure, not the app's.
