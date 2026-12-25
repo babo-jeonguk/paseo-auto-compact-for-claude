@@ -37,8 +37,11 @@ async function find(tools, named) {
 
 test('a run uses the Claude it is given, else the tools folder\'s, by its full path and the version it prints', async (t) => {
   const { tools, binary } = await toolsWithClaude(t);
-  for (const [named, expected] of [[relative(process.cwd(), process.execPath), process.execPath], [undefined, binary], ['', binary]])
-    assert.deepEqual(await find(tools, named), { found: { binary: expected, version: process.version }, failures: [] }, `named ${named}`);
+  // Without a package there is no other Claude to have been asked.
+  const empty = createRequire(join(await cleanupScope(t).folder('compact-claude-'), 'package.json'));
+  for (const [folder, named, expected] of [[empty, relative(process.cwd(), process.execPath), process.execPath],
+    [tools, undefined, binary], [tools, '', binary]])
+    assert.deepEqual(await find(folder, named), { found: { binary: expected, version: process.version }, failures: [] }, `named ${named}`);
 });
 
 test('a Claude that is named but absent fails the run instead of giving way to the installed one', async (t) => {
