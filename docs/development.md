@@ -1,6 +1,8 @@
 # Development
 
-Clone the public plugin repository, then use Node 24+ from its directory:
+## Set up a checkout
+
+Use Git and Node.js 24 or later. Run the remaining commands from the repository root.
 
 ```sh
 git clone https://github.com/babo-jeonguk/paseo-auto-compact-for-claude.git
@@ -8,129 +10,97 @@ cd paseo-auto-compact-for-claude
 npm ci --ignore-scripts
 ```
 
-`npm run check` is available as an optional full local check (it verifies the embedded observer source, TypeScript, scheduling, file persistence, conversation controls and execution tests, then runs `lint`), and CI runs it across every tested OS and SDK version. `lint` runs ESLint over the code, tests and suites, with type information for the TypeScript files (`.mjs` files and the `.mts` fixture generator get the rules that need none); `eslint.config.mjs` states why each rule it turns off or adjusts is set that way. It fails on any warning. Inline configuration is off: a directive comment (`eslint-disable`, `/* eslint … */`, `/* global … */`) has no effect and is reported, and every TypeScript directive (`@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`, `@ts-check`) is rejected. A file that is the boundary for a rule, such as `server/runtime/deadline.ts` with the one real `Timers` implementation, `server/runtime/files.ts` with the one real `Files` implementation or `tests/support/gate.ts`, where the held-step helpers hand a resolver out, is a file entry in `eslint.config.mjs` that exempts only that selector, keeps every other rule for the file and names the standard it implements. Project rules enforce standards from `CODING_STANDARDS.md` mechanically, and each message names the standard; which forms and files each rule covers is the config itself, shown by its samples in `tests/tools/lint-rules.test.mjs`. The Claude observer and the shared modules it embeds (`server/observer/observer-source.mjs`, `shared/observer.ts`, `shared/queue.ts`) run in Claude Code's Mod runtime: lint holds them to the globals that runtime provides, measured on Claude Code 2.1.337, and to the product rules. The observer itself is not type-checked, since the pinned package ships no Mod API declarations. The unit-test rules cover every `*.test.ts`, `*.test.tsx` and `*.test.mjs` outside `tests/simulation/` and `tests/e2e/`, wherever it lives, with the test support modules and the fixture generator. Run `build:observer` after changing `server/observer/observer-source.mjs`. The fast CI matrix runs `check`, lint included, on Linux and Windows against each stable tested Paseo SDK version, and on macOS against the newest; lint reads the types, so each SDK version is linted too. Each lane installs its committed dependency versions. When changing a tested version, follow the [testing guide](testing.md). The package pins SDK 0.16.2, the minimum host, as its compile-time contract. Separate native simulation jobs exercise real Claude with each Paseo version in that workflow's simulation matrix on Linux and Windows.
-
-The `Paseo release` workflow checks npm every day at 18:00 KST. The first beta or release of a Paseo line newer than the newest `@getpaseo/cli` in `tests/simulation/package.json` opens one `paseo-release` issue for that line, mentioning the repository owner; later betas of the line and its `.0` release are each announced by one comment on that issue, and patch releases are ignored. The baseline is the simulation, not the SDK pin, because the pin stays at the 0.16.2 minimum contract. The pull request that adds the line to the simulation closes the issue. `node --import tsx scripts/watch-paseo-release.ts --dry-run` prints what it would post.
-
-The `Claude Code update` workflow checks npm every Monday at 18:00 KST (and on manual `workflow_dispatch`, which must run from `main`) for the newest non-prerelease, non-deprecated `@anthropic-ai/claude-code` release that is newer than the pin in `tests/simulation/package.json`, no newer than npm's `latest` tag when npm names one, and published at least three days earlier (`min_age_days` sets that minimum; `0` makes it zero days, the other rules still apply, and there may be no candidate). Without a candidate the simulation and report jobs are skipped. It skips a candidate already tracked by the open `chore/claude-code-update` pull request or already recorded on an open `claude-code-update` failure issue unless forced by manual dispatch, then runs the full Linux and Windows native simulation matrix for every stable Paseo version in `tests/simulation/paseo-versions.mjs`, checking in each lane that the native executable reports the candidate. If all lanes pass, it re-reads the pin from the current `main` (stopping if `main` already pins the candidate or newer), and, once `npm run check` passes, opens or updates the `chore/claude-code-update` pull request. The repository setting **Allow GitHub Actions to create and approve pull requests** must stay on for that; checks of a pull request opened by the workflow start in an approval-required state, so a maintainer selects **Approve workflows to run** on it. If any lane fails, it keeps the pin unchanged and opens one `claude-code-update` issue, or posts one comment recording the version on the open issue, unless that version is already recorded there. A manual dispatch with `dry_run` changes only the report: when there is a candidate and the matrix runs, the report prints what it would do after a pass or a failure and writes nothing. Both workflows keep their records the same way: every record is one write (an issue or a comment) carrying a hidden version marker, and only issues the Actions bot opened and comments it posted count, read through the REST API across all pages. Each run reads the records back before writing, and that read decides what to post: a write that never reached GitHub is made by a later run that reaches the same decision, and one that landed, even if its response was lost, is found and not posted again. Records are written only by the workflows: a local run with a personal token writes posts the next run ignores, so run locally only `GITHUB_REF=refs/heads/main npm run claude-code-update -- select`, `report … --dry-run`, or `node --import tsx scripts/watch-paseo-release.ts --dry-run`, which print their decisions without modifying Git or GitHub. Local runs need a `gh` release that supports `gh api --slurp`.
-
 ## Execution
 
-The server's folders follow what a file is about, with its tests beside it:
+Paseo loads two entries. [The client](../index.client.tsx) presents the controls. [The server](../index.server.ts) observes activity and runs compaction even when the conversation view is closed.
 
-| Folder | Holds |
-| --- | --- |
-| `server/reservation/` | When a conversation is compacted, and what its row shows |
-| `server/compaction/` | One compaction's run, its policy and its history |
-| `server/paseo/` | The connection to Paseo |
-| `server/observer/` | What Claude is doing: the observer's Mod and the files it writes |
-| `server/state/` | Stored records, the types the folders above share, and the state file |
-| `server/runtime/` | Time, files, work in flight and the log |
+```text
+Paseo app             Paseo daemon                 Claude session
 
-Imports go one way, type imports included: `reservation` → `compaction` → `state` → `runtime`, and `paseo` → `observer` → `state`. A folder may skip one below it, never import one above it; `reservation` and `compaction` know Paseo and the observer only through the types in `server/state/model.ts`. `index.server.ts` puts them together, and tests of the plugin's entry are in `tests/entry/`.
+Controls -- actions --> Plugin server -- /compact --> Claude Code
+Settings <-- status ---       ^                           |
+                              |                           v
+                              +-------- activity ---- Observer Mod
+```
 
-The client's folders follow the same rule, with its tests beside each file:
+The observer runs inside Claude Code. It reports activity and checks compaction requests. Paseo owns the session and delivers the command. See the [runtime contract](runtime.md) for scheduling, outcomes and recovery.
 
-| Folder | Holds |
-| --- | --- |
-| `client/conversation/` | The controls and status in a conversation |
-| `client/settings/` | The Settings screen |
-| `client/sync/` | Which conversations there are, and when a change makes a screen read again |
-| `client/common/` | The clock, how often to read, defect reports, number formats and what a mounted surface needs |
+### Where to make a change
 
-Imports go one way here too: `conversation` and `settings` → `sync` → `common`. The two screens do not import each other. `index.client.tsx` puts them together.
+Arrows below show import direction. A module can import a lower layer along its path, including types. The two entry points connect the independent branches.
 
-The server and the client do not import each other, and `shared/` imports neither. Lint rejects an import against any of these directions outside test files; a new folder is added to `folderImports` in `eslint.config.mjs`.
+```text
+server/                                  client/
 
-`shared/` holds what the server and the client, or the server and the Mod, both use, with its tests beside each file; those of `shared/observer.ts` are in `tests/observer/`. `tests/` holds the tests that belong to no single module, and what tests run on:
+reservation              paseo           conversation     settings
+     |                     |                   |             |
+     v                     v                   +------+------+
+compaction              observer                      |
+     |                     |                          v
+     +----------+----------+                         sync
+                |                                     |
+                v                                     v
+              state                                 common
+                |
+                v
+             runtime
+```
 
-| Folder | Holds |
-| --- | --- |
-| `tests/entry/` | Tests of the whole plugin, started through its entry |
-| `tests/observer/` | Tests of the Mod, on a fake Mod runtime, of its build, and of the checks in `shared/observer.ts` that it shares with the server |
-| `tests/harness/` | Tests of the simulation and E2E tools |
-| `tests/tools/` | Tests of the CI scripts, lint rules and test commands |
-| `tests/unit-support/` | Tests of the helpers in `tests/support/` |
-| `tests/support/`, `tests/fixtures/` | What unit tests share |
-| `tests/simulation/`, `tests/e2e/` | The suites that run a real Paseo |
-| `tests/ci/` | Programs the CI workflows run |
+- **Server policy** belongs in `reservation/` for scheduling and status, or `compaction/` for individual operations. Keep host and Claude integration in `paseo/` and `observer/`. The branches share durable records and contracts through `state/`. General services such as clocks and logging live in `runtime/`.
+- **Client views** belong in `conversation/` or `settings/`. Put discovery and refresh behavior in `sync/` and reusable presentation utilities in `common/`.
+- **Shared contracts** used across environments belong in [shared/](../shared/). The client and server can both import from it. Neither imports the other, and shared modules depend on neither.
 
-`index.server.ts` adds the Claude observer to interactive sessions. `server/observer/observer.ts` is the one way into the observer for the rest of the server: it joins the three modules below and decides whether a conversation's reading allows a compaction. `server/observer/observer-ledger.ts` decides which launch's ledger is a conversation's reading now, and hands on facts (`ObserverReading` in `server/state/model.ts`), such as whether Claude is working and which activity it finished; no code outside `server/observer/` interprets the ledger. `server/observer/launches.ts` prepares session-local Mod files for an open, reuses or replaces the newest launch and removes old ones. `server/observer/native-requests.ts` publishes the request a `/compact` claims, retires it, and decides what a receipt or the ledger proves of it. `server/observer/observer-source.mjs` uses official Claude Mod events to record native activity, request times, effective TTL policy, the actual Stop-hook transcript path and compaction completion; its behaviour is specified as transition tables in its tests (`tests/observer/observer-admission.test.mjs`, `tests/observer/observer-confirmation.test.mjs`, `tests/observer/observer-faults.test.mjs`), run on a fake Mod runtime (`tests/support/mod.ts`). `shared/ordinary-turn.ts`, embedded with it, accounts in the ledger for what submitted inputs, turns and model requests mean: which inputs still wait, when an ordinary answer ended, and which request the cache window starts from; the hooks order the clock and policy reads, the saves and the request itself. The observer records every capability failure it meets in a bounded fault list in its ledger, and `server/observer/mod-faults.ts` logs each one once per launch. `shared/observer.ts` holds what the observer and the server share: the request parser, the validators of the checked state and the fault list, and the limits. Only the newest interactive open of a conversation authorizes sends to the launch it published or reused (`beginInteractiveOpen`). `server/observer/receipt-files.ts` prepares, reads, removes and sweeps the files that hold a compaction's receipt. `server/observer/cache.ts` reads a bounded transcript tail and resolves observed, configured or assumed TTL without making missing metadata a blanket scheduling gate. `server/paseo/gateway.ts` joins those facts with the host's conversation into one observation, sends `/compact` through Paseo's public interface, correlates the message's turn and requires native completion. `server/paseo/command-view.ts` holds which turn is the sent command's and which timeline evidence still proves its completed compaction after a live view is lost. `server/reservation/scheduler.ts` owns reservations: it reads the host and saves them. `server/reservation/reservation-skips.ts` decides what Skip, Undo skip, activity and an inspection that reserves nothing do to one, and what a status row shows of a skip. `server/reservation/status-row.ts` decides what a conversation's row shows of its reservation, compactions and session, and which of them comes first. `server/reservation/observed-replies.ts` orders the reads of passes and status requests per conversation and decides which observed turns replace a reservation; the scheduler applies each batch in its state transaction. `server/state/activity-key.ts` makes the key that names a native activity and tells whether one key is older than another; nothing else looks inside it. `server/compaction/policy.ts` holds the automatic compaction rules that the scheduler applies when reserving and the worker applies again before sending. `server/compaction/operations.ts` runs and reconciles compactions. `server/state/model.ts` holds the stored records and what follows from one alone, such as a stored operation's current deadline and the form the operation RPC returns. In the scheduler's serialized transactions, `server/compaction/operation-transitions.ts` decides which worker may change a stored operation, when it may be marked or retried, and how it finishes. The worker keeps the evidence and outcome it tried to save until the final write returns. `server/compaction/operation-failures.ts` decides whether a failure a run throws, or its work meets late, is logged for the run or carried by its request until its final write or the worker's stop; the worker still decides and saves the request's outcome. Under the scheduler's state queue, `server/compaction/retention.ts` runs each due history sweep: it removes expired operations' receipts, saves successful retirements, sweeps orphan receipts, and decides when another pass is due. The scheduler reports the pass's failures. `server/compaction/activity-history.ts` holds what an earlier operation, or the job left after it expired, answers for the same activity. `server/runtime/deadline.ts` knows no stored record: it holds the lengths of the operation deadlines and external-wait timeouts (send, observation, per-read, the dispatch marker's save, send call, live observation, cleanup) and bounds external waits without treating timeout as cancellation, handing a failure that arrives after a wait ended to the owner of the work; its `createLifetime` gives the scheduler and the worker one lifetime each, which `stop()` ends and every one of their waits takes. `shared/queue.ts` provides the serial queues used by client discovery, the state queue, the gateway's per-conversation turn and the observer's file writers. `server/runtime/group.ts` tracks work in flight that callers may need to wait for, such as durable writes and observation passes. The client and server use `waitAll` from `shared/wait-all.ts` to wait for every work and deliver every failure. `server/runtime/files.ts` holds the file system every server component reaches the disk through (`Files`) and its one real implementation, which only the entry point gives. `server/runtime/durable.ts` gives every durable file write (the state file, native requests and the active-launch manifest) one lifetime: the plugin's cleanup closes it, so no write starts and no unissued rename is published, then waits for the writes already started. `server/state/state-changes.ts` decides which conversations a save changed for a screen and pushes the state-changed subscription's events; the cached store in `server/state/store.ts`, which every save passes through, hands it each save and the state it replaced. `server/runtime/report.ts` holds the one reporter every component that reports is given. It takes a group apart cause by cause, each under the subject it belongs to, logs the error itself (stack and cause) once per cause for each subject within an hour-long repeat window, each error object once within the same hour whoever hands it over (after cleanup begins, only the error object counts), the host not answering only after it has stayed so for a grace period with no host call answering, and the plugin's own stop never; after cleanup begins, a defect of work already issued is logged once. `index.server.ts` registers every RPC and the state subscription through one boundary that logs a failure under its request and hands the screen one fixed message. `server/observer/observer-file.ts` is the one reader of the observer's files: it tells a missing file, the session-open placeholder, a file caught mid-write and a request it cannot understand from a real fault, which keeps its cause and travels on the observation. Operation IDs are reused through the native observer and Paseo message; receipt-based recovery never resends work with a dispatch marker.
-
-## Background work
-
-Background work follows what needs attention, not the number of conversations. A turn end observes only that conversation. Every ten seconds the scheduler reads, one by one, only the conversations that hold a reservation or a pending operation; Paseo's agent listing has no ID filter, so this pass lists nothing. Once a minute, in elapsed time, it lists every agent as a safety net for missed events. Each conversation's read in a pass is bounded on its own: a slow or failing read misses only that conversation, every other result is applied, and every failure is delivered with the pass, each under its conversation. A listing page that fails or times out still fails the whole scan, which is retried at the next minute. Observations are applied in one state transaction per batch. Reads happen outside it and can commit out of order, so per conversation the most recently started read wins, and a lower native revision of the same launch is ignored. A pass whose host read times out keeps observation single-flight until that read ends, for at most one minute of elapsed time, which a wall clock stepping back does not lengthen. A status read records the reply it sees, so the controls do not wait for a scan. `server/paseo/gateway.ts` applies the basic eligibility checks before reading a native ledger, and `createCachedStore` in `server/state/store.ts` serves state reads from memory until the plugin's own next write. Only the state file's own write, in `createStore`, establishes whether a save landed: it compares the file with what it wrote when a rename fails. The snapshot changes once a save is known to have landed and stays when it is known not to have; a write that cannot tell clears it, as a failed read does, so the next read asks the file. The ten-second scheduler tick and the five-second observer heartbeat are unchanged.
-
-On the client, `client/sync/query-keys.ts` holds the keys of the plugin's queries, `client/common/cadence.ts` the polling decisions as pure functions, `client/conversation/operation-lookup.ts` which operation the controls follow and how long a missing one is looked for, and `client/common/clock.ts` one timer shared by every mounted control. `client/sync/state-events.ts` subscribes a surface to the plugin's state changes and decides which of its queries a change makes it read again; for each such query a read still in flight is left to finish, since a plugin request cannot be stopped, and the changes heard meanwhile share one read of that query after it. `client/settings/settings-list.ts` builds the Settings screen's list query, which reads at the status safety cadence only while its subscription is not live or its last read failed. `client/conversation/session-state.ts` decides what status a conversation shows and when its view is next due. A conversation's status follows host events and the plugin's state changes, with a ten-second safety poll while the app is visible. After three consecutive failures, shared by every control of that conversation, the poll backs off to 30 seconds, and it stops while the app is hidden (`AppState`; react-native-web maps document visibility onto it). The countdown re-renders when its label changes, once a minute until its last minute. Compact now's operation is read again with its conversation's status on each state change, and looked up at the status safety cadence until it ends, or for 30 seconds if no record appears. `client/sync/discovery.ts` owns the installation's agent-list stream and drives the pill registrations in `client/conversation/conversations.tsx`. `client/sync/directory-read.ts` decides which pills one read of the directory changes and which mounted statuses are read again after it. Stream deliveries and directory refreshes share the serial queue. The SDK supplies page one on open and restore. Continuation pages and ordinary refreshes use plain lists, and opening the stream does not hold the queue. The five-minute safety refresh also lets discovery retry an open. The status binding in `client/sync/agent-status.ts` listens to discovery for its conversation and uses the same query-refetch path as plugin state changes. `client/common/cadence.ts` also owns whether the host is reachable again: a status poll that recovers after failures resets every backoff at once and is announced on a later task, after the status read that recorded it has resolved, to discovery and then to mounted conversation status while the app is visible; recoveries recorded before then share that announcement. Discovery tells the cadence when its own host read fails and when the host answers after that, which announces the reconnect at once, once per outage. The shared clock arms its next boundary before it tells any control, and a control it told is not told about the same boundary again before it renders. `client/common/report.ts` holds the client's one reporter, created when the client installs and provided to components through `useReport()`: it sends a bounded report of a defect over one RPC to the plugin server, which logs it with the server's own reporter. A send the host does not answer ends quietly, by `hostDisconnected` in `shared/host.ts`, the rule the server's reporter also uses for the host not answering; any other failure of the send reaches the platform. Both walk a thrown value's causes with `causeChain` in `shared/causes.ts`. The Settings screen takes each number field's display value, accepted input and keyboard from `client/settings/settings-fields.ts`. `client/settings/settings-save.ts` saves one change made on the Settings screen and tells its control how it ended, and `client/conversation/motion.ts` reads the reduce-motion setting for the switch.
-
-| Steady state | Before | After |
-|---|---|---|
-| Session status requests per visible conversation pill | 30/min | 6/min (2/min after failures, none while hidden) |
-| Timer renders per pill | 60/min, one timer each | 1/min in a minute countdown, 60 in the last minute, none otherwise; one timer in total |
-| Directory listings | 2/min | 0.2/min plus host events |
-| Full agent listings by the daemon | 6/min plus one per turn end | 1/min; a turn end reads one agent |
-| Per-conversation reads between full scans | none (each pass listed every agent) | one per conversation with a reservation or pending operation, every ten seconds |
-| Native ledger reads per periodic pass | every listed agent | eligible agents with a reservation or pending operation, or every eligible agent once a minute |
-| State file reads per observation batch | one per observed agent | one, served from memory between writes |
-| Operation lookups while the controls track a pending operation | 30/min | 6/min (2/min after failures), plus one per change to its conversation |
-
-Provider commands, process launchers, IPC sockets and other plugins' runtime inventories are outside this package. See [execution limits and migration](runtime.md).
+When adding a layer, update the import boundaries in [ESLint](../eslint.config.mjs). Keep unit tests beside the module they cover. Use [tests/](../tests/) for cross-module tests, shared fixtures and external suites.
 
 ## Local installation
 
-From this checkout, install the development directory on an isolated test daemon:
+Point the Paseo CLI at an isolated development daemon. Install the checkout once.
 
 ```sh
 paseo plugin install .
 ```
 
-After editing installed files, run `paseo plugin reload auto-compact-for-claude`. Existing Claude sessions need to reopen to load a changed observer; their provider command is preserved. For ordinary use, follow the [GitHub installation instructions](../README.md#install).
+Follow the [observer procedure](#observer-changes) if its inputs changed. Use the [check selection guide](testing.md#choose-the-checks) for the rest of the edit.
+
+```text
+Observer inputs --> Rebuild and check compatibility --+
+                                                      v
+Other plugin code -----------------------------> Run local checks
+                                                      |
+                                                      v
+                                               Reload the plugin
+                                                      |
+                                                      v
+                                      Reopen if the observer changed
+```
+
+Reload the plugin on the same daemon.
+
+```sh
+paseo plugin reload auto-compact-for-claude
+```
+
+A running Claude session keeps its original observer until reopened. Exercise the affected controls in Paseo.
+
+## Observer changes
+
+The plugin embeds the observer. Changes to [its source](../server/observer/observer-source.mjs), the shared modules it imports or the [generator](../scripts/build-observer.mjs) can change the build identity.
+
+1. Run `npm run build:observer` from the repository root. Keep LF endings and include the regenerated [asset](../server/observer/observer-assets.generated.ts) with its inputs.
+2. If the build ID changed, add the new ID to `READABLE_BUILDS` in the [observer tests](../server/observer/observer.test.ts). Keep the previous ID in `compatibleBuilds` in the [ledger reader](../server/observer/observer-ledger.ts) while its format remains compatible. For a breaking change, follow the [upgrade requirements](../CODING_STANDARDS.md#generated-and-checked-files).
+3. Run the [observer checks](testing.md#focused-edit-checks). Confirm that the generated asset matches its inputs and sessions on supported older builds remain readable.
 
 ## Packaging and releases
+
+Before packaging, [choose the checks](testing.md#choose-the-checks) for the change. For a blocked native run, see [test cleanup](testing.md#reports-and-failure-handling).
+
+### Inspect the package
 
 ```sh
 npm run check:observer
 npm pack --dry-run --ignore-scripts
 ```
 
-The package includes the client, server, embedded observer, documentation and screenshots. Keep public links and assets within this directory. For a release check, verify the committed observer bundle with `npm run check:observer` and inspect the file list with `npm pack --dry-run --ignore-scripts` so no script rewrites tracked files. Bare `npm pack` is optional when you want a local `.tgz` artifact; its `prepack` script rebuilds the observer and runs `npm run check`.
+Check that the committed observer is current and the package includes the plugin entries, source, documentation and assets. Resolve relative links to files and assets within the public repository. Use absolute URLs for external public sources. Skipping package scripts lets you inspect the checkout without regenerating files.
 
-Distribution uses the public GitHub repository and GitHub Releases. `private: true` prevents accidental npm publication; it does not restrict the public Git repository or installation through Paseo. Release versions in `package.json` and `package-lock.json` must agree, and Git tags use the `v` prefix. A specific published tag can be selected with the install command's `--ref` option.
-
-Text files use LF line endings on every OS. Keep `.gitattributes` in the checkout: the embedded observer's source hash and generated-file check must remain identical on Windows.
-
-During an edit, lint the changed files with the local ESLint binary, type-check, and run the affected unit tests (plus `npm run test:bundle` when a bundled file or Paseo pin changed, as [testing](testing.md#fast-feedback-and-isolated-runs) describes); leave full lint, unrelated tests and the OS/SDK matrix to CI:
-
-```sh
-npx --no-install eslint --max-warnings 0 --no-warn-ignored <changed files>
-npm run typecheck
-npm run test:focused -- <affected area test files>
-```
-
-`npm run test:update` remains available as an optional full fast check (observer, TypeScript, all unit tests and full lint).
-
-`npm test` runs `tests/unit.mjs`, which finds every unit test file the lint group covers (`tests/support/unit-files.mjs`) and passes them to Node's test runner with the `test:focused` flags, so both load TypeScript the same way and a nested test is run as well as linted; the package's file list leaves out every unit-test extension, so none is published. `npm test` and `test:focused` fail any unit test that runs longer than 60 seconds, so a broken wait fails instead of hanging. The product's waits run on injected timers that unit tests drive, so a unit test that starts no real process takes under a second. One that does (git, the scripts under test, the cleanup scope's own checks, one of which waits out a short runner bound) is bounded by its processes' own time limits and the cleanup scope's cleanup limit after them; the rest of the bound is room for slow CI runners. A test stopped at the bound skips its own `finally` but still runs its `t.after()` hooks, which is why cleanup is registered with the test's cleanup scope, whose one hook releases everything the test acquired. A real timer such a test leaves running keeps the process alive after the failure is printed, until that timer ends or, for one that repeats, the CI job's time limit.
-
-Both scripts load TypeScript through `tests/support/loader.mjs`, which turns off tsx's compile cache. So do the simulation and E2E tools that import product modules: their entry points (`tests/simulation/run.mjs`, `tests/e2e/run.mjs`, `desktop.mjs`, `android.mjs`) import the loader first and then their tool (`*.main.mjs`), so the product modules those tools import may import each other as the plugin's code does, and starting a tool needs no extra flag. `tests/simulation/bundle.mjs` and `matrix.mjs` import no product module and need no loader. `tests/harness/harness-entries.test.mjs` starts every simulation and E2E entry point a package script starts, with that script's Node flags, and asks it for `--help`, which answers only once every module it imports has loaded; it does not run the tools, which the native simulation and E2E runs do. tsx writes that cache asynchronously inside the test process after compiling a file it has not seen, which `drained()` reports as pending work; with the cache off, the first run after an edit and every CI run behave like any other. `tests/tools/loader.test.mjs` runs a `drained()` test on a fresh temp directory to keep it that way.
-
-For optional local native diagnostics after committing, use a disposable detached worktree. The runner records the exact commit and keeps results in `test-results/snapshots/<sha>-<timestamp>/`. Editing or pushing your original checkout does not change the files being tested.
-
-```sh
-npm run test:snapshot -- --suite simulation --paseo 0.16.2
-# optional full local matrix (CI runs this matrix on pull requests and main)
-npm run test:release
-```
-
-`test:release` is an optional diagnostic that runs the fast checks and the complete native version matrix against one committed snapshot; it is not required for PRs or releases because CI runs the full matrix. It requires Git, installed root dependencies and simulation tools (`npm ci --prefix tests/simulation --ignore-scripts`). Dependency links are reused only with matching lockfiles; no global tools are installed. The source checkout must be clean at launch. A Git command that runs longer than a minute is stopped. Use `--ref <commit>` to test an older revision with matching lockfiles. Failed tests still write `snapshot.json`; cleanup errors fail the command too.
-
-CI runs the fast checks and every native version/OS combination. PR updates cancel the previous run of that PR; only `main` pushes start push workflows, avoiding duplicate push/PR runs on feature branches. Native versions have separate jobs and artifact names, so a failed version can be rerun on its own. A main run is allowed to finish to preserve evidence for that commit.
-
-Local native runs share one machine slot across worktrees and fail immediately if it is occupied. This prevents this project's daemons from competing with each other. It does not control other projects or detect unrelated machine load. The slot goes back once the run has checked that what it started is gone, also after a failed check or an interrupt. After a crash or a failed cleanup it can stay: inspect the PID in the reported lock directory, stop only your own surviving test processes, and remove the lock only once they are gone. CI runners have separate slots.
-
-These commands do not run the install/rollback and desktop/Android E2E in `tests/e2e` (see its README). When wiring those harnesses into the snapshot runner, pin their GitHub install target to the snapshot's full SHA, use their `--min 1` mode for routine install checks (the native matrix retains real timers), and share the native slot with desktop/emulator runs. Keep full install/rollback and app checks in the release checklist. See [simulation setup, coverage and reports](testing.md).
-
-## Reference-driven validation
-
-TTL collection follows the transcript approach in [claude-cache](https://github.com/the-cybersapien/claude-cache/blob/5b038ace690d74060f01d19b9b1f7e253914e151/hooks/register.tsx#L85-L103). Timer lifecycle and SDK differences were compared with [davidar/claude-idle-compact](https://github.com/davidar/claude-idle-compact/tree/35ec925345acfce26bc0ba260c1f611dceab1148) and [intenex/claude-idle-compactor](https://github.com/intenex/claude-idle-compactor/tree/fdd49d222a3bcea6a1fffc85d72199dad3aacd7c). The product keeps public Paseo dispatch; the references' terminal-only direct compact calls do not establish SDK safety.
-
-The public `tests/simulation/` fixture checks actual native transcript metadata, real 50/55-minute reservation values, shortened real automatic timers, same-session completion, input overlap and recovery. Missing, five-minute, mixed, settings and environment TTL cases run through native Claude too. These use a synthetic loopback model; they do not measure Anthropic's cache or claim a real 55-minute warm-cache run.
+Distribute through GitHub Releases. Keep the version in `package.json` and `package-lock.json` aligned and prefix the release tag with `v`. The private package flag prevents npm publication. Paseo can install a published Git tag using `--ref`.

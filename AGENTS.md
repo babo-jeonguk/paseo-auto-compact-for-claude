@@ -1,10 +1,25 @@
 # Agent guide
 
-A Paseo plugin that compacts large Claude conversations while their prompt cache is still warm. Users start from [README](README.md) and [OVERVIEW](OVERVIEW.md); [runtime](docs/runtime.md) is the precise contract the code is checked against, and [CODING_STANDARDS](CODING_STANDARDS.md) holds the review rules. Setup, code layout and packaging are in [development](docs/development.md), and the simulation and E2E suites in [testing](docs/testing.md).
+This Paseo plugin compacts idle Claude conversations before their prompt cache expires.
 
-## Verification
+## Working agreements
 
-- During an edit, run the focused edit checks in [development](docs/development.md#packaging-and-releases), plus `npm run test:bundle` for the changes listed in [testing](docs/testing.md#fast-feedback-and-isolated-runs).
-- After changing `server/observer/observer-source.mjs`, run `npm run build:observer`, add the new build to `READABLE_BUILDS` in `server/observer/observer.test.ts` (keeping the build it replaces readable), and commit the regenerated file.
-- Full lint, the full unit suite, the SDK matrix and native simulation are proven by the Check workflow in CI; follow the merge and release criteria in [testing](docs/testing.md#ci) and read job logs for native simulation or changed steps, not only the job status.
-- Report verification commands, CI run and results, including any failures, blockers or unverified coverage explicitly.
+Apply the [coding standards](CODING_STANDARDS.md) to code, tests, tooling and documentation. Preserve compatibility with supported hosts, running sessions and persisted state.
+
+## Task routing
+
+Follow every applicable route. Read only the sections needed for the change.
+
+- **Setup, architecture or packaging** — Follow [Development](docs/development.md).
+- **Bug investigation or behavior change** — Identify the affected [runtime guarantees](docs/runtime.md) before editing.
+- **Observer source, embedded modules or generator** — Follow [Observer changes](docs/development.md#observer-changes).
+- **Tests** — Use the [test principles](CODING_STANDARDS.md#tests) to identify the failure each check must catch.
+- **Documentation** — Use [Documentation tiers](CODING_STANDARDS.md#documentation-tiers) to choose where each fact belongs.
+- **Review** — Start with [Anti-patterns](CODING_STANDARDS.md#anti-patterns) and evaluate every changed area against the applicable standards and contract.
+
+## Verification and completion
+
+1. Compare the final diff with the requested scope. Update the runtime contract for changed behavior and user guidance for visible changes.
+2. [Select the checks](docs/testing.md#choose-the-checks) for every affected area. Run the applicable local checks and inspect the results.
+3. For merge or release decisions, verify the [CI criteria](docs/testing.md#ci) against the exact commit under review.
+4. Report commands and results, the applicable CI run, and any failures, blockers or unverified coverage.
