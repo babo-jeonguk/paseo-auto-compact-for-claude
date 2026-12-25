@@ -1,3 +1,4 @@
+import { dirname, relative, resolve } from "node:path";
 import js from "@eslint/js";
 import pluginQuery from "@tanstack/eslint-plugin-query";
 import { defineConfig, globalIgnores } from "eslint/config";
@@ -625,53 +626,58 @@ const fileSystemRules = [{
 }];
 
 // Which folders a product folder may import from, type imports included
-// (docs/development.md "Execution"); shared/ is open to all of them. A folder
-// not listed may import from shared/ only, until it is added here.
+// (docs/development.md "Execution"); every one may import from shared/ too. A
+// folder that is not listed imports from shared/ only, until it is added here.
 const folderImports = {
-  "server/reservation": ["compaction", "state", "runtime"],
-  "server/compaction": ["state", "runtime"],
-  "server/paseo": ["observer", "state", "runtime"],
-  "server/observer": ["state", "runtime"],
-  "server/state": ["runtime"],
+  "server/reservation": ["server/compaction", "server/state", "server/runtime"],
+  "server/compaction": ["server/state", "server/runtime"],
+  "server/paseo": ["server/observer", "server/state", "server/runtime"],
+  "server/observer": ["server/state", "server/runtime"],
+  "server/state": ["server/runtime"],
   "server/runtime": [],
-  "client/conversation": ["sync", "common"],
-  "client/settings": ["sync", "common"],
-  "client/sync": ["common"],
+  "client/conversation": ["client/sync", "client/common"],
+  "client/settings": ["client/sync", "client/common"],
+  "client/sync": ["client/common"],
   "client/common": [],
 };
-// Refuses a relative source with a `..` in it, unless it starts with one of the
-// `open` paths and has no `..` after that.
-const upwardImports = (open, message) => ({ "no-restricted-imports": ["error", { patterns: [{
-  regex: `^(?!(?:${open.join("|")})/(?!.*\\.\\.(?:/|$)))(?=\\.)(?:.*/)?\\.\\.(?:/|$)`,
-  message: `${message} (docs/development.md "Execution").`,
-}] }] });
-const importDirectionRules = [
-  {
-    files: ["server/**", "client/**"],
-    ignores: tests,
-    rules: upwardImports(["(?:\\.\\./)+shared"], "A server or client file outside the listed folders imports from shared/ only; " +
-      "list its folder in folderImports (eslint.config.mjs)"),
+// The folder a path is in: "shared", or the first two names of any other path,
+// so what is nested deeper belongs to the folder above it.
+const folderOf = (path) => {
+  const names = relative(import.meta.dirname, path).split(/[\\/]/);
+  return names[0] === "shared" ? "shared" : names.slice(0, 2).join("/");
+};
+// Compares where a relative source leads, not how it is written, in every form
+// that names a module; a source computed at run time is left to review.
+const folders = {
+  rules: {
+    "import-direction": {
+      meta: {
+        type: "problem",
+        schema: [],
+        messages: {
+          direction: "{{from}} does not import from {{to}}, only from {{open}}: imports between the product's folders " +
+            'go one way (folderImports in eslint.config.mjs, docs/development.md "Execution").',
+        },
+      },
+      create: (context) => {
+        const file = resolve(context.cwd, context.filename);
+        const from = folderOf(file);
+        const open = [...folderImports[from] ?? [], "shared"];
+        const check = (node) => {
+          const source = node?.type === "TemplateLiteral" && !node.expressions.length ? node.quasis[0].value.cooked : node?.value;
+          if (typeof source !== "string" || !/^\.\.?(\/|$)/.test(source)) return;
+          const to = folderOf(resolve(dirname(file), source));
+          if (to !== from && !open.includes(to)) context.report({ node, messageId: "direction", data: { from, to, open: open.join(", ") } });
+        };
+        return {
+          "ImportDeclaration, ExportNamedDeclaration, ExportAllDeclaration, ImportExpression, TSImportType": node => check(node.source),
+          "TSImportEqualsDeclaration > TSExternalModuleReference": node => check(node.expression),
+          "CallExpression[callee.name='require']": node => check(node.arguments[0]),
+        };
+      },
+    },
   },
-  {
-    files: ["shared/**"],
-    ignores: tests,
-    rules: upwardImports([], "shared/ imports neither the server nor the client"),
-  },
-  ...Object.entries(folderImports).map(([folder, open]) => ({
-    files: [`${folder}/**`],
-    ignores: tests,
-    rules: upwardImports([...open.map(name => `\\.\\./${name}`), "\\.\\./\\.\\./shared"],
-      `${folder}/ imports only from ${[...open, "shared"].map(name => `${name}/`).join(", ")}`),
-  })),
-];
-// The import direction is read from declarations, so the other forms that name
-// a module take no relative source.
-const relativeModule = "/^\\.\\.?(\\/|$)/";
-const relativeLoadRules = [{
-  selector: `${moduleLoad(relativeModule)}, TSImportType${written("source.", relativeModule)}`,
-  message: 'Product code imports its own files with import and export declarations, which lint reads to keep imports ' +
-    'between folders one way (docs/development.md "Execution").',
-}];
+};
 
 // The selectors of each group of files, listed once so a boundary below takes
 // the same list less the one rule it is the boundary for.
@@ -709,7 +715,7 @@ const modLoaderRules = [
 
 const serverSyntax = [...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...serverRealTimeRules, ...combinatorRules, ...plainErrorRules,
   ...definiteRules, ...realClockRules, ...randomRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules,
-  ...fileSystemRules, ...relativeLoadRules];
+  ...fileSystemRules];
 const scriptSyntax = [...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...plainErrorRules, ...definiteRules, ...droppedErrorRules,
   ...voidRules, ...combinatorRules, ...doubleAssertionRules, ...parsedAssertionRules, ...scriptClockRules];
 // What the simulation and E2E suites and the snapshot runner end with.
@@ -720,8 +726,7 @@ const suiteSyntax = [...namedTimingRules, ...unitLiteralRules, ...durationUnitRu
 // its clock rule, and its operation-ID module takes this list less its random
 // rule.
 const clientSyntax = [...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...droppedErrorRules, ...plainErrorRules,
-  ...definiteRules, ...clientClockRules, ...clientRandomRules, ...combinatorRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules,
-  ...relativeLoadRules];
+  ...definiteRules, ...clientClockRules, ...clientRandomRules, ...combinatorRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules];
 const without = (rules, ...boundaries) => rules.filter(rule => !boundaries.includes(rule));
 // TanStack Query's recommended rules, each taken from its own config as an
 // error (the config lists one as a warning).
@@ -733,7 +738,6 @@ const queryRules = Object.fromEntries(
 // file, so each entry lists every selector that applies to its files, and a
 // boundary entry comes after its group's.
 export const projectRules = [
-  ...importDirectionRules,
   {
     // A comment never turns a rule off. With inline configuration off, a
     // directive (eslint-disable, /* eslint ... */, /* global ... */) has no
@@ -748,6 +752,13 @@ export const projectRules = [
       "@typescript-eslint/ban-ts-comment": "off",
       "directives/typescript-directive": "error",
     },
+  },
+  {
+    // Tests put modules of several folders together, and so do the entry points.
+    files: ["server/**", "client/**", "shared/**"],
+    ignores: tests,
+    plugins: { folders },
+    rules: { "folders/import-direction": "error" },
   },
   {
     files: unitTests,
@@ -830,7 +841,7 @@ export const projectRules = [
     rules: { "no-restricted-syntax": ["error", ...namedTimingRules, ...unitLiteralRules, ...durationUnitRules, ...serverRealTimeRules,
       realClockRules[1], ...combinatorRules,
       ...plainErrorRules, ...definiteRules, ...droppedErrorRules, ...voidRules, ...doubleAssertionRules, ...parsedAssertionRules,
-      ...fileSystemRules, ...relativeLoadRules] },
+      ...fileSystemRules] },
   },
   {
     files: server,

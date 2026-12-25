@@ -403,7 +403,7 @@ test('server code reaches the disk only through the files it is given', () => {
 // The folders each folder may import from, written out here so that a change
 // of the configuration's table shows. The samples of a file are linted
 // together, one import a line and one finding for each refused one.
-test('imports between the product folders go one way', async () => {
+test('imports between the product folders go one way', () => {
   const open = {
     'server/reservation': ['compaction', 'state', 'runtime'], 'server/compaction': ['state', 'runtime'],
     'server/paseo': ['observer', 'state', 'runtime'], 'server/observer': ['state', 'runtime'],
@@ -411,50 +411,47 @@ test('imports between the product folders go one way', async () => {
     'client/conversation': ['sync', 'common'], 'client/settings': ['sync', 'common'], 'client/sync': ['common'], 'client/common': [],
   };
   const direction = /docs\/development\.md "Execution"/;
-  const accepted = (file, sources) => passes(file, sources.map((source, i) => `import { a${i} } from '${source}';`).join('\n'));
-  const refused = (file, sources) => flags(file, sources.map((source, i) => `import { a${i} } from '${source}';`).join('\n'),
-    ...sources.map(() => direction));
+  const imports = sources => sources.map((source, i) => `import { a${i} } from '${source}';`).join('\n');
+  const accepted = (file, sources) => passes(file, imports(sources));
+  const refused = (file, sources, message = direction) => flags(file, imports(sources), ...sources.map(() => message));
   for (const [folder, allowed] of Object.entries(open)) {
     const [side, own] = folder.split('/');
     const other = side === 'server' ? 'client' : 'server';
     const siblings = Object.keys(open).filter(name => name.startsWith(`${side}/`) && name !== folder).map(name => name.split('/')[1]);
-    accepted(`${folder}/a.ts`, ['./a', './nested/./a', '../../shared/a', 'zod', 'node:path', ...allowed.map(name => `../${name}/a`)]);
-    refused(`${folder}/a.ts`, [...siblings.filter(name => !allowed.includes(name)).map(name => `../${name}/a`),
-      `../../${other}/a`, `../../index.${side}`, '../unlisted/a', '../a', '..', './../unlisted/a', `../../${side}/unlisted/a`,
-      `../../shared/../${other}/a`, `../${own}/../unlisted/a`]);
+    const closed = siblings.filter(name => !allowed.includes(name));
+    accepted(`${folder}/a.ts`, ['./a', '.', `../${own}/a`, '../../shared/a', 'zod', 'node:path', ...allowed.flatMap(name => [`../${name}/a`, `../${name}`])]);
+    const only = `only from ${[...allowed.map(name => `${side}/${name}`), 'shared'].join(', ')}:`;
+    refused(`${folder}/a.ts`, [...closed.map(name => `../${name}/a`), `../../${other}/a`, `../../${other}/common/a`, `../../index.${side}`,
+      '../unlisted/a', '../a', '..', './../unlisted/a', `../../shared/../${other}/a`], new RegExp(only));
+    // One folder deeper, the same places are open and closed.
+    accepted(`${folder}/nested/a.ts`, ['../a', '../../../shared/a', ...allowed.map(name => `../../${name}/a`)]);
+    refused(`${folder}/nested/a.ts`, [...closed.map(name => `../../${name}/a`), `../../../${other}/a`]);
   }
-  for (const code of ["import type { A } from '../paseo/a';", "import '../paseo/a';", "export { a } from '../paseo/a';",
-    "export * from '../paseo/a';", "import a = require('../paseo/a');", "import { a } from '../runtime/../paseo/a';"])
-    flags('server/state/a.ts', code, direction);
 
-  // A folder that is not in the table yet, and a file in no folder.
+  // Every form that names a module, in files that have lint entries of their own too.
+  for (const file of ['server/state/a.ts', 'server/runtime/files.ts', 'server/runtime/deadline.ts', 'client/common/clock.ts', 'client/common/a.tsx']) {
+    const forms = ["import type { A } from '../paseo/a';", "import '../paseo/a';", "export { b } from '../paseo/a';", "export * from '../paseo/a';",
+      "import c = require('../paseo/a');", "await import('../paseo/a');", 'await import(`../paseo/a`);', "require('../paseo/a');",
+      "type D = import('../paseo/a').D;"];
+    flags(file, forms.join('\n'), ...forms.map(() => direction));
+    passes(file, forms.join('\n').replaceAll('../paseo/a', './a'));
+  }
+
+  // A folder that is not in the table yet, a file in no folder, and shared/.
   for (const file of ['server/unlisted/a.ts', 'client/unlisted/a.tsx']) {
-    accepted(file, ['../../shared/a']);
-    refused(file, ['../state/a', '../common/a', '../../client/a', '../../server/a']);
+    accepted(file, ['./b', '../../shared/a']);
+    refused(file, ['../state/a', '../common/a', '../shared/a', '../../client/a', '../../server/a']);
   }
   accepted('server/a.ts', ['../shared/a']);
-  refused('server/a.ts', ['../client/common/a']);
-  accepted('shared/a.ts', ['./b']);
+  refused('server/a.ts', ['./state/a', '../client/common/a']);
+  for (const file of ['shared/a.ts', 'shared/units.ts']) accepted(file, ['./b', './nested/b']);
   refused('shared/a.ts', ['../server/state/a', '../client/common/a', '../index.server']);
-
-  // A form the direction is not read from takes no relative source, whichever way it goes.
-  const loads = ["await import('../runtime/a');", 'await import(`./a`);', "require('./a');", "type A = import('../runtime/a').A;",
-    "type B = import('..').B;"];
-  for (const file of ['server/state/a.ts', 'server/runtime/files.ts', 'shared/units.ts', 'client/common/clock.ts',
-    'client/settings/a.tsx', 'index.server.ts', 'index.client.tsx']) {
-    flags(file, loads.join('\n'), ...loads.map(() => direction));
-    passes(file, "await import('zod');\ntype A = import('zod').ZodType;");
-  }
 
   // Tests put modules of several folders together, and the entry points put all of them together.
   for (const file of ['server/state/a.test.ts', 'client/common/a.test.mjs', 'shared/a.test.mjs', 'tests/entry/a.test.mjs'])
     accepted(file, ['../paseo/a']);
   accepted('index.server.ts', ['./server/reservation/a']);
   accepted('index.client.tsx', ['./client/settings/a']);
-
-  // The installed configuration keeps the rule.
-  const { rules } = await new ESLint({ cwd: root }).calculateConfigForFile(join(root, 'server/state/model.ts'));
-  assert.equal(rules['no-restricted-imports']?.[0], 2);
 });
 
 // A fail-fast built-in combinator consumes the rejection of a sibling that
