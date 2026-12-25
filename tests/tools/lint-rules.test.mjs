@@ -400,6 +400,63 @@ test('server code reaches the disk only through the files it is given', () => {
     passes(file, "import { readFile } from 'node:fs/promises';");
 });
 
+// The folders each folder may import from, written out here so that a change
+// of the configuration's table shows. The samples of a file are linted
+// together, one import a line and one finding for each refused one.
+test('imports between the product folders go one way', async () => {
+  const open = {
+    'server/reservation': ['compaction', 'state', 'runtime'], 'server/compaction': ['state', 'runtime'],
+    'server/paseo': ['observer', 'state', 'runtime'], 'server/observer': ['state', 'runtime'],
+    'server/state': ['runtime'], 'server/runtime': [],
+    'client/conversation': ['sync', 'common'], 'client/settings': ['sync', 'common'], 'client/sync': ['common'], 'client/common': [],
+  };
+  const direction = /docs\/development\.md "Execution"/;
+  const accepted = (file, sources) => passes(file, sources.map((source, i) => `import { a${i} } from '${source}';`).join('\n'));
+  const refused = (file, sources) => flags(file, sources.map((source, i) => `import { a${i} } from '${source}';`).join('\n'),
+    ...sources.map(() => direction));
+  for (const [folder, allowed] of Object.entries(open)) {
+    const [side, own] = folder.split('/');
+    const other = side === 'server' ? 'client' : 'server';
+    const siblings = Object.keys(open).filter(name => name.startsWith(`${side}/`) && name !== folder).map(name => name.split('/')[1]);
+    accepted(`${folder}/a.ts`, ['./a', './nested/./a', '../../shared/a', 'zod', 'node:path', ...allowed.map(name => `../${name}/a`)]);
+    refused(`${folder}/a.ts`, [...siblings.filter(name => !allowed.includes(name)).map(name => `../${name}/a`),
+      `../../${other}/a`, `../../index.${side}`, '../unlisted/a', '../a', '..', './../unlisted/a', `../../${side}/unlisted/a`,
+      `../../shared/../${other}/a`, `../${own}/../unlisted/a`]);
+  }
+  for (const code of ["import type { A } from '../paseo/a';", "import '../paseo/a';", "export { a } from '../paseo/a';",
+    "export * from '../paseo/a';", "import a = require('../paseo/a');", "import { a } from '../runtime/../paseo/a';"])
+    flags('server/state/a.ts', code, direction);
+
+  // A folder that is not in the table yet, and a file in no folder.
+  for (const file of ['server/unlisted/a.ts', 'client/unlisted/a.tsx']) {
+    accepted(file, ['../../shared/a']);
+    refused(file, ['../state/a', '../common/a', '../../client/a', '../../server/a']);
+  }
+  accepted('server/a.ts', ['../shared/a']);
+  refused('server/a.ts', ['../client/common/a']);
+  accepted('shared/a.ts', ['./b']);
+  refused('shared/a.ts', ['../server/state/a', '../client/common/a', '../index.server']);
+
+  // A form the direction is not read from takes no relative source, whichever way it goes.
+  const loads = ["await import('../runtime/a');", 'await import(`./a`);', "require('./a');", "type A = import('../runtime/a').A;",
+    "type B = import('..').B;"];
+  for (const file of ['server/state/a.ts', 'server/runtime/files.ts', 'shared/units.ts', 'client/common/clock.ts',
+    'client/settings/a.tsx', 'index.server.ts', 'index.client.tsx']) {
+    flags(file, loads.join('\n'), ...loads.map(() => direction));
+    passes(file, "await import('zod');\ntype A = import('zod').ZodType;");
+  }
+
+  // Tests put modules of several folders together, and the entry points put all of them together.
+  for (const file of ['server/state/a.test.ts', 'client/common/a.test.mjs', 'shared/a.test.mjs', 'tests/entry/a.test.mjs'])
+    accepted(file, ['../paseo/a']);
+  accepted('index.server.ts', ['./server/reservation/a']);
+  accepted('index.client.tsx', ['./client/settings/a']);
+
+  // The installed configuration keeps the rule.
+  const { rules } = await new ESLint({ cwd: root }).calculateConfigForFile(join(root, 'server/state/model.ts'));
+  assert.equal(rules['no-restricted-imports']?.[0], 2);
+});
+
 // A fail-fast built-in combinator consumes the rejection of a sibling that
 // fails after it already failed, and a race leaves the rest running unowned,
 // so product code, the unit tests and the suites wait on several works only
