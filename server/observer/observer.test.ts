@@ -172,7 +172,7 @@ const READABLE_BUILDS = ['f8a02403e4f6c17e010ddda4d0385109fe8c480dfc379c9bb91d30
 test('the current observer build is listed, so the build it replaces stays checked', () => {
   assert(READABLE_BUILDS.includes(observerAsset.version),
     `The observer source changed. Add its build ${observerAsset.version} to READABLE_BUILDS, and keep ` +
-    'the build it replaces in compatibleBuilds in server/observer/observer.ts unless the ledger contract changed.');
+    'the build it replaces in compatibleBuilds in server/observer/observer-ledger.ts unless the ledger contract changed.');
 });
 
 test('the compatible pre-fix observer stays readable during rollout; unknown builds stay rejected', async (t) => {

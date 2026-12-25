@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { registerObserver } from '../../server/observer/observer-source.mjs';
-import { LedgerSchema } from '../../server/observer/observer.ts';
+import { LedgerSchema } from '../../server/observer/observer-ledger.ts';
 import { ReceiptSchema } from '../../server/observer/receipt-files.ts';
 import { OBSERVER_FILE_MAX_BYTES, parseCheckedState, parseModFaults } from '../../shared/observer.ts';
 import { gate } from './gate.ts';

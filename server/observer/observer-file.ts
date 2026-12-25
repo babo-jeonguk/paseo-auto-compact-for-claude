@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { Files } from '../runtime/files';
 import { ObserverFileFault, missing } from '../state/model';
-import { OBSERVER_FILE_MAX_BYTES } from '../../shared/observer';
+import { OBSERVER_FILE_MAX_BYTES, parseObserverRequest, type ParsedObserverRequest } from '../../shared/observer';
 import { isRecord } from '../../shared/records';
 
 // What reading one of the observer's files found. `placeholder` and `torn` are
@@ -68,4 +68,20 @@ export async function readObserverFile<S extends z.ZodType>(files: Files, path: 
   const parsed = schema.safeParse(raw);
   if (!parsed.success) throw unreadable(parsed.error);
   return { kind: 'value', value: parsed.data, modifiedAt };
+}
+// A request as its retirement and recovery paths read it: absent, or one state
+// the shared parser understands. A record it cannot read is a fault, thrown by
+// readRequest, so no caller rewrites a request this release cannot understand.
+type ObserverRequestRead = { kind: 'absent' } | Exclude<ParsedObserverRequest, { kind: 'unreadable' }>;
+// A request file as its retirement paths read it, through the shared parser.
+// The parser's own `unreadable` becomes the file's fault, with the parser's
+// SyntaxError or InvalidObserverRequest as its cause.
+export async function readRequest(files: Files, path: string): Promise<ObserverRequestRead> {
+  const file = await readObserverText(files, path);
+  if (file.kind === 'absent') return { kind: 'absent' };
+  const parsed = parseObserverRequest(file.text);
+  if (parsed.kind === 'unreadable')
+    throw new ObserverFileFault('Claude observer request could not be read', path,
+      { cause: parsed.error, modifiedAt: file.modifiedAt });
+  return parsed;
 }
