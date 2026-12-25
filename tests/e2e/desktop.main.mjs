@@ -20,7 +20,7 @@ import { runChecks } from '../simulation/checks.mjs';
 import { claudeIn, resolveCli } from '../simulation/execution.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
-import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
+import { CONTROL_IDS, PILL_TITLE } from '../../client/conversation/controls.ts';
 import { checkPluginReports, installedPlugin, parseOptions, PLUGIN, refusingProxy, revisionOf,
   SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
 import { desktopLog } from './desktop-log.mjs';

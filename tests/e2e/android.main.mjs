@@ -19,7 +19,7 @@ import { hasExited, runCommand, spawnTracked, stopTree } from '../simulation/pro
 import { pluginSources } from '../simulation/plugin-sources.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
-import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
+import { CONTROL_IDS, PILL_TITLE } from '../../client/conversation/controls.ts';
 import { connectAndroidConversation } from './android-conversation.mjs';
 import { PACKAGE, adbRefused, allNodes, avdFor, nodeById, pillOf } from './android-ui.mjs';
 import { checkPluginReports, installedPlugin, parseOptions, PLUGIN, refusingProxy, revisionOf,
@@ -149,7 +149,7 @@ async function bootEmulator(root, signal) {
 const state = {};
 
 // ---- the plugin in the app -----------------------------------------------------------------------
-// A plugin control by its test ID (client/controls.ts).
+// A plugin control by its test ID (client/conversation/controls.ts).
 const control = name => tree => nodeById(tree, CONTROL_IDS[name]);
 // The plugin's composer pill, by its accessibility description, the pill title.
 const pill = tree => pillOf(tree, PILL_TITLE)?.node ?? null;

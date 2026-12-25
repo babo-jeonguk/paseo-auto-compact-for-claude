@@ -14,7 +14,7 @@ import { PluginApprovalError } from './simulation/ui.mjs';
 import { anInstanceOf, assertSame } from './support/same.ts';
 import { fakeTimers } from './support/timers.ts';
 import { trackedWorks } from './support/tracked.ts';
-import { PILL_TITLE } from '../client/controls.ts';
+import { PILL_TITLE } from '../client/conversation/controls.ts';
 
 const S = 1000;
 // How long a read of the screen takes here, and how long after one the next ends.
