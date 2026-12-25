@@ -640,11 +640,13 @@ const folderImports = {
   "client/sync": ["client/common"],
   "client/common": [],
 };
-// The folder a path is in: "shared", or the first two names of any other path,
-// so what is nested deeper belongs to the folder above it.
+// The folder a path is in: "shared", a folder one below "server" or "client"
+// with all that is nested in it, or "server" or "client" itself for a file
+// directly there. A source may name a listed folder alone, for its index.
 const folderOf = (path) => {
   const names = relative(import.meta.dirname, path).split(/[\\/]/);
-  return names[0] === "shared" ? "shared" : names.slice(0, 2).join("/");
+  const folder = names.slice(0, 2).join("/");
+  return names[0] !== "shared" && (names.length > 2 || folder in folderImports) ? folder : names[0];
 };
 // Compares where a relative source leads, not how it is written, in every form
 // that names a module; a source computed at run time is left to review.

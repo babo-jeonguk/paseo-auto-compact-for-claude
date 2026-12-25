@@ -442,7 +442,7 @@ test('imports between the product folders go one way', () => {
     accepted(file, ['./b', '../../shared/a']);
     refused(file, ['../state/a', '../common/a', '../shared/a', '../../client/a', '../../server/a']);
   }
-  accepted('server/a.ts', ['../shared/a']);
+  accepted('server/a.ts', ['./b', '../shared/a']);
   refused('server/a.ts', ['./state/a', '../client/common/a']);
   for (const file of ['shared/a.ts', 'shared/units.ts']) accepted(file, ['./b', './nested/b']);
   refused('shared/a.ts', ['../server/state/a', '../client/common/a', '../index.server']);
