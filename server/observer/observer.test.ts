@@ -7,6 +7,7 @@ import { createObserver } from './observer';
 import { ObserverStarting } from './native-requests';
 import { CACHE_DEADLINE_MARGIN_MS, CLOCK_STEP_TOLERANCE_MS, InvalidObserverRequest, parseObserverRequest,
   OBSERVER_FILE_MAX_BYTES, QUERY_RESTARTED_REFUSAL, type ModFault } from '../../shared/observer';
+import { MINUTE_MS } from '../../shared/units';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { observerAsset } from './observer-assets.generated';
@@ -289,6 +290,47 @@ test('a request the server publishes or retires reads through the parser the obs
     assertSame(await read(), { kind: requireCache ? 'cancelled' : 'settled', id: operation.id, preparation: operation.preparation },
       'a retirement leaves the identity it retired');
   }
+});
+
+test('a preparation takes the deadline the transcript gave when its launch was read, cache required or not', async (t) => {
+  const scope = cleanupScope(t);
+  for (const requireCache of [true, false]) {
+    let ledgerRead = () => {};
+    const files: Files = { ...systemFiles, lstat: new Proxy(systemFiles.lstat, {
+      apply(lstat, _self, args: Parameters<Files['lstat']>) {
+        if (String(args[0]).endsWith('ledger.json')) ledgerRead();
+        return Reflect.apply(lstat, systemFiles, args);
+      } }) };
+    const f = await fixture(scope, files);
+    const read = f.now(), later = read + 2_000;
+    // The one-hour write is still to come when the launch is read.
+    const wrote = (at: number, creation: object) => JSON.stringify({ type: 'assistant', sessionId: 'native-a',
+      timestamp: new Date(at).toISOString(), message: { model: 'claude-sonnet-4-6', usage: { cache_creation: creation } } });
+    await writeFile(f.ledger.transcriptPath,
+      `${wrote(read, { ephemeral_5m_input_tokens: 10 })}\n${wrote(later, { ephemeral_1h_input_tokens: 10 })}\n`);
+    ledgerRead = () => f.advance(later - f.now());
+    const { cacheDeadline, preparedAt } = await f.observer.prepare(f.agent, requireCache, 1_030_000).ready;
+    assert.deepEqual({ cacheDeadline, preparedAt }, { cacheDeadline: read + 5 * MINUTE_MS, preparedAt: later }, `requireCache ${requireCache}`);
+  }
+});
+
+test('a transcript that fails to close is a fault of the state and of a preparation, not of a native result', async (t) => {
+  const failure = Object.assign(new Error('close EIO'), { code: 'EIO' });
+  let broken = false;
+  const files: Files = { ...systemFiles, async open(path, flags) {
+    const file = await systemFiles.open(path, flags);
+    return { stat: () => file.stat(), read: (...args) => file.read(...args),
+      async close() { await file.close(); if (broken) throw failure; } };
+  } };
+  const f = await fixture(cleanupScope(t), files);
+  const operation = await f.observer.prepare(f.agent, false, 1_030_000).ready;
+  broken = true;
+  await assert.rejects(f.observer.read('a'), sameAs(failure));
+  // The fault comes before any refusal, such as another session's.
+  for (const agent of [f.agent, { ...f.agent, sessionId: 'other' }])
+    await assert.rejects(f.observer.prepare(agent, false, 1_030_000).ready, sameAs(failure));
+  f.ledger.compact = { id: operation.id, revision: 1, status: 'completed' }; await f.save();
+  assert.equal((await f.observer.result('a', operation))?.status, 'completed');
 });
 
 test('native receipt must match operation and revision; settling preserves subsequent manual compact', async (t) => {
