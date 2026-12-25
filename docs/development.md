@@ -60,36 +60,39 @@ Point the Paseo CLI at an isolated development daemon. Install the checkout once
 paseo plugin install .
 ```
 
-For subsequent changes, follow the path that matches the edit.
+Follow the [observer procedure](#observer-changes) if its inputs changed. Use the [check selection guide](testing.md#choose-the-checks) for the rest of the edit.
 
 ```text
-Observer source or embedded dependencies     Other plugin code
-                  |                                  |
-                  v                                  |
-       npm run build:observer                        |
-                  |                                  |
-                  +----------------+-----------------+
-                                   v
-                            Focused checks
-                                   |
-                                   v
-                             Reload plugin
-                                   |
-                                   v
-                   Reopen session if observer changed
+Observer inputs --> Rebuild and check compatibility --+
+                                                      v
+Other plugin code -----------------------------> Run local checks
+                                                      |
+                                                      v
+                                               Reload the plugin
+                                                      |
+                                                      v
+                                      Reopen if the observer changed
 ```
 
-Reload the installed checkout on the same daemon.
+Reload the plugin on the same daemon.
 
 ```sh
 paseo plugin reload auto-compact-for-claude
 ```
 
-Keep the generated observer with its source changes. Preserve LF endings on every platform so the embedded source hash stays reproducible. See [generated and checked files](../CODING_STANDARDS.md#generated-and-checked-files) for compatibility requirements.
+A running Claude session keeps its original observer until reopened. Exercise the affected controls in Paseo.
+
+## Observer changes
+
+The plugin embeds the observer. Changes to [its source](../server/observer/observer-source.mjs), the shared modules it imports or the [generator](../scripts/build-observer.mjs) can change the build identity.
+
+1. Run `npm run build:observer` from the repository root. Keep LF endings and include the regenerated [asset](../server/observer/observer-assets.generated.ts) with its inputs.
+2. If the build ID changed, add the new ID to `READABLE_BUILDS` in the [observer tests](../server/observer/observer.test.ts). Keep the previous ID in `compatibleBuilds` in the [ledger reader](../server/observer/observer-ledger.ts) while its format remains compatible. For a breaking change, follow the [upgrade requirements](../CODING_STANDARDS.md#generated-and-checked-files).
+3. Run the [observer checks](testing.md#focused-edit-checks). Confirm that the generated asset matches its inputs and sessions on supported older builds remain readable.
 
 ## Packaging and releases
 
-Before packaging, follow the [focused edit checks](testing.md#focused-edit-checks). The [testing guide](testing.md#fast-feedback-and-isolated-runs) also covers bundle verification, snapshot prerequisites and [native run cleanup](testing.md#reports-and-failure-handling).
+Before packaging, [choose the checks](testing.md#choose-the-checks) for the change. For a blocked native run, see [test cleanup](testing.md#reports-and-failure-handling).
 
 ### Inspect the package
 

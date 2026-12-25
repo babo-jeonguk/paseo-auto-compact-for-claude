@@ -45,25 +45,28 @@ A conversation can be observed without its view being open. Check the affected c
 
 ### Cache evidence
 
-The cache clock starts with the model request. The idle delay starts when the reply ends. Missing timestamps cannot be inferred from later events.
+The idle delay and the cache lifetime start at different times.
 
-The example below shows a cache that expires during the delivery grace period.
+- **Due time** = reply end + configured idle delay.
+- **Cache cutoff** = cache start + cache lifetime − 30 seconds.
+
+Use the model request start for the cache clock. Without a request record, use the ordinary reply end if available. A missing or future start gives no usable cache window.
+
+The due time and the time of each automatic cache check must fall strictly before the cutoff. Claude checks again before summarizing. The 30-second margin leaves time for the request to reach the model.
 
 ```text
 Request starts                                       Cache expires
-|<------------------ cache lifetime ---------------------------->|
-|                                                                |
-|        Reply ends                       Due time               |
-|        |<---------- idle delay -------->|<----- delivery ----->|
-|        |                                |                      |
-+--------+--------------------------------+----------------------+------> time
-                                          |<------- 5 min ------------->|
+|<--------------------- cache lifetime ------------------------->|
+|       Reply ends                  Due time          Cutoff     |
+|       |<------ idle delay ------->|                 |<- 30 s ->|
++-------+---------------------------+-----------------+----------+--> time
+                                    |<-- usable time->|
+                                    |<---- 5 min grace ------------->|
 ```
 
-- **Due time** is the reply end plus the configured delay.
-- **Delivery ends** at the earlier of cache expiry and five minutes after the due time. A delay that exceeds the cache window cannot trigger automatic compaction.
+The scheduler allows up to five minutes after the due time for delivery. In the example, the cache cutoff closes the window first. If the reply itself takes long enough, even a delay shorter than the cache lifetime can miss the cutoff. Neither limit shortens [observation of a dispatched operation](#dispatch-and-deadlines).
 
-Use cache writes for the current session, model and context since the last compaction. Reads do not invalidate write evidence. Mixed durations use the shortest write. If no usable evidence exists, use Claude’s explicit cache policy, then assume one hour if that is also unavailable.
+Use cache writes from the current session, model and context since the last compaction. A current write takes precedence over explicit cache policy, which takes precedence over an older write. Mixed durations use the shortest write. If neither usable writes nor policy establish a lifetime, assume one hour.
 
 The plugin never shortens the selected delay or changes Claude’s cache policy. Actual retention may differ from the assumption, so a cache hit is not guaranteed.
 
@@ -103,7 +106,7 @@ Before sending, durably mark the operation as possibly sent. Admit that marker o
 | Phase | Limit |
 | --- | --- |
 | Manual dispatch admission | 10 seconds from acceptance |
-| Automatic dispatch admission | 3 minutes from acceptance, capped by the delivery window |
+| Automatic dispatch admission | 3 minutes from acceptance, capped by the [delivery grace period](#cache-evidence) |
 | Each pre-dispatch read | 5 seconds |
 | Saving the dispatch marker and calling Paseo | 30 seconds each |
 | Live observation | 2 minutes from send |

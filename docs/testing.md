@@ -4,29 +4,30 @@ Start with the [development setup](development.md#set-up-a-checkout). Run comman
 
 ## Choose the checks
 
-Start with focused checks for code changes. Add each check that applies.
+Select every applicable row. Separate what you can prove in the checkout from what needs a CI run or an installed release.
 
 ```text
-What changed?                               Check
-----------------------------------------    ----------------------------
-Code or tests ----------------------------> Lint, types and affected tests
-  |
-  +-- Observer source or embedded code ---> Rebuild and verify observer
-  |
-  +-- Plugin bundle or Paseo pins --------> Bundle compatibility
-  |
-  +-- Interaction with Paseo or Claude ---> Native simulation in CI
-  |
-  +-- User interface ---------------------> Exercise the affected screen
-
-Release or Paseo upgrade -----------------> Install, desktop and Android E2E
+Verification
+  +-- Local edits ----------> Check the diff and affected behavior
+  +-- Pull request ---------> Verify CI on the current head
+  +-- Release or upgrade ---> Verify the installed plugin and apps
 ```
+
+| When | What to verify |
+| --- | --- |
+| Any edit | Run `git diff --check`. For documentation, check affected links, anchors and claims against their sources. |
+| Code or tests | Run [focused checks](#focused-edit-checks) for each affected area. |
+| Observer inputs | Follow [observer changes](development.md#observer-changes) before testing the generated build. |
+| Manifest, entry points, bundled code, `tsconfig.json` or Paseo pins | Run [bundle compatibility](#bundle-compatibility). |
+| UI or observer behavior | [Reload the checkout](development.md#local-installation) and exercise the affected screen. |
+| Pull request | Apply the [CI criteria](#ci). For Paseo or Claude interactions, inspect the native simulation logs for each version. |
+| Release or Paseo upgrade | Run [install, desktop and Android E2E](#install-and-upgrade-e2e) in addition to CI. |
 
 ## Fast feedback and isolated runs
 
 ### Focused edit checks
 
-For observer changes, [rebuild the observer](development.md#local-installation) first and run `npm run check:observer`. Replace the file arguments below with the paths affected by your edit.
+Replace the file arguments with the paths affected by your edit. For a rebuilt observer, run `npm run check:observer` and include `server/observer/observer.test.ts` among the affected tests.
 
 ```sh
 npx --no-install eslint --max-warnings 0 --no-warn-ignored <changed-files>
@@ -36,7 +37,7 @@ npm run test:focused -- <affected-test-files>
 
 For example, `npm run test:focused -- server/observer/cache.test.ts` runs the cache tests. Use `npm run check` for the full local fast suite. CI runs it across the SDK matrix.
 
-### Bundle compatibility
+### Pinned tools
 
 Install the pinned tools once for bundle checks, native simulation and E2E. Repeat after changing their lockfile.
 
@@ -44,11 +45,13 @@ Install the pinned tools once for bundle checks, native simulation and E2E. Repe
 npm ci --prefix tests/simulation --ignore-scripts
 ```
 
-Run `npm run test:bundle` after changing the manifest, either entry point, bundled code, `tsconfig.json` or Paseo pins. It compiles the plugin and loads the server bundle with each pinned Paseo version, including prereleases. It does not start a Claude session.
+### Bundle compatibility
+
+With the [pinned tools](#pinned-tools) installed, run `npm run test:bundle`. It compiles the plugin and loads the server bundle with each pinned Paseo version, including prereleases. It does not start a Claude session.
 
 ### Native simulation
 
-Choose the source you want to test. For a single version, the commands below use the minimum supported Paseo release as an example.
+Install the [pinned tools](#pinned-tools), then choose the source you want to test. For a single version, the commands below use the minimum supported Paseo release as an example.
 
 | Source | Command |
 | --- | --- |

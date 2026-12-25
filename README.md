@@ -14,10 +14,10 @@ This plugin brings the same behavior to Paseo, helping you reduce usage when you
 
 ## How it works
 
-By default, when Claude finishes a reply and the conversation has reached **200,000 tokens**, a **55-minute countdown** appears beside the message box.
+By default, once a conversation reaches **200,000 tokens**, the plugin schedules compaction **55 minutes after Claude finishes replying**, provided enough time remains in the prompt cache. Look for the countdown beside the message box.
 
 - **Keep chatting.** Sending a message cancels the countdown. A fresh countdown can start after Claude’s next reply.
-- **Take a break.** If the conversation stays idle and the cache window is long enough, Claude summarizes it when the countdown ends. You can switch to another conversation in Paseo without stopping the timer.
+- **Take a break.** If the conversation stays idle, Claude can summarize it when the countdown ends. You can switch to another conversation in Paseo without stopping the timer.
 
 When you return, Claude can work from the summary instead of reprocessing the full history. Compaction itself uses tokens and can leave out details. Cache hits and savings aren’t guaranteed.
 
@@ -89,7 +89,7 @@ Check whether the conversation has reached the token threshold and Claude has fi
 
 ### What if my prompt cache lasts only five minutes?
 
-Choose an **Idle delay** shorter than five minutes. If the plugin detects a five-minute cache, it won’t schedule compaction with the default 55-minute delay. When the cache lifetime is unknown, the plugin assumes one hour.
+The default 55-minute delay won’t fit. Choose a shorter **Idle delay** in Settings. Leave time for Claude’s reply, since the cache clock starts before Claude finishes replying. When the cache lifetime is unknown, the plugin assumes one hour.
 
 ### What should I do if Needs check persists?
 

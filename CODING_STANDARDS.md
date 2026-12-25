@@ -1,12 +1,12 @@
 # Coding standards
 
-Use these principles to review code, tests, tooling and documentation. For each finding, cite the relevant heading, identify the decision or guarantee at risk and explain how the change violates it. For missing coverage, name a defect the current checks would let through.
+Review every changed area against all applicable principles, including changes to tests, tooling and documentation. For each finding, cite the relevant heading, identify the decision or guarantee at risk and explain how the change violates it. For missing coverage, name a defect the current checks would let through.
 
 [ESLint](eslint.config.mjs) and its [rule tests](tests/tools/lint-rules.test.mjs) define automated enforcement. Review the behavior behind the syntax, including code outside a rule’s reach. A different spelling, wrapper or file location cannot exempt the same behavior.
 
 ## Anti-patterns
 
-Start with the question most relevant to the change. Follow the link for the decision criteria.
+Use these questions to locate risks. Before finishing, account for each affected contract and report any behavior you could not verify.
 
 | Review question | Risk |
 | --- | --- |
@@ -21,13 +21,13 @@ Start with the question most relevant to the change. Follow the link for the dec
 
 ## One rule, one place
 
-Each policy, invariant and state transition has one owner. Callers supply facts and use the owner’s decision. Reject independent reconstructions of that decision, even when they agree today. Sharing a constant is insufficient if callers still interpret it independently.
+Each policy, invariant and state transition has one owner. Callers supply facts and use the owner’s decision. Check whether a policy change would require callers to update their own interpretation. Sharing a constant alone leaves that risk intact.
 
-Keep dependencies within the [architecture boundaries](docs/development.md#where-to-make-a-change). Extend the existing owner when behavior changes. Reject parallel paths, copied coordination logic and wrappers that let callers bypass the owner’s guarantees. Apply the same standard to scripts and test infrastructure.
+Keep dependencies within the [architecture boundaries](docs/development.md#where-to-make-a-change). Extend behavior through the existing owner. Every entry point must preserve the same coordination and consistency guarantees. Apply the same standard to scripts and test infrastructure.
 
 ## General path first
 
-Derive the fix from the contract. Check which other inputs and callers share the failure condition. Reject a guard that recognizes only the reported case or a fallback that silently narrows supported behavior.
+Derive the fix from the contract. Check which other inputs and callers share the failure condition. Verify that the fix covers the full failure condition and preserves supported behavior on fallback paths.
 
 Isolate platform differences at the integration boundary. Require a test or captured host behavior that establishes the difference. State why the general path cannot handle it. An observed timing, path spelling or message alone cannot define a general rule.
 
@@ -62,7 +62,7 @@ Work        +------------------------------------ settles
                          +-- still owns resources ---+
 ```
 
-Serialize conflicting writes until the underlying work settles. Reject late results that can overwrite a newer decision, retire newer work or notify a closed consumer. Preserve independent failures even after a result loses authority to change state.
+Serialize conflicting writes until the underlying work settles. Only work that still owns the current decision may publish a result, retire work or notify a live consumer. Preserve independent failures even after a result loses authority to change state.
 
 Complete state changes and arrange required follow-up work before notifying listeners. A listener failure must remain visible without disrupting the publisher’s responsibilities.
 
@@ -74,16 +74,16 @@ Check that identity follows the same intent across retries and that evidence bel
 
 ## Durable state stays compatible
 
-Validate state, settings and RPC payloads with schemas at their boundaries. Narrow other external values before use. Reject assertions that substitute for evidence, including in fixtures. Distinguish missing, malformed and unsupported data wherever they require different decisions.
+Validate state, settings and RPC payloads with schemas at their boundaries. Narrow other external values before use. Require evidence for each assumption about type or presence, including in fixtures. Distinguish missing, malformed and unsupported data wherever they require different decisions.
 
-Keep formats additive and normalize older representations on read. Preserve stable identities and check both upgrade and rollback. Reject a write that an older supported reader could misinterpret. If a write reports failure, verify what actually persisted before trusting either the previous or the intended state.
+Keep formats additive and normalize older representations on read. Preserve stable identities and check both upgrade and rollback. Verify that older supported readers interpret new writes correctly. If a write reports failure, verify what actually persisted before trusting either the previous or the intended state.
 
 ## Errors are classified
 
 Give distinct failure conditions distinguishable types or codes. Preserve the subject and cause as structured data. Classify by the operation and evidence available at its boundary. A host response can establish that the host answered even when it carries an error.
 
 - Limit a handler to the work whose failures it understands. Recognize cancellation only when it belongs to that operation. Isolate unavoidable wording checks to a verified, unstructured host response.
-- Propagate failures to the owner that decides what to do. Report unexpected failures once through the shared reporter. Reject handlers that turn faults into empty results or silently drop rejected background work.
+- Propagate failures to the owner that decides what to do. Report unexpected failures once through the shared reporter. Keep faults distinguishable from empty results and assign an error handler to background work.
 - Preserve every independent failure when joining work. Keep deduplication in the reporter. Cleanup and diagnostic failures cannot replace the original outcome.
 - Clear retry state only after the current operation has applied its result successfully. Supersession and cancellation establish no such success.
 
@@ -91,7 +91,7 @@ Give distinct failure conditions distinguishable types or codes. Preserve the su
 
 Derive actions and presentation from structured state and codes. Rewording diagnostics or labels must not change behavior. Keep host failures distinct from defects in the client’s own processing.
 
-Effects must track every fact they use and tolerate reruns with equivalent inputs. Stabilize references whose identity drives subscriptions or work. Reject a dependency projection that conceals a meaningful change, and verify that a stale read cannot undo a newer user action.
+Effects must track every fact they use and tolerate reruns with equivalent inputs. Stabilize references whose identity drives subscriptions or work. Verify that dependencies capture every meaningful change and that a stale read cannot undo a newer user action.
 
 ## Tests
 
@@ -122,11 +122,12 @@ Each document serves one reader task. Review documentation-only changes against 
 | [Development](docs/development.md) | Setting up a checkout, locating responsibilities and building the plugin |
 | [Testing](docs/testing.md) | Choosing checks, running them and interpreting evidence |
 | Coding standards | Principles for accepting or rejecting a change |
+| [Agent guide](AGENTS.md) | Routing tasks to the right guidance and defining completion criteria |
 
-- **Keep one authority.** Link to the owner of each definition or procedure. A short summary may help a reader act independently. Reject a second specification, copied checklist or manually maintained inventory that can drift.
+- **Keep one authority.** Link to the owner of each definition or procedure. A short summary may help a reader act independently. Keep specifications, checklists and inventories at their source.
 - **Keep only decision-relevant detail.** Include implementation details only when readers need them to perform the document’s task. Prefer a diagram when relationships or event order are hard to follow. Check its arrows and labels against the same evidence as prose.
-- **Keep claims verifiable.** Update the runtime contract with behavior changes and affected user guidance with user-visible changes. Separate guarantees from assumptions and tested scope. Reject claims broader than the evidence.
-- **Keep rules durable.** Preserve the underlying principle when fixing a recurring problem. Put incident history and dated results outside these guides. Reject rules that merely encode a past patch, current file layout or a lint selector.
+- **Keep claims verifiable.** Update the runtime contract with behavior changes and affected user guidance with user-visible changes. Separate guarantees from assumptions and tested scope. Check every guarantee against the behavior the evidence establishes.
+- **Keep rules durable.** Preserve the underlying principle when fixing a recurring problem. Put incident history and dated results outside these guides. A rule should still guide review after a refactor or a change in lint coverage.
 
 ## Comments say why
 
@@ -134,6 +135,6 @@ Explain non-obvious constraints, ordering requirements and compatibility decisio
 
 ## Generated and checked files
 
-Change the authoritative source and regenerate derived files through the [development workflow](docs/development.md#local-installation). Reject hand-edited output, stale artifacts and unexplained changes to generated content.
+Change the authoritative inputs and regenerate derived files. Verify that each generated change is reproducible from the inputs included in the diff.
 
-An observer update must remain compatible with sessions still running the previous build. Verify the new build is recognized and the replaced build remains readable wherever its contract is supported. Removing compatibility requires evidence of a contract change and a safe upgrade path.
+An [observer update](docs/development.md#observer-changes) must remain compatible with sessions still running the previous build. Verify the new build is recognized and the replaced build remains readable wherever its contract is supported. Removing compatibility requires evidence of a contract change and a safe upgrade path.

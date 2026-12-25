@@ -4,7 +4,7 @@ When a long conversation’s prompt cache expires, your next message can cause t
 
 This plugin automatically compacts large, idle Claude conversations before the cache expires, helping reduce usage when you return.
 
-By default, once a conversation reaches **200,000 tokens**, a **55-minute countdown** starts after Claude finishes replying. Keep chatting and your next message cancels the countdown. Take a break or switch conversations and the countdown continues.
+By default, once a conversation reaches **200,000 tokens**, a **55-minute countdown** starts after Claude replies if enough time remains in the prompt cache. Keep chatting and your next message cancels the countdown. Take a break or switch conversations and the countdown continues.
 
 - **Control each conversation.** Use the pill beside the message box to skip a scheduled compaction, undo a skip or turn automation off for that conversation.
 - **Compact manually.** Choose **Compact now** when you’re ready to summarize, even below the token threshold or with automation off.
