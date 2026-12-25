@@ -29,20 +29,20 @@ export function parseOptions(script, defaults, required = []) {
 
 // A proxy that refuses every request and lists each one in `blocked`: where
 // Claude traffic other than the model's goes, so a run reaches nothing paid.
-// `env` is what points a process at it; `close()` ends its connections too.
-export async function refusingProxy(ports, blocked) {
+// `env` is what points a process at it. It is the scope's, which closes it and
+// its connections; `name` tells two of one run apart.
+export async function refusingProxy(scope, blocked, name = 'refusing proxy') {
   const server = createServer((req, res) => { blocked.push(`HTTP ${req.method} ${req.headers.host}`); res.writeHead(502).end(); });
   server.on('connect', (req, socket) => { blocked.push(`CONNECT ${req.url}`); socket.end('HTTP/1.1 502 Blocked\r\n\r\n'); });
-  const port = await listenLoopback(ports, server, 'refusing proxy');
+  const port = await scope.use(name, () => listenLoopback(scope.run, server, name), () => new Promise((done, fail) => {
+    server.closeAllConnections();
+    server.close(error => (error ? fail(error) : done()));
+  }));
   const url = `http://127.0.0.1:${port}`;
   return {
-    port, url,
+    port,
     env: { HTTPS_PROXY: url, HTTP_PROXY: url, https_proxy: url, http_proxy: url,
       NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' },
-    close: () => new Promise((done, fail) => {
-      server.closeAllConnections();
-      server.close(error => (error ? fail(error) : done()));
-    }),
   };
 }
 

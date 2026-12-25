@@ -10,9 +10,8 @@ import { notYetWritten, startFixture, waitFor } from './fixture.mjs';
 import { startModel } from './model.mjs';
 import { withUiSession } from './ui.mjs';
 import { connectionProxy } from './proxy.mjs';
-import { acquireNativeSlot, claudeIn, resolveCli } from './execution.mjs';
+import { acquireNativeSlot, claudeIn, resolveCli, toolVersion } from './execution.mjs';
 import { readOptions } from './options.mjs';
-import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
 import { bounded } from './scope.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
@@ -51,8 +50,6 @@ const EVALUATE_MS = 15 * SECOND_MS;
 // outcome: Claude's compaction request, its summary turn and the plugin's
 // settle, on a loaded CI runner.
 const COMPACTION_MS = 2 * MINUTE_MS;
-// How long a tool may take to print its version.
-const VERSION_MS = 30 * SECOND_MS;
 // A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
 const DAEMON_READY_MS = 4 * MINUTE_MS;
 // How long a restarted daemon may take to reopen the conversation in a new
@@ -340,7 +337,7 @@ await runChecks({
     await scope.run.takeNativeSlot(acquireNativeSlot);
     if (run('interrupted') || run('recovery')) assert.equal(process.platform, 'linux',
       'This restart suite distinguishes Linux graceful shutdown and process-group SIGKILL; use --suite browser|hooks on other systems');
-    extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: VERSION_MS, signal: scope.signal })).stdout.trim();
+    extra.claude = await toolVersion(scope, 'claude --version', binary);
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     fixture = await startFixture({ scope, root: temp, install, cliPackage: cli.cliPackage, appVersion: cli.version, binary, model, reportDir,

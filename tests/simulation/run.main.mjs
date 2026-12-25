@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { access } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { diagnoseConversations } from './check-conversations.mjs';
@@ -9,12 +8,12 @@ import { startFixture } from './fixture.mjs';
 import { startModel } from './model.mjs';
 import { scenarios } from './scenarios.mjs';
 import { checkPluginReports, stderrOf } from '../e2e/common.mjs';
-import { ToolsAbsent, acquireNativeSlot, claudeIn, requireClaudeVersion, requireMatch, resolveCli } from './execution.mjs';
+import { ToolsAbsent, acquireNativeSlot, requireClaudeVersion, requireMatch, resolveClaude, resolveCli } from './execution.mjs';
 import { readOptions } from './options.mjs';
 import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
 import { paseoPackages, requiredPaseoChecks } from './paseo-versions.mjs';
-import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
+import { MINUTE_MS } from '../../shared/units.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const plugin = resolve(here, '../..');
@@ -33,8 +32,6 @@ const tools = resolve(value('--tools', process.env.SIMULATION_TOOLS ?? here));
 const clock = realClock;
 // How long the first run may take to download the pinned tools.
 const TOOLS_INSTALL_MS = 15 * MINUTE_MS;
-// How long a tool may take to print its version.
-const VERSION_MS = 30 * SECOND_MS;
 // A busy host can take minutes to start a daemon worker; the sibling plugins' E2E allows the same.
 const DAEMON_READY_MS = 4 * MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
@@ -72,10 +69,8 @@ await runChecks({
       cli = await resolveCli(requireTools, paseoRequested);
     }
     extra.paseo = cli.version;
-    let binary = value('--claude', process.env.SIMULATION_CLAUDE_BINARY);
-    if (!binary) binary = claudeIn(requireTools);
-    binary = resolve(binary); await access(binary);
-    extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: VERSION_MS, signal: scope.signal })).stdout.trim();
+    const { binary, version } = await resolveClaude(scope, requireTools, value('--claude', process.env.SIMULATION_CLAUDE_BINARY));
+    extra.claude = version;
     if (expectedClaude !== undefined) requireClaudeVersion(extra.claude, expectedClaude);
     console.log(`Native ${process.platform}/${process.arch}; Node ${process.version}; Paseo ${extra.paseo}; Claude ${extra.claude}`);
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });

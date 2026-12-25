@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { paseoPackages } from './paseo-versions.mjs';
 import { runCommand } from './process-tree.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
-import { MINUTE_MS } from '../../shared/units.ts';
+import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 
 // Another run holds the machine's native-test slot: `directory` is the lock and
 // `owner` what its owner file says (or that it is still being written).
@@ -82,6 +82,25 @@ export class ToolsAbsent extends Error {
 // through that folder's `require`.
 export const claudeIn = requireTools => join(dirname(requireTools.resolve(`@anthropic-ai/claude-code-${process.platform}-${process.arch}/package.json`)),
   process.platform === 'win32' ? 'claude.exe' : 'claude');
+
+// How long a tool may take to print its version.
+const VERSION_MS = 30 * SECOND_MS;
+
+// What the tool at `command` prints for its version, trimmed. `name` is what a
+// failure calls the command.
+export async function toolVersion(scope, name, command, { args = ['--version'], env } = {}) {
+  const { stdout } = await runCommand(scope.run, name, command, args, { env, timeout: VERSION_MS, signal: scope.signal });
+  return stdout.trim();
+}
+
+// The Claude Code a run uses, by its full path, and what it prints for its
+// version: the one at `named` when the caller gives a path, which is never
+// replaced by another, else the one the tools folder holds.
+export async function resolveClaude(scope, requireTools, named) {
+  const binary = resolve(named || claudeIn(requireTools));
+  await access(binary);
+  return { binary, version: await toolVersion(scope, 'claude --version', binary) };
+}
 
 // The Paseo CLI of `version` in a tools folder, through that folder's
 // `require`: the path of its `package.json` and the version read from it, which

@@ -3,16 +3,18 @@
 // the harness's in-process listeners bind through.
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import { createConnection } from 'node:net';
 import { test } from 'node:test';
 import { refusingProxy } from '../e2e/common.mjs';
 import { startModel } from '../simulation/model.mjs';
+import { realClock } from '../simulation/real-clock.mjs';
 import { connectionProxy } from '../simulation/proxy.mjs';
 import { InconclusivePortProbe, Leaked, TimedOut, WaitTimedOut, listenLoopback, runHarness } from '../simulation/scope.mjs';
 import { anInstanceOf, assertSame, sameAs } from '../support/same.ts';
 import { inspect } from 'node:util';
 import { changes } from '../support/changes.ts';
+import { fakeProcess } from '../support/check-loop.mjs';
 import { held } from '../support/gate.ts';
 import { present } from '../support/present.ts';
 import { drainer } from '../support/drained.ts';
@@ -69,11 +71,29 @@ test('a port the run registered that still accepts at its limit is a leak', asyn
   assertSame(outcome.failures, [{ phase: 'leak', error: anInstanceOf(Leaked, { kind: 'port', id: port }) }]);
 });
 
-test('the E2E refusing proxy registers the port it bound', async (t) => {
-  const ports = recorder();
-  const proxy = await refusingProxy(ports, []);
-  cleanupScope(t).defer(() => proxy.close());
-  assert.deepEqual(ports.ports.map(({ port }) => port), [proxy.port]);
+// The run's own leak check dials both ports, so one left open would be a failure beside the work's.
+test('the refusing proxies of one run each list what they refused, and close with the run when its work fails', async () => {
+  const provider = [], app = [], failure = new Error('the model could not start');
+  const refusal = (port, options, answered) => new Promise((resolve, reject) => {
+    request({ host: '127.0.0.1', port, ...options }).on(answered, ({ statusCode }) => resolve(statusCode)).on('error', reject).end();
+  });
+  let ports, leaks;
+  const { failures } = await runHarness(async (scope) => {
+    const proxies = [await refusingProxy(scope, provider), await refusingProxy(scope, app, 'refusing app proxy')];
+    ports = proxies.map(proxy => proxy.port);
+    for (const { port, env } of proxies) {
+      for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy']) assert.equal(env[name], `http://127.0.0.1:${port}`, name);
+      for (const name of ['NO_PROXY', 'no_proxy']) assert.ok(env[name].split(',').includes('127.0.0.1'), name);
+    }
+    leaks = scope.run.leaks.map(({ port }) => port);
+    assert.equal(await refusal(ports[0], { path: 'http://provider.invalid/', headers: { host: 'provider.invalid' } }, 'response'), 502);
+    assert.equal(await refusal(ports[1], { method: 'CONNECT', path: 'app.invalid:443' }, 'connect'), 502);
+    throw failure;
+  }, { clock: realClock, process: fakeProcess(), publish: () => {} });
+  assertSame(failures, [{ phase: 'work', error: failure }]);
+  assert.deepEqual(leaks, ports);
+  assert.deepEqual([provider.length, app.length], [1, 1]);
+  assert.ok(provider[0].includes('provider.invalid') && app[0].includes('app.invalid:443'));
 });
 
 test('the connection proxy registers the port it bound', async (t) => {

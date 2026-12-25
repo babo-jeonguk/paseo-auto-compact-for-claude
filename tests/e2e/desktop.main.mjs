@@ -17,7 +17,7 @@ import { pluginSources } from '../simulation/plugin-sources.mjs';
 import { realClock } from '../simulation/real-clock.mjs';
 import { TimedOut, bounded } from '../simulation/scope.mjs';
 import { runChecks } from '../simulation/checks.mjs';
-import { claudeIn, resolveCli } from '../simulation/execution.mjs';
+import { resolveClaude, resolveCli } from '../simulation/execution.mjs';
 import { failureOf } from '../../shared/wait-all.ts';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../../client/conversation/controls.ts';
@@ -54,8 +54,6 @@ const UI_MS = MINUTE_MS;
 const COMPACTION_MS = 2 * MINUTE_MS;
 // How long the app's runtime may take to report its versions.
 const RUNTIME_QUERY_MS = MINUTE_MS;
-// How long a tool may take to print its version.
-const VERSION_MS = 30 * SECOND_MS;
 // The runner's own report fields, filled as the run learns them.
 const extra = { to: TO, source: SOURCE, app: appDir, revisionChecks: {}, appStartupRetries: [], blocked: [], appBlocked: [],
   model: 'synthetic-loopback; no paid model requests', requests: [] };
@@ -393,18 +391,16 @@ await runChecks({
       'console.log(JSON.stringify({ electron: process.versions.electron, node: process.versions.node }))'],
       { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, timeout: RUNTIME_QUERY_MS, signal: scope.signal })).stdout);
     extra.electron = runtime.electron; extra.electronNode = runtime.node;
-    let binary = arg('--claude');
-    if (!binary) binary = claudeIn(tools);
-    await access(binary);
-    extra.claude = (await runCommand(scope.run, 'claude --version', binary, ['--version'], { timeout: VERSION_MS, signal: scope.signal })).stdout.trim();
+    const claude = await resolveClaude(scope, tools, arg('--claude'));
+    extra.claude = claude.version;
     extra.playwright = JSON.parse(await readFile(tools.resolve('playwright-core/package.json'), 'utf8')).version;
     console.log(`Desktop E2E ${process.platform}/${process.arch}; Paseo ${PASEO} app (Electron ${extra.electron}, Node ${extra.electronNode}); Claude ${extra.claude}; ${TO}`);
-    const proxy = await scope.use('refusing proxy', () => refusingProxy(scope.run, extra.blocked), started => started.close());
-    appProxy = await scope.use('refusing app proxy', () => refusingProxy(scope.run, extra.appBlocked), started => started.close());
+    const proxy = await refusingProxy(scope, extra.blocked);
+    appProxy = await refusingProxy(scope, extra.appBlocked, 'refusing app proxy');
     model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     desktop = createDesktop(scope);
-    fixture = await startFixture({ scope, root, install, cliPackage: cli.cliPackage, appVersion: cli.version, binary, model, reportDir,
+    fixture = await startFixture({ scope, root, install, cliPackage: cli.cliPackage, appVersion: cli.version, binary: claude.binary, model, reportDir,
       readyTimeoutMs: APP_STARTUP_TIMEOUT_MS, launcher: desktop.launcher, providerEnv: proxy.env });
     return {};
   },

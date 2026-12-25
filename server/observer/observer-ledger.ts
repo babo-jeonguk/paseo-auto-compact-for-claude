@@ -34,18 +34,19 @@ export const LedgerSchema = z.object({
     preparation: z.string().optional(),
     prepared: PreparedIdentitySchema.nullable().optional() }).nullable(),
 });
-type Ledger = z.infer<typeof LedgerSchema> & { cache: Awaited<ReturnType<ReturnType<typeof createCacheReader>>>;
-  cacheDeadline: number | null };
+type Ledger = z.output<typeof LedgerSchema>;
 // One reading of a conversation's observer, as the observer modules act on it: what
-// callers are told (readingOf), with the folder and the ledger kept.
+// callers are told (readingOf), with the folder and the ledger kept. A live
+// ledger's cache window is a query bound to the launch and selection instant.
 export type RawRead =
   | Extract<ObserverReading, { kind: 'none' | 'setup' | 'torn' }>
   | { kind: 'placeholder'; directory: string; preparedAt: number }
-  | { kind: 'ledger'; directory: string; ledger: Ledger };
+  | { kind: 'ledger'; directory: string; ledger: Ledger;
+      readCacheWindow: () => Promise<CacheWindow | null> };
 // The one rule for "Claude is still working" in a ledger.
 export const claudeWorking = (ledger: Pick<Ledger, 'activeTurns' | 'pendingInputs' | 'compact'>): boolean =>
   ledger.activeTurns.length > 0 || ledger.pendingInputs > 0 || ledger.compact?.status === 'running';
-function factsOf(ledger: Ledger): NativeFacts {
+function factsOf(ledger: Ledger, cache: CacheWindow | null): NativeFacts {
   const hasInput = ledger.pendingInputs > 0;
   return {
     launch: ledger.launchId,
@@ -60,14 +61,15 @@ function factsOf(ledger: Ledger): NativeFacts {
     activityKey: ledger.ordinaryRevision === ledger.revision || ledger.compact?.revision === ledger.revision
       ? makeActivityKey(ledger.launchId, ledger.generation, ledger.revision) : null,
     endedAt: ledger.ordinaryEndedAt,
-    cache: ledger.cache,
+    cache,
   };
 }
-// What callers are told of a read. It reads nothing and asks no clock.
-export function readingOf(read: RawRead): Exclude<ObserverReading, { kind: 'fault' }> {
+// What callers are told of a read. A live reading awaits the cache window
+// bound to its selection; nothing asks a clock.
+export async function readingOf(read: RawRead): Promise<Exclude<ObserverReading, { kind: 'fault' }>> {
   switch (read.kind) {
     case 'placeholder': return { kind: 'placeholder', preparedAt: read.preparedAt };
-    case 'ledger': return { kind: 'live', facts: factsOf(read.ledger) };
+    case 'ledger': return { kind: 'live', facts: factsOf(read.ledger, await read.readCacheWindow()) };
     case 'none': case 'setup': case 'torn': return read;
   }
 }
@@ -182,16 +184,17 @@ export function createObserverLedger(options: { base: string; now: () => number;
       },
     });
   // A ledger of the launch in `directory` whose process is running: written by
-  // that launch, not closed, and refreshed within the last minute. It is read
-  // with its cache window; anything else is null.
-  async function running(directory: string, launchId: string, ledger: z.output<typeof LedgerSchema>,
-    at: number): Promise<RawRead | null> {
+  // that launch, not closed, and refreshed within the last minute. Anything
+  // else is null. Its cache window is read only when asked, at this selection
+  // time.
+  function running(directory: string, launchId: string, ledger: Ledger,
+    at: number): Extract<RawRead, { kind: 'ledger' }> | null {
     if (ledger.launchId !== launchId || ledger.closed ||
         at < ledger.updatedAt - CLOCK_STEP_TOLERANCE_MS || at - ledger.updatedAt > LEDGER_STALE_MS)
       return null;
-    const cache = await cacheWindow(ledger.cacheRequest, ledger.transcriptPath,
-      ledger.sessionId ?? '', ledger.ordinaryEndedAt, at);
-    return { kind: 'ledger', directory, ledger: { ...ledger, cache, cacheDeadline: cache?.deadline ?? null } };
+    return { kind: 'ledger', directory, ledger,
+      readCacheWindow: () => cacheWindow(ledger.cacheRequest, ledger.transcriptPath,
+        ledger.sessionId ?? '', ledger.ordinaryEndedAt, at) };
   }
   // The launch a new one was opened over, while it is still the running one. A
   // build this release cannot read is never reached; a fault is thrown, as any
@@ -210,16 +213,14 @@ export function createObserverLedger(options: { base: string; now: () => number;
   // or a heartbeat older than a minute. Failing to read one is different and is
   // thrown, so nothing treats a busy or half-written file as proof that the
   // observer is gone (see readObserverFile).
-  // Every caller's reading goes through here; `finish` gives it the form that
-  // caller needs.
-  async function readAs<T>(agentId: string, finish: (read: RawRead) => T,
-    hasSetupFailed: (agentId: string) => boolean): Promise<T> {
+  // Every caller's reading goes through here.
+  async function readRaw(agentId: string, hasSetupFailed: (agentId: string) => boolean): Promise<RawRead> {
     // Before touching any file, so a failed setup wins over an earlier launch
     // still on disk.
-    if (hasSetupFailed(agentId)) return finish({ kind: 'setup' });
+    if (hasSetupFailed(agentId)) return { kind: 'setup' };
     const parent = agentDirectory(agentId);
     const manifest = await readManifest(files, parent);
-    if (!manifest) return finish({ kind: 'none' });
+    if (!manifest) return { kind: 'none' };
     // One reading decides every launch considered, previous included.
     const at = now();
     const directory = join(parent, manifest.launchId);
@@ -227,27 +228,27 @@ export function createObserverLedger(options: { base: string; now: () => number;
     // its ledger format; only a launch that never wrote can defer to `previous`,
     // so without one its ledger is not read at all.
     if (!compatibleBuilds.has(manifest.build)) {
-      if (!manifest.previous || !compatibleBuilds.has(manifest.previous.build)) return finish({ kind: 'none' });
+      if (!manifest.previous || !compatibleBuilds.has(manifest.previous.build)) return { kind: 'none' };
       const newest = await readLedger(directory, RawLedgerSchema);
-      if (newest.kind !== 'placeholder') return finish({ kind: 'none' });
-      return finish(await readPrevious(parent, manifest, at) ?? { kind: 'none' });
+      if (newest.kind !== 'placeholder') return { kind: 'none' };
+      return await readPrevious(parent, manifest, at) ?? { kind: 'none' };
     }
     const ledgerFile = await readLedger(directory, LedgerSchema);
-    if (ledgerFile.kind === 'absent') return finish({ kind: 'none' });
-    if (ledgerFile.kind === 'torn') return finish({ kind: 'torn', directory });
+    if (ledgerFile.kind === 'absent') return { kind: 'none' };
+    if (ledgerFile.kind === 'torn') return { kind: 'torn', directory };
     // Launches from earlier releases recorded no preparation time; the
     // placeholder is written then and never touched until the observer writes.
     const preparedAt = manifest.preparedAt ?? ledgerFile.modifiedAt;
     const placeholder: RawRead = { kind: 'placeholder', directory, preparedAt };
     if (ledgerFile.kind === 'placeholder')
-      return finish(await readPrevious(parent, manifest, at) ?? placeholder);
+      return await readPrevious(parent, manifest, at) ?? placeholder;
     const ledger = ledgerFile.value;
     // Prepared over a generation that has since closed, with no process writing
     // here after: Paseo has not started this launch, so it reads as prepared.
     if (ledger.launchId === manifest.launchId && ledger.closed &&
         typeof manifest.preparedOver === 'string' && ledger.generation === manifest.preparedOver)
-      return finish(placeholder);
-    return finish(await running(directory, manifest.launchId, ledger, at) ?? { kind: 'none' });
+      return placeholder;
+    return running(directory, manifest.launchId, ledger, at) ?? { kind: 'none' };
   }
-  return { agentDirectory, readLedger, readAs };
+  return { agentDirectory, readLedger, readRaw };
 }
