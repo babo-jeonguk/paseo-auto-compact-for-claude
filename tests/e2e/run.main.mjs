@@ -232,7 +232,7 @@ await runChecks({
     extra.claude = claude.version;
     extra.git = await toolVersion(scope, 'git --version', 'git');
     console.log(`E2E ${process.platform}/${process.arch}; Node ${process.version}; Paseo ${extra.paseo}; Claude ${extra.claude}; ${FROM} -> ${TO}`);
-    const proxy = await scope.use('refusing proxy', () => refusingProxy(scope.run, extra.blocked), started => started.close());
+    const proxy = await refusingProxy(scope, extra.blocked);
     const model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     const fixture = await startFixture({ scope, root: temp, install, cliPackage: cli.cliPackage, appVersion: cli.version, binary: claude.binary, model, reportDir,

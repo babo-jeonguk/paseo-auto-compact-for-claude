@@ -273,7 +273,7 @@ await runChecks({
     extra.emulatorVersion = (await toolVersion(scope, 'emulator -version', tool('emulator', 'emulator'),
       { args: ['-version'], env: androidEnv })).split('\n')[0].trim();
     console.log(`Android E2E on ${process.platform}/${process.arch}; Paseo ${PASEO} app ${apk}; ${extra.emulatorVersion}; Claude ${extra.claude}; ${TO}`);
-    const proxy = await scope.use('refusing proxy', () => refusingProxy(scope.run, extra.blocked), started => started.close());
+    const proxy = await refusingProxy(scope, extra.blocked);
     model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     fixture = await startFixture({ scope, root: temp, install, cliPackage: cli.cliPackage, appVersion: cli.version, binary: claude.binary, model, reportDir,

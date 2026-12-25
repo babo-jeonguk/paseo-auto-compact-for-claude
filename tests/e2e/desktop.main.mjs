@@ -395,8 +395,8 @@ await runChecks({
     extra.claude = claude.version;
     extra.playwright = JSON.parse(await readFile(tools.resolve('playwright-core/package.json'), 'utf8')).version;
     console.log(`Desktop E2E ${process.platform}/${process.arch}; Paseo ${PASEO} app (Electron ${extra.electron}, Node ${extra.electronNode}); Claude ${extra.claude}; ${TO}`);
-    const proxy = await scope.use('refusing proxy', () => refusingProxy(scope.run, extra.blocked), started => started.close());
-    appProxy = await scope.use('refusing app proxy', () => refusingProxy(scope.run, extra.appBlocked), started => started.close());
+    const proxy = await refusingProxy(scope, extra.blocked);
+    appProxy = await refusingProxy(scope, extra.appBlocked, 'refusing app proxy');
     model = await startModel({ owner: scope.run, clock, ports: scope.run });
     extra.requests = model.requests;
     desktop = createDesktop(scope);
