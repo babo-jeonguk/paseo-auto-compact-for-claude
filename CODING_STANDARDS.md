@@ -2,7 +2,7 @@
 
 Rules for reviewing a change in this repository. Each one is a judgement call; cite it by its heading.
 
-Lint checks some of these rules. Where a rule says lint rejects something, lint rejects it as plainly written in the files the rule covers; exactly which forms and which files is `eslint.config.mjs`, shown by its samples in `tests/lint-rules.test.mjs`, and this document does not repeat it. A form lint does not catch still breaks the rule and is a review finding.
+Lint checks some of these rules. Where a rule says lint rejects something, lint rejects it as plainly written in the files the rule covers; exactly which forms and which files is `eslint.config.mjs`, shown by its samples in `tests/tools/lint-rules.test.mjs`, and this document does not repeat it. A form lint does not catch still breaks the rule and is a review finding.
 
 ## Anti-patterns
 
