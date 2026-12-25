@@ -1,13 +1,19 @@
-When you return to a long Claude conversation after the prompt cache expires, even a short message can use a lot of tokens. Claude may need to process the entire conversation again as uncached input.
+**Bring Claude Code’s idle auto-compaction to Paseo.**
 
-Auto Compact for Claude brings Claude Code’s [idle auto-compaction](https://github.com/anthropics/claude-code/releases/tag/v2.1.299) to Paseo. It asks Claude to summarize the conversation before the cache expires, which can reduce usage when you return.
+When a long conversation’s prompt cache expires, your next message can cause the entire conversation history to be processed as uncached input, significantly increasing usage.
 
-By default, once a conversation reaches **200,000 tokens**, the plugin waits **55 minutes** after Claude finishes replying. A new message cancels the countdown. Use the pill beside the message box to skip, undo a skip, compact manually or change settings.
+This plugin automatically compacts large, idle Claude conversations before the cache expires, helping reduce usage when you return.
 
-The plugin assumes a one-hour cache if the lifetime is unknown. If it detects a five-minute cache, choose a shorter delay. Compaction uses tokens and can lose details. Savings aren't guaranteed.
+By default, once a conversation reaches **200,000 tokens**, a **55-minute countdown** starts after Claude finishes replying. Keep chatting and your next message cancels the countdown. Take a break or switch conversations and the countdown continues.
 
-Requires **Paseo 0.16.2 or later**, a native Claude Code CLI with Mods support and the Paseo web, desktop or Android app. The iOS app hasn't been verified.
+- **Control each conversation.** Use the pill beside the message box to skip a scheduled compaction, undo a skip or turn automation off for that conversation.
+- **Compact manually.** Choose **Compact now** when you’re ready to summarize, even below the token threshold or with automation off.
+- **Set your defaults.** Choose the token threshold, idle delay and Claude providers in Settings.
+
+Requires **Paseo 0.16.2 or later**, a native Claude Code CLI with Mods support and the Paseo web, desktop or Android app. The iOS app hasn’t been verified. After installing or updating, start or reopen a Claude conversation and send a message.
+
+If your cache lasts five minutes, choose a shorter delay. The plugin assumes one hour when the cache lifetime is unknown. Compaction uses tokens and can leave out details. Savings aren’t guaranteed.
 
 Settings and schedules stay local. Claude sends conversation content to your configured provider as usual.
 
-See the [README](README.md) for installation, usage and troubleshooting.
+See the [README](README.md) for setup and troubleshooting, or read about [idle auto-compaction in Claude Code](https://github.com/anthropics/claude-code/releases/tag/v2.1.299).

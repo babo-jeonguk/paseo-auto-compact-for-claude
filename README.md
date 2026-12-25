@@ -1,84 +1,117 @@
 # Auto Compact for Claude
 
-After a break, even a short message like “continue” in a long Claude conversation can use a lot of tokens. If the [prompt cache has expired](https://code.claude.com/docs/en/prompt-caching#cache-lifetime), Claude may need to process the entire conversation again as uncached input.
+**Bring Claude Code’s idle auto-compaction to Paseo.**
 
-Claude Code introduced [idle auto-compaction](https://github.com/anthropics/claude-code/releases/tag/v2.1.299) in the terminal to address this. **This plugin brings the same feature to Paseo.** It asks Claude to summarize long conversations while the history is still cached, so there's less to process when you return.
+When you return to a long conversation after a break, Claude’s [prompt cache](https://code.claude.com/docs/en/prompt-caching#cache-lifetime) may have expired. The entire conversation history may then need to be processed as uncached input, significantly increasing your usage.
 
-![Compaction countdown and conversation controls in the Paseo web app with sample data](assets/conversations.png)
+Claude Code introduced [idle auto-compaction](https://github.com/anthropics/claude-code/releases/tag/v2.1.299) to address this problem by summarizing large conversations before their prompt cache expires.
+
+This plugin brings the same behavior to Paseo, helping you reduce usage when you return to work.
+
+![Compaction countdown and conversation controls](assets/conversations.png)
+
+*Paseo web app with sample data.*
 
 ## How it works
 
-Automatic compaction is on by default for all Claude providers.
+By default, when Claude finishes a reply and the conversation has reached **200,000 tokens**, a **55-minute countdown** appears beside the message box.
 
-1. Once the conversation reaches **200,000 tokens**, a countdown starts when Claude finishes a reply.
-2. If you send another message, the countdown stops. A new countdown can start after the next reply.
-3. If the conversation stays idle for **55 minutes** and the cache window allows it, Claude summarizes the conversation. You can switch to another conversation while you wait.
+- **Keep chatting.** Sending a message cancels the countdown. A fresh countdown can start after Claude’s next reply.
+- **Take a break.** If the conversation stays idle and the cache window is long enough, Claude summarizes it when the countdown ends. You can switch to another conversation in Paseo without stopping the timer.
 
-Compaction itself uses tokens and can leave out details. Cache hits and usage savings aren't guaranteed.
+When you return, Claude can work from the summary instead of reprocessing the full history. Compaction itself uses tokens and can leave out details. Cache hits and savings aren’t guaranteed.
 
 ## Requirements
 
-- Paseo **0.16.2 or later** on both the daemon and the app.
-- A Claude provider or profile configured to use a native Claude Code CLI with Mods support.
-- The Paseo web, desktop or Android app. The iOS app hasn't been verified.
+- **Paseo 0.16.2 or later** for both the daemon and the app.
+- A Claude provider or profile using a native Claude Code CLI with Mods support. See [provider setup](docs/runtime.md#compatibility).
+- The Paseo web, desktop or Android app. The iOS app hasn’t been verified.
 
 ## Install
 
-Choose either installation method. Git must be available on the machine running the Paseo daemon.
+Choose either method below. Both require Git on the machine running the Paseo daemon.
 
-**In the app**, open **Settings → Plugins → More plugin actions → Install from source**. Paste `github:babo-jeonguk/paseo-auto-compact-for-claude` into **Plugin source** and select **Install**.
+### From the Paseo app
 
-**From the command line**, run this on the daemon machine.
+1. Open **Settings → Plugins → More plugin actions → Install from source**.
+2. Paste `github:babo-jeonguk/paseo-auto-compact-for-claude` into **Plugin source**.
+3. Select **Install**.
+
+### From the command line
+
+Run this command on the machine running the Paseo daemon.
 
 ```sh
 paseo plugin install github:babo-jeonguk/paseo-auto-compact-for-claude
 ```
 
-Start or reopen a Claude conversation and send a message. After Claude replies, open the pill beside the message box to see the countdown or why the plugin is waiting.
+### After installation
+
+Start or reopen a Claude conversation and send a message. Once Claude replies, look for **Compact on** or a countdown beside the message box. Open it to see when the conversation will be compacted or why the plugin is waiting.
 
 ## Conversation controls
 
-You can open the pill even below the token threshold.
+Open the pill beside the message box to manage the current conversation, even before it reaches the token threshold.
 
-| Label | What it means |
+- **Auto compact this conversation** — Turn automatic compaction on or off for this conversation without affecting others. Turning it off pauses an active countdown. If you turn it back on soon enough, the original schedule can resume.
+- **Skip this time** — Cancel the current countdown without turning off automatic compaction. A new countdown can start after Claude’s next reply.
+- **Undo skip** — Restore the original scheduled time if you change your mind. Do this before the countdown would have ended, while the conversation is still idle and the delay is unchanged.
+- **Compact now** — Manually compact the conversation, even when automatic compaction is disabled or the token threshold hasn’t been reached. Wait for any ongoing work to finish first, then confirm when prompted.
+
+If the countdown is about to end and you want to keep chatting, select **Skip this time** and wait for confirmation before sending your message.
+
+### What the pill means
+
+| Label | Meaning |
 | --- | --- |
-| **Compact on** | Automation is enabled. No countdown is active yet. |
-| **Compact 55m** | Compaction is scheduled in 55 minutes. |
-| **Compacting…** | Wait for Claude to finish before sending another message. |
-| **Compact off** | Open the pill to see which setting turned automation off. |
-| **Needs check** | Open the pill for the cause and the next step. |
+| **Compact on** | Automatic compaction is enabled, but nothing is scheduled. Open the pill to see why. |
+| **Compact 55m** | The countdown shows how much time is left. It switches to seconds in the final minute. |
+| **Compacting…** | Claude is summarizing the conversation. Wait for it to finish before sending a message. |
+| **Compact off** | Automatic compaction is off. Open the pill to see whether it’s disabled for this conversation, its provider or all conversations on this host. |
+| **Needs check** | Open the pill for an explanation and the next step. |
 
-- **Automation switch** turns automatic compaction on or off for this conversation. Turning it off pauses a scheduled compaction. Turning it back on before the deadline can resume it.
-- **Skip this time** cancels just the current countdown. If it's about to finish, wait for confirmation before sending a message.
-- **Undo skip** restores the original schedule if there's been no new activity and the deadline hasn't passed.
-- **Compact now** asks for confirmation and works even below the threshold or with automation off. Wait for Claude and any background tasks to finish first.
+## Settings
 
-Open [**Settings**](assets/settings.png) from the pill to change the token threshold, idle delay or enabled Claude providers for all conversations on this host.
+Open [**Settings**](assets/settings.png) from the pill to change the defaults for all conversations on this Paseo host.
 
-## Why isn't there a countdown?
+| Setting | Default | What you can change |
+| --- | --- | --- |
+| **Auto compact** | On | Turn automatic compaction on or off across conversations. |
+| **Token threshold** | 200,000 tokens | Choose how large a conversation must be before a countdown can start. |
+| **Idle delay** | 55 minutes | Choose how long to wait after Claude finishes replying. |
+| **Claude** | All enabled | Choose which providers use automatic compaction. |
 
-- **The conversation is too short or still active.** Check the threshold in Settings and wait for Claude to finish replying.
-- **The cache expires too soon.** If the plugin detects a five-minute cache, it skips the default 55-minute countdown. Choose a shorter delay in Settings. If the cache lifetime is unknown, the plugin assumes one hour.
-- **You just installed or updated the plugin.** Existing messages don't start a countdown. Send a message and wait for a new reply.
-- **The pill says Needs check.** Follow the instructions in the pill. If Claude Code can't load Mods, check your [provider setup](docs/runtime.md#compatibility).
+## Troubleshooting
+
+### Why does the pill say Compact on without a countdown?
+
+Check whether the conversation has reached the token threshold and Claude has finished replying. If you just installed or updated the plugin, send a new message. Earlier replies don’t start a countdown.
+
+### What if my prompt cache lasts only five minutes?
+
+Choose an **Idle delay** shorter than five minutes. If the plugin detects a five-minute cache, it won’t schedule compaction with the default 55-minute delay. When the cache lifetime is unknown, the plugin assumes one hour.
+
+### What should I do if Needs check persists?
+
+Open the pill and follow the suggested action. If it asks you to reopen the conversation, check that your [Claude provider supports Mods](docs/runtime.md#compatibility) before reopening it.
 
 ## Privacy
 
-The plugin stores settings and schedules locally. It reads part of the local Claude transcript to check cache timing. It doesn't save copies of your prompts or replies. Claude continues to send conversation content to your configured provider.
+The plugin stores your settings and schedules locally. It reads part of the local Claude transcript to check cache timing, without saving copies of your prompts or replies. Claude continues to send conversation content to your configured provider as usual.
 
 ## Update
 
-Run this on the daemon machine and review the proposed commit before confirming. GitHub installs follow the repository's default branch.
+On the machine running the Paseo daemon, run the following command and review the proposed commit before confirming. GitHub installations follow the repository’s default branch.
 
 ```sh
 paseo plugin update auto-compact-for-claude
 ```
 
-Reopen Claude sessions after updating. Previous countdowns are cancelled. Send a message to let the next reply start a new countdown.
+Reopen your Claude sessions to use the new version. Previous countdowns won’t resume. Send a message in each conversation you want to compact so the next reply can start a fresh countdown.
 
 ## Remove
 
-Turn automation off in Settings, then run this on the daemon machine.
+Turn off **Auto compact** in Settings, then run the following command on the machine running the Paseo daemon.
 
 ```sh
 paseo plugin remove auto-compact-for-claude
