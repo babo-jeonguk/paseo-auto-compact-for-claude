@@ -5,7 +5,7 @@ import { CommandFailed } from './simulation/process-tree.mjs';
 import { TimedOut } from './simulation/scope.mjs';
 import { AppCrashed, adbRefused, allNodes, approvalSheet, avdFor, drawerOpen, nodeById, pillOf, systemDialog, uiTree } from './e2e/android-ui.mjs';
 import { anInstanceOf, sameAs } from './support/same.ts';
-import { CONTROL_IDS, PILL_TITLE } from '../client/controls.ts';
+import { CONTROL_IDS, PILL_TITLE } from '../client/conversation/controls.ts';
 
 // What uiautomator read from the released Paseo 0.16.2 app on an emulator: a
 // conversation with the plugin's pill, its popover closed.

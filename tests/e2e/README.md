@@ -99,7 +99,7 @@ The report adds the Electron and bundled Node versions, the daemon executable an
 
 ## Android app
 
-`tests/e2e/android.mjs` runs the released **Paseo Android app** in a fresh emulator. The app connects by **Direct connection** to an isolated daemon on this host, where the plugin is installed from GitHub at `--to`. Paseo sends the plugin's client bundle to every connected app, so the plugin's controls run natively there: React Native views on Hermes. That includes the operation-ID fallback in `client/compact-submission.ts`, which browsers never take. uiautomator drives the app. It finds the plugin's controls by their test IDs, which the app exposes as `resource-id`, and the pill by its title, its content description; the daemon's state is the evidence. From Paseo 0.19 the app first asks to approve the plugin, and the run approves it.
+`tests/e2e/android.mjs` runs the released **Paseo Android app** in a fresh emulator. The app connects by **Direct connection** to an isolated daemon on this host, where the plugin is installed from GitHub at `--to`. Paseo sends the plugin's client bundle to every connected app, so the plugin's controls run natively there: React Native views on Hermes. That includes the operation-ID fallback in `client/conversation/compact-submission.ts`, which browsers never take. uiautomator drives the app. It finds the plugin's controls by their test IDs, which the app exposes as `resource-id`, and the pill by its title, its content description; the daemon's state is the evidence. From Paseo 0.19 the app first asks to approve the plugin, and the run approves it.
 
 Requirements:
 

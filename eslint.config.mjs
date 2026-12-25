@@ -434,7 +434,7 @@ const randomRules = [{
 }];
 // The client reads time only through its shared clock, so one clock decides
 // every time-based display and a test drives it with fake timers.
-const clientClock = 'The client reads time only through its shared clock (sharedClock in client/clock.ts), so one ' +
+const clientClock = 'The client reads time only through its shared clock (sharedClock in client/common/clock.ts), so one ' +
   'clock decides every time-based display and a test drives it with fake timers; systemClockTimers there is its one ' +
   'real clock (CODING_STANDARDS.md "Decisions apart from effects").';
 const clientClockRules = clockRules(clientClock);
@@ -443,8 +443,8 @@ const clientClockRules = clockRules(clientClock);
 const suiteClockRules = clockRules(harnessClock);
 const scriptClockRules = clockRules(scriptClock);
 // The client's operation IDs are its one source of randomness, owned by
-// client/operation-id.ts, so every other client module takes its IDs as given.
-const clientRandom = 'The client takes a random number only in client/operation-id.ts, the one module where ' +
+// client/conversation/operation-id.ts, so every other client module takes its IDs as given.
+const clientRandom = 'The client takes a random number only in client/conversation/operation-id.ts, the one module where ' +
   'operation IDs get their randomness, so every other client module takes the ID source it is given ' +
   '(CODING_STANDARDS.md "Decisions apart from effects").';
 const clientRandomRules = [{
@@ -735,7 +735,7 @@ export const projectRules = [
   },
   {
     // The client reads time only through its shared clock, whose one real
-    // clock is in client/clock.ts (the entry below), and throws only its own
+    // clock is in client/common/clock.ts (the entry below), and throws only its own
     // error types.
     files: ["client/**", "index.client.tsx"],
     ignores: tests,
@@ -744,13 +744,13 @@ export const projectRules = [
   {
     // systemClockTimers, the client's one real clock (CODING_STANDARDS.md
     // "Decisions apart from effects").
-    files: ["client/clock.ts"],
+    files: ["client/common/clock.ts"],
     rules: { "no-restricted-syntax": ["error", ...without(clientSyntax, ...clientClockRules)] },
   },
   {
-    // client/operation-id.ts, the client's one module that takes a random
+    // client/conversation/operation-id.ts, the client's one module that takes a random
     // number (CODING_STANDARDS.md "Decisions apart from effects").
-    files: ["client/operation-id.ts"],
+    files: ["client/conversation/operation-id.ts"],
     rules: { "no-restricted-syntax": ["error", ...without(clientSyntax, clientRandomRules[0])] },
   },
   {
@@ -914,8 +914,10 @@ export default defineConfig([
   {
     // React's rules of hooks and exhaustive effect dependencies are what lint
     // can check of the client's components; the React Compiler's rules are not
-    // taken. Its queries follow TanStack Query's recommended rules.
+    // taken. Its queries follow TanStack Query's recommended rules. A
+    // .test.mjs file holds no component, and its queries stand in for one.
     files: ["client/**", "index.client.tsx"],
+    ignores: ["**/*.test.mjs"],
     plugins: { "react-hooks": reactHooks, "@tanstack/query": pluginQuery },
     rules: {
       "react-hooks/rules-of-hooks": "error",

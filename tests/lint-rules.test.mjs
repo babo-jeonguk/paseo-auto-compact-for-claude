@@ -494,7 +494,7 @@ test('product code and the suites throw no plain Error', () => {
     "throw globalThis['Error']('Plugin stopped');",
   ];
   for (const file of ['server/a.ts', 'shared/a.ts', 'server/a.mjs', 'scripts/a.ts', 'scripts/a.mjs', 'index.server.ts',
-    'server/runtime/deadline.ts', 'client/a.ts', 'client/nested/a.tsx', 'client/clock.ts', 'index.client.tsx', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs'])
+    'server/runtime/deadline.ts', 'client/a.ts', 'client/nested/a.tsx', 'client/common/clock.ts', 'index.client.tsx', 'tests/simulation/a.mjs', 'tests/simulation/nested/a.mjs', 'tests/e2e/a.mjs', 'tests/snapshot.mjs'])
     for (const code of plain) flags(file, code, plainError);
   for (const code of [
     'throw new StateUnreadable(path, error);',
@@ -513,7 +513,7 @@ test('product code asserts no value present', () => {
   const nonNull = /Forbidden non-null assertion/;
   const definite = /handle the case where it is not[^]*CODING_STANDARDS\.md "General path first"/;
   for (const file of ['server/a.ts', 'shared/a.ts', 'scripts/a.ts', 'index.server.ts', 'server/runtime/deadline.ts', 'client/a.ts',
-    'client/nested/a.tsx', 'client/clock.ts', 'index.client.tsx']) {
+    'client/nested/a.tsx', 'client/common/clock.ts', 'index.client.tsx']) {
     for (const code of [
       'const sendBy = operation.sendBy!;',
       'files.delete(files.keys().next().value!);',
@@ -778,11 +778,11 @@ test('server code reads neither the real clock nor a random number', () => {
 test('the client takes a random number only in its operation-ID module', () => {
   for (const file of ['client/a.tsx', 'client/nested/a.ts', 'index.client.tsx']) {
     for (const code of ['const id = Math.random();', "const random = Math['random'];", 'const r = globalThis.Math.random();'])
-      flags(file, code, /client\/operation-id\.ts/);
+      flags(file, code, /client\/conversation\/operation-id\.ts/);
     // Another Math member, or a random method of an ID source it was given.
     for (const code of ['const bound = Math.min(a, b);', 'const id = source.random();']) passes(file, code);
   }
-  passes('client/operation-id.ts', 'const byte = Math.floor(Math.random() * 256);');
+  passes('client/conversation/operation-id.ts', 'const byte = Math.floor(Math.random() * 256);');
 });
 
 // Every typed file, product and tests alike, awaits or hands on every promise
@@ -797,7 +797,7 @@ test('typed code takes no void as handling a promise', async () => {
 
 // One clock decides every time-based display: the client reads time only
 // through its shared clock, whose one real clock is systemClockTimers in
-// client/clock.ts.
+// client/common/clock.ts.
 test('the client reads time only through its shared clock', () => {
   const clientClock = /reads time only through its shared clock[^]*CODING_STANDARDS\.md "Decisions apart from effects"/;
   for (const file of ['client/a.ts', 'client/nested/a.tsx', 'index.client.tsx']) {
@@ -817,7 +817,7 @@ test('the client reads time only through its shared clock', () => {
       'const shown = new Date(row.updatedAt);',
     ]) passes(file, code);
   }
-  passes('client/clock.ts', 'export const systemClockTimers = { now: () => Date.now(), elapsed: () => performance.now(), today: () => new Date() };');
+  passes('client/common/clock.ts', 'export const systemClockTimers = { now: () => Date.now(), elapsed: () => performance.now(), today: () => new Date() };');
 });
 
 // A default handles a new member of the union silently; naming every member
@@ -1421,7 +1421,7 @@ test("the client is held to the rules of hooks and TanStack Query's recommended 
     for (const rule of ['react-hooks/exhaustive-deps', 'react-hooks/rules-of-hooks', ...queryRules])
       assert.equal(rules[rule]?.[0], 2, `${file}: ${rule}`);
   }
-  for (const file of ['server/a.ts', 'shared/a.ts', 'index.server.ts', 'scripts/a.ts', 'tests/a.test.mjs']) {
+  for (const file of ['server/a.ts', 'shared/a.ts', 'index.server.ts', 'scripts/a.ts', 'tests/a.test.mjs', 'client/nested/a.test.mjs']) {
     const { rules } = await eslint.calculateConfigForFile(join(root, file));
     assert.deepEqual(Object.keys(rules).filter(name => /^(react-hooks|@tanstack)\//.test(name)), [], file);
   }

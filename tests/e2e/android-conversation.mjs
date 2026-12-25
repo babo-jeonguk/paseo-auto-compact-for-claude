@@ -3,7 +3,7 @@
 // conversation is reached and held open. Whatever a check looks for on the
 // screen, Android's own dialogs and Paseo's approval sheet are answered first
 // (docs/testing.md, "Android E2E").
-import { PILL_TITLE } from '../../client/controls.ts';
+import { PILL_TITLE } from '../../client/conversation/controls.ts';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { WaitTimedOut, pause, waitFor } from '../simulation/scope.mjs';
 import { PluginApprovalError } from '../simulation/ui.mjs';

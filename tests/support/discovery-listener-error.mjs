@@ -1,6 +1,6 @@
 // Keep platform exception observation out of the shared test runner.
-import { installDiscovery } from "../../client/discovery.ts";
-import { createSessionSignals, DIRECTORY_REFRESH_MS } from "../../client/cadence.ts";
+import { installDiscovery } from "../../client/sync/discovery.ts";
+import { createSessionSignals, DIRECTORY_REFRESH_MS } from "../../client/common/cadence.ts";
 import { agent, agentDirectory } from "./agent-directory.mjs";
 import { changes } from "./changes.ts";
 import { fakeTimers } from "./timers.ts";

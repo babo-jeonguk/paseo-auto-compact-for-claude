@@ -1,7 +1,7 @@
 import type { PluginClientContext, PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { installConversationControls } from "./client/conversations";
-import { createClientReporter, ReporterContext } from "./client/report";
-import { CompactSettingsScreen } from "./client/settings";
+import { installConversationControls } from "./client/conversation/conversations";
+import { createClientReporter, ReporterContext } from "./client/common/report";
+import { CompactSettingsScreen } from "./client/settings/settings";
 import { clientDefectRpc } from "./shared/rpc";
 
 export default function contribute(client: PluginClientContext) {

@@ -15,7 +15,7 @@ import { withUiSession } from './ui.mjs';
 import { desktopScreen } from '../e2e/desktop-start.mjs';
 import { paseoPackages } from './paseo-versions.mjs';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
-import { CONTROL_IDS, PILL_TITLE } from '../../client/controls.ts';
+import { CONTROL_IDS, PILL_TITLE } from '../../client/conversation/controls.ts';
 const here=dirname(fileURLToPath(import.meta.url)), plugin=resolve(here,'../..');
 if (process.argv.includes('--help')) {
   console.log('node --no-maglev tests/simulation/browser.mjs --playwright /path/to/playwright-core/index.mjs --browser /path/to/chromium [--paseo <version>] [--report-dir /results]');
