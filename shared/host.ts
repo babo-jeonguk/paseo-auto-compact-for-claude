@@ -10,5 +10,8 @@ export function hostDisconnected(error: unknown): boolean {
     "userMessage" in error && typeof error.userMessage === "string") return false;
   if ("code" in error) return HOST_CONNECTION_CODES.includes(error.code);
   // The SDK rejects pending requests on close with this plain, uncoded Error.
-  return Object.getPrototypeOf(error) === Error.prototype && error.message === "Daemon client closed";
+  // The app throws one of its own when it has no client for the host, with the
+  // host's ID after the colon (packages/app/src/plugins/server-channel.ts in Paseo).
+  return Object.getPrototypeOf(error) === Error.prototype &&
+    (error.message === "Daemon client closed" || error.message.startsWith("Paseo host is disconnected: "));
 }

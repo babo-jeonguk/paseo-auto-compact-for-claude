@@ -108,7 +108,7 @@ Requirements:
 
 ```sh
 npm run test:e2e:android -- --paseo 0.16.2 --apk paseo-v0.16.2-android.apk --to <ref>
-npm run test:e2e:android -- --paseo 0.21.1 --apk paseo-v0.21.1-android.apk --to <ref> --expect-plugin-approval required
+npm run test:e2e:android -- --paseo 0.21.6 --apk paseo-v0.21.6-android.apk --to <ref> --expect-plugin-approval required
 ```
 
 With `--expect-plugin-approval required`, for Paseo 0.19 and later, the run fails when the app does not ask to approve the plugin on its first connection. By default it approves the plugin if asked.

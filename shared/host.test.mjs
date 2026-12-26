@@ -66,10 +66,22 @@ test("an unanswered SDK request sees a host condition at its own deadline", asyn
   await expiry;
 });
 
-test("the SDK close wording requires a plain uncoded Error", () => {
-  const wording = "Daemon client closed";
-  assert.equal(hostDisconnected(new RangeError(wording)), false);
-  assert.equal(hostDisconnected(Object.assign(new Error(wording), { code: "invalid_response" })), false);
-  assert.equal(hostDisconnected(new Error("Client closed unexpectedly")), false);
-  assert.equal(hostDisconnected(wording), false);
+// The app throws the second wording itself, before a request reaches the SDK,
+// when it has no client for the host: packages/app/src/plugins/server-channel.ts
+// in Paseo 0.21.6 and 0.22.4. What follows the colon is the host's own ID.
+for (const wording of ["Daemon client closed", "Paseo host is disconnected: station/east:2"]) {
+  test(`"${wording}" is a host condition only as a plain uncoded Error`, () => {
+    assert.equal(hostDisconnected(new Error(wording)), true);
+    assert.equal(hostDisconnected(new RangeError(wording)), false);
+    assert.equal(hostDisconnected(Object.assign(new Error(wording), { code: "invalid_response" })), false);
+    assert.equal(hostDisconnected(new Error(`Listing failed: ${wording}`)), false);
+    assert.equal(hostDisconnected(wording), false);
+  });
+}
+
+// The same app module throws these after a disposal or a plugin stop. They say
+// nothing about the host, so a use after either stays visible.
+test("the app's other plain errors are not host conditions", () => {
+  for (const wording of ["Paseo client is released: srv_x", "Subscription released", "Plugin has stopped"])
+    assert.equal(hostDisconnected(new Error(wording)), false, wording);
 });
