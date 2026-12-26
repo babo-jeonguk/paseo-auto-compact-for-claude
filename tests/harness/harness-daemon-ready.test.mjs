@@ -26,7 +26,8 @@ const failingWith = (error) => class extends WebSocket {
 test('a connection the port accepts and then resets is not yet a daemon that accepts', async (t) => {
   // Windows does this to a connection that reaches a force-stopped daemon's
   // listener while it is torn down, or a daemon still starting. A real
-  // socket, so the code is the one Node reports.
+  // socket, so the code is the one Node reports, which depends on whether the
+  // reset arrives before the request is written.
   const scope = cleanupScope(t);
   const server = createServer(socket => socket.resetAndDestroy());
   // Registered before the listen, so a test that ends during it still closes the server.
@@ -42,6 +43,11 @@ test('a connection the port accepts and then resets is not yet a daemon that acc
 
 test('a port that refuses is not yet a daemon that accepts', async () => {
   assert.equal(await accepting('ws://127.0.0.1:1/ws', failingWith(coded('ECONNREFUSED')), new AbortController().signal), null);
+});
+
+test('a connection found gone by the request\'s write is not yet a daemon that accepts', async () => {
+  // macOS reports a reset that arrives before the write this way.
+  assert.equal(await accepting('ws://127.0.0.1:1/ws', failingWith(coded('EPIPE')), new AbortController().signal), null);
 });
 
 test('any other connect failure is the probe\'s own', async () => {

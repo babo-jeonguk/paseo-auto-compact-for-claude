@@ -11,6 +11,7 @@ import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { useConversations } from './check-conversations.mjs';
 import { daemonOwner } from './daemon.mjs';
 import { suiteObserverFiles } from './observer-files.mjs';
+import { peerGone } from './peer-gone.mjs';
 import { runCommand, stopTree } from './process-tree.mjs';
 import { bounded, waitFor } from './scope.mjs';
 
@@ -111,16 +112,13 @@ export function workspaceRow(serverInfo, workspaceId) {
   return `sidebar-workspace-row-${serverInfo.serverId}:${workspaceId}`;
 }
 
-// The socket errors of a port that is not taking connections yet: it refuses,
-// or (on Windows) it accepts and then resets a connection that reaches a
-// force-stopped daemon's listener while it is torn down, or a daemon still
-// starting.
-const NOT_LISTENING_YET = new Set(['ECONNREFUSED', 'ECONNRESET']);
-
 // Whether the daemon at `url` takes WebSocket connections yet: null while its
 // port is not taking connections or it answers the upgrade with 503, as every
-// pinned Paseo does until it accepts connections. Any other answer is for the
-// one real connect to judge, and any other failure is the probe's own.
+// pinned Paseo does until it accepts connections. A port not taking them
+// refuses, or (on Windows) accepts and then resets a connection that reaches a
+// force-stopped daemon's listener while it is torn down, or a daemon still
+// starting. Any other answer is for the one real connect to judge, and any
+// other failure is the probe's own.
 export function accepting(url, WebSocket, signal) {
   // A probe asked after its signal aborted answers at once and opens no socket.
   if (signal.aborted) return Promise.reject(signal.reason);
@@ -145,7 +143,7 @@ export function accepting(url, WebSocket, signal) {
     // the socket reports as an error of its own once the probe has its answer.
     socket.on('error', error => {
       if (settled) return;
-      if (NOT_LISTENING_YET.has(error.code)) settle(resolve, null);
+      if (peerGone(error)) settle(resolve, null);
       else settle(reject, error);
     });
   });
