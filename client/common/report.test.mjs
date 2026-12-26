@@ -74,11 +74,13 @@ test("a report the host does not answer goes nowhere: it is not retried and does
   const drained = drainer();
   let calls = 0;
   // What the Paseo client rejects with when the host is gone: its connection
-  // codes on DaemonConnectionError, or a plain error once it has closed.
+  // codes on DaemonConnectionError, or a plain error once it has closed. The
+  // app itself rejects with the last one while it has no client for the host.
   const unreachable = [
     Object.assign(new Error("connection lost"), { code: "DAEMON_CONNECTION_LOST" }),
     Object.assign(new Error("request timed out"), { code: "DAEMON_REQUEST_TIMEOUT" }),
     new Error("Daemon client closed"),
+    new Error("Paseo host is disconnected: srv_x"),
   ];
   for (const failure of unreachable) {
     const rejecting = createClientReporter(async () => { calls++; throw failure; });
