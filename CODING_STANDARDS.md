@@ -16,6 +16,7 @@ Use these questions to locate risks. Before finishing, account for each affected
 | What can still happen after the caller stops waiting? | [Unowned work](#lifetime-and-ownership) |
 | Could incomplete evidence authorize another send or establish success? | [Unsafe dispatch](#never-send-twice) |
 | Can a failure look like absence, cancellation or success? | [Lost failures](#errors-are-classified) |
+| What defect would escape the suite if this check were removed? | [Redundant coverage](#tests) |
 | Could the test pass without the behavior it claims to prove? | [False confidence](#tests) |
 | Would a behavior-preserving refactor make this document misleading? | [Unnecessary coupling](#documentation-tiers) |
 
@@ -95,14 +96,15 @@ Effects must track every fact they use and tolerate reruns with equivalent input
 
 ## Tests
 
-Require a test to distinguish correct behavior from a plausible defect. A harmless change to internal structure should leave the test valid.
+Before adding or requesting a check, identify a plausible defect that the existing suite would miss. Each new or strengthened check must fail on that defect and pass on correct behavior. Extend the closest test when its scenario can expose the defect. Add a separate case only when the gap requires a different scenario. A test repair alone creates no coverage requirement.
+
+Exercise the boundary that owns the behavior. Repeat coverage elsewhere only for a distinct integration risk. Test helpers separately when a defect could conceal failures, corrupt evidence or leak resources. A harmless change to internal structure should leave the test valid.
 
 ### Evidence
 
-- Derive expectations independently of the decision under test. Check externally meaningful results. When testing an on-disk format, verify what was written before a reader can normalize away the defect. Pin syntax, wording or serialization only when that representation is itself a contract.
+- Derive expectations independently of the decision under test. Check externally meaningful results. When testing an on-disk format, verify what was written before a reader can normalize away the defect. Check what constants and configuration cause the system to do. Pin exact values, source syntax, wording or serialization only when the representation itself is an external contract.
 - Verify error classification by type, code, structured fields or the identity of an injected error. Matching text can prove what a user sees, but cannot distinguish causes that share a message.
 - Establish that the action under test produced the observed result. Rule out preexisting state and later actions that could produce the same evidence. Assert presence before comparing a possibly missing value. Use one consistent snapshot.
-- Exercise the boundary that owns the behavior. Repeat coverage elsewhere only for a distinct integration risk. Test helpers separately when a defect could conceal failures, corrupt evidence or leak resources.
 - Validate doubles against documented or captured external behavior, including failure and release. Keep the real boundary in the test when the double would otherwise implement the behavior being checked. Changes to Paseo or Claude interactions require native coverage.
 
 ### Timing and isolation
