@@ -1,7 +1,7 @@
-// How a socket reports that the other end refused it or went away. The code
-// says which step noticed: the connect (ECONNREFUSED), a read (ECONNRESET) or
-// a write (EPIPE). One reset can arrive as either of the last two, so a caller
-// asks for the condition and never for one of its codes.
+// Whether a socket's error says that the other end refused the connection or
+// went away. The same loss can surface under different codes: a reset that is
+// usually ECONNRESET was EPIPE in a macOS run. So a caller with this question
+// asks it here instead of listing codes.
 const PEER_GONE = new Set(['ECONNREFUSED', 'ECONNRESET', 'EPIPE']);
 
 export const peerGone = error => PEER_GONE.has(error.code);

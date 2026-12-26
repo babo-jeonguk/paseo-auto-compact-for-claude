@@ -12,9 +12,10 @@ const connectionEnded = error => peerGone(error) || error.code === 'ERR_STREAM_P
 // A forwarding proxy to the daemon whose endpoint `target()` gives when a
 // request or an upgrade comes in, so a client stays on its URL across a
 // daemon restart that bound another port; while `target()` gives null (no
-// daemon is ready) it refuses, as a stopped daemon does. Cutting its sockets
-// leaves the daemon reachable by the fixture's own client, so the state can
-// change while that client is offline.
+// daemon is ready) it still listens, answers a request with 503 and closes an
+// upgrade's connection. Cutting its sockets leaves the daemon reachable by the
+// fixture's own client, so the state can change while the proxy's client is
+// offline.
 export async function connectionProxy(ports, target) {
   let online = true, disconnects = 0;
   const sockets = new Set(), tunnels = new Set();
