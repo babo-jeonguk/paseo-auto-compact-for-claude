@@ -1,8 +1,8 @@
 diff --git a/package-lock.json b/package-lock.json
-index 1584ffd779f9523d99151eef27fab4976586c9da..d1ac375a46479fbd02fb549bbb86dfb5fdcc2fc3 100644
+index 1d9cd0354f7586345f71428f89d31e6e0749ec96..6a59595a9f9513e8060aaac861d0b1bc73d51cd2 100644
 --- a/package-lock.json
 +++ b/package-lock.json
-@@ -11,5 +11,5 @@
+@@ -12,5 +12,5 @@
          "@eslint/js": "^10.0.1",
 -        "@getpaseo/client": "0.16.2",
 -        "@getpaseo/plugin": "0.16.2",
@@ -11,7 +11,7 @@ index 1584ffd779f9523d99151eef27fab4976586c9da..d1ac375a46479fbd02fb549bbb86dfb5
 +        "@getpaseo/plugin": "0.18.2",
 +        "@getpaseo/protocol": "0.18.2",
          "@tanstack/eslint-plugin-query": "^5.108.7",
-@@ -1162,5 +1162,5 @@
+@@ -1163,5 +1163,5 @@
      "node_modules/@getpaseo/client": {
 -      "version": "0.16.2",
 -      "resolved": "https://registry.npmjs.org/@getpaseo/client/-/client-0.16.2.tgz",
@@ -20,14 +20,14 @@ index 1584ffd779f9523d99151eef27fab4976586c9da..d1ac375a46479fbd02fb549bbb86dfb5
 +      "resolved": "https://registry.npmjs.org/@getpaseo/client/-/client-0.18.2.tgz",
 +      "integrity": "sha512-MwEQta0SUlbd3ejeWPYkI+TLdugF/7XGaIlKvCIbtj/SUdb1dlTw21iGxzJgf0HaAqXbl7zedIO6kjlWgoDe0A==",
        "dev": true,
-@@ -1168,4 +1168,4 @@
+@@ -1169,4 +1169,4 @@
        "dependencies": {
 -        "@getpaseo/protocol": "0.16.2",
 -        "@getpaseo/relay": "0.16.2",
 +        "@getpaseo/protocol": "0.18.2",
 +        "@getpaseo/relay": "0.18.2",
          "ws": "^8.20.0",
-@@ -1175,5 +1175,5 @@
+@@ -1176,5 +1176,5 @@
      "node_modules/@getpaseo/plugin": {
 -      "version": "0.16.2",
 -      "resolved": "https://registry.npmjs.org/@getpaseo/plugin/-/plugin-0.16.2.tgz",
@@ -36,14 +36,14 @@ index 1584ffd779f9523d99151eef27fab4976586c9da..d1ac375a46479fbd02fb549bbb86dfb5
 +      "resolved": "https://registry.npmjs.org/@getpaseo/plugin/-/plugin-0.18.2.tgz",
 +      "integrity": "sha512-BY4X8u/d5H0ESEaSFLRpLDeRoON7Ox1iyDE4+dnFS+uielq7lKOzIqxdEAz5W9v6AEtDvS3kn1arn4qNPb61YQ==",
        "dev": true,
-@@ -1186,4 +1186,4 @@
+@@ -1187,4 +1187,4 @@
        "peerDependencies": {
 -        "@getpaseo/client": "0.16.2",
 -        "@getpaseo/protocol": "0.16.2",
 +        "@getpaseo/client": "0.18.2",
 +        "@getpaseo/protocol": "0.18.2",
          "react": ">=19.1.0 <20",
-@@ -1199,5 +1199,5 @@
+@@ -1200,5 +1200,5 @@
      "node_modules/@getpaseo/protocol": {
 -      "version": "0.16.2",
 -      "resolved": "https://registry.npmjs.org/@getpaseo/protocol/-/protocol-0.16.2.tgz",
@@ -52,7 +52,7 @@ index 1584ffd779f9523d99151eef27fab4976586c9da..d1ac375a46479fbd02fb549bbb86dfb5
 +      "resolved": "https://registry.npmjs.org/@getpaseo/protocol/-/protocol-0.18.2.tgz",
 +      "integrity": "sha512-IU/IiWypRLVB4Cd8iBAx7ggt7D1rM5+5B/G9nlZd5XorwTQQt0eGr8O5e6H7h9lWF5v6qstkuD6tKs4jU0hlHw==",
        "dev": true,
-@@ -1210,5 +1210,5 @@
+@@ -1211,5 +1211,5 @@
      "node_modules/@getpaseo/relay": {
 -      "version": "0.16.2",
 -      "resolved": "https://registry.npmjs.org/@getpaseo/relay/-/relay-0.16.2.tgz",
@@ -61,7 +61,7 @@ index 1584ffd779f9523d99151eef27fab4976586c9da..d1ac375a46479fbd02fb549bbb86dfb5
 +      "resolved": "https://registry.npmjs.org/@getpaseo/relay/-/relay-0.18.2.tgz",
 +      "integrity": "sha512-Iy2uh/BSuHGeNZiev9helDX3hXBxy0sJEWoJVatrMazmJ9RGNhldPkdNSvNklD/DbWBUr8zKpy/PRH6qPYTGSg==",
        "dev": true,
-@@ -1525,5 +1525,5 @@
+@@ -1526,5 +1526,5 @@
      "node_modules/@noble/ciphers": {
 -      "version": "2.4.0",
 -      "resolved": "https://registry.npmjs.org/@noble/ciphers/-/ciphers-2.4.0.tgz",
@@ -70,7 +70,7 @@ index 1584ffd779f9523d99151eef27fab4976586c9da..d1ac375a46479fbd02fb549bbb86dfb5
 +      "resolved": "https://registry.npmjs.org/@noble/ciphers/-/ciphers-2.5.0.tgz",
 +      "integrity": "sha512-8GB6VZwFrAex77/Mu3UBHhoTKxod8lc0yXxoGyhhyp9uXDLBVE4LoIQCJyOcQInmU7s7GcT0jqa3Vm7aTu7Xww==",
        "dev": true,
-@@ -1538,5 +1538,5 @@
+@@ -1539,5 +1539,5 @@
      "node_modules/@noble/curves": {
 -      "version": "2.4.0",
 -      "resolved": "https://registry.npmjs.org/@noble/curves/-/curves-2.4.0.tgz",
@@ -79,12 +79,12 @@ index 1584ffd779f9523d99151eef27fab4976586c9da..d1ac375a46479fbd02fb549bbb86dfb5
 +      "resolved": "https://registry.npmjs.org/@noble/curves/-/curves-2.5.2.tgz",
 +      "integrity": "sha512-3bU/EFdhd0MOqZOtnbY3LleUMT4ZFoGJxSWo8vZkmDnsxcQ3iUPHJ0F9PV6nQHo3RAaAG9VGy/OJYQUCk93meQ==",
        "dev": true,
-@@ -1544,3 +1544,3 @@
+@@ -1545,3 +1545,3 @@
        "dependencies": {
 -        "@noble/hashes": "2.4.0"
 +        "@noble/hashes": "2.5.1"
        },
-@@ -1554,5 +1554,5 @@
+@@ -1555,5 +1555,5 @@
      "node_modules/@noble/hashes": {
 -      "version": "2.4.0",
 -      "resolved": "https://registry.npmjs.org/@noble/hashes/-/hashes-2.4.0.tgz",
@@ -93,7 +93,7 @@ index 1584ffd779f9523d99151eef27fab4976586c9da..d1ac375a46479fbd02fb549bbb86dfb5
 +      "resolved": "https://registry.npmjs.org/@noble/hashes/-/hashes-2.5.1.tgz",
 +      "integrity": "sha512-mhnBGOEFngMqupzVZ3fN0kiDrb5SMM9mXnG3FE4FlUSR+wRlaUr1P5GGvTc7aaiZfW5ZtDwPMILuy7IyNpIE4g==",
        "dev": true,
-@@ -5914,5 +5914,5 @@
+@@ -5915,5 +5915,5 @@
      "node_modules/ws": {
 -      "version": "8.23.0",
 -      "resolved": "https://registry.npmjs.org/ws/-/ws-8.23.0.tgz",
@@ -103,10 +103,10 @@ index 1584ffd779f9523d99151eef27fab4976586c9da..d1ac375a46479fbd02fb549bbb86dfb5
 +      "integrity": "sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==",
        "dev": true,
 diff --git a/package.json b/package.json
-index 3a353666048c6230155ccd90c5f9b6e56da4f23c..b3aeb4988c15f2fad6977a49e6a5858c57bec8b8 100644
+index c610851c72af312ddf4f46a1d8e6bde3a4b7765b..c27fced507b5c6df44472c4d47555cdf8c59fd1a 100644
 --- a/package.json
 +++ b/package.json
-@@ -43,5 +43,5 @@
+@@ -45,5 +45,5 @@
      "@eslint/js": "^10.0.1",
 -    "@getpaseo/client": "0.16.2",
 -    "@getpaseo/plugin": "0.16.2",
