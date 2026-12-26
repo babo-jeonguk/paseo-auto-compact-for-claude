@@ -1,25 +1,27 @@
 import { createServer, request } from 'node:http';
 import { connect } from 'node:net';
 import { failureOf } from '../../shared/wait-all.ts';
+import { peerGone } from './peer-gone.mjs';
 import { listenLoopback } from './scope.mjs';
 
-// How a connection that was cut, or whose other end went away, reports it. The
-// scenarios cut connections and restart the daemon on purpose, so these are an
-// outcome the client under test must handle, not a failure of the proxy.
-const CONNECTION_ENDED = new Set(['ECONNRESET', 'EPIPE', 'ECONNREFUSED', 'ERR_STREAM_PREMATURE_CLOSE']);
+// Whether a connection was cut or its other end went away. The scenarios cut
+// connections and restart the daemon on purpose, so these are an outcome the
+// client under test must handle, not a failure of the proxy.
+const connectionEnded = error => peerGone(error) || error.code === 'ERR_STREAM_PREMATURE_CLOSE';
 
 // A forwarding proxy to the daemon whose endpoint `target()` gives when a
 // request or an upgrade comes in, so a client stays on its URL across a
 // daemon restart that bound another port; while `target()` gives null (no
-// daemon is ready) it refuses, as a stopped daemon does. Cutting its sockets
-// leaves the daemon reachable by the fixture's own client, so the state can
-// change while that client is offline.
+// daemon is ready) it still listens, answers a request with 503 and closes an
+// upgrade's connection. Cutting its sockets leaves the daemon reachable by the
+// fixture's own client, so the state can change while the proxy's client is
+// offline.
 export async function connectionProxy(ports, target) {
   let online = true, disconnects = 0;
   const sockets = new Set(), tunnels = new Set();
   // Any other error of a connection is kept, and fails the proxy's close.
   const failures = [];
-  const ended = error => { if (!CONNECTION_ENDED.has(error.code)) failures.push(error); };
+  const ended = error => { if (!connectionEnded(error)) failures.push(error); };
   // The daemon's host and port now, or null when there is none.
   const endpoint = () => {
     const current = target();
