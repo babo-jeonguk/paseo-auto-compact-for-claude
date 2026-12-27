@@ -2,6 +2,29 @@
 
 All notable user-facing changes to Auto Compact for Claude are documented in this file.
 
+## 1.3.2 - 2026-12-27
+
+### Added
+
+- Added an MIT license for the plugin (#104)
+
+### Changed
+
+- Changed the conversation panel and Compact now notices to name the specific reason when compaction is waiting, was refused or didn’t start (#82)
+- Changed a `/compact` typed in Claude to be refused with an instruction when the plugin’s request file can’t be verified; Claude’s own automatic compaction still runs (#80)
+- Changed observer failures inside a Claude session to be written to the plugin log instead of being dropped (#80)
+
+### Fixed
+
+- Fixed a scheduled compaction being lost when its Claude provider was turned off at the due time; it now waits, like the other switches, and runs if the provider is turned back on in time (#82)
+- Fixed a completed compaction being reported as unconfirmed when the live connection was lost just before the request was sent, or when a result recorded in time was read late (#102)
+- Fixed a compaction being reported as failed when no context usage was read after it; it is now reported as unconfirmed (#80)
+- Fixed a compaction result being unavailable while Claude’s transcript could not be read (#119)
+- Fixed newer saved state being overwritten by older state after a save whose temporary file could not be removed (#95)
+- Fixed uncaught "Paseo host is disconnected" errors in the app when it switches between routes to a host on Paseo 0.21 or later (#121)
+- Fixed timeouts of the plugin’s own file access being treated as Paseo not answering and left out of the plugin log (#105)
+- Fixed observer files being written relative to the working directory when `PASEO_HOME` is set but empty (#85)
+
 ## 1.3.1 - 2026-12-09
 
 ### Changed
