@@ -35,7 +35,7 @@ npm run typecheck
 npm run test:focused -- <affected-test-files>
 ```
 
-For example, `npm run test:focused -- server/observer/cache.test.ts` runs the cache tests. Use `npm run check` for the full local fast suite. CI runs it across the SDK matrix.
+For example, `npm run test:focused -- server/observer/cache.test.ts` runs the cache tests. Use `npm run check` for the full local fast suite. CI runs it with the newest SDK on each system. The other SDK versions run `npm run check:sdk`, which leaves out the slow [tooling tests](../tests/support/unit-files.mjs) no SDK version changes.
 
 ### Pinned tools
 

@@ -21,12 +21,23 @@ export function unitTestFiles(root) {
     .sort();
 }
 
-// The arguments the full unit run gives node: the focused run's own flags
+// Slow tests of the repository's own tooling, whose outcome no Paseo SDK
+// version changes. CI runs them once per operating system, with the newest SDK.
+// A test that calls the SDK, or a tool that does, stays out of this list.
+export const SDK_INDEPENDENT_TESTS = [
+  'tests/observer/build-observer.test.mjs',
+  'tests/tools/lint-rules.test.mjs',
+  'tests/tools/run-claude-code-update.test.mjs',
+  'tests/unit-support/scope.test.mjs',
+];
+
+// The arguments a unit run gives node: the focused run's own flags
 // (package.json "test:focused"), so both load TypeScript the same way, then
-// every unit test file.
-export function unitRunArgs(root) {
+// every unit test file, or with `sdk` only those an SDK version can change.
+export function unitRunArgs(root, { sdk = false } = {}) {
   const { scripts } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   const [node, ...flags] = scripts['test:focused'].split(' ');
   if (node !== 'node') throw new Error(`test:focused must start with node: ${scripts['test:focused']}`);
-  return [...flags, ...unitTestFiles(root)];
+  const files = unitTestFiles(root);
+  return [...flags, ...(sdk ? files.filter(file => !SDK_INDEPENDENT_TESTS.includes(file)) : files)];
 }

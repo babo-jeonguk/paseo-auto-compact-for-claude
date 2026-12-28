@@ -6,8 +6,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# A newer push supersedes a pull request's run. Every other run has a group of its own and finishes.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # The lanes come from the pins in tests/simulation/paseo-versions.mjs, and
@@ -20,6 +21,8 @@ jobs:
       checks: ${{ steps.lanes.outputs.checks }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -36,6 +39,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -60,8 +65,12 @@ jobs:
       # The tests read the committed package files; the installed SDK stays.
       - if: matrix.patch != ''
         run: git restore --source=HEAD -- package.json package-lock.json
-      # check ends with lint, which reads the types of the SDK installed above.
-      - run: npm run check
+      # Both end with lint, which reads the types of the SDK installed above.
+      # Tests no SDK version changes run once per system, with the newest one.
+      - if: matrix.newest
+        run: npm run check
+      - if: ${{ !matrix.newest }}
+        run: npm run check:sdk
   # Every pinned Paseo's own compiler builds the plugin and its bundle
   # evaluator loads the server, as installing the plugin does.
   bundle:
@@ -69,6 +78,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -95,6 +106,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -111,6 +124,7 @@ jobs:
           name: simulation-${{ matrix.platform }}-paseo-${{ matrix.paseo }}
           path: test-results/
           if-no-files-found: error
+          retention-days: 14
   gate:
     needs: [plan, check, bundle, simulation]
     if: always()

@@ -5,7 +5,7 @@ import { copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cleanupScope } from '../support/scope.ts';
-import { unitTestFiles } from '../support/unit-files.mjs';
+import { SDK_INDEPENDENT_TESTS, unitRunArgs, unitTestFiles } from '../support/unit-files.mjs';
 
 const plugin = fileURLToPath(new URL('../..', import.meta.url));
 // How long a dry-run pack may take: far more than npm takes to list a small
@@ -40,6 +40,13 @@ test('the test command runs the plugin\'s own unit tests, this one included', ()
     'tests/{entry,harness,observer,tools,unit-support}/*.test.{mjs,ts}'], { cwd: plugin })
     .map(path => path.replaceAll('\\', '/'));
   for (const file of present) assert.ok(files.includes(file), `${file} is run`);
+});
+
+// The other lanes report success without the files left out, so the full run
+// has to hold them, and nothing else may be missing.
+test('a run for one SDK leaves out the listed files alone, and the full run holds them', () => {
+  const full = unitRunArgs(plugin), sdk = unitRunArgs(plugin, { sdk: true });
+  assert.deepEqual(full.filter(arg => !sdk.includes(arg)), SDK_INDEPENDENT_TESTS);
 });
 
 // Widening what the test command finds must not widen what ships: the

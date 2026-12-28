@@ -18,6 +18,7 @@
     "lint": "eslint --max-warnings 0 . && echo ESLint found no problems",
     "test": "node tests/unit.mjs",
     "check": "npm run check:observer && npm run typecheck && npm test && npm run lint",
+    "check:sdk": "npm run typecheck && npm test -- --sdk && npm run lint",
     "prepack": "npm run build:observer && npm run check",
     "build:observer": "node scripts/build-observer.mjs",
     "check:observer": "node scripts/build-observer.mjs --check",
