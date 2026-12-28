@@ -17,7 +17,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      versions: ${{ steps.lanes.outputs.versions }}
       checks: ${{ steps.lanes.outputs.checks }}
     steps:
       - uses: actions/checkout@v7
@@ -29,6 +28,9 @@ jobs:
       - id: lanes
         shell: bash
         run: node tests/ci/sdk-locks.mjs matrix >> "$GITHUB_OUTPUT"
+  # One job per system and Paseo version: the fast check against that version's
+  # SDK, then the native simulation on that version. A failed step does not skip
+  # the independent ones after it.
   check:
     needs: plan
     name: check (${{ matrix.os }}, ${{ matrix.paseo-sdk }})
@@ -36,7 +38,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.checks) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
@@ -47,6 +49,7 @@ jobs:
           cache: npm
           cache-dependency-path: |
             package-lock.json
+            tests/simulation/package-lock.json
             tests/ci/sdk-locks/*.patch
       # A newer SDK is installed from its own committed lock, never resolved here.
       - if: matrix.patch != ''
@@ -63,7 +66,7 @@ jobs:
           npm query '*' --json > "$RUNNER_TEMP/sdk-installed.json"
           node tests/ci/sdk-locks.mjs installed "$SDK_VERSION" "$RUNNER_TEMP/sdk-installed.json"
       # The tests read the committed package files; the installed SDK stays.
-      - if: matrix.patch != ''
+      - if: ${{ !cancelled() && matrix.patch != '' }}
         run: git restore --source=HEAD -- package.json package-lock.json
       # Both end with lint, which reads the types of the SDK installed above.
       # Tests no SDK version changes run once per system, with the newest one.
@@ -71,62 +74,28 @@ jobs:
         run: npm run check
       - if: ${{ !matrix.newest }}
         run: npm run check:sdk
-  # Every pinned Paseo's own compiler builds the plugin and its bundle
-  # evaluator loads the server, as installing the plugin does.
-  bundle:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            tests/simulation/package-lock.json
-      - run: npm ci --ignore-scripts
-      - run: npm ci --prefix tests/simulation --ignore-scripts --no-audit --no-fund
-      - run: npm run test:bundle
-  simulation:
-    needs: plan
-    strategy:
-      fail-fast: false
-      matrix:
-        paseo: ${{ fromJSON(needs.plan.outputs.versions) }}
-        os: [ubuntu-latest, windows-latest]
-        include:
-          - os: ubuntu-latest
-            platform: linux
-          - os: windows-latest
-            platform: win32
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            tests/simulation/package-lock.json
-      - run: npm ci --ignore-scripts
-      - run: npm ci --prefix tests/simulation --ignore-scripts --no-audit --no-fund
-      - run: node --no-maglev tests/simulation/run.mjs --paseo ${{ matrix.paseo }} --expect-platform ${{ matrix.platform }}
+      - name: Install simulation tools
+        id: tools
+        if: ${{ !cancelled() }}
+        run: npm ci --prefix tests/simulation --ignore-scripts --no-audit --no-fund
+      # Every pinned Paseo's own compiler builds the plugin and its bundle
+      # evaluator loads the server, as installing the plugin does.
+      - name: Build and load all pinned bundles
+        if: ${{ !cancelled() && matrix.newest && steps.tools.outcome == 'success' }}
+        run: npm run test:bundle
+      - name: Simulate
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: node --no-maglev tests/simulation/run.mjs --paseo ${{ matrix.paseo-sdk }} --expect-platform ${{ matrix.platform }}
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: simulation-${{ matrix.platform }}-paseo-${{ matrix.paseo }}
+          name: simulation-${{ matrix.platform }}-paseo-${{ matrix.paseo-sdk }}
           path: test-results/
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
   gate:
-    needs: [plan, check, bundle, simulation]
+    needs: [plan, check]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -146,6 +115,4 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           PLAN: ${{ needs.plan.result }}
           CHECK: ${{ needs.check.result }}
-          BUNDLE: ${{ needs.bundle.result }}
-          SIMULATION: ${{ needs.simulation.result }}
         run: node tests/ci/macos.mjs gate

@@ -18,7 +18,7 @@ import { MINUTE_MS } from '../../shared/units.ts';
 const here = dirname(fileURLToPath(import.meta.url));
 const plugin = resolve(here, '../..');
 if (process.argv.includes('--help')) {
-  console.log('npm run test:simulation:0.16.2 -- [--expect-platform linux|win32] [--expect-claude <version>] [--claude /native/claude] [--tools /npm/prefix] [--report-dir /results]');
+  console.log('npm run test:simulation:0.16.2 -- [--expect-platform linux|win32|darwin] [--expect-claude <version>] [--claude /native/claude] [--tools /npm/prefix] [--report-dir /results]');
   process.exit(0);
 }
 const value = readOptions(process.argv.slice(2),

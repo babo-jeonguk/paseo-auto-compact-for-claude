@@ -147,7 +147,7 @@ Use `npm run test:simulation:0.16.2 -- --help` for single-version options, inclu
 - **Paseo** — Update the [tool alias](../tests/simulation/package.json), [version list](../tests/simulation/paseo-versions.mjs) and corresponding [npm script](../package.json). Keep the declared minimum in the matrix. Give a beta alongside a stable release its own script.
 - **Claude Code** — Update the native package pin in the same tools manifest. The [update workflow](../.github/workflows/claude-code-update.yml) also tests candidates against the stable matrix.
 
-Regenerate the tools lockfile with `npm install --prefix tests/simulation --ignore-scripts`. For stable Paseo changes or stale SDK locks after root dependency changes, run `npm run sdk-locks:generate` with Node 24 and its npm. Review dependency changes and include the corresponding locks. Verify the Linux and Windows simulation logs for the intended versions.
+Regenerate the tools lockfile with `npm install --prefix tests/simulation --ignore-scripts`. For stable Paseo changes or stale SDK locks after root dependency changes, run `npm run sdk-locks:generate` with Node 24 and its npm. Review dependency changes and include the corresponding locks. Verify the simulation logs for the intended versions on Linux and Windows, and for the newest one on macOS.
 
 ## CI
 
@@ -155,13 +155,14 @@ Regenerate the tools lockfile with `npm install --prefix tests/simulation --igno
 
 ```text
 Check
-  +-- Fast SDK checks ---- Linux and Windows matrix, newest SDK on macOS
-  +-- Bundle checks ------ All pinned compilers
-  +-- Native simulation -- Stable pins on Linux and Windows
+  +-- One job per stable pin on Linux and Windows, newest pin on macOS
+        +-- Fast SDK checks
+        +-- Bundle checks ------ All pinned compilers, in the newest pin's jobs
+        +-- Native simulation
 ```
 
-The macOS job covers fast checks only. Browser and E2E suites run separately.
+A failed step leaves the job red, and the independent steps after it still run. Open the failed step to see which check it was. Browser and E2E suites run separately.
 
-**Ordinary pull requests.** Use the `gate` job. When only macOS is missing because no runner picked it up, the [retry workflow](../.github/workflows/retry-macos.yml) can request one rerun. If GitHub confirms two consecutive unassigned attempts for the same lane and every other job passed, the gate can pass with **macOS unverified** even when the workflow appears failed. Record that gap. A test failure, cancellation after starting or missing evidence blocks the exception.
+**Ordinary pull requests.** Use the `gate` job. When only macOS is missing because no runner picked it up, the [retry workflow](../.github/workflows/retry-macos.yml) can request one rerun. If GitHub confirms two consecutive unassigned attempts for the same lane and every other job passed, the gate can pass with **macOS unverified** even when the workflow appears failed. Record the gap across the macOS fast, bundle and simulation checks. A test failure, cancellation after starting or missing evidence blocks the exception.
 
 **Releases.** Every job must pass on the candidate main commit, release PR and release merge commit. A macOS coverage warning is insufficient.
