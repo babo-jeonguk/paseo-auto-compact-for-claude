@@ -70,14 +70,24 @@ const pins = { versions: ['0.9.0', '0.10.1', '0.16.2'], minimum: '0.9.0', newer:
 
 test('the lanes run every stable version on Linux and Windows and only the newest on macOS', () => {
   const platforms = { 'ubuntu-latest': 'linux', 'windows-latest': 'win32', 'macos-latest': 'darwin' };
-  const lane = (os, version, patch) => ({ os, platform: platforms[os], 'paseo-sdk': version, newest: version === '0.16.2', patch });
+  const lane = (os, version, patch) => ({ os, platform: platforms[os], 'paseo-sdk': version, newest: version === '0.16.2', weekly: false, patch });
   // The newest by number, wherever it is listed.
-  assert.deepEqual(lanes({ ...pins, versions: ['0.9.0', '0.16.2', '0.10.1'] }, ['0.16.2.patch', '0.10.1.patch']), [
+  assert.deepEqual(lanes({ ...pins, versions: ['0.9.0', '0.16.2', '0.10.1'] }, ['0.16.2.patch', '0.10.1.patch'], 'pr'), [
     lane('ubuntu-latest', '0.9.0', ''), lane('windows-latest', '0.9.0', ''),
     lane('ubuntu-latest', '0.16.2', 'tests/ci/sdk-locks/0.16.2.patch'), lane('windows-latest', '0.16.2', 'tests/ci/sdk-locks/0.16.2.patch'),
     lane('ubuntu-latest', '0.10.1', 'tests/ci/sdk-locks/0.10.1.patch'), lane('windows-latest', '0.10.1', 'tests/ci/sdk-locks/0.10.1.patch'),
     lane('macos-latest', '0.16.2', 'tests/ci/sdk-locks/0.16.2.patch'),
   ]);
+});
+
+test('the weekly profile runs the same lanes and marks Linux with the oldest and newest version', () => {
+  // The root SDK is neither end, and the versions are listed out of order.
+  const found = { versions: ['0.16.2', '0.9.0', '0.10.1'], minimum: '0.10.1', newer: ['0.16.2', '0.9.0'] };
+  const files = ['0.9.0.patch', '0.16.2.patch'];
+  const weekly = lanes(found, files, 'weekly');
+  assert.deepEqual(weekly.map(lane => ({ ...lane, weekly: false })), lanes(found, files, 'pr'));
+  assert.deepEqual(weekly.filter(lane => lane.weekly).map(lane => [lane.os, lane['paseo-sdk']]),
+    [['ubuntu-latest', '0.16.2'], ['ubuntu-latest', '0.9.0']]);
 });
 
 // The items an error's problems name, in order.
@@ -88,7 +98,7 @@ const naming = (type, field, items) => error => {
 };
 
 test('a missing patch, one of a version no longer tested and a file that is no patch are each named', () => {
-  assert.throws(() => lanes(pins, ['0.16.2.patch', '0.8.0.patch', 'notes.patch']),
+  assert.throws(() => lanes(pins, ['0.16.2.patch', '0.8.0.patch', 'notes.patch'], 'pr'),
     naming(LanesDisagree, 'item', ['0.10.1.patch', '0.8.0.patch', 'notes.patch']));
 });
 
@@ -96,7 +106,7 @@ test('the committed pins, simulation packages, root SDK and patches agree', asyn
   const aliases = (await readJson(join(plugin, 'tests/simulation/package.json'))).dependencies;
   const found = sdkPins({ packages: paseoPackages, aliases, devDependencies: manifest.devDependencies });
   assert.deepEqual(found.versions, stablePaseoVersions());
-  lanes(found, await readdir(join(plugin, LOCKS)));
+  lanes(found, await readdir(join(plugin, LOCKS)), 'pr');
 });
 
 const packages = new Map([['0.16.2', 'cli-a'], ['0.17.0-beta.1', 'cli-b'], ['0.17.6', 'cli-c']]);

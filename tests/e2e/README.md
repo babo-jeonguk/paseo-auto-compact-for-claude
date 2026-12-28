@@ -1,6 +1,6 @@
 # End-to-end install and upgrade check
 
-Installs the released plugin from GitHub into an isolated Paseo daemon, updates it to the ref under test, and runs the main features there. Linux and Windows run the same script. Run it by hand before a release or after a Paseo upgrade; it is not part of `npm run check` or CI.
+Installs the released plugin from GitHub into an isolated Paseo daemon, updates it to the ref under test, and runs the main features there. Linux and Windows run the same script. Run it by hand before a release or after a Paseo upgrade. The weekly Check run also runs it on Linux. It is not part of `npm run check` or pull request CI.
 
 ## What is real and what is fake
 

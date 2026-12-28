@@ -3,13 +3,24 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Every Sunday at 21:00 KST; GitHub may start it late.
+    - cron: '0 12 * * 0'
   workflow_dispatch:
+    inputs:
+      profile:
+        description: 'weekly adds the restart, reload and upgrade suites on Linux'
+        type: choice
+        options: [pr, weekly]
+        default: pr
 permissions:
   contents: read
 # A newer push supersedes a pull request's run. Every other run has a group of its own and finishes.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  PROFILE: ${{ inputs.profile || (github.event_name == 'schedule' && 'weekly') || 'pr' }}
 jobs:
   # The lanes come from the pins in tests/simulation/paseo-versions.mjs, and
   # this job fails when the pins and the committed SDK locks disagree.
@@ -27,7 +38,7 @@ jobs:
           node-version: 24
       - id: lanes
         shell: bash
-        run: node tests/ci/sdk-locks.mjs matrix >> "$GITHUB_OUTPUT"
+        run: node tests/ci/sdk-locks.mjs matrix "$PROFILE" >> "$GITHUB_OUTPUT"
   # One job per system and Paseo version: the fast check against that version's
   # SDK, then the native simulation on that version. A failed step does not skip
   # the independent ones after it.
@@ -38,7 +49,8 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.checks) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # The weekly suites roughly double the longest job's time.
+    timeout-minutes: ${{ matrix.weekly && 60 || 20 }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -86,6 +98,23 @@ jobs:
       - name: Simulate
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: node --no-maglev tests/simulation/run.mjs --paseo ${{ matrix.paseo-sdk }} --expect-platform ${{ matrix.platform }}
+      # The weekly profile adds these on Linux with the oldest and newest Paseo.
+      - name: Restart the daemon and reconnect the browser
+        if: ${{ !cancelled() && matrix.weekly && steps.tools.outcome == 'success' }}
+        run: node --no-maglev tests/simulation/restart-reconnect.mjs --paseo ${{ matrix.paseo-sdk }} --browser /usr/bin/google-chrome
+      - name: Compact by hand after a plugin reload
+        if: ${{ !cancelled() && matrix.weekly && steps.tools.outcome == 'success' }}
+        run: node --no-maglev tests/simulation/lifecycle.mjs reload --paseo ${{ matrix.paseo-sdk }}
+      - name: Reach a reservation after a plugin reload
+        if: ${{ !cancelled() && matrix.weekly && steps.tools.outcome == 'success' }}
+        run: node --no-maglev tests/simulation/lifecycle.mjs automatic --paseo ${{ matrix.paseo-sdk }}
+      - name: Resume after the idle cleanup
+        if: ${{ !cancelled() && matrix.weekly && steps.tools.outcome == 'success' }}
+        run: node --no-maglev tests/simulation/lifecycle.mjs cleanup --paseo ${{ matrix.paseo-sdk }}
+      # The Simulate step already ran the two scenarios --min 1 skips.
+      - name: Upgrade from an earlier release and roll back
+        if: ${{ !cancelled() && matrix.weekly && steps.tools.outcome == 'success' }}
+        run: npm run test:e2e -- --paseo ${{ matrix.paseo-sdk }} --to "$GITHUB_SHA" --expect-platform linux --min 1
       - uses: actions/upload-artifact@v7
         if: always()
         with:

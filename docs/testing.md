@@ -84,7 +84,7 @@ These runs cannot establish actual cache retention, usage savings, summary quali
 
 ## Focused integration checks
 
-These diagnostics run separately from the default CI matrix.
+Pull request CI does not run these diagnostics. The [weekly run](#ci) covers them on Linux with the oldest and newest stable pins, except the optional browser validation, which runs by hand.
 
 ### Restart and browser reconnect checks
 
@@ -151,7 +151,7 @@ Regenerate the tools lockfile with `npm install --prefix tests/simulation --igno
 
 ## CI
 
-[Check](../.github/workflows/check.yml) runs on pull requests, pushes to main and manual dispatch. A newer PR commit supersedes the previous run. Review the run for the current head, including native simulation logs and any changed steps.
+[Check](../.github/workflows/check.yml) runs on pull requests, pushes to main, weekly and by manual dispatch. A newer PR commit supersedes the previous run. Review the run for the current head, including native simulation logs and any changed steps.
 
 ```text
 Check
@@ -161,7 +161,9 @@ Check
         +-- Native simulation
 ```
 
-A failed step leaves the job red, and the independent steps after it still run. Open the failed step to see which check it was. Browser and E2E suites run separately.
+A failed step leaves the job red, and the independent steps after it still run. Open the failed step to see which check it was.
+
+The weekly run adds the [restart and browser](#restart-and-browser-reconnect-checks), [session reopening](#session-reopening-and-idle-cleanup) and [upgrade](#install-and-upgrade-e2e) suites on Linux with the oldest and newest pins. To run them on a branch, dispatch Check with the `weekly` profile. Desktop and Android E2E run by hand.
 
 **Ordinary pull requests.** Use the `gate` job. When only macOS is missing because no runner picked it up, the [retry workflow](../.github/workflows/retry-macos.yml) can request one rerun. If GitHub confirms two consecutive unassigned attempts for the same lane and every other job passed, the gate can pass with **macOS unverified** even when the workflow appears failed. Record the gap across the macOS fast, bundle and simulation checks. A test failure, cancellation after starting or missing evidence blocks the exception.
 
