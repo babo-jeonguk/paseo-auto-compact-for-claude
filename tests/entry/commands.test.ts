@@ -5,7 +5,7 @@ import { test, type TestContext } from "node:test";
 import { cleanupScope } from "../support/scope";
 import { EARLIER_BLOCKED_REASONS, EarlierCommandResultSchema, EarlierCompactResultSchema,
   EarlierSessionResultSchema } from "../support/earlier-rpc";
-import { hostAgent, paseoHome, paseoHost, pluginHost, startEntry } from "../support/plugin-host";
+import { emptyQueue, hostAgent, paseoHome, paseoHost, pluginHost, startEntry } from "../support/plugin-host";
 import { testClock } from "../support/test-clock";
 import { testReporter } from "../support/report";
 import { DEFAULT_SETTINGS } from "../../shared/settings";
@@ -37,7 +37,7 @@ async function plugin(t: TestContext, prefix: string,
   const host = pluginHost(DEFAULT_SETTINGS);
   startEntry(scope, host.server, { clock: testClock(NOW), log: logged.log });
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
-    agents: { ref: () => ({ refresh: async () => hostAgent(home) }) } });
+    agents: { ref: () => ({ refresh: async () => hostAgent(home), queue: emptyQueue }) } });
   const command = <T extends { changed: boolean; row: unknown }>(result: T) => {
     assert.deepEqual(EarlierCommandResultSchema.parse(result), { changed: result.changed }, "an earlier control reads it");
     EarlierSessionResultSchema.parse({ row: result.row });

@@ -7,7 +7,7 @@ import { useConversations } from './check-conversations.mjs';
 import { notYetWritten, pause, torn, waitFor } from './fixture.mjs';
 import { commandTrace, completedBoundaries as boundaries, nativeOutcome } from './native-compaction-evidence.mjs';
 import { connectionProxy } from './proxy.mjs';
-import { providerSwitching, timelineRewind } from './paseo-versions.mjs';
+import { messageQueue, providerSwitching, timelineRewind } from './paseo-versions.mjs';
 import { DAY_MS, HOUR_MS, MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 
 // How long a scenario waits for one step of the daemon, Claude or the plugin
@@ -97,8 +97,10 @@ const AGENT_MESSAGE_BATCH_WAIT_MS = 2 * SECOND_MS + 750;
 // expire.
 const LEFT_PREPARED_AGO_MS = 10 * MINUTE_MS;
 const LEFT_EXPIRED_AGO_MS = 5 * MINUTE_MS;
-const replied = (f, id, request, label) => waitFor(async () => (await f.timeline(id)).some(row =>
-  row.item.type === 'assistant_message' && row.item.text.includes(`SIMULATION_REPLY_${request.requestId}`)), label, STEP_MS, f.waits);
+const repliesTo = request => row =>
+  row.item.type === 'assistant_message' && row.item.text.includes(`SIMULATION_REPLY_${request.requestId}:`);
+const replied = (f, id, request, label) =>
+  waitFor(async () => (await f.timeline(id)).some(repliesTo(request)), label, STEP_MS, f.waits);
 
 export const scenarios = [
   {
@@ -559,8 +561,7 @@ export const scenarios = [
         return (await f.row(id)).status === 'busy';
       }, 'settled compaction and busy overlapping input', STEP_MS, f.waits);
       user.release();
-      await waitFor(async () => (await f.timeline(id)).some(row => row.item.type === 'assistant_message' &&
-        row.item.text.includes(`SIMULATION_REPLY_${user.requestId}`)), 'the user\'s own assistant reply', STEP_MS, f.waits);
+      await replied(f, id, user, 'the user\'s own assistant reply');
       const fresh = await scheduled(f, id);
       assert.notEqual(fresh.revision, row.revision);
       const settled = (await f.rpc('operation', { operationId: operation.operationId })).operation;
@@ -684,6 +685,52 @@ export const scenarios = [
       assert.equal(evidence.compactionRequest, 'answered', JSON.stringify(evidence));
       await f.rpc('toggle', { agentId: id, enabled: false });
       return evidence;
+    },
+  },
+  {
+    name: "Paseo queues another agent's message unheld during a turn and delivers it afterwards",
+    capability: messageQueue,
+    async run({ fixture: f, model }, { evidence }) {
+      const id = await f.agent(), source = await f.agent();
+      const queue = f.agentQueue(id);
+      // COMPAT(agentQueue): added in Paseo v0.19.0; remove once the minimum is 0.19.0 or later.
+      if (!queue) return { skipped: 'host has no message queue to read' };
+      for (const agentId of [id, source]) await f.rpc('toggle', { agentId, enabled: false });
+      const run = randomUUID();
+      const anchor = `QUEUE_ANCHOR ${run}: reply without tools.`, followUp = `QUEUE_FOLLOW_UP ${run}: reply without tools.`;
+      const carries = (hold, text) => model.requests.find(request => request.id === hold.requestId).texts.some(sent => sent.includes(text));
+      // Paseo keeps the queue for as long as a turn runs, so the held turn, not a timer, decides when the message leaves it.
+      const first = model.holdNext();
+      let second;
+      try {
+        await f.send(id, anchor);
+        await waitFor(() => first.requestId, 'the anchor turn reaches the model', STEP_MS, f.waits);
+        assert(carries(first, anchor), 'the held request is the anchor turn');
+        await f.send(id, followUp, { sourceAgentId: source, activeTurnBehavior: 'queue' });
+        const { items } = await queue.list();
+        const waiting = items.filter(item => item.text.includes(followUp));
+        evidence({ target: id, source, waiting, firstRequest: first.requestId });
+        assert.equal(waiting.length, 1, JSON.stringify(items));
+        const [{ id: message, held, state, sender }] = waiting;
+        assert(typeof message === 'string' && message.length > 0, 'the queued message has an ID');
+        assert.deepEqual({ held, state, kind: sender.kind, agentId: sender.agentId },
+          { held: false, state: 'queued', kind: 'agent_message', agentId: source });
+        second = model.holdNext();
+        first.release();
+        await waitFor(() => second.requestId, 'the queued message reaches the model', STEP_MS, f.waits);
+        evidence({ target: id, source, waiting, firstRequest: first.requestId, secondRequest: second.requestId });
+        assert.notEqual(second.requestId, first.requestId);
+        assert(carries(second, followUp), 'the next request carries the queued message');
+        second.release();
+        await replied(f, id, second, 'the queued message is answered');
+        // An anchor turn the message had cut off would leave no reply of its own.
+        const rows = await f.timeline(id);
+        const anchorReply = rows.findIndex(repliesTo(first));
+        assert(anchorReply >= 0 && anchorReply < rows.findIndex(repliesTo(second)), 'the anchor turn is answered first');
+      } finally {
+        first.release();
+        second?.release();
+      }
     },
   },
   {

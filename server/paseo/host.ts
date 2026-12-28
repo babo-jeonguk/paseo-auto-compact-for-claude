@@ -56,6 +56,8 @@ export type GatewayAgentHandle = {
     refetch(options?: { limit?: number }): Promise<GatewayTimelinePage>;
     subscribe(handler: (event: GatewayTimelineEvent) => void): GatewayTimelineSubscription;
   };
+  // Not in the SDK's 0.16.2 handle.
+  readonly queue?: { list(): Promise<{ readonly items: readonly { readonly held: boolean }[] }> };
 };
 
 // The Paseo API the gateway and the entry call. The compile-time proof below

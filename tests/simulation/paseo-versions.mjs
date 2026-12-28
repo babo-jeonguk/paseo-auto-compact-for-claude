@@ -27,6 +27,7 @@ export function stablePaseoVersions() {
 
 export const timelineRewind = 'timeline rewind';
 export const providerSwitching = 'provider switching';
+export const messageQueue = 'message queue';
 const REQUIRED_SINCE = '0.19.0';
 
 export const isExactStableVersion = version => /^\d+\.\d+\.\d+$/.test(version);
@@ -35,5 +36,5 @@ export const compareStableVersions = new Intl.Collator('en', { numeric: true }).
 // These follow from the version, so a new pin needs no entry here.
 export function requiredPaseoChecks(version) {
   return new Set(isExactStableVersion(version) && compareStableVersions(version, REQUIRED_SINCE) >= 0
-    ? [timelineRewind, providerSwitching] : []);
+    ? [timelineRewind, providerSwitching, messageQueue] : []);
 }

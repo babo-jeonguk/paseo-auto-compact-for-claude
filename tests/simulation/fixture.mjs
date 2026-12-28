@@ -165,6 +165,7 @@ export async function startFixture({ scope, root, install, cliPackage, appVersio
   const requireTools = createRequire(cliPackage);
   const cliRoot = dirname(cliPackage);
   const { DaemonClient } = await import(pathToFileURL(requireTools.resolve('@getpaseo/client/internal/daemon-client')));
+  const { createPaseoApi } = await import(pathToFileURL(requireTools.resolve('@getpaseo/client')));
   const { readLocalCredentialForTarget } = await import(pathToFileURL(requireTools.resolve('@getpaseo/server/daemon-control')));
   const { WebSocket } = requireTools('ws');
   const home = join(root, 'paseo'), user = join(root, 'user'), claude = join(root, 'claude');
@@ -416,6 +417,9 @@ export async function startFixture({ scope, root, install, cliPackage, appVersio
     },
     async timeline(id) { return (await client.fetchAgentTimeline(id, { limit: 200 })).entries; },
     async refresh(id) { return (await client.fetchAgent(id)).agent; },
+    // The conversation's message queue on the SDK handle Paseo gives the plugin;
+    // undefined on a host without one.
+    agentQueue: id => createPaseoApi(client).agents.ref(id).queue,
     // The conversation's current ledger, whole: a torn read is read again.
     ledger(id) {
       return waitFor(disk.observerFiles(id).currentLedgerOnce, `the whole ledger of ${id}`, TORN_MS,

@@ -29,14 +29,14 @@ Paseo 0.16.2 reopens the session on resume. From 0.17, an unchanged observer alo
 
 Only a newly observed ordinary Claude reply can create a reservation. This includes a reply to a background notification. Installation, historical messages, compact commands and duplicate completion events cannot schedule the same activity again.
 
-The plugin checks the current session, activity, provider, settings, context size, cache window and idle state again before dispatch. All automation switches must allow the conversation. Context usage must be known and at least the configured threshold. Both Paseo and Claude must be idle, with no pending input, permission request or competing work.
+The plugin checks the current session, activity, provider, settings, context size, cache window and idle state again before dispatch. All automation switches must allow the conversation. Context usage must be known and at least the configured threshold. Both Paseo and Claude must be idle, with no [waiting input](#input-overlap), permission request or competing work.
 
 | Change before dispatch | Reservation |
 | --- | --- |
 | New activity, changed session or model, or lost eligibility | Invalidate the old schedule. |
 | Global, provider or conversation switch turned off | Hold the reservation. Re-enabling all applicable switches within the delivery window allows it to run. |
 | Threshold or delay changed | Reevaluate against the current policy. A change can block dispatch. |
-| Settings or activity temporarily unreadable | Preserve the reservation for rechecking. Missing information cannot establish a change or authorize a send. |
+| Settings, activity or Paseo’s message queue temporarily unreadable | Preserve the reservation for rechecking. Missing information cannot establish a change or authorize a send. |
 | Delivery window missed, including during sleep | Expire without replay. |
 
 Once sending starts, disabling automation may be too late. Even if the switch stops that attempt, automation never repeats the activity.
@@ -83,7 +83,9 @@ Skip and undo both return `reservation_changed` for a stale revision. **Undo ski
 
 ### Input overlap
 
-The idle check and send are not atomic. Input arriving between them can still be interrupted. Claude checks the request again before summarizing.
+On daemons with the queue interface (Paseo 0.19.0 and later), an individual conversation check treats any unheld queued message as waiting input, including one being handed over, regardless of sender. A held message, for example after Stop, does not count. If a required queue read fails, that check cannot authorize a send. Older daemons expose no queue to the plugin.
+
+The idle check and send are not atomic. A message sent directly to an idle conversation can bypass the queue, and input arriving after the check can still be interrupted. Claude checks the request again before summarizing.
 
 A main turn consumes input submitted before it starts. Notifications delivered into an active turn do not count as queued input. Prompts waiting for a later turn remain pending. Child turns and compact commands cannot consume them. An early Paseo completion event cannot override Claude’s activity.
 

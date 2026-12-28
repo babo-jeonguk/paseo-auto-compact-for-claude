@@ -1,7 +1,7 @@
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
-import type { GatewayPaseo } from "./host";
+import type { GatewayAgentHandle, GatewayPaseo } from "./host";
 import { createCommandView, pinnedCommand } from "./command-view";
-import { deadlineOf, Refusal, readable, targetOf, unchanged, type AttemptEvidence, type CompactOutcome, type Gateway, type Observation, type ObserverReading, type DispatchGuard,
+import { deadlineOf, Refusal, readable, targetOf, unchanged, unusableObserver, type AttemptEvidence, type CompactOutcome, type Gateway, type Observation, type ObserverReading, type DispatchGuard,
   type ExecutionContext, type LeftoverDecision, type StoredOperation } from "../state/model";
 import type { createObserver } from "../observer/observer";
 import { capped, CLEANUP_TIMEOUT_MS, host, INSPECT_TIMEOUT_MS, LIVE_OBSERVATION_MS, local, LocalTimeout,
@@ -129,15 +129,14 @@ export function createGateway(options: {
     // Only facts of the session the host names describe this conversation.
     const matched = live?.session === agent.persistence?.sessionId ? live : undefined;
     const permission = agent.pendingPermissions.length > 0 || agent.attentionReason === 'permission';
-    const inputIdleSince = agent.status === 'idle' && !agent.activeTurn && !permission
-      ? matched?.inputOnlySince ?? null : null;
+    const hostIdle = agent.status === 'idle' && !agent.activeTurn && !permission;
+    const inputIdleSince = hostIdle ? matched?.inputOnlySince ?? null : null;
     return {
       agentId: agent.id, title: agent.title, workspace: agent.cwd, provider: agent.provider,
       revision: agent.lastUserMessageAt,
       tokens: typeof tokens === "number" && Number.isFinite(tokens) && tokens >= 0 ? tokens : null,
       eligible,
-      idle: agent.status === "idle" && !agent.activeTurn && agent.pendingPermissions.length === 0 &&
-        agent.attentionReason !== "permission" && !matched?.working,
+      idle: hostIdle && !matched?.working,
       busyReason: permission ? 'permission' : matched?.hasInput ? 'input' : 'reply',
       inputIdleSince,
       sessionId: agent.persistence?.sessionId ?? null,
@@ -147,6 +146,10 @@ export function createGateway(options: {
       ...(live && staleLaunch(agent.id, live.launch) ? { resumeRequired: true } : {}),
       ...(reading ? { observer: reading } : {}),
     };
+  }
+  async function observed(ref: GatewayAgentHandle, at: (step: Step) => void): Promise<Observation | null> {
+    const current = await answered(ref.refresh());
+    return current ? observation(current.agent, undefined, at) : null;
   }
   const gateway: Required<Gateway> = {
     async list(observe) {
@@ -158,6 +161,8 @@ export function createGateway(options: {
         // Observations run while later pages are listed. The caller handles
         // each one from the moment it is handed over (the Gateway.list contract).
         // The listing read the configuration, so each row starts at the observer.
+        // Listing can record a countdown, not authorize a send. Reading each queue
+        // here would make one unavailable queue fail the whole Settings list.
         for (const { agent } of page.entries) {
           observe(agent.id, staged(local("observer"), async at =>
             observation(agent, config.providers, at)));
@@ -166,8 +171,16 @@ export function createGateway(options: {
       } while (cursor);
     },
     refresh: id => staged(host("agent"), async at => {
-      const current = await answered(requireApi().agents.ref(id).refresh());
-      return current ? observation(current.agent, undefined, at) : null;
+      const ref = requireApi().agents.ref(id);
+      const current = await observed(ref, at);
+      if (!current?.eligible || !current.idle || unusableObserver(current.observer)) return current;
+      // COMPAT(agentQueue): added in Paseo v0.19.0; remove once the minimum is 0.19.0 or later.
+      // Also require GatewayAgentHandle.queue; retire the messageQueue simulation skip and its
+      // version-policy expectation; update the Input overlap guidance and its README link.
+      if (!ref.queue) return current;
+      at(host("queue"));
+      const { items } = await answered(ref.queue.list());
+      return items.some(item => !item.held) ? { ...current, idle: false, busyReason: "input" } : current;
     }),
     automatic: (expected: Observation, guard: DispatchGuard | undefined, execution: ExecutionContext) =>
       compact(expected.agentId, expected, true, guard, execution),
@@ -366,6 +379,7 @@ export function createGateway(options: {
       const beforeSend = "Reservation cancelled or session changed before send";
       if (!current) throw new Refusal(beforeSend, "session_unavailable");
       if (!current.idle) throw new Refusal(beforeSend, "session_busy");
+      if (!current.eligible) throw new Refusal(beforeSend, "session_ineligible");
       if (!unchanged({ revision: before.revision, target: targetOf(before) }, current))
         throw new Refusal(beforeSend, "session_changed");
       if (guard && !await waitWindow(guard.allowed(), Math.min(INSPECT_TIMEOUT_MS, remaining()), timers,
@@ -430,9 +444,10 @@ export function createGateway(options: {
         if (!proved.epoch && native?.status === "unknown") return native;
         if (proved.boundary && native?.status === "completed") {
           const at = proved.epoch;
-          // An observer fault in this check says nothing about the session, but
-          // it is still the attempt's fault, and the wait must not hide it.
-          const refreshed = mapped(gateway.refresh(agentId), observation => {
+          // Completion needs the session and observer faults, not permission to
+          // send another command.
+          const recheck = staged(host("agent"), async at => observed(requireApi().agents.ref(agentId), at));
+          const refreshed = mapped(recheck, observation => {
             const reading = observation?.observer;
             if (reading?.kind === "fault") execution.fault(reading.error);
             return observation;

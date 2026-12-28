@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
 import { cleanupScope, type CleanupScope } from "../support/scope";
-import { hostAgent, paseoHome, paseoHost, pluginHost, startEntry } from "../support/plugin-host";
+import { emptyQueue, hostAgent, paseoHome, paseoHost, pluginHost, startEntry } from "../support/plugin-host";
 import { testClock } from "../support/test-clock";
 import { testReporter } from "../support/report";
 import { changes } from "../support/changes";
@@ -55,7 +55,7 @@ async function entryFixture(scope: CleanupScope, prefix: string) {
     config: { get: async () => ({ config: { providers: {} } }) },
     agents: {
       list: async () => { listings++; signal.changed(); return { entries: [], pageInfo: { hasMore: false } }; },
-      ref: (id) => ({ refresh: async () => { reads.push(id); signal.changed(); return hostAgent(home); } }),
+      ref: (id) => ({ refresh: async () => { reads.push(id); signal.changed(); return hostAgent(home); }, queue: emptyQueue }),
     },
   });
   // The test stops the plugin itself; the scope stops it only if the test

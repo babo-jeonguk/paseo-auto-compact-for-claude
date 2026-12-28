@@ -8,7 +8,7 @@ export abstract class DeadlineExceeded extends Error {
 // The part of a work a wait was waiting on, named by the work itself: a call to
 // the Paseo host, or something this plugin's own process does with its files
 // and queues. The list is closed, so a new wait names its part here.
-export type HostStep = "agent" | "config" | "list" | "subscription" | "history" | "send";
+export type HostStep = "agent" | "config" | "queue" | "list" | "subscription" | "history" | "send";
 export type LocalStep = "settings" | "state" | "observer" | "turn" | "preparation" | "marker" | "receipt" | "result";
 export type Step = { on: "host"; step: HostStep } | { on: "local"; step: LocalStep };
 export const host = (step: HostStep): Step => ({ on: "host", step });

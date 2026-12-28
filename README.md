@@ -56,7 +56,7 @@ Open the pill beside the message box to manage the current conversation, even be
 - **Auto compact this conversation** — Turn automatic compaction on or off for this conversation without affecting others. Turning it off pauses an active countdown. If you turn it back on soon enough, the original schedule can resume.
 - **Skip this time** — Cancel the current countdown without turning off automatic compaction. A new countdown can start after Claude’s next reply.
 - **Undo skip** — Restore the original scheduled time if you change your mind. Do this before the countdown would have ended, while the conversation is still idle and the delay is unchanged.
-- **Compact now** — Manually compact the conversation, even when automatic compaction is disabled or the token threshold hasn’t been reached. Wait for any ongoing work to finish first, then confirm when prompted.
+- **Compact now** — Manually compact the conversation, even when automatic compaction is disabled or the token threshold hasn’t been reached. Wait for ongoing work to finish, then confirm when prompted. On hosts with a [message queue](docs/runtime.md#input-overlap), wait for unheld messages too.
 
 If the countdown is about to end and you want to keep chatting, select **Skip this time** and wait for confirmation before sending your message.
 

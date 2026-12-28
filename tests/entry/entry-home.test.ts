@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { access } from "node:fs/promises";
 import { delimiter, isAbsolute, join, relative } from "node:path";
 import { cleanupScope, type CleanupScope } from "../support/scope";
-import { hostAgent, paseoHome, paseoHost, pluginHost, startEntry, userHome } from "../support/plugin-host";
+import { emptyQueue, hostAgent, paseoHome, paseoHost, pluginHost, startEntry, userHome } from "../support/plugin-host";
 import { testReporter } from "../support/report";
 import { claudeOpenRequest } from "../support/open-request";
 import { present } from "../support/present";
@@ -18,7 +18,7 @@ async function stateAndObserver(scope: CleanupScope, cwd: string) {
   startEntry(scope, host.server, { log: testReporter(scope).log });
   const paseo = paseoHost({
     config: { get: async () => ({ config: { providers: {} } }) },
-    agents: { ref: () => ({ refresh: async () => hostAgent(cwd) }) },
+    agents: { ref: () => ({ refresh: async () => hostAgent(cwd), queue: emptyQueue }) },
   });
   await host.handler(toggleRpc)({ agentId: "a", enabled: false }, { paseo });
   const opened = await host.hook("agent.open.before")({ request: claudeOpenRequest(cwd) }, { paseo });
