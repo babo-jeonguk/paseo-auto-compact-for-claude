@@ -88,6 +88,9 @@ jobs:
         if: matrix.suite == 'Android'
         shell: bash
         run: |
+          # The Android emulator links libpulse even when launched with -no-audio.
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpulse0
           sudo chown "$(id -u)" /dev/kvm
           test -w /dev/kvm
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platform-tools' 'emulator' 'system-images;android-34;google_atd;x86_64'
