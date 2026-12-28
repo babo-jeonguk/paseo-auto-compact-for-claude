@@ -379,6 +379,7 @@ export function createGateway(options: {
       const beforeSend = "Reservation cancelled or session changed before send";
       if (!current) throw new Refusal(beforeSend, "session_unavailable");
       if (!current.idle) throw new Refusal(beforeSend, "session_busy");
+      if (!current.eligible) throw new Refusal(beforeSend, "session_ineligible");
       if (!unchanged({ revision: before.revision, target: targetOf(before) }, current))
         throw new Refusal(beforeSend, "session_changed");
       if (guard && !await waitWindow(guard.allowed(), Math.min(INSPECT_TIMEOUT_MS, remaining()), timers,
