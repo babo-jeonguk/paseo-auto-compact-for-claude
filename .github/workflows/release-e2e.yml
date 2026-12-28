@@ -4,8 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       from:
-        description: Previous plugin release tag
-        required: true
+        description: Expected previous plugin release tag (optional)
         type: string
       to:
         description: Full candidate SHA at the head of the selected branch
@@ -15,7 +14,10 @@ on:
     paths:
       - .github/workflows/release-e2e.yml
       - tests/e2e/**
-      - tests/simulation/browser*.mjs
+      - tests/simulation/**
+      - tests/support/**
+      - package.json
+      - package-lock.json
 
 permissions:
   contents: read
@@ -56,7 +58,8 @@ jobs:
           OLDEST: ${{ matrix.suite == 'Plugin upgrade — oldest' }}
         run: |
           test "$(git rev-parse HEAD)" = "$TO"
-          from=$(git describe --tags --abbrev=0 --match 'v[0-9]*')
+          from=$(git tag --merged HEAD^ --sort=-version:refname | grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$' | sed -n '1p')
+          test -n "$from"
           test "${PREVIOUS:-$from}" = "$from"
           echo "FROM=$from" >> "$GITHUB_ENV"
           node --input-type=module <<'JS' >> "$GITHUB_ENV"
@@ -69,7 +72,7 @@ jobs:
       - run: npm ci --prefix tests/simulation --ignore-scripts --no-audit --no-fund
       - name: Prepare reports
         run: |
-          mkdir -p test-results
+          mkdir test-results
           echo "Plugin $FROM -> $TO on Paseo $PASEO" | tee test-results/target.txt
       - name: Install, upgrade, roll back and upgrade again
         if: startsWith(matrix.suite, 'Plugin upgrade')
@@ -93,20 +96,38 @@ jobs:
           sudo apt-get install -y --no-install-recommends libpulse0
           sudo chown "$(id -u)" /dev/kvm
           test -w /dev/kvm
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platform-tools' 'emulator' 'system-images;android-34;google_atd;x86_64'
+          image='system-images;android-34;google_atd;x86_64'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platform-tools' 'emulator' "$image"
           curl -fsSL --retry 3 "https://github.com/getpaseo/paseo/releases/download/v$PASEO/paseo-v$PASEO-android.apk" -o "$RUNNER_TEMP/paseo.apk"
           npm run test:e2e:android -- --paseo "$PASEO" --to "$TO" --apk "$RUNNER_TEMP/paseo.apk" \
-            --expect-plugin-approval required 2>&1 | tee test-results/run.log
+            --system-image "$image" --expect-plugin-approval required 2>&1 | tee test-results/run.log
       - name: Run the web app in Chrome
         if: matrix.suite == 'Web'
         shell: bash
         run: |
           node --no-maglev tests/simulation/browser.mjs --paseo "$PASEO" --browser /usr/bin/google-chrome \
             --playwright tests/simulation/node_modules/playwright-core/index.mjs 2>&1 | tee test-results/run.log
-      - name: Require test evidence
+      - name: Verify the suite and target in the report
+        env:
+          SUITE: ${{ matrix.suite }}
         run: |
-          test -n "$(find test-results -name report.json -size +0c -print -quit)"
-          test -n "$(find test-results -name junit.xml -size +0c -print -quit)"
+          case "$SUITE" in
+            'Plugin upgrade — oldest'|'Plugin upgrade — newest') name=e2e ;;
+            Desktop) name=desktop ;;
+            Android) name=android ;;
+            Web) name=browser ;;
+            *) exit 1 ;;
+          esac
+          mapfile -t reports < <(find test-results -name report.json)
+          test "${#reports[@]}" = 1
+          test -s "$(dirname "${reports[0]}")/junit.xml"
+          jq -e --arg name "$name" '
+            .name == $name and .result == "passed" and
+            any(.checks[]; .result == "passed") and
+            (if $name == "browser" then .version == env.PASEO
+             else .paseo == env.PASEO and .to == env.TO and
+               ($name != "e2e" or .from == env.FROM)
+             end)' "${reports[0]}"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

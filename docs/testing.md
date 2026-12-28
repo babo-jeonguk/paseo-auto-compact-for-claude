@@ -85,7 +85,7 @@ These runs cannot establish actual cache retention, usage savings, summary quali
 
 ## Focused integration checks
 
-Pull request CI does not run these diagnostics. The [weekly run](#ci) covers them on Linux with the oldest and newest stable pins, except the optional browser validation, which runs by hand.
+The Check workflow runs restart and lifecycle diagnostics weekly on Linux with the oldest and newest stable pins. [Release E2E](../tests/e2e/README.md#release-e2e) runs browser validation on release candidates and qualifying pull requests.
 
 ### Restart and browser reconnect checks
 
@@ -98,7 +98,7 @@ node --no-maglev tests/simulation/restart-reconnect.mjs \
 
 This suite’s interruption and recovery checks require Linux, including `--suite graceful-recovery` for resuming an ordinary turn after an orderly stop. On other platforms, select `--suite browser` or `--suite hooks`. Report forced termination as unverified unless a Linux run exercised it.
 
-### Optional browser validation
+### Browser validation
 
 Check the packaged web client’s controls and result recovery in Chromium. Supply both browser dependencies.
 
