@@ -91,7 +91,8 @@ export function sdkPins({ packages, aliases, devDependencies }) {
 
 // The Check workflow's lanes: every stable pin on Linux and Windows, and the
 // newest on macOS too, since GitHub often has no macOS runner for a job per
-// version. `files` are the names in tests/ci/sdk-locks/, which holds patches only.
+// version. The `newest` lanes also run what no SDK version changes.
+// `files` are the names in tests/ci/sdk-locks/, which holds patches only.
 export function lanes(pins, files) {
   const needed = new Set(pins.newer.map(version => version + PATCH));
   const present = new Set(files);
@@ -100,7 +101,7 @@ export function lanes(pins, files) {
       ? 'is of no tested version: run npm run sdk-locks:generate' : 'is no SDK lock: move it elsewhere' }))];
   if (problems.length) throw new LanesDisagree(problems);
   const newest = [...pins.versions].sort(compareStableVersions).at(-1);
-  const lane = (os, version) => ({ os, 'paseo-sdk': version, patch: version === pins.minimum ? '' : `${LOCKS}/${version}${PATCH}` });
+  const lane = (os, version) => ({ os, 'paseo-sdk': version, newest: version === newest, patch: version === pins.minimum ? '' : `${LOCKS}/${version}${PATCH}` });
   return [...pins.versions.flatMap(version => [lane('ubuntu-latest', version), lane('windows-latest', version)]),
     lane('macos-latest', newest)];
 }
