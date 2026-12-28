@@ -464,6 +464,26 @@ test('just before sending, each reason the attempt must not send is its own refu
     assert.deepEqual(host.starts('dispatch'), [], `${name}: no marker`);
     assert.equal(host.sendCount(), 0);
   }
+  // Neither the observer nor the queue is read for a conversation that became ineligible, and one
+  // without an ordinary reply names no activity whose loss would show as a change.
+  {
+    const native = observer(null), { read } = native;
+    native.read = async id => {
+      const current = await read(id);
+      return current.kind === 'live' ? { ...current, facts: { ...current.facts, activityKey: null } } : current;
+    };
+    const host = fixture(scope, [], undefined, false, [], { observer: native });
+    const ready = gate(scope), { subscribe } = host.ref.timeline;
+    host.ref.timeline.subscribe = listener => Object.assign(subscribe(listener), { ready: ready.pass() });
+    const attempt = host.gateway.compact('a');
+    await ready.reached;
+    host.setAgent({ background: true });
+    host.ref.queue.list = async () => ({ items: [{ held: false, state: 'queued' }] });
+    ready.release();
+    await assert.rejects(host.clock.finish(attempt, 40), refusedWith('session_ineligible'));
+    assert.deepEqual(host.starts('dispatch'), [], 'ineligible while preparing: no marker');
+    assert.equal(host.sendCount(), 0);
+  }
   const host = fixture(scope, [], undefined, false, [], { observer: observer(null) });
   const seen = await host.gateway.refresh('a').result;
   assert.ok(seen && host.gateway.automatic, 'an automatic attempt can start');
