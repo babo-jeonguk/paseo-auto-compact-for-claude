@@ -21,7 +21,7 @@ Verification
 | Manifest, entry points, bundled code, `tsconfig.json` or Paseo pins | Run [bundle compatibility](#bundle-compatibility). |
 | UI or observer behavior | [Reload the checkout](development.md#local-installation) and exercise the affected screen. |
 | Pull request | Apply the [CI criteria](#ci). For Paseo or Claude interactions, inspect the native simulation logs for each version. |
-| Release | Require all five [Release E2E jobs](../tests/e2e/README.md#release-e2e) on the candidate as well as Check. |
+| Release | Require Check and all [Release E2E jobs](../tests/e2e/README.md#release-e2e) to pass on the same candidate. |
 | Paseo upgrade | Run [install, desktop and Android E2E](#install-and-upgrade-e2e) in addition to CI. |
 
 ## Fast feedback and isolated runs
