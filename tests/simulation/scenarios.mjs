@@ -97,8 +97,10 @@ const AGENT_MESSAGE_BATCH_WAIT_MS = 2 * SECOND_MS + 750;
 // expire.
 const LEFT_PREPARED_AGO_MS = 10 * MINUTE_MS;
 const LEFT_EXPIRED_AGO_MS = 5 * MINUTE_MS;
-const replied = (f, id, request, label) => waitFor(async () => (await f.timeline(id)).some(row =>
-  row.item.type === 'assistant_message' && row.item.text.includes(`SIMULATION_REPLY_${request.requestId}:`)), label, STEP_MS, f.waits);
+const repliesTo = request => row =>
+  row.item.type === 'assistant_message' && row.item.text.includes(`SIMULATION_REPLY_${request.requestId}:`);
+const replied = (f, id, request, label) =>
+  waitFor(async () => (await f.timeline(id)).some(repliesTo(request)), label, STEP_MS, f.waits);
 
 export const scenarios = [
   {
@@ -559,8 +561,7 @@ export const scenarios = [
         return (await f.row(id)).status === 'busy';
       }, 'settled compaction and busy overlapping input', STEP_MS, f.waits);
       user.release();
-      await waitFor(async () => (await f.timeline(id)).some(row => row.item.type === 'assistant_message' &&
-        row.item.text.includes(`SIMULATION_REPLY_${user.requestId}`)), 'the user\'s own assistant reply', STEP_MS, f.waits);
+      await replied(f, id, user, 'the user\'s own assistant reply');
       const fresh = await scheduled(f, id);
       assert.notEqual(fresh.revision, row.revision);
       const settled = (await f.rpc('operation', { operationId: operation.operationId })).operation;
@@ -722,6 +723,10 @@ export const scenarios = [
         assert(carries(second, followUp), 'the next request carries the queued message');
         second.release();
         await replied(f, id, second, 'the queued message is answered');
+        // An anchor turn the message had cut off would leave no reply of its own.
+        const rows = await f.timeline(id);
+        const anchorReply = rows.findIndex(repliesTo(first));
+        assert(anchorReply >= 0 && anchorReply < rows.findIndex(repliesTo(second)), 'the anchor turn is answered first');
       } finally {
         first.release();
         second?.release();
