@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { access, mkdir, readFile, writeFile, readdir } from 'node:fs/promises';
+import { access, glob, mkdir, readFile, writeFile, readdir } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runChecks } from './checks.mjs';
@@ -91,6 +91,15 @@ async function deliveredRequests(id) {
     if (row.agentId === id) rows.push({ file, ...row });
   }
   return rows;
+}
+// What Claude has saved of a session so far. The observer's ledger names the
+// file only later in the first turn, so it is found by the session's ID.
+async function savedConversation(sessionId) {
+  assert(sessionId, 'the session is known');
+  const saved = [];
+  for await (const path of glob(`projects/*/${sessionId}.jsonl`, { cwd: fixture.claude }))
+    saved.push(await readFile(join(fixture.claude, path), 'utf8'));
+  return saved.join('');
 }
 const checks = [];
 if (run('hooks')) checks.push({ name: 'the beta host supplies addHook directly to an installed plugin', async run({ temp }) {
@@ -223,6 +232,10 @@ if (run('recovery')) checks.push({ name: `ordinary running work is automatically
     await waitFor(() => gate.requestId, 'ordinary model request is in flight', STEP_MS, fixture.waits);
     const before = await fixture.refresh(id); assert.equal(before.status, 'running');
     const old = await fixture.ledger(id), requests = model.count;
+    // Claude saves a new conversation after it sends the first request. Killed
+    // before that, it leaves nothing for the restarted daemon to resume.
+    await waitFor(async () => (await savedConversation(before.persistence.sessionId)).includes('ORDINARY_INTERRUPTED'),
+      'Claude saves the conversation', STEP_MS, fixture.waits);
     const diagnostics = { before, storedBefore: await storedAgent(id) };
     evidence(diagnostics);
     await fixture.restart({ abrupt: suite !== 'graceful-recovery', graceful: suite === 'graceful-recovery',
