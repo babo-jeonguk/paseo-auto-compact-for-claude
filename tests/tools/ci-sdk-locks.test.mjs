@@ -81,11 +81,13 @@ test('the lanes run every stable version on Linux and Windows and only the newes
 });
 
 test('the weekly profile runs the same lanes and marks Linux with the oldest and newest version', () => {
-  const files = ['0.10.1.patch', '0.16.2.patch'];
-  const weekly = lanes(pins, files, 'weekly');
-  assert.deepEqual(weekly.map(lane => ({ ...lane, weekly: false })), lanes(pins, files, 'pr'));
+  // The root SDK is neither end, and the versions are listed out of order.
+  const found = { versions: ['0.16.2', '0.9.0', '0.10.1'], minimum: '0.10.1', newer: ['0.16.2', '0.9.0'] };
+  const files = ['0.9.0.patch', '0.16.2.patch'];
+  const weekly = lanes(found, files, 'weekly');
+  assert.deepEqual(weekly.map(lane => ({ ...lane, weekly: false })), lanes(found, files, 'pr'));
   assert.deepEqual(weekly.filter(lane => lane.weekly).map(lane => [lane.os, lane['paseo-sdk']]),
-    [['ubuntu-latest', '0.9.0'], ['ubuntu-latest', '0.16.2']]);
+    [['ubuntu-latest', '0.16.2'], ['ubuntu-latest', '0.9.0']]);
 });
 
 // The items an error's problems name, in order.

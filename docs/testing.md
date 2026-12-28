@@ -84,7 +84,7 @@ These runs cannot establish actual cache retention, usage savings, summary quali
 
 ## Focused integration checks
 
-Pull request CI does not run these diagnostics. The [weekly run](#ci) covers them on Linux with the oldest and newest stable pins.
+Pull request CI does not run these diagnostics. The [weekly run](#ci) covers them on Linux with the oldest and newest stable pins, except the optional browser validation, which runs by hand.
 
 ### Restart and browser reconnect checks
 

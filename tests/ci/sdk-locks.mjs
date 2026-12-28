@@ -103,9 +103,10 @@ export function lanes(pins, files, profile) {
     ...difference(present, needed).map(item => ({ file: LOCKS, item, wrong: isLock(item)
       ? 'is of no tested version: run npm run sdk-locks:generate' : 'is no SDK lock: move it elsewhere' }))];
   if (problems.length) throw new LanesDisagree(problems);
-  const newest = [...pins.versions].sort(compareStableVersions).at(-1);
+  const sorted = [...pins.versions].sort(compareStableVersions);
+  const oldest = sorted[0], newest = sorted.at(-1);
   const lane = (os, platform, version) => ({ os, platform, 'paseo-sdk': version, newest: version === newest,
-    weekly: profile === 'weekly' && platform === 'linux' && [pins.minimum, newest].includes(version), patch: version === pins.minimum ? '' : `${LOCKS}/${version}${PATCH}` });
+    weekly: profile === 'weekly' && platform === 'linux' && [oldest, newest].includes(version), patch: version === pins.minimum ? '' : `${LOCKS}/${version}${PATCH}` });
   return [...pins.versions.flatMap(version => [lane('ubuntu-latest', 'linux', version), lane('windows-latest', 'win32', version)]),
     lane('macos-latest', 'darwin', newest)];
 }
