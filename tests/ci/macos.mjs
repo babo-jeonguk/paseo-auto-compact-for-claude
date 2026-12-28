@@ -146,7 +146,7 @@ async function attemptJobs(api, id, attempt) {
 // The gate's decision when its required jobs already decide it; otherwise the
 // run evidence has to be read.
 function gateWithoutEvidence(needs, attempt) {
-  if (needs.plan !== 'success' || needs.bundle !== 'success' || needs.simulation !== 'success') return 'fail';
+  if (needs.plan !== 'success') return 'fail';
   if (needs.check === 'success') return 'pass';
   if (!(attempt >= 2) || !['failure', 'cancelled', 'abandoned'].includes(needs.check)) return 'fail';
 }
@@ -236,7 +236,7 @@ export async function runCommand(mode, env, api, log, summary) {
   }
   if (mode === 'gate') {
     const verdict = await gate(api, Number(env.GITHUB_RUN_ID), Number(env.GITHUB_RUN_ATTEMPT), {
-      plan: env.PLAN, check: env.CHECK, simulation: env.SIMULATION, bundle: env.BUNDLE,
+      plan: env.PLAN, check: env.CHECK,
     });
     log(`Check gate: ${verdict}`);
     if (verdict === 'fail') return 1;

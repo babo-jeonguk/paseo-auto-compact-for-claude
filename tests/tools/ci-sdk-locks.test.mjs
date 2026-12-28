@@ -69,7 +69,8 @@ test('a patch made for another minimum SDK is refused and changes nothing', asyn
 const pins = { versions: ['0.9.0', '0.10.1', '0.16.2'], minimum: '0.9.0', newer: ['0.10.1', '0.16.2'] };
 
 test('the lanes run every stable version on Linux and Windows and only the newest on macOS', () => {
-  const lane = (os, version, patch) => ({ os, 'paseo-sdk': version, newest: version === '0.16.2', patch });
+  const platforms = { 'ubuntu-latest': 'linux', 'windows-latest': 'win32', 'macos-latest': 'darwin' };
+  const lane = (os, version, patch) => ({ os, platform: platforms[os], 'paseo-sdk': version, newest: version === '0.16.2', patch });
   // The newest by number, wherever it is listed.
   assert.deepEqual(lanes({ ...pins, versions: ['0.9.0', '0.16.2', '0.10.1'] }, ['0.16.2.patch', '0.10.1.patch']), [
     lane('ubuntu-latest', '0.9.0', ''), lane('windows-latest', '0.9.0', ''),

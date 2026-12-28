@@ -5,7 +5,7 @@
 // `npm ci` once, so what it installs depends on the commit alone
 // (docs/testing.md "Updating pins").
 //
-//   matrix                          prints the Check workflow's lanes as job outputs
+//   matrix                          prints the Check workflow's lanes as a job output
 //   installed <version> <inventory> checks `npm query '*' --json` against the lock in place
 //   generate                        rewrites the patches from the root package files
 //
@@ -91,8 +91,8 @@ export function sdkPins({ packages, aliases, devDependencies }) {
 
 // The Check workflow's lanes: every stable pin on Linux and Windows, and the
 // newest on macOS too, since GitHub often has no macOS runner for a job per
-// version. The `newest` lanes also run what no SDK version changes.
-// `files` are the names in tests/ci/sdk-locks/, which holds patches only.
+// version. The `newest` lanes also run what no SDK version changes and build
+// the bundles of every pin. `files` are the names in tests/ci/sdk-locks/, which holds patches only.
 export function lanes(pins, files) {
   const needed = new Set(pins.newer.map(version => version + PATCH));
   const present = new Set(files);
@@ -101,9 +101,9 @@ export function lanes(pins, files) {
       ? 'is of no tested version: run npm run sdk-locks:generate' : 'is no SDK lock: move it elsewhere' }))];
   if (problems.length) throw new LanesDisagree(problems);
   const newest = [...pins.versions].sort(compareStableVersions).at(-1);
-  const lane = (os, version) => ({ os, 'paseo-sdk': version, newest: version === newest, patch: version === pins.minimum ? '' : `${LOCKS}/${version}${PATCH}` });
-  return [...pins.versions.flatMap(version => [lane('ubuntu-latest', version), lane('windows-latest', version)]),
-    lane('macos-latest', newest)];
+  const lane = (os, platform, version) => ({ os, platform, 'paseo-sdk': version, newest: version === newest, patch: version === pins.minimum ? '' : `${LOCKS}/${version}${PATCH}` });
+  return [...pins.versions.flatMap(version => [lane('ubuntu-latest', 'linux', version), lane('windows-latest', 'win32', version)]),
+    lane('macos-latest', 'darwin', newest)];
 }
 
 // Checks that every package npm installed is the locked one, that the packages
@@ -176,7 +176,6 @@ async function generate(root, npm) {
 const commands = {
   async matrix() {
     const pins = await readPins(plugin);
-    console.log(`versions=${JSON.stringify(pins.versions)}`);
     console.log(`checks=${JSON.stringify({ include: lanes(pins, await lockFiles(plugin)) })}`);
   },
   async installed(version, inventory) {
