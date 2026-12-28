@@ -5,7 +5,7 @@
 // `npm ci` once, so what it installs depends on the commit alone
 // (docs/testing.md "Updating pins").
 //
-//   matrix                          prints the Check workflow's lanes as a job output
+//   matrix <pr|weekly>              prints the Check workflow's lanes as a job output
 //   installed <version> <inventory> checks `npm query '*' --json` against the lock in place
 //   generate                        rewrites the patches from the root package files
 //
@@ -23,6 +23,7 @@ import { compareStableVersions, isExactStableVersion, paseoPackages, stableVersi
 const plugin = fileURLToPath(new URL('../..', import.meta.url));
 const LOCKS = 'tests/ci/sdk-locks';
 const PATCH = '.patch';
+const PROFILES = ['pr', 'weekly'];
 const INPUTS = ['package.json', 'package-lock.json'];
 export const SDK_PACKAGES = ['@getpaseo/client', '@getpaseo/plugin', '@getpaseo/protocol'];
 // The product, its tests and the SDK share these, so a lane has one copy of each.
@@ -92,8 +93,10 @@ export function sdkPins({ packages, aliases, devDependencies }) {
 // The Check workflow's lanes: every stable pin on Linux and Windows, and the
 // newest on macOS too, since GitHub often has no macOS runner for a job per
 // version. The `newest` lanes also run what no SDK version changes and build
-// the bundles of every pin. `files` are the names in tests/ci/sdk-locks/, which holds patches only.
-export function lanes(pins, files) {
+// the bundles of every pin. In the weekly profile the `weekly` lanes, Linux with
+// the oldest and newest pins, also run the suites a pull request does not.
+// `files` are the names in tests/ci/sdk-locks/, which holds patches only.
+export function lanes(pins, files, profile) {
   const needed = new Set(pins.newer.map(version => version + PATCH));
   const present = new Set(files);
   const problems = [...difference(needed, present).map(item => ({ file: LOCKS, item, wrong: 'is missing: run npm run sdk-locks:generate' })),
@@ -101,7 +104,8 @@ export function lanes(pins, files) {
       ? 'is of no tested version: run npm run sdk-locks:generate' : 'is no SDK lock: move it elsewhere' }))];
   if (problems.length) throw new LanesDisagree(problems);
   const newest = [...pins.versions].sort(compareStableVersions).at(-1);
-  const lane = (os, platform, version) => ({ os, platform, 'paseo-sdk': version, newest: version === newest, patch: version === pins.minimum ? '' : `${LOCKS}/${version}${PATCH}` });
+  const lane = (os, platform, version) => ({ os, platform, 'paseo-sdk': version, newest: version === newest,
+    weekly: profile === 'weekly' && platform === 'linux' && [pins.minimum, newest].includes(version), patch: version === pins.minimum ? '' : `${LOCKS}/${version}${PATCH}` });
   return [...pins.versions.flatMap(version => [lane('ubuntu-latest', 'linux', version), lane('windows-latest', 'win32', version)]),
     lane('macos-latest', 'darwin', newest)];
 }
@@ -174,9 +178,10 @@ async function generate(root, npm) {
 }
 
 const commands = {
-  async matrix() {
+  async matrix(profile) {
+    if (!PROFILES.includes(profile)) throw new RangeError(`Unknown profile: ${profile}`);
     const pins = await readPins(plugin);
-    console.log(`checks=${JSON.stringify({ include: lanes(pins, await lockFiles(plugin)) })}`);
+    console.log(`checks=${JSON.stringify({ include: lanes(pins, await lockFiles(plugin), profile) })}`);
   },
   async installed(version, inventory) {
     const found = checkInstalled(version, await readJson(join(plugin, 'package-lock.json')), await readJson(inventory));
@@ -188,7 +193,7 @@ const commands = {
     console.log((await generate(plugin, npm)).map(name => `${LOCKS}/${name}`).join('\n'));
   },
 };
-const USAGE = 'usage: node tests/ci/sdk-locks.mjs matrix | installed <version> <inventory.json> | generate';
+const USAGE = 'usage: node tests/ci/sdk-locks.mjs matrix <pr|weekly> | installed <version> <inventory.json> | generate';
 if (import.meta.main) {
   const [name, ...args] = process.argv.slice(2);
   if (!Object.hasOwn(commands, name ?? '') || args.length !== commands[name].length) {
