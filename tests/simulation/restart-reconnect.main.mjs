@@ -92,8 +92,8 @@ async function deliveredRequests(id) {
   }
   return rows;
 }
-// What Claude has saved of a session so far. The observer's ledger names the
-// file only later in the first turn, so it is found by the session's ID.
+// What Claude has saved of a session so far. The observer's ledger may not name
+// the file yet during the first turn, so it is found by the session's ID.
 async function savedConversation(sessionId) {
   assert(sessionId, 'the session is known');
   const saved = [];
@@ -232,8 +232,8 @@ if (run('recovery')) checks.push({ name: `ordinary running work is automatically
     await waitFor(() => gate.requestId, 'ordinary model request is in flight', STEP_MS, fixture.waits);
     const before = await fixture.refresh(id); assert.equal(before.status, 'running');
     const old = await fixture.ledger(id), requests = model.count;
-    // Claude saves a new conversation after it sends the first request. Killed
-    // before that, it leaves nothing for the restarted daemon to resume.
+    // The first request does not prove that Claude has saved the new conversation.
+    // Killed before it has, it leaves nothing for the restarted daemon to resume.
     await waitFor(async () => (await savedConversation(before.persistence.sessionId)).includes('ORDINARY_INTERRUPTED'),
       'Claude saves the conversation', STEP_MS, fixture.waits);
     const diagnostics = { before, storedBefore: await storedAgent(id) };

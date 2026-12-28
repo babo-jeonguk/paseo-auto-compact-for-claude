@@ -49,6 +49,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.checks) }}
     runs-on: ${{ matrix.os }}
+    # The weekly suites roughly double the longest job's time.
     timeout-minutes: ${{ matrix.weekly && 60 || 20 }}
     steps:
       - uses: actions/checkout@v7
