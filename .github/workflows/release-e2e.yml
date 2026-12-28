@@ -1,0 +1,140 @@
+name: Release E2E
+
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: Expected previous plugin release tag (optional)
+        type: string
+      to:
+        description: Full candidate SHA at the head of the selected branch
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - .github/workflows/release-e2e.yml
+      - tests/e2e/**
+      - tests/simulation/**
+      - tests/support/**
+      - package.json
+      - package-lock.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  e2e:
+    # The plugin installer fetches commits from this repository.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    name: ${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [Plugin upgrade — oldest, Plugin upgrade — newest, Desktop, Android, Web]
+    env:
+      TO: ${{ inputs.to || github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            tests/simulation/package-lock.json
+      - name: Verify the release pair and select stable Paseo versions
+        env:
+          PREVIOUS: ${{ inputs.from }}
+          OLDEST: ${{ matrix.suite == 'Plugin upgrade — oldest' }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$TO"
+          # PR events use a synthetic merge SHA even though these jobs check out the head.
+          echo "RELEASE_E2E_SHA=$TO" >> "$GITHUB_ENV"
+          from=$(git tag --merged HEAD^ --sort=-version:refname | grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$' | sed -n '1p')
+          test -n "$from"
+          test "${PREVIOUS:-$from}" = "$from"
+          echo "FROM=$from" >> "$GITHUB_ENV"
+          node --input-type=module <<'JS' >> "$GITHUB_ENV"
+          import { stablePaseoVersions, compareStableVersions } from './tests/simulation/paseo-versions.mjs';
+          const versions = stablePaseoVersions().sort(compareStableVersions);
+          if (!versions.length) throw new Error('No stable Paseo versions');
+          console.log('PASEO=' + versions.at(process.env.OLDEST === 'true' ? 0 : -1));
+          JS
+      - run: npm ci --ignore-scripts
+      - run: npm ci --prefix tests/simulation --ignore-scripts --no-audit --no-fund
+      - name: Prepare reports
+        run: |
+          mkdir test-results
+          echo "Plugin $FROM -> $TO on Paseo $PASEO" | tee test-results/target.txt
+      - name: Install, upgrade, roll back and upgrade again
+        if: startsWith(matrix.suite, 'Plugin upgrade')
+        run: |
+          npm run test:e2e -- --from "$FROM" --to "$TO" --paseo "$PASEO" --expect-platform linux 2>&1 | tee test-results/run.log
+        shell: bash
+      - name: Run the released desktop app
+        if: matrix.suite == 'Desktop'
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 "https://github.com/getpaseo/paseo/releases/download/v$PASEO/Paseo-$PASEO-x64.tar.gz" -o "$RUNNER_TEMP/desktop.tar.gz"
+          tar -xzf "$RUNNER_TEMP/desktop.tar.gz" -C "$RUNNER_TEMP"
+          xvfb-run -a -s '-screen 0 1440x900x24' npm run test:e2e:desktop -- \
+            --paseo "$PASEO" --to "$TO" --app "$RUNNER_TEMP/Paseo-$PASEO-x64" 2>&1 | tee test-results/run.log
+      - name: Run the released Android app in a fresh emulator
+        if: matrix.suite == 'Android'
+        shell: bash
+        run: |
+          # The Android emulator links libpulse even when launched with -no-audio.
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpulse0
+          sudo chown "$(id -u)" /dev/kvm
+          test -w /dev/kvm
+          image='system-images;android-34;google_atd;x86_64'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platform-tools' 'emulator' "$image"
+          curl -fsSL --retry 3 "https://github.com/getpaseo/paseo/releases/download/v$PASEO/paseo-v$PASEO-android.apk" -o "$RUNNER_TEMP/paseo.apk"
+          npm run test:e2e:android -- --paseo "$PASEO" --to "$TO" --apk "$RUNNER_TEMP/paseo.apk" \
+            --system-image "$image" --expect-plugin-approval required 2>&1 | tee test-results/run.log
+      - name: Run the web app in Chrome
+        if: matrix.suite == 'Web'
+        shell: bash
+        run: |
+          node --no-maglev tests/simulation/browser.mjs --paseo "$PASEO" --browser /usr/bin/google-chrome \
+            --playwright tests/simulation/node_modules/playwright-core/index.mjs 2>&1 | tee test-results/run.log
+      - name: Verify the suite and target in the report
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          case "$SUITE" in
+            'Plugin upgrade — oldest'|'Plugin upgrade — newest') name=e2e ;;
+            Desktop) name=desktop ;;
+            Android) name=android ;;
+            Web) name=browser ;;
+            *) exit 1 ;;
+          esac
+          mapfile -t reports < <(find test-results -name report.json)
+          test "${#reports[@]}" = 1
+          test -s "$(dirname "${reports[0]}")/junit.xml"
+          jq -e --arg name "$name" '
+            .name == $name and .revision == env.TO and .result == "passed" and
+            any(.checks[]; .result == "passed") and
+            (if $name == "browser" then .version == env.PASEO
+             else .paseo == env.PASEO and .to == env.TO and
+               ($name != "e2e" or .from == env.FROM)
+             end)' "${reports[0]}"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: release-e2e-${{ matrix.suite }}
+          path: test-results/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14

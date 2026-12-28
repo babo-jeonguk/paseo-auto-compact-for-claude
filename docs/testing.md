@@ -21,7 +21,8 @@ Verification
 | Manifest, entry points, bundled code, `tsconfig.json` or Paseo pins | Run [bundle compatibility](#bundle-compatibility). |
 | UI or observer behavior | [Reload the checkout](development.md#local-installation) and exercise the affected screen. |
 | Pull request | Apply the [CI criteria](#ci). For Paseo or Claude interactions, inspect the native simulation logs for each version. |
-| Release or Paseo upgrade | Run [install, desktop and Android E2E](#install-and-upgrade-e2e) in addition to CI. |
+| Release | Require all five [Release E2E jobs](../tests/e2e/README.md#release-e2e) on the candidate as well as Check. |
+| Paseo upgrade | Run [install, desktop and Android E2E](#install-and-upgrade-e2e) in addition to CI. |
 
 ## Fast feedback and isolated runs
 
@@ -84,7 +85,7 @@ These runs cannot establish actual cache retention, usage savings, summary quali
 
 ## Focused integration checks
 
-Pull request CI does not run these diagnostics. The [weekly run](#ci) covers them on Linux with the oldest and newest stable pins, except the optional browser validation, which runs by hand.
+The Check workflow runs restart and lifecycle diagnostics weekly on Linux with the oldest and newest stable pins. [Release E2E](../tests/e2e/README.md#release-e2e) runs browser validation on release candidates and qualifying pull requests.
 
 ### Restart and browser reconnect checks
 
@@ -97,7 +98,7 @@ node --no-maglev tests/simulation/restart-reconnect.mjs \
 
 This suite’s interruption and recovery checks require Linux, including `--suite graceful-recovery` for resuming an ordinary turn after an orderly stop. On other platforms, select `--suite browser` or `--suite hooks`. Report forced termination as unverified unless a Linux run exercised it.
 
-### Optional browser validation
+### Browser validation
 
 Check the packaged web client’s controls and result recovery in Chromium. Supply both browser dependencies.
 
@@ -163,7 +164,7 @@ Check
 
 A failed step leaves the job red, and the independent steps after it still run. Open the failed step to see which check it was.
 
-The weekly run adds the [restart and browser](#restart-and-browser-reconnect-checks), [session reopening](#session-reopening-and-idle-cleanup) and [upgrade](#install-and-upgrade-e2e) suites on Linux with the oldest and newest pins. To run them on a branch, dispatch Check with the `weekly` profile. Desktop and Android E2E run by hand.
+The weekly run adds the [restart and browser](#restart-and-browser-reconnect-checks), [session reopening](#session-reopening-and-idle-cleanup) and [upgrade](#install-and-upgrade-e2e) suites on Linux with the oldest and newest pins. To run them on a branch, dispatch Check with the `weekly` profile. The separate Release E2E workflow runs full upgrades, desktop, Android and web.
 
 **Ordinary pull requests.** Use the `gate` job. When only macOS is missing because no runner picked it up, the [retry workflow](../.github/workflows/retry-macos.yml) can request one rerun. If GitHub confirms two consecutive unassigned attempts for the same lane and every other job passed, the gate can pass with **macOS unverified** even when the workflow appears failed. Record the gap across the macOS fast, bundle and simulation checks. A test failure, cancellation after starting or missing evidence blocks the exception.
 

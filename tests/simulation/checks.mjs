@@ -104,7 +104,7 @@ export async function runChecks({ name, reportDir, clock, setup, checks, diagnos
   rootPrefix, inventory = pluginSources(), process: proc = process, signals, screen = line => { proc.stdout.write(`${line}\n`); } }) {
   await mkdir(reportDir, { recursive: true });
   const report = { name, startedAt: new Date(clock.wallNow()).toISOString(), platform: process.platform, arch: process.arch,
-    osRelease: release(), node: process.version, revision: process.env.GITHUB_SHA ?? null, sources: null, checks: [] };
+    osRelease: release(), node: process.version, revision: process.env.RELEASE_E2E_SHA ?? process.env.GITHUB_SHA ?? null, sources: null, checks: [] };
   return runHarness(async root => {
     const { run } = root;
     let context;

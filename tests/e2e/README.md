@@ -1,6 +1,19 @@
 # End-to-end install and upgrade check
 
-Installs the released plugin from GitHub into an isolated Paseo daemon, updates it to the ref under test, and runs the main features there. Linux and Windows run the same script. Run it by hand before a release or after a Paseo upgrade. The weekly Check run also runs it on Linux. It is not part of `npm run check` or pull request CI.
+Installs the released plugin from GitHub into an isolated Paseo daemon, updates it to the ref under test, and runs the main features there. Linux and Windows run the same script. The weekly Check workflow runs a shorter version on Linux. Use the local commands below for diagnosis or after a Paseo upgrade.
+
+## Release E2E
+
+Every release requires all five [Release E2E](../../.github/workflows/release-e2e.yml) jobs on the same candidate. From an up-to-date main checkout, run:
+
+```sh
+gh workflow run release-e2e.yml --ref main \
+  -f to="$(git rev-parse HEAD)"
+```
+
+The workflow verifies the exact branch head and selects the highest stable vX.Y.Z tag reachable from its first parent. Supply an optional `-f from=<tag>` to check the selection. Two Linux jobs run the full plugin upgrade, rollback and re-upgrade on the oldest and newest stable Paseo pins. Three more jobs run the newest stable desktop app under Xvfb, the Android APK in an accelerated emulator with plugin approval required, and the packaged web app in Chrome. Web loads the checked-out plugin. The others install from GitHub. A missing app or emulator fails the job.
+
+Inspect the five artifacts within 14 days for targets, logs, JSON and JUnit reports and any screenshots. Check the job log for setup failures. Same-repository PRs changing the workflow, tests under `e2e`, `simulation` or `support`, or the root npm manifest or lock also exercise the five jobs on their head commit.
 
 ## What is real and what is fake
 
