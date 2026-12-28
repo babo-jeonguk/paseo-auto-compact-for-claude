@@ -43,6 +43,8 @@ jobs:
       paseo_versions: ${{ steps.select.outputs.paseo_versions }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -82,6 +84,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -115,6 +119,7 @@ jobs:
           name: claude-code-update-${{ needs.select.outputs.candidate }}-${{ matrix.platform }}-paseo-${{ matrix.paseo }}
           path: test-results/
           if-no-files-found: error
+          retention-days: 14
 
   report:
     needs: [select, simulate]

@@ -6,8 +6,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# A newer push supersedes a pull request's run. Every other run has a group of its own and finishes.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # The lanes come from the pins in tests/simulation/paseo-versions.mjs, and
@@ -20,6 +21,8 @@ jobs:
       checks: ${{ steps.lanes.outputs.checks }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -36,6 +39,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -73,6 +78,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -99,6 +106,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -115,6 +124,7 @@ jobs:
           name: simulation-${{ matrix.platform }}-paseo-${{ matrix.paseo }}
           path: test-results/
           if-no-files-found: error
+          retention-days: 14
   gate:
     needs: [plan, check, bundle, simulation]
     if: always()
