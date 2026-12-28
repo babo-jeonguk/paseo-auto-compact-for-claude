@@ -5,7 +5,7 @@ import { basename, delimiter, dirname, join } from "node:path";
 import type { PluginHookEvents, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { RequestFailed } from "../../index.server";
 import { cleanupScope } from "../support/scope";
-import { hostAgent, paseoHome, paseoHost, pluginHost, startEntry } from "../support/plugin-host";
+import { emptyQueue, hostAgent, paseoHome, paseoHost, pluginHost, startEntry } from "../support/plugin-host";
 import { testClock } from "../support/test-clock";
 import { present } from "../support/present";
 import { gate } from "../support/gate";
@@ -259,7 +259,7 @@ test("an interactive open revokes the session's authorization before it reads th
   const home = await paseoHome(scope, "compact-open-revokes-");
   const { server, hook, handler } = pluginHost(DEFAULT_SETTINGS);
   startEntry(scope, server, { clock: testClock(NOW), log: testReporter(scope).log });
-  const agents = { ref: () => ({ refresh: async () => hostAgent(home) }) };
+  const agents = { ref: () => ({ refresh: async () => hostAgent(home), queue: emptyQueue }) };
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) }, agents });
   const open = hook("agent.open.before");
   const first = answered(await open({ request: claudeOpenRequest(home) }, { paseo }));
@@ -301,7 +301,7 @@ test("a history-only open leaves the session's authorization and its request as 
   const { server, hook, handler } = pluginHost(DEFAULT_SETTINGS);
   startEntry(scope, server, { clock: testClock(NOW), log: testReporter(scope).log });
   const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
-    agents: { ref: () => ({ refresh: async () => hostAgent(home) }) } });
+    agents: { ref: () => ({ refresh: async () => hostAgent(home), queue: emptyQueue }) } });
   const open = hook("agent.open.before");
   await liveLedger(launchFolder(answered(await open({ request: claudeOpenRequest(home) }, { paseo }))));
   // Filled labels and environment, compared with a copy taken before the

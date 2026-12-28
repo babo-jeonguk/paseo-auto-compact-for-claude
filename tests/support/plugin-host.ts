@@ -190,7 +190,7 @@ export function pluginHost(settings?: Settings, { refuse, failRelease, changed =
   };
 }
 
-type AgentParts = Partial<Pick<GatewayAgentHandle, "refresh" | "send">> & {
+type AgentParts = Partial<Pick<GatewayAgentHandle, "refresh" | "send" | "queue">> & {
   timeline?: Partial<GatewayAgentHandle["timeline"]>;
 };
 
@@ -213,6 +213,7 @@ export function paseoHost(parts: PaseoParts = {}): GatewayPaseo {
         refetch: handle?.timeline?.refetch ?? missing(`agents.ref(${agent}).timeline.refetch`),
         subscribe: handle?.timeline?.subscribe ?? missing(`agents.ref(${agent}).timeline.subscribe`),
       },
+      queue: handle?.queue ?? { list: missing(`agents.ref(${agent}).queue.list`) },
     };
   };
   return {
@@ -221,6 +222,9 @@ export function paseoHost(parts: PaseoParts = {}): GatewayPaseo {
     agents: { list: parts.agents?.list ?? missing("agents.list"), ref },
   };
 }
+
+// The message queue of a conversation with nothing waiting in Paseo.
+export const emptyQueue: NonNullable<GatewayAgentHandle["queue"]> = { list: async () => ({ items: [] }) };
 
 // Conversation "a" as the host's agent refresh returns it: an idle Claude
 // conversation in `home` with a native session and context over the default

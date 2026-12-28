@@ -36,7 +36,7 @@ import { present } from '../../tests/support/present';
 import { claudeOpenRequest } from '../../tests/support/open-request';
 import { anInstanceOf, assertSame, sameAs } from '../../tests/support/same';
 import type { GatewayAgent } from '../paseo/host';
-import { paseoHost } from '../../tests/support/plugin-host';
+import { emptyQueue, paseoHost } from '../../tests/support/plugin-host';
 import { storedOperation } from '../../tests/support/builders';
 import { manifestFile, parseLedger, parseRequest, readManifest, readRequest, requestFile } from '../../tests/support/stored-files';
 
@@ -817,7 +817,7 @@ test('what the ledger records of Claude\'s activity is what the conversation\'s 
   const agent: GatewayAgent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
     pendingPermissions: [], lastUserMessageAt: f.agent.revision, persistence: { sessionId: 'native-a' } };
   host.attach(paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
-    agents: { ref: () => ({ refresh: async () => ({ agent }) }) } }));
+    agents: { ref: () => ({ refresh: async () => ({ agent }), queue: emptyQueue }) } }));
   const finished = { ...f.ledger };
   const key = `${f.manifest.launchId}:generation-1:1`;
   const settled = { idle: true, busyReason: 'reply', inputIdleSince: null, activityKey: key, observedEndedAt: 1_000_000 };
@@ -1082,7 +1082,7 @@ test('after a reload the gateway sends nothing to the running launch until this 
   const agent: GatewayAgent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
     pendingPermissions: [], lastUserMessageAt: f.agent.revision, persistence: { sessionId: 'native-a' } };
   host.attach(paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
-    agents: { ref: () => ({ refresh: async () => ({ agent }), send: async () => { sends++; sent.changed(); },
+    agents: { ref: () => ({ refresh: async () => ({ agent }), queue: emptyQueue, send: async () => { sends++; sent.changed(); },
       timeline: { subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }) } }) },
   }));
   // The worker's part in each attempt; nothing here is late, so its owner is handed nothing.
@@ -1736,7 +1736,7 @@ test('while Paseo has not started this instance\'s newer launch, the gateway sen
   const agent: GatewayAgent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
     pendingPermissions: [], lastUserMessageAt: f.agent.revision, persistence: { sessionId: 'native-a' } };
   host.attach(paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
-    agents: { ref: () => ({ refresh: async () => ({ agent }), send: async () => { sends++; },
+    agents: { ref: () => ({ refresh: async () => ({ agent }), queue: emptyQueue, send: async () => { sends++; },
       timeline: { subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }) } }) },
   }));
   const faults: unknown[] = [];
@@ -2264,7 +2264,7 @@ test('a send whose marker is held across a reopen that fails, is ineligible or i
     const agent: GatewayAgent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle',
       activeTurn: null, pendingPermissions: [], lastUserMessageAt: f.agent.revision, persistence: { sessionId: 'native-a' } };
     host.attach(paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
-      agents: { ref: () => ({ refresh: async () => ({ agent }), send: async () => { sends++; sent.changed(); },
+      agents: { ref: () => ({ refresh: async () => ({ agent }), queue: emptyQueue, send: async () => { sends++; sent.changed(); },
         timeline: { subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }) } }) },
     }));
     const marker = gate(scope);

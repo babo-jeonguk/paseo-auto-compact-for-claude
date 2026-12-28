@@ -26,7 +26,7 @@ import { diskOf } from "../../tests/support/recorded-files";
 import { cleanupScope, type CleanupScope } from "../../tests/support/scope";
 import { testReporter } from "../../tests/support/report";
 import { gate, held } from "../../tests/support/gate";
-import { hostAgent, paseoHome, paseoHost, pluginHost, startEntry } from "../../tests/support/plugin-host";
+import { emptyQueue, hostAgent, paseoHome, paseoHost, pluginHost, startEntry } from "../../tests/support/plugin-host";
 import { readManifest, readRequest as readStoredRequest, readState } from "../../tests/support/stored-files";
 import { observerFake, preparedRequest, storedOperation } from "../../tests/support/builders";
 import type { GatewayAgent, GatewayAgentRefetch, GatewayTimelineEvent, TimelineItem } from "./host";
@@ -109,6 +109,7 @@ function fixture(
   };
   let liveListener: ((message: HostMessage) => void) | undefined;
   const ref = {
+    queue: { list: async () => ({ items: [] as { held: boolean; state: string }[] }) },
     timeline: {
       refetch: async () => ({ entries: [] as Array<{ turnId: string | null; item: TimelineItem }> }),
       subscribe: (listener: (message: GatewayTimelineEvent) => void) => {
@@ -148,6 +149,7 @@ function fixture(
   };
   // What the gateway calls: the current fakes on `ref`, recorded.
   const recordedRef = {
+    queue: { list: recorded("queue", () => ref.queue.list()) },
     timeline: {
       refetch: recorded("refetch", () => ref.timeline.refetch()),
       // Subscribing answers at once; its readiness is waited on from then.
@@ -288,6 +290,31 @@ test("a reservation whose agent later becomes hidden background is skipped inste
   assert.equal(state.jobs[0].skipCause, "changed");
 });
 
+test("Compact now refuses a conversation with a message waiting in Paseo's queue, records no operation and sends nothing", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, []);
+  let state: import("../state/model").State = { version: 1, disabled: [], jobs: [], operations: [] };
+  const scheduler = createScheduler({
+    store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
+    gateway: host.gateway,
+    settings: async () => ({ ...DEFAULT_SETTINGS }),
+    now: () => START,
+    // Nothing here waits on time, so its timers never move.
+    timers: fakeTimers(),
+    reporter: testReporter(scope),
+  });
+  scope.defer(() => scheduler.stop());
+  await scheduler.ready;
+  const seen = await observation(host.gateway, "a");
+  assert.equal(seen.idle, true, "idle while the queue is empty");
+  host.ref.queue.list = async () => ({ items: [{ held: false, state: "queued" }] });
+  const refused = await scheduler.compactNow("a", present(seen.revision, "a's revision"), "queued-behind", targetOf(seen));
+  assert.equal(refused.code, "blocked");
+  assert.equal(refused.reason, "conversation_busy");
+  assert.equal(await scheduler.operation("queued-behind"), null);
+  assert.equal(host.sendCount(), 0);
+});
+
 test("completed command ownership is released", async (t) => {
   const scope = cleanupScope(t);
   const host = fixture(scope, []);
@@ -416,6 +443,25 @@ test('just before sending, each reason the attempt must not send is its own refu
     };
     await assert.rejects(host.gateway.compact('a'), refusedWith(code), code);
     assert.equal(reads, 2, `${code}: refused at the check before sending, which reads the conversation again`);
+    assert.equal(host.sendCount(), 0);
+  }
+  // The queue is read again after preparing: its first answer was empty.
+  const unread = new Error('queue unavailable');
+  for (const [name, answer, failure] of [
+    ['input arrives while preparing', async () => ({ items: [{ held: false, state: 'queued' }] }), refusedWith('session_busy')],
+    ['the queue cannot be read after preparing', async () => { throw unread; }, (error: unknown) => error === unread],
+  ] as const) {
+    const host = fixture(scope, []);
+    const ready = gate(scope), { subscribe } = host.ref.timeline;
+    host.ref.timeline.subscribe = listener => Object.assign(subscribe(listener), { ready: ready.pass() });
+    const attempt = host.gateway.compact('a');
+    await ready.reached;
+    assert.ok(host.ends('queue').length > 0, `${name}: the empty queue was read before preparing`);
+    assert.deepEqual(host.starts('dispatch'), [], `${name}: no marker yet`);
+    host.ref.queue.list = answer;
+    ready.release();
+    await assert.rejects(host.clock.finish(attempt, 40), failure, name);
+    assert.deepEqual(host.starts('dispatch'), [], `${name}: no marker`);
     assert.equal(host.sendCount(), 0);
   }
   const host = fixture(scope, [], undefined, false, [], { observer: observer(null) });
@@ -686,6 +732,7 @@ test('an observer read that fails travels on the observation with its error, and
   await assert.rejects(host.gateway.compact('a', agent ?? undefined), error => error === fault,
     'the dispatch guard rethrows the fault itself, so the worker\'s cause keeps the underlying error');
   assert.equal(host.sendCount(), 0);
+  assert.deepEqual(host.starts('queue'), [], 'a queue failure cannot hide the fault');
 });
 
 test('an observer read caught mid-write is a fault to retry before sending, and one that could not be set up is a refusal', async (t) => {
@@ -702,6 +749,7 @@ test('an observer read caught mid-write is a fault to retry before sending, and 
         : anInstanceOf(ObserverFileFault, { path: join('/unused', 'ledger.json'), code: 'mid_write' }),
       `${kind}: a ${expected}`);
     assert.equal(host.sendCount(), 0);
+    assert.deepEqual(host.starts('queue'), [], `${kind}: a queue failure cannot hide it`);
   }
 });
 
@@ -794,6 +842,57 @@ test('idle pending input is distinguished from an active reply without allowing 
   host.stop();
 });
 
+
+test("a message waiting in Paseo's queue makes the conversation busy with input, and a held one does not", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, []);
+  const queued = { held: false, state: 'queued' }, dispatching = { held: false, state: 'dispatching' }, held = { held: true, state: 'queued' };
+  for (const [items, expected] of [
+    [[], [true, 'reply', null]],
+    [[held], [true, 'reply', null]],
+    [[queued], [false, 'input', null]],
+    [[held, dispatching], [false, 'input', null]],
+  ] as const) {
+    host.ref.queue.list = async () => ({ items: [...items] });
+    const { idle, busyReason, inputIdleSince } = await observation(host.gateway, "a");
+    assert.deepEqual([idle, busyReason, inputIdleSince], expected, JSON.stringify(items));
+  }
+  // One already known not to take a compaction is not asked about.
+  const asked = host.starts('queue').length;
+  for (const patch of [{ status: 'running' }, { status: 'idle', background: true }]) {
+    host.setAgent(patch);
+    await observation(host.gateway, "a");
+  }
+  assert.equal(host.starts('queue').length, asked);
+});
+
+// COMPAT(agentQueue): added in Paseo v0.19.0; remove once the minimum is 0.19.0 or later.
+test("a conversation of a host without message queues is idle as before", async (t) => {
+  const scope = cleanupScope(t);
+  const host = createGateway({ observer: observer(null), now: () => START, timers: fakeTimers(), answered: () => {} });
+  scope.defer(() => host.stop());
+  const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
+    agents: { ref: () => ({ refresh: async () => hostAgent("/work") }) } });
+  host.attach({ ...paseo, agents: { ...paseo.agents, ref: id => {
+    const { refresh, send, timeline } = paseo.agents.ref(id);
+    return { refresh, send, timeline };
+  } } });
+  assert.equal((await observation(host.gateway, "a")).idle, true);
+});
+
+test("completion verification does not read the queue after the send", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, COMPLETED);
+  const { send } = host.ref;
+  let askedBefore = 0;
+  host.ref.send = async (...args) => {
+    askedBefore = host.starts("queue").length;
+    await send(...args);
+  };
+  assert.equal((await host.clock.finish(host.gateway.compact("a"), 40)).status, "completed");
+  assert.equal(host.sendCount(), 1);
+  assert.equal(host.starts("queue").length, askedBefore);
+});
 
 test("every external gateway wait is bounded, including send and release", async (t) => {
   const scope = cleanupScope(t);
@@ -1416,6 +1515,8 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
   // Host conversation reads (`host <id>`) and the listed observations a
   // scheduler was given (`observed <id>`, see directoryScheduler), in order.
   const calls: string[] = [];
+  // The conversations whose message queue was read.
+  const queues: string[] = [];
   let listCalls = 0;
   const native = observer(null);
   const read = native.read;
@@ -1456,11 +1557,11 @@ function directory(scope: CleanupScope, pageSize = 2, { slow = [] as string[], b
         return { refresh: async () => {
           const agent = agents.find(entry => entry.id === id);
           return agent ? { agent } : null;
-        } };
+        }, queue: { list: async () => { queues.push(id); return { items: [] }; } } };
       },
     },
   }));
-  return { host, reads, calls, get listCalls() { return listCalls; }, releaseSlow: () => present(slowReads, "a slow read").resolve(),
+  return { host, reads, calls, queues, get listCalls() { return listCalls; }, releaseSlow: () => present(slowReads, "a slow read").resolve(),
     brokenFailure(id: string): Error {
       const failure = brokenFailures.get(id);
       assert.ok(failure, `no observer failure for ${id}`);
@@ -1471,7 +1572,7 @@ const INELIGIBLE = ["archived", "internal", "child", "unavailable", "closed", "c
 
 test("the full list still observes every agent, but reads native ledgers only for eligible Claude agents", async (t) => {
   const scope = cleanupScope(t);
-  const { host, reads } = directory(scope);
+  const { host, reads, queues } = directory(scope);
   // Each observation is handled from the moment it is handed over, as the
   // gateway's contract asks of its caller.
   const listed: Promise<{ agent: Observation } | { error: unknown }>[] = [];
@@ -1490,6 +1591,7 @@ test("the full list still observes every agent, but reads native ledgers only fo
     assert.equal(agent.idle, true);
   }
   assert.deepEqual([...reads].sort(), ["a", "b", "c"]);
+  assert.deepEqual(queues, [], "no conversation is asked for its queue");
   for (const agent of observations.filter(agent => !agent.eligible)) {
     assert.equal(agent.activityKey ?? null, null, `${agent.agentId} has no native activity to schedule`);
     assert.equal(agent.observedEndedAt ?? null, null);
@@ -2852,6 +2954,7 @@ for (const failureOrder of ["before", "after"] as const) {
     let pinned = false, verified = false;
     const ended = plugin.hook("agent.turn.after");
     const ref = {
+      queue: emptyQueue,
       refresh: async () => {
         // Refetch named the command turn, but the live stream never showed its message.
         if (pinned && !verified) {
@@ -2938,6 +3041,7 @@ test("a turn that starts while Compact now runs leaves its reservation running, 
   let receiptWritten = false;
   const checked = changes();
   const ref = {
+    queue: emptyQueue,
     refresh: async () => ({ agent }),
     send: async () => {
       const parsed = await observer.readRequest();
@@ -3204,7 +3308,7 @@ test("every host call that answers tells the reporter, and one that fails does n
   const before = host.answers();
   await host.gateway.refresh("a").result;
   const answered = host.answers();
-  assert.equal(answered, before + 2, "the conversation's read and the config read each answered");
+  assert.equal(answered, before + 3, "the conversation's read, the config read and the queue read each answered");
   const refresh = host.ref.refresh;
   const closed = new Error("Daemon client closed");
   host.ref.refresh = async () => { throw closed; };
@@ -3396,9 +3500,9 @@ test("a send window that passes while the attempt reads fails with its own type,
   assert.equal(host.sendCount(), 0);
 });
 
-test("a conversation's read names the part it is running: the host's agent, its configuration, then the observer's files", async (t) => {
+test("a conversation's read names the part it is running: the host's agent, its configuration, the observer's files, then the host's queue", async (t) => {
   const scope = cleanupScope(t);
-  const agent = gate(scope), config = gate(scope), ledger = gate(scope);
+  const agent = gate(scope), config = gate(scope), ledger = gate(scope), queue = gate(scope);
   const native = observer(null);
   const read = native.read;
   native.read = async id => { await ledger.pass(); return read(id); };
@@ -3408,7 +3512,8 @@ test("a conversation's read names the part it is running: the host's agent, its 
   host.attach(paseoHost({
     config: { get: async () => { await config.pass(); return { config: { providers: {} } }; } },
     agents: {
-      ref: () => ({ refresh: async () => { await agent.pass(); return hostAgent(home); } }),
+      ref: () => ({ refresh: async () => { await agent.pass(); return hostAgent(home); },
+        queue: { list: async () => { await queue.pass(); return { items: [] }; } } }),
       list: async () => ({ entries: [hostAgent(home)], pageInfo: { hasMore: false } }),
     },
   }));
@@ -3426,13 +3531,17 @@ test("a conversation's read names the part it is running: the host's agent, its 
   await host.gateway.list((_agentId, row) => { rows.push(row); });
   assert.deepEqual(rows.map(row => row.step()), [local("observer")]);
   ledger.release();
-  await refreshed.result;
   await rows[0].result;
+  await queue.reached;
+  assert.deepEqual(refreshed.step(), { on: "host", step: "queue" });
+  queue.release();
+  await refreshed.result;
 });
 
 // Each wait before the send, held with a minute to the send deadline.
 for (const [held, expected, ms] of [
   ["refresh", hostTimeout("agent"), 5_000],
+  ["queue", hostTimeout("queue"), 5_000],
   ["subscribe", hostTimeout("subscription"), 5_000],
   ["checkpoint", localTimeout("state"), 60_000],
 ] as const) test(`a send whose ${held} never ends fails with what it was waiting on`, async (t) => {
@@ -3440,6 +3549,7 @@ for (const [held, expected, ms] of [
   const host = fixture(scope, []);
   const never = () => new Promise<never>(() => {});
   if (held === "refresh") host.ref.refresh = never;
+  if (held === "queue") host.ref.queue.list = never;
   if (held === "subscribe") {
     const subscribe = host.ref.timeline.subscribe;
     host.ref.timeline.subscribe = listener => Object.assign(subscribe(listener), { ready: never() });

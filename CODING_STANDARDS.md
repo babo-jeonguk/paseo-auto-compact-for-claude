@@ -36,6 +36,12 @@ Isolate platform differences at the integration boundary. Require a test or capt
 
 Use the [minimum supported host](docs/runtime.md#compatibility) as the baseline. For newer features, check the capability where it is consumed. App and daemon capabilities may differ. Preserve a working baseline path and avoid version gates beyond the declared minimum.
 
+Mark each capability fallback where it is made; use the marker to point to any legacy support a type error won’t reveal. Raising the minimum starts from a search for `COMPAT(`.
+
+```ts
+// COMPAT(newFeature): added in Paseo v0.20.0; remove once the minimum is 0.20.0 or later.
+```
+
 Distinguish an absent optional signal from missing evidence required for safety. Apply only the fallback the contract permits. Failure to use a supported capability must remain observable.
 
 ## Decisions apart from effects
