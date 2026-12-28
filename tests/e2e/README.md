@@ -4,16 +4,18 @@ Installs the released plugin from GitHub into an isolated Paseo daemon, updates 
 
 ## Release E2E
 
-Every release requires all five [Release E2E](../../.github/workflows/release-e2e.yml) jobs on the same candidate. From an up-to-date main checkout, run:
+The release PR triggers [Release E2E](../../.github/workflows/release-e2e.yml) automatically. Require all five jobs to pass on the exact PR head before merging. The workflow also runs on other same-repository PRs that change the workflow, files under `tests/e2e`, `tests/simulation` or `tests/support`, or the root npm manifest or lockfile.
+
+The workflow selects the highest stable vX.Y.Z tag reachable from the candidate’s first parent. Two Linux jobs run the full plugin upgrade, rollback and re-upgrade on the oldest and newest stable Paseo pins. Three more jobs run the newest stable desktop app under Xvfb, the Android APK in an accelerated emulator with plugin approval required, and the packaged web app in Chrome. Web loads the checked-out plugin. The others install from GitHub. A missing app or emulator fails the job.
+
+Inspect the five artifacts within 14 days for targets, logs, JSON and JUnit reports and any screenshots. Check the job log for setup failures.
+
+For a separate diagnostic run, use the current remote branch head as the target. The optional `-f from=<tag>` checks the selected tag.
 
 ```sh
-gh workflow run release-e2e.yml --ref main \
-  -f to="$(git rev-parse HEAD)"
+git fetch origin main &&
+gh workflow run release-e2e.yml --ref main -f to="$(git rev-parse origin/main)"
 ```
-
-The workflow verifies the exact branch head and selects the highest stable vX.Y.Z tag reachable from its first parent. Supply an optional `-f from=<tag>` to check the selection. Two Linux jobs run the full plugin upgrade, rollback and re-upgrade on the oldest and newest stable Paseo pins. Three more jobs run the newest stable desktop app under Xvfb, the Android APK in an accelerated emulator with plugin approval required, and the packaged web app in Chrome. Web loads the checked-out plugin. The others install from GitHub. A missing app or emulator fails the job.
-
-Inspect the five artifacts within 14 days for targets, logs, JSON and JUnit reports and any screenshots. Check the job log for setup failures. Same-repository PRs changing the workflow, tests under `e2e`, `simulation` or `support`, or the root npm manifest or lock also exercise the five jobs on their head commit.
 
 ## What is real and what is fake
 
@@ -46,7 +48,7 @@ npm run test:e2e -- --paseo 0.16.2 --to <branch, tag or commit>
 | Flag | Meaning |
 |---|---|
 | `--paseo` | A version pinned in `tests/simulation/paseo-versions.mjs`, such as `0.16.2` or `0.20.3` (default `0.16.2`) |
-| `--from` | Release installed first and rolled back to (default `v1.2.2`). Use `v1.0.2` to check migration from state without operation history. |
+| `--from` | Release installed first and rolled back to (default `v1.3.1`). Use `v1.0.2` to check migration from state without operation history. |
 | `--to` | Ref under test (default `main`) |
 | `--source` | Plugin Git source (default `git:babo-jeonguk/paseo-auto-compact-for-claude`) |
 | `--min 1` | Skips the two scenarios that wait for real one-minute deadlines |
