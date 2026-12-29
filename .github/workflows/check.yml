@@ -15,10 +15,10 @@ on:
         default: pr
 permissions:
   contents: read
-# A newer push supersedes a pull request's run. Every other run has a group of its own and finishes.
+# Keep the latest run per PR or pushed branch. Scheduled and manual runs are independent.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 env:
   PROFILE: ${{ inputs.profile || (github.event_name == 'schedule' && 'weekly') || 'pr' }}
 jobs:

@@ -152,7 +152,7 @@ Regenerate the tools lockfile with `npm install --prefix tests/simulation --igno
 
 ## CI
 
-[Check](../.github/workflows/check.yml) runs on pull requests, pushes to main, weekly and by manual dispatch. A newer PR commit supersedes the previous run. Review the run for the current head, including native simulation logs and any changed steps.
+[Check](../.github/workflows/check.yml) runs on pull requests, pushes to main, weekly and by manual dispatch. A new push to main or to a PR cancels the previous Check run for main or that same PR, respectively. Weekly and manual runs are independent. Review the run for the current head, including native simulation logs and any changed steps.
 
 ```text
 Check
