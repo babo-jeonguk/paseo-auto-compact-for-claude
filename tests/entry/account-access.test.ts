@@ -62,6 +62,9 @@ async function plugin(t: TestContext) {
   return { host, shutdown, clock, logged, serviceReads: () => serviceReads, onProviders(next: () => void) { atProviders = next; }, onRead(next: () => Promise<void>) { atRead = next; }, own, foreign, reach,
     as: (permissions: readonly string[] = OWNER, current?: () => readonly string[]) => requestOf(connection, permissions, current),
     saved: async () => {
+      // Let startup recovery and any pending saves finish replacing the file
+      // before opening it outside the plugin's state store.
+      await clock.to(clock.timers.now());
       const { disabled, jobs, operations } = await readState(file);
       return { disabled, jobs: jobs.map(job => job.status), operations: operations.map(operation => operation.id) };
     } };
