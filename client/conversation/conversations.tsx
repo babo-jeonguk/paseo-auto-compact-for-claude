@@ -8,7 +8,7 @@ import { ActivityIndicator, AppState } from "react-native";
 import { useEffect } from "react";
 import { hostFailed, hostReconnected, onHostReconnected, onSessionRecovered, surfaceActive } from "../common/cadence";
 import { ConversationControls, ConversationHistory, useClosedConversation, useConversation } from "./conversation";
-import { createControlsRegistration } from "./controls-registration";
+import { registerControls } from "./controls-registration";
 import { PILL_TITLE } from "./controls";
 import { randomOperationId } from "./operation-id";
 import type { ConversationMode } from "../../shared/eligibility";
@@ -20,54 +20,55 @@ import { systemClockTimers } from "../common/clock";
 
 export function installConversationControls(client: PluginClientContext, report: ClientReport) {
   function register(agent: DiscoveredAgent, workspaceId: string, mode: ConversationMode): { remove(): void } {
-    const own = createControlsRegistration(randomOperationId());
-    const useStatus = mode === "closed" ? useClosedConversation : useConversation;
-    let button: PluginButtonRegistration | undefined;
-    function StatusIcon(props: PluginButtonIconProps) {
-      const state = useStatus({ hostId: props.host.id, agentId: agent.id, subscribe: discovery.subscribe,
-        registration: own });
-      useEffect(() => {
-        button?.update({
-          label: state.presentation?.pill,
-        });
-      }, [state.presentation?.pill]);
-      return state.loading ? <ActivityIndicator size="small" color={props.color} />
-        : <Icon name="Minimize2" size={props.size} color={props.color} />;
-    }
-    const pill = button = client.addComposerPill({
-      id: `conversation-${agent.id}`,
-      workspaceId,
-      agentId: agent.id,
-      button: {
-        title: PILL_TITLE,
-        icon: (props) => (
-          <ReporterContext.Provider value={report}><StatusIcon {...props} /></ReporterContext.Provider>
-        ),
-        behavior: {
-          kind: "popover",
-          Content: (props) => (
-            <ReporterContext.Provider value={report}>
-              {mode === "closed" ? <ConversationHistory
-                {...props}
-                agentId={agent.id}
-                subscribe={discovery.subscribe}
-                registration={own}
-              /> : <ConversationControls
-                {...props}
-                agentId={agent.id}
-                subscribe={discovery.subscribe}
-                registration={own}
-                onSettings={() => {
-                  props.close();
-                  client.openSettings("automation");
-                }}
-              />}
-            </ReporterContext.Provider>
+    return registerControls(randomOperationId(), own => {
+      const useStatus = mode === "closed" ? useClosedConversation : useConversation;
+      let button: PluginButtonRegistration | undefined;
+      function StatusIcon(props: PluginButtonIconProps) {
+        const state = useStatus({ hostId: props.host.id, agentId: agent.id, subscribe: discovery.subscribe,
+          registration: own });
+        useEffect(() => {
+          button?.update({
+            label: state.presentation?.pill,
+          });
+        }, [state.presentation?.pill]);
+        return state.loading ? <ActivityIndicator size="small" color={props.color} />
+          : <Icon name="Minimize2" size={props.size} color={props.color} />;
+      }
+      button = client.addComposerPill({
+        id: `conversation-${agent.id}`,
+        workspaceId,
+        agentId: agent.id,
+        button: {
+          title: PILL_TITLE,
+          icon: (props) => (
+            <ReporterContext.Provider value={report}><StatusIcon {...props} /></ReporterContext.Provider>
           ),
+          behavior: {
+            kind: "popover",
+            Content: (props) => (
+              <ReporterContext.Provider value={report}>
+                {mode === "closed" ? <ConversationHistory
+                  {...props}
+                  agentId={agent.id}
+                  subscribe={discovery.subscribe}
+                  registration={own}
+                /> : <ConversationControls
+                  {...props}
+                  agentId={agent.id}
+                  subscribe={discovery.subscribe}
+                  registration={own}
+                  onSettings={() => {
+                    props.close();
+                    client.openSettings("automation");
+                  }}
+                />}
+              </ReporterContext.Provider>
+            ),
+          },
         },
-      },
+      });
+      return button;
     });
-    return own.removing(() => pill.remove());
   }
 
   const discovery = installDiscovery({

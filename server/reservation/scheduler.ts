@@ -344,6 +344,7 @@ export function createScheduler(options: {
     serialize(async () => {
       const state = await store.read();
       if (observed.apply(state, entries)) await store.write(state);
+      return state;
     });
   function planFor(scope: ObservationScope): Plan {
     const plan = newPlan();
@@ -749,15 +750,19 @@ export function createScheduler(options: {
       if (missing) observe({ kind: "agent", agentId }).catch(reportAs(OBSERVATION));
       return given;
     }
-    for (;;) {
-      const waiting = unfinished > 0;
-      const [state, seen] = await waitAll([request.state(), looking(request.attemptOn(agentId))(undefined)]);
-      // The conversation may have changed while the state was waited for.
-      if (seen.shown && waiting) continue;
-      const entries = finish(seen.agent);
-      if (entries.length) await observedTurns(entries);
-      return answer(seen, entries.length ? await serialize(() => store.read()) : state);
-    }
+    const look = () => looking(request.attemptOn(agentId))(undefined);
+    const waiting = unfinished > 0;
+    const [state, first] = await waitAll([request.state(), look()]);
+    // The conversation may have changed while the state was waited for. Looking
+    // once more is enough: what is seen now is newer than the state.
+    const seen = waiting ? await look() : first;
+    const entries = finish(seen.agent);
+    if (!entries.length) return answer(seen, state);
+    // Recording waits for no other turn, during which the conversation could
+    // change again: when the queue is taken, a pass of its own looks and records.
+    if (unfinished === 0) return answer(seen, await observedTurns(entries));
+    if (observed.missing(state, entries)) observe({ kind: "agent", agentId }).catch(reportAs(OBSERVATION));
+    return answer(seen, state);
   }
   // A conversation and, unless it is closed or not found, the settings its
   // answer needs, read side by side with its observation. Every failure is told,

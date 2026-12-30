@@ -20,7 +20,7 @@ import { isDenied, readOrDenied, type Denied } from "../common/access";
 import { operationKey, sessionKey } from "../sync/query-keys";
 import { closedStatus, commandFailureText, controlsModel, conversationStatus, type SessionStatus, type StatusMemory } from "./session-state";
 import { compactSubmissions } from "./compact-submission";
-import { createCommandCallbacks, hostCall, refused } from "./command-callbacks";
+import { hostCall, refused } from "./command-callbacks";
 import type { ControlsRegistration } from "./controls-registration";
 import { sessionFailures, sessionPollDelay } from "../common/cadence";
 import { createOperationLookup, readFollowed } from "./operation-lookup";
@@ -39,7 +39,7 @@ function useStatusQuery({ hostId, agentId, subscribe, registration }: Conversati
   const read = useRpc(sessionRpc);
   const queryClient = useQueryClient();
   const report = useReport();
-  const key = useMemo(() => sessionKey(hostId, agentId, registration.id), [hostId, agentId, registration.id]);
+  const key = useMemo(() => registration.statusKey(hostId, agentId), [registration, hostId, agentId]);
   const active = useSurfaceActive();
   const failures = useMemo(() => sessionFailures(sessionKey(hostId, agentId).join(":")), [hostId, agentId]);
   useConversationChanges({ hostId, agentId });
@@ -157,10 +157,9 @@ export function ConversationControls({
   const [confirmRevision, setConfirmRevision] = useState<string | null>(null);
   const [compactOperationId, setCompactOperationId] = useState<string | null>(
     () => compactSubmissions.ownedBy(registration.id, host.id, agentId));
-  const callbacks = useMemo(() => createCommandCallbacks({
-    setStatus: change => { queryClient.setQueryData<SessionStatus | Denied>(key, change); },
-    notices: registration.notices(toast), report, setConfirmRevision, setCompactOperationId,
-  }), [queryClient, key, registration, toast, report]);
+  const callbacks = useMemo(() => registration.commands({
+    queryClient, hostId: host.id, agentId, toast, report, setConfirmRevision, setCompactOperationId,
+  }), [registration, queryClient, host.id, agentId, toast, report]);
   const [lookups] = useState(createOperationLookup);
   const lookup = lookups.follow(compactOperationId, row?.activeOperation, state.now);
   const trackedId = lookup.id;

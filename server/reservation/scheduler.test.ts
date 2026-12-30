@@ -9,6 +9,9 @@ import {
 import { FULL_SCAN_INTERVAL_MS, TICK_INTERVAL_MS } from "./scheduler";
 import { waitAll } from "../runtime/group";
 import { ACCESS_CONFIRMED_MS, host, HostTimeout, local, LocalTimeout, INSPECT_TIMEOUT_MS, MANUAL_REQUEST_MS, pending, staged, Stopped, WindowEnded, type Timers } from "../runtime/deadline";
+import { createGateway } from "../paseo/gateway";
+import { observerFake } from "../../tests/support/builders";
+import { hostAgent, paseoHost } from "../../tests/support/plugin-host";
 import { dueAt } from "../compaction/policy";
 import { AccountDenied, attributedCauses, causesOf as everyCause } from "../runtime/report";
 import { HISTORY_RETENTION_MS, type OperationReceipts } from "../compaction/retention";
@@ -4074,18 +4077,27 @@ test("closed conversation history and refusals on older hosts are independent of
 test("an expired state read cannot reuse the old Claude profile classification", async t => {
   const f = fixture(t), s = f.make();
   await s.ready;
-  let claude = true;
-  const closed = reachedAgent({ ...f.agents[0], eligible: false, idle: false }, () => claude);
-  const reach = () => pending(host("agent"), Promise.resolve(closed));
-  const own = s.requests({ ...f.gateway, providers: async () => [], reach,
-    authority: { write: false, checks: () => [reach] } });
+  let claude = true, reads = 0;
+  const service = paseoHost({ config: { get: async () => {
+    reads++;
+    return { config: { providers: { profile: { extends: claude ? "claude" : "other" } } } };
+  } } });
+  const paseo = paseoHost({ agents: { ref: () => ({ refresh: async () => {
+    const found = hostAgent("/work");
+    found.agent.provider = "profile";
+    found.agent.status = "closed";
+    return found;
+  } }) } });
+  const gateway = createGateway({ service, observer: observerFake(), now: f.clock.now, timers: f.timers, answered: () => {} });
+  const own = s.requests(gateway.caller({ paseo, account: { permissions: [] } }));
   const held = f.holdRead();
   const answer = own.session("a");
   await held.reached;
   await f.clock.jump(ACCESS_CONFIRMED_MS + 1);
+  assert.equal(reads, 1);
   claude = false;
   held.release();
-  assert.deepEqual(await answer, { row: null, access: { write: false } });
+  assert.deepEqual([await answer, reads], [{ row: null, access: { write: false } }, 2]);
 });
 
 for (const action of ["undo", "compact"]) {
@@ -4098,17 +4110,21 @@ for (const action of ["undo", "compact"]) {
     if (action === "undo") await s.skip("a", live.revision);
     const before = structuredClone(f.state);
     let closed = false;
+    const inspection = gate(cleanupScope(t));
     const snapshot = () => closed
       ? reachedAgent({ ...live, eligible: false, idle: false }, () => true)
-      : reachedAgent(live);
+      : { ...reachedAgent(live), observe: () => pending(local("observer"), inspection.pass().then(() => live)) };
     const own = requestsOf(s, { ...f.gateway, authority: { write: true,
       checks: () => [() => pending(host("agent"), Promise.resolve(snapshot()))] } });
-    const held = f.holdRead();
-    const earlier = s.invalidate("none");
-    await held.reached;
     const answer = action === "undo"
       ? own.undoSkip("a", live.revision, present(f.state.jobs[0].skip, "matching skip").id)
       : own.compactNow("a", live.revision, "new-manual");
+    // Only acceptance inspects the live turn. The stored-answer lookup has finished.
+    await inspection.reached;
+    const held = f.holdRead();
+    const earlier = s.invalidate("none");
+    await held.reached;
+    inspection.release();
     await f.clock.to(f.clock.timers.now());
     closed = true;
     held.release();
@@ -4161,4 +4177,29 @@ test("a legacy status that waited for state cannot schedule a turn after closure
   held.release();
   await earlier;
   assert.deepEqual([await answer, f.state], [{ row: null, closedHistory: { last: null } }, before]);
+});
+
+test("a busy state queue leaves recording a legacy status to a fresh service observation", async t => {
+  const f = fixture(t), s = f.make();
+  await s.ready;
+  const live = nativeAgent(f, "a", "earlier");
+  const reading = gate(cleanupScope(t));
+  const own = requestsOf(s, { ...f.gateway, reach: () => pending(host("agent"),
+    reading.pass().then(() => reachedAgent(live))) });
+  const answer = f.clock.watch(own.session("a"));
+  await reading.reached;
+  const held = f.holdRead();
+  const competing = s.invalidate("none");
+  await held.reached;
+  const latest = nativeAgent(f, "a", "later");
+  f.agents[0] = latest;
+  reading.release();
+  await f.clock.to(f.clock.timers.now());
+  assert.equal(answer.settled, true);
+  assert.equal((await answer.outcome)?.agentId, "a");
+  assert.equal(f.state.jobs.length, 0);
+  held.release();
+  await competing;
+  await f.clock.to(f.clock.timers.now());
+  assert.deepEqual(f.state.jobs.map(job => job.activityKey), [latest.activityKey]);
 });

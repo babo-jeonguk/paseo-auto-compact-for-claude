@@ -2,7 +2,6 @@ import type { CommandResult, CompactResult } from "../../shared/rpc";
 import { accessDenied, hostDisconnected } from "../../shared/host";
 import type { Denied } from "../common/access";
 import type { ClientReport } from "../common/report";
-import type { Notices } from "./controls-registration";
 import { afterCommand, commandFailureText, commandNotice, compactCompletionNotice, compactOutcomeNotice, compactReasonText,
   compactReplyOutcome, type SessionStatus } from "./session-state";
 
@@ -25,6 +24,12 @@ export async function hostCall<T>(call: () => Promise<T>): Promise<T> {
   } catch (error) {
     throw new HostRejection(error);
   }
+}
+
+// What the controls tell the user about their requests: the host's toast.
+export interface Notices {
+  show(message: string, options?: { variant?: "success" }): void;
+  error(message: string): void;
 }
 
 type Cached = SessionStatus | Denied | undefined;
