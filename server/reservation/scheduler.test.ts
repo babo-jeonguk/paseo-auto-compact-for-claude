@@ -4050,3 +4050,38 @@ test("the second permission check gets its own read time within the same request
   const fault = await f.clock.endsAt(answer, 5_000, "the status check");
   assertSame(fault, anInstanceOf(HostTimeout, { step: "access-status" }));
 });
+
+test("closed conversation history and refusals on older hosts are independent of automation settings", async t => {
+  const f = fixture(t), s = f.make();
+  await s.ready;
+  const live = f.agents[0];
+  const closed = { ...live, eligible: false, idle: false,
+    closed: { shown: () => pending(host("config"), Promise.resolve(true)) } };
+  const own = s.requests({ ...f.gateway, providers: async () => [],
+    refresh: () => pending(host("agent"), Promise.resolve(closed)) });
+  const before = f.counts.settings;
+  f.holdSettings(0, async () => { throw new Error("settings unavailable"); });
+  assert.deepEqual(await own.session("a"), { row: null, closedHistory: { last: null } });
+  assert.equal(refusalOf(await own.skip("a", live.revision)), "conversation_closed");
+  assert.equal(refusalOf(await own.undoSkip("a", live.revision, "skip")), "conversation_closed");
+  assert.equal((await own.compactNow("a", live.revision, "manual")).reason, "conversation_unavailable");
+  assert.equal(f.counts.settings, before);
+});
+
+test("an expired state read cannot reuse the old Claude profile classification", async t => {
+  const f = fixture(t), s = f.make();
+  await s.ready;
+  let claude = true;
+  const closed = { ...f.agents[0], eligible: false, idle: false,
+    closed: { shown: () => pending(host("config"), Promise.resolve(claude)) } };
+  const observe = () => pending(host("agent"), Promise.resolve(closed));
+  const own = s.requests({ ...f.gateway, providers: async () => [], authority: { write: false,
+    checks: () => [() => pending(host("agent"), Promise.resolve({ closed: true, version: "same", observe }))] } });
+  const held = f.holdRead();
+  const answer = own.session("a");
+  await held.reached;
+  await f.clock.jump(ACCESS_CONFIRMED_MS + 1);
+  claude = false;
+  held.release();
+  assert.deepEqual(await answer, { row: null, access: { write: false } });
+});
