@@ -71,7 +71,7 @@ For a GitHub source (`git:owner/repo` or `github:owner/repo`), each installed re
 | 4 | All native simulation scenarios (`tests/simulation/scenarios.mjs`) against the updated install |
 | 5 | Rollback to `--from` reads the state, keeps OFF, shows each earlier Compact now with the end it had, and sends nothing. A completed activity stays completed, so its timer will not repeat it |
 | 6 | Update to `--to` again keeps OFF and both Compact now histories without replay: v1.1.0 and later keep their operations; history v1.0.2 dropped comes back as `legacy` operations that still guard their activities |
-| 7 | The plugin log, read from each daemon before it is replaced and checked whole (as far as Paseo's in-memory log shows; see the [testing guide](../../docs/testing.md#reports-and-failure-handling)), holds exactly the reports the scenarios declared |
+| 7 | The plugin log, read from each daemon before it is replaced and checked whole (as far as Paseo's in-memory log shows; see “Reports and failure handling” in `docs/testing.md`), holds exactly the reports the scenarios declared |
 
 Items 5 and 6 check that the update is reversible: the earlier release reads the state this version writes. Automation is off during the rollback so that a scenario reservation falling due there cannot be mistaken for a replay.
 
@@ -116,7 +116,7 @@ The run keeps the app at the version under test and its UI readable:
 | 6 | The window shows the last compaction after reload |
 | 7 | Closing the window quits the app and, by the app's default, its daemon; reopening starts a new daemon and shows the last compaction without resending |
 | 8 | The app downloaded no update of itself |
-| 9 | The plugin log of both launches is whole and has no plugin errors, those written while the daemon stops included (see the [testing guide](../../docs/testing.md#reports-and-failure-handling)) |
+| 9 | The plugin log of both launches is whole and has no plugin errors, those written while the daemon stops included (see “Reports and failure handling” in `docs/testing.md`) |
 
 The report adds the Electron and bundled Node versions, the daemon executable and screenshots.
 
@@ -158,7 +158,7 @@ On a busy host the emulator can be too slow and a step can time out; run it agai
 | 5 | Confirmed Compact now on the device compacts once, with an operation ID the device generated |
 | 6 | The sheet shows the last compaction |
 | 7 | Force-stopping and reopening the app shows the last result and sends nothing |
-| 8 | No plugin errors in the plugin log, read from the daemon and checked whole (see the [testing guide](../../docs/testing.md#reports-and-failure-handling)) |
+| 8 | No plugin errors in the plugin log, read from the daemon and checked whole (see “Reports and failure handling” in `docs/testing.md`) |
 
 The report folder holds the screenshots and logs to look into a failed run.
 

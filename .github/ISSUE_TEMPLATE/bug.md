@@ -5,6 +5,8 @@ title: ""
 labels: bug, needs-triage
 ---
 
+<!-- For security concerns, follow SECURITY.md. When requesting a private reporting channel, erase the template and include no details. -->
+
 <!-- Paste logs and output as they are, not summarized. Attach a screenshot for interface bugs. Remove private conversation content and credentials. -->
 
 ## Current behavior
