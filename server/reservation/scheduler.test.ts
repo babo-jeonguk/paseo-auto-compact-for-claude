@@ -4139,3 +4139,26 @@ test("a delayed account reply cannot start a service scan after a newer status s
   await f.clock.to(f.clock.timers.now());
   assert.deepEqual(f.counts.refreshes, before);
 });
+
+test("a legacy status that waited for state cannot schedule a turn after closure", async t => {
+  const f = fixture(t), s = f.make();
+  await s.ready;
+  const live = nativeAgent(f, "a");
+  const before = structuredClone(f.state);
+  const held = f.holdRead(), read = gate(cleanupScope(t));
+  let closed = false;
+  const own = s.requests({ ...f.gateway, providers: async () => [], reach: () => {
+    const captured = closed ? reachedAgent({ ...live, eligible: false, idle: false }, () => true) : reachedAgent(live);
+    return pending(host("agent"), read.pass().then(() => captured));
+  } });
+  const earlier = s.invalidate("none");
+  await held.reached;
+  const answer = own.session("a");
+  await read.reached;
+  read.release();
+  await f.clock.to(f.clock.timers.now());
+  closed = true;
+  held.release();
+  await earlier;
+  assert.deepEqual([await answer, f.state], [{ row: null, closedHistory: { last: null } }, before]);
+});
