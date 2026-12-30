@@ -5,7 +5,7 @@ import { canUndoSkip, commandFailureText, commandNotice, commandRefusalText, com
   INPUT_IDLE_GRACE_MS } from "./session-state.ts";
 import { STATUS_FRESH_MS } from "../common/cadence.ts";
 import { DEFAULT_SETTINGS } from "../../shared/settings.ts";
-import { BLOCKED_REASONS, COMMAND_REFUSALS, COMPACT_REASONS, compactRpc, operationRowStatus, RowSchema } from "../../shared/rpc.ts";
+import { BLOCKED_REASONS, COMMAND_REFUSALS, COMPACT_REASONS, compactRpc, sessionRpc, operationRowStatus, RowSchema } from "../../shared/rpc.ts";
 
 const now = 1_000_000;
 const row = {
@@ -430,4 +430,13 @@ test("the last compaction is told by its operation's status, code and reason, ne
   for (const state of ["succeeded", "failed", "unknown", "expired"])
     assert.equal(line(state, null), `Last compaction: ${outcomeText({ status: operationRowStatus({ state }) })}`, state);
   assert.equal(line("succeeded", { code: "completed", message: "x" }), "Last compaction: Conversation compacted");
+});
+
+test("a session answer cannot combine a live row and history or report a pending operation as finished", () => {
+  const output = sessionRpc.output;
+  assert.equal(output.safeParse({ row }).success, true);
+  assert.deepEqual(output.parse({ row: null }), { row: null });
+  assert.equal(output.safeParse({ row, closedHistory: { last: null } }).success, false);
+  for (const state of ["requested", "dispatching", "observing"])
+    assert.equal(output.safeParse({ row: null, closedHistory: { last: { state } } }).success, false, state);
 });

@@ -48,12 +48,16 @@ async function plugin(t: TestContext, history: "completed" | "empty" | "unknown"
   const logged = testReporter(scope, clock.changed);
   const config = { get: async () => ({ config: { providers: {} } }) };
   let serviceReads = 0;
-  const service = paseoHost({ config: { get: () => { serviceReads++; return config.get(); } },
+  const reach = { a: true, closed: false, internal: false, configFault: false };
+  const service = paseoHost({ config: { get: async () => {
+    serviceReads++;
+    if (reach.configFault) throw new Error("configuration unavailable");
+    return config.get();
+  } },
     agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }),
       ref: () => ({ refresh: async () => hostAgent(home), queue: emptyQueue }) } });
   const host = pluginHost(DEFAULT_SETTINGS, { service });
   const shutdown = startEntry(scope, host.server, { clock, log: logged.log });
-  const reach = { a: true, closed: false, internal: false };
   const current = () => {
     const found = hostAgent(home);
     if (reach.closed) found.agent.status = "closed";
@@ -93,8 +97,12 @@ test("a closed conversation shows only its own retained outcome until it reopens
   const f = await plugin(t, "completed");
   f.reach.closed = true;
   const status = () => f.host.handler(sessionRpc)({ agentId: "a" }, f.as(READ_ONLY));
+  await f.clock.to(f.clock.timers.now());
+  const before = await readState(f.file);
   assert.deepEqual(await status(), { row: null, access: { write: false },
     closedHistory: { last: { state: "succeeded", code: "completed", reason: "completed" } } });
+  await f.clock.to(f.clock.timers.now());
+  assert.deepEqual(await readState(f.file), before);
   assert.deepEqual((await f.host.handler(listRpc)({}, f.as())).rows, []);
   f.reach.internal = true;
   assert.deepEqual(await status(), { row: null, access: { write: false } });
@@ -121,10 +129,44 @@ test("a manager cannot change or compact a closed conversation", async t => {
   const before = await readState(f.file);
   for (const [name, call] of changing(f, "a", writer)) {
     const answer = await call();
-    if ("changed" in answer) assert.equal(answer.changed, false, name);
-    else assert.equal(answer.code, "blocked", name);
+    if ("changed" in answer) assert.deepEqual(answer, { changed: false, refusal: "conversation_closed", row: null }, name);
+    else assert.deepEqual([answer.code, answer.reason, answer.operationId], ["blocked", "conversation_unavailable", null], name);
     await f.clock.to(f.clock.timers.now());
     assert.deepEqual(await readState(f.file), before, name);
+  }
+});
+
+for (const action of ["toggle", "skip"]) {
+  test(`a closed conversation refuses ${action} even if the provider configuration cannot be read`, async t => {
+    const f = await plugin(t);
+    f.reach.closed = true;
+    f.reach.configFault = true;
+    await f.clock.to(f.clock.timers.now());
+    const before = await readState(f.file);
+    const answer = action === "toggle"
+      ? await f.host.handler(toggleRpc)({ agentId: "a", enabled: false }, f.as())
+      : await f.host.handler(skipRpc)({ agentId: "a", revision: REVISION }, f.as());
+    assert.deepEqual(answer, { changed: false, refusal: "conversation_closed", row: null });
+    await f.clock.to(f.clock.timers.now());
+    assert.deepEqual(await readState(f.file), before);
+  });
+}
+
+test("a legacy status request rejects a prefix before reading the matched conversation", async t => {
+  const scope = cleanupScope(t);
+  const home = await paseoHome(scope, "compact-legacy-status-");
+  const host = pluginHost(DEFAULT_SETTINGS);
+  startEntry(scope, host.server, { log: testReporter(scope).log });
+  let reads = 0;
+  for (const status of ["closed", "idle"] as const) {
+    const paseo = paseoHost({ config: { get: async () => {
+      reads++;
+      return { config: { providers: {} } };
+    } }, agents: { ref: () => ({
+      refresh: async () => ({ agent: { ...hostAgent(home).agent, id: "abc", status } }), queue: emptyQueue,
+    }) } });
+    assert.deepEqual(await host.handler(sessionRpc)({ agentId: "ab" }, { paseo }), { row: null });
+    assert.equal(reads, 0);
   }
 });
 
