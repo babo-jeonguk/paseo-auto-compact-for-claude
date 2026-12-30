@@ -173,7 +173,8 @@ test('the lock of another SDK is refused even when it is installed as locked', (
 async function generatorFixture(scope, edit) {
   const root = await rootFiles(scope, edit);
   const { folder } = root;
-  for (const path of ['tests/ci/sdk-locks.mjs', 'tests/simulation/paseo-versions.mjs', 'tests/simulation/package.json', 'shared/units.ts', 'shared/wait-all.ts']) {
+  for (const path of ['tests/ci/sdk-locks.mjs', 'tests/simulation/paseo-versions.mjs', 'tests/simulation/package.json', 'shared/units.ts', 'shared/wait-all.ts',
+    'scripts/npm-env.ts']) {
     await mkdir(dirname(join(folder, path)), { recursive: true });
     await copyFile(join(plugin, path), join(folder, path));
   }
@@ -187,7 +188,8 @@ async function generatorFixture(scope, edit) {
     return Object.fromEntries(texts);
   };
   const run = () => scope.run(process.execPath, [join(folder, 'tests/ci/sdk-locks.mjs'), 'generate'], { cwd: folder, timeout: GENERATE_MS,
-    env: { ...process.env, npm_execpath: fileURLToPath(new URL('../support/fake-lock-npm.mjs', import.meta.url)) } });
+    env: { ...process.env, npm_config_allow_scripts: 'esbuild',
+      npm_execpath: fileURLToPath(new URL('../support/fake-lock-npm.mjs', import.meta.url)) } });
   return { ...root, present, locks, run };
 }
 

@@ -24,7 +24,7 @@ const npm = process.env.npm_execpath;
 const writes = new Set(['label create', 'issue create', 'issue comment', 'pr create', 'pr edit']);
 const gitWrites = new Set(['config', 'checkout', 'add', 'commit', 'push']);
 
-installFakeExec((file, args) => {
+installFakeExec((file, args, options) => {
   if (file === 'gh') {
     if (fault === 'gh') return { code: 4, stderr: `${ghStderr}\n` };
     const endpoint = apiRead(args);
@@ -40,6 +40,10 @@ installFakeExec((file, args) => {
     return undefined;
   }
   if (file === process.execPath && npm && args[0] === npm) {
+    // npm 11 refuses a project install that gets allow-scripts from the
+    // environment, where `npm run` puts a user's setting.
+    if (args[1] === 'install' && (options.env ?? process.env).npm_config_allow_scripts !== undefined)
+      return { code: 1, stderr: 'npm error code EALLOWSCRIPTS\n' };
     if (args[1] === 'install' || (args[1] === 'run' && args[2] === 'check')) return { stdout: '' };
   }
   return undefined;
