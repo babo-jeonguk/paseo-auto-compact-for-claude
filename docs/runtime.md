@@ -6,7 +6,9 @@ A **reservation** schedules automatic compaction for one completed Claude activi
 
 Paseo 0.16.2 or later is required on the daemon and client. This minimum protects steered messages during [input overlap](#input-overlap). A Claude provider or profile must use a native Claude Code executable that supports [Mods](https://code.claude.com/docs/en/plugins/mods/overview). The bundled executable may lack that capability. Hooks and managed policy must allow the plugin’s observer to load.
 
-Only available, open, unarchived Claude conversations belonging to the user qualify. Internal agents, background agents and child agents are excluded. The same eligibility rules govern controls and execution.
+Only available, unarchived Claude conversations belonging to the user qualify. Internal agents, background agents and child agents are excluded.
+
+Only open conversations qualify for scheduling, changes and compaction. A closed conversation can still show the last retained terminal outcome for that conversation. It has no live status row or Settings entry. Viewing the result cannot reopen a session or start an observer. An empty history means no result is retained. A refusal or an older server without history support must not be presented as empty history.
 
 ### Access
 

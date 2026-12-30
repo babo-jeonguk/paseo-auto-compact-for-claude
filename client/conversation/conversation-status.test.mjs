@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { STATUS_FRESH_MS } from "../common/cadence.ts";
-import { afterCommand, commandFailureText, compactReasonText, controlsModel, conversationStatus, INPUT_IDLE_GRACE_MS } from "./session-state.ts";
+import { afterCommand, closedStatus, commandFailureText, compactReasonText, controlsModel, conversationStatus, INPUT_IDLE_GRACE_MS } from "./session-state.ts";
 import { NO_ACCESS } from "../common/access.ts";
 import { DEFAULT_SETTINGS } from "../../shared/settings.ts";
 
@@ -203,4 +203,16 @@ test("a command's answer changes only the status it started from, never a refusa
   }
   const refused = { denied: true };
   assert.equal(afterCommand(refused, refused, changed), refused);
+});
+
+test("only a closed history answer can show a saved outcome or confirm empty history", () => {
+  const history = last => read(null, { data: { row: null, closedHistory: { last } } });
+  const answer = history({ state: "succeeded", code: "completed" });
+  const shownResult = closedStatus(answer, nothing, now);
+  assert.equal(shownResult.lastCompaction, "Last compaction: Conversation compacted");
+  assert.equal(shownResult.presentation.kind, "closed");
+  assert.equal(closedStatus(history(null), nothing, now).lastCompaction, "No retained compaction result.");
+  for (const query of [read(null), read(row), read(null, { data: { denied: true } })])
+    assert.equal(closedStatus(query, shownResult.memory, now).lastCompaction, null);
+  assert.equal(status(answer, { memory: status(read(row)).memory }).ready, false);
 });

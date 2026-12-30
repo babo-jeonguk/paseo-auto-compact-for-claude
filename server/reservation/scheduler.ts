@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { ACCESS_CONFIRMED_MS, createLifetime, DeadlineExceeded, INSPECT_TIMEOUT_MS, local, mapped, MANUAL_REQUEST_MS, pending, readUntil, runUntil, SEND_DEADLINE_MS, staged, Stopped,
   waitEnded, WindowEnded, type Pending, type Timers } from "../runtime/deadline";
 import type { Settings } from "../../shared/settings";
-import { operationPending, SESSION_RESUME_REQUIRED, type BlockedReason,
+import { operationPending, SESSION_RESUME_REQUIRED, type BlockedReason, type ClosedHistory,
   type CommandResult, type CompactReason, type CompactResult, type CompactTarget, type Row } from "../../shared/rpc";
 import { targetOf, terminal, unchanged, unusableObserver, type CallerGateway, type Gateway, type Job, type Observation, type State, type StateStore,
   type StoredOperation } from "../state/model";
@@ -15,7 +15,7 @@ import { automaticHistory, compactNowHistory, syncJobs } from "../compaction/act
 import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "../compaction/policy";
 import { createHistorySweep, HISTORY_SWEEP_INTERVAL_MS, type OperationReceipts } from "../compaction/retention";
 import { afterActivity, afterInspection, createReservationSkips, type InspectionDisposition, type SkipRequest } from "./reservation-skips";
-import { statusRow } from "./status-row";
+import { closedHistory, statusRow } from "./status-row";
 import { createGroup, failureOf, waitAll } from "../runtime/group";
 import { createQueue } from "../../shared/queue";
 import { MINUTE_MS, SECOND_MS } from "../../shared/units";
@@ -199,11 +199,20 @@ export function createScheduler(options: {
     // conversation: `work` runs in the state queue, on access confirmed when its
     // turn came. The queue never waits on Paseo for this, so a request that had
     // to wait for its turn, or for the state, asks again and lines up anew.
-    const atState = async <T>(agentId: string, need: "read" | "write", work: (state: State) => Promise<T>): Promise<T> => {
-      if (!authority) return turn(async () => work((await stateInTurn()).state));
+    // `prepare` reads what `work` needs of the host, once, on access confirmed
+    // for it and before the queue.
+    const atState = async <T>(agentId: string, need: "read" | "write", work: (state: State) => Promise<T>,
+      prepare?: () => Promise<void>): Promise<T> => {
+      if (!authority) {
+        await prepare?.();
+        return turn(async () => work((await stateInTurn()).state));
+      }
+      let unprepared = prepare;
       for (;;) {
         const queued = unfinished > 0;
         const confirmedAt = await confirm(agentId, need);
+        await unprepared?.();
+        unprepared = undefined;
         if (queued || unfinished > 0) {
           await turn(async () => {});
           continue;
@@ -669,11 +678,30 @@ export function createScheduler(options: {
   // the queue so one slow conversation cannot delay another's state changes.
   // A status read also records the reply it sees, in its own transaction. Where
   // the plugin has access of its own, it reads and records the reply itself: an
-  // account's access is no ground to schedule anything.
-  async function status(request: Request, agentId: string) {
+  // account's access is no ground to schedule anything. A closed conversation has
+  // no row: its history is all that is read, once the host says it is closed.
+  async function status(request: Request, agentId: string,
+    read: () => Promise<Observation | null> = () => request.refresh(agentId)): Promise<{ row: Row | null; closedHistory?: ClosedHistory }> {
     const finish = observed.beginStatus(agentId);
+    let agent: Observation | null;
+    try {
+      agent = await read();
+    } catch (error) {
+      if (stopOnly(error)) throw error;
+      // Delivered beside whatever else a live status fails to read.
+      return { row: await liveRow(request, agentId, Promise.reject<never>(error), finish) };
+    }
+    if (!agent?.closed) return { row: await liveRow(request, agentId, agent, finish) };
+    // A live read that began earlier records nothing any more.
+    finish(agent);
+    // An earlier host can answer an ID's prefix with another conversation.
+    if (agent.agentId !== agentId) return { row: null };
+    return { row: null, closedHistory: await request.atState(agentId, "read", async state => closedHistory(agentId, state)) };
+  }
+  async function liveRow(request: Request, agentId: string, read: Observation | null | Promise<never>,
+    finish: ReturnType<typeof observed.beginStatus>) {
     if (request.caller.authority) {
-      const [config, agent] = await waitAll([request.settings(), request.refresh(agentId)]);
+      const [config, agent] = await waitAll([request.settings(), read]);
       const entries = finish(agent);
       const { row, missing } = await request.atState(agentId, "read", async state =>
         ({ row: await rowOf(agent, state, config), missing: observed.missing(state, entries) }));
@@ -683,7 +711,7 @@ export function createScheduler(options: {
     const [state, config, agent] = await waitAll([
       request.state(),
       request.settings(),
-      request.refresh(agentId),
+      read,
     ]);
     const entries = finish(agent);
     if (entries.length) await observedTurns(entries);
@@ -694,10 +722,22 @@ export function createScheduler(options: {
   // read or is not eligible.
   const rowOf = (agent: Observation | null, state: State, config: Settings | null) =>
     agent?.eligible ? view(agent, state, config) : null;
+  // The conversation a change is asked for. One that could not be read is no
+  // evidence against the change: `failed` takes the error, and null is read.
+  const readForChange = (request: Request, agentId: string, failed: (error: unknown) => void) =>
+    request.refresh(agentId).catch((error: unknown) => {
+      // A refused account may not change what it may not read, whatever else
+      // failed beside the refusal.
+      if (accountDenial(error) || causesOf(error).some(cause => cause instanceof Stopped)) throw error;
+      failed(error);
+      return null;
+    });
+  const CLOSED: CommandResult = { changed: false, refusal: "conversation_closed", row: null };
   // The store half of skip and undo skip: judge the request against the job
   // stored now, and save the job it leaves.
   const changeSkip = (request: Request, agentId: string, asked: SkipRequest, agent: Observation | null, config: Settings | null) =>
     request.atState(agentId, "write", async (state): Promise<CommandResult> => {
+      if (agent?.closed) return CLOSED;
       const index = state.jobs.findIndex(job => job.agentId === agentId &&
         (asked.kind === "undo" || job.revision === asked.revision));
       const result = skips.command(state.jobs[index], asked, agent, config);
@@ -721,7 +761,7 @@ export function createScheduler(options: {
   const answers = (caller: CallerGateway, { within, ordinary }: ReturnType<typeof arrival>) => ({
     session: async (agentId: string) => {
       const { authority } = caller;
-      return { row: await status(ordinary(), agentId), ...authority ? { access: { write: authority.write } } : {} };
+      return { ...await status(ordinary(), agentId), ...authority ? { access: { write: authority.write } } : {} };
     },
     list: async () => {
       const request = within(INSPECT_TIMEOUT_MS);
@@ -744,13 +784,23 @@ export function createScheduler(options: {
     },
     toggle: async (agentId: string, enabled: boolean): Promise<CommandResult> => {
       const request = ordinary();
-      await request.atState(agentId, "write", async state => {
+      let closed = false;
+      // A conversation that could not be read is not read again for its row: the
+      // answer has that failure.
+      let read = () => request.refresh(agentId);
+      const saved = await request.atState(agentId, "write", async state => {
+        if (closed) return false;
         state.disabled = state.disabled.filter((id) => id !== agentId);
         if (!enabled) state.disabled.push(agentId);
         await request.commit(state);
+        return true;
+      }, async () => {
+        const agent = await readForChange(request, agentId, error => { read = () => Promise.reject(error); });
+        closed = agent?.closed === true;
       });
+      if (!saved) return CLOSED;
       try {
-        return { changed: true, row: await status(request, agentId) };
+        return { changed: true, row: (await status(request, agentId, read)).row };
       } catch (error) {
         // The change is saved. Reading it back may take longer than the request
         // has, which is no reason to say that it failed.
@@ -816,13 +866,7 @@ export function createScheduler(options: {
     skip: async (agentId: string, revision: string): Promise<CommandResult> => {
       const request = ordinary();
       const [agent, config] = await waitAll([
-        request.refresh(agentId).catch((error: unknown) => {
-          // A refused account may not skip what it may not read, whatever else
-          // failed beside the refusal.
-          if (accountDenial(error) || causesOf(error).some(cause => cause instanceof Stopped)) throw error;
-          report(conversationSubject(agentId), error);
-          return null;
-        }),
+        readForChange(request, agentId, reportAs(conversationSubject(agentId))),
         request.settings().catch((error: unknown) => {
           if (stopOnly(error)) throw error;
           report("settings", error);

@@ -47,6 +47,8 @@ export interface Observation {
   revision: string | null;
   tokens: number | null;
   eligible: boolean;
+  // Not eligible only because its session is closed: its history can be shown.
+  closed?: true;
   idle: boolean;
   busyReason?: Row['busyReason'];
   inputIdleSince?: number | null;

@@ -24,6 +24,7 @@ async function discovery(scope, options) {
   const timers = fakeTimers();
   const cadence = createSessionSignals(timers);
   const pills = new Map();
+  const modes = new Map();
   const reports = [];
   const registrationChanges = [];
   const disconnects = [];
@@ -39,14 +40,16 @@ async function discovery(scope, options) {
   const report = (subject, error) => { reports.push({ subject, error }); signal.changed(); };
   const installation = installDiscovery({
     paseo: daemon.paseo,
-    register: ({ id }, workspaceId) => {
+    register: ({ id }, workspaceId, mode) => {
       if (brokenAgent?.id === id) throw brokenAgent.error;
       pills.set(id, workspaceId);
+      modes.set(id, mode);
       registrationChanges.push([id, workspaceId]);
       signal.changed();
       return { remove() {
         if (brokenRemoval?.id === id) throw brokenRemoval.error;
         pills.delete(id);
+        modes.delete(id);
         registrationChanges.push([id, null]);
         signal.changed();
       } };
@@ -69,7 +72,7 @@ async function discovery(scope, options) {
   });
   const surface = active => { for (const listener of surfaceListeners) listener(active); };
   return {
-    ...daemon, ...installation, pills, registrationChanges, reports, disconnects, reconnects, timers, signal, report,
+    ...daemon, ...installation, pills, modes, registrationChanges, reports, disconnects, reconnects, timers, signal, report,
     breakRegistration(id, error) { brokenAgent = { id, error }; },
     repairRegistration() { brokenAgent = undefined; },
     breakRemoval(id, error) { brokenRemoval = { id, error }; },
@@ -140,12 +143,14 @@ test("a closed Claude conversation keeps its result pill across reopening and lo
   await open(fixture, [agent("a", { status: "closed" }), agent("b")]);
   await fixture.signal.until(() => fixture.pills.has("b"));
   assert.equal(fixture.pills.get("a"), "w");
+  assert.equal(fixture.modes.get("a"), "closed");
   const status = mountStatus(scope, fixture, "a");
   await status.until(() => status.result.isSuccess);
   for (const [index, next] of ["idle", "closed"].entries()) {
     fixture.upsert("live", agent("a", { status: next }));
     await status.until(() => status.reads.length === index + 2 && !status.result.isFetching);
     assert.equal(fixture.pills.get("a"), "w");
+    assert.equal(fixture.modes.get("a"), next === "idle" ? "live" : "closed");
   }
   fixture.upsert("live", agent("a", { status: "closed", archivedAt: "2026-01-01" }));
   await fixture.signal.until(() => !fixture.pills.has("a"));

@@ -58,6 +58,8 @@ Open the pill beside the message box to manage the current conversation, even be
 - **Undo skip** — Restore the original scheduled time if you change your mind. Do this before the countdown would have ended, while the conversation is still idle and the delay is unchanged.
 - **Compact now** — Manually compact the conversation, even when automatic compaction is disabled or the token threshold hasn’t been reached. Wait for ongoing work to finish, then confirm when prompted. On hosts with a [message queue](docs/runtime.md#input-overlap), wait for unheld messages too.
 
+After a restart, Paseo can show the conversation history while the session is closed. Open **Auto Compact** to see the last compaction result the plugin still has. Viewing it leaves the session closed. The controls return when you resume the conversation.
+
 If your Paseo account has read-only access to the conversation, you see its status and results without these actions.
 
 If the countdown is about to end and you want to keep chatting, select **Skip this time** and wait for confirmation before sending your message.

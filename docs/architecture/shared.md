@@ -5,7 +5,7 @@
 ## Features
 
 - Defines [RPC and subscription shapes](../../shared/rpc.ts), [settings](../../shared/settings.ts) and operation status helpers for both entries.
-- Gives discovery and execution the same eligibility and provider checks.
+- Classifies conversations for discovery and execution. Closed conversations qualify only for history.
 - Supplies the [observer protocol](../../shared/observer.ts) and ordinary-turn rules used in the embedded build.
 
 ## Relationships

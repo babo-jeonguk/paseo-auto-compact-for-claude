@@ -24,3 +24,11 @@ test("a key tells its operations apart, one not known yet included", () => {
   assert.notDeepEqual(operationKey("h", "a", "one"), operationKey("h", "a", "two"));
   assert.notDeepEqual(operationKey("h", "a", null), operationKey("h", "a", "one"));
 });
+
+test("reopening keeps late status and operation answers outside the new registration", () => {
+  const current = sessionKey("h", "a", "new");
+  under(current, sessionKey("h", "a"));
+  under(operationKey("h", "a", "op", "new"), current);
+  outside(sessionKey("h", "a", "old"), current);
+  outside(operationKey("h", "a", "op", "old"), current);
+});

@@ -1,7 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { accessDenied, hostDisconnected } from "../../shared/host";
 import { claudeProvider } from "../../shared/providers";
-import { compactionEligible } from "../../shared/eligibility";
+import { conversationMode, type ConversationMode } from "../../shared/eligibility";
 import { createQueue } from "../../shared/queue";
 import { directoryRefreshDelay, type DirectoryTrigger, type SessionSignals } from "../common/cadence";
 import type { ClockTimers } from "../common/clock";
@@ -64,8 +64,9 @@ interface Stream {
 
 export interface DiscoveryOptions {
   paseo: { config: Pick<Paseo["config"], "get">; agents: Pick<Paseo["agents"], "list"> };
-  // Adds the controls of an eligible conversation, in the workspace it belongs to.
-  register(agent: DiscoveredAgent, workspaceId: string): { remove(): void };
+  // Adds the controls of a conversation in the workspace it belongs to, or only
+  // its history where it is closed.
+  register(agent: DiscoveredAgent, workspaceId: string, mode: ConversationMode): { remove(): void };
   surface: { active: boolean; onChange(listener: (active: boolean) => void): () => void };
   signals: Pick<SessionSignals, "hostFailed" | "hostReconnected" | "onHostReconnected" | "onSessionRecovered">;
   timers: Pick<ClockTimers, "setTimeout" | "clearTimeout">;
@@ -73,7 +74,7 @@ export interface DiscoveryOptions {
 }
 
 export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<void>; subscribe: AgentChanges } {
-  const registrations = new Map<string, { workspaceId: string; registration: { remove(): void } }>();
+  const registrations = new Map<string, { workspaceId: string; mode: ConversationMode; registration: { remove(): void } }>();
   const listeners = new Map<string, Set<StatusSubscription>>();
   const lifetime = new AbortController();
   const queue = createQueue();
@@ -166,12 +167,12 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
     if (!runsClaude) return;
     const workspaceId = agent.workspaceId ?? "";
     // The shared rule, and a workspace for the controls to register under.
-    const eligible = compactionEligible(agent, runsClaude(agent.provider)) && workspaceId !== "";
+    const mode = workspaceId === "" ? null : conversationMode(agent, runsClaude(agent.provider));
     const old = registrations.get(agent.id);
-    if (!eligible || (old && old.workspaceId !== workspaceId)) remove(agent.id);
-    if (!eligible || registrations.has(agent.id)) return;
-    const registration = options.register(agent, workspaceId);
-    registrations.set(agent.id, { workspaceId, registration });
+    if (!mode || (old && (old.workspaceId !== workspaceId || old.mode !== mode))) remove(agent.id);
+    if (!mode || registrations.has(agent.id)) return;
+    const registration = options.register(agent, workspaceId, mode);
+    registrations.set(agent.id, { workspaceId, mode, registration });
   }
 
   const subscribe: AgentChanges = (agentId, listener) => {

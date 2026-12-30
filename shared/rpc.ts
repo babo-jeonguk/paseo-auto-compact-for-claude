@@ -123,8 +123,8 @@ export const COMPACT_REASONS = [
   "completed",
 ] as const;
 export type CompactReason = typeof COMPACT_REASONS[number];
-// Why skip or undo skip changed nothing.
-export const COMMAND_REFUSALS = ["reservation_changed", "undo_expired"] as const;
+// Why skip, undo skip or the conversation switch changed nothing.
+export const COMMAND_REFUSALS = ["reservation_changed", "undo_expired", "conversation_closed"] as const;
 export type CommandRefusal = typeof COMMAND_REFUSALS[number];
 // Why a reservation was skipped: by the user (undoable while its window
 // lasts), or because the conversation changed or is no longer eligible.
@@ -173,10 +173,19 @@ export type Row = z.infer<typeof RowSchema>;
 // conversation. Absent where the host tells no accounts apart.
 export const ConversationAccessSchema = z.object({ write: z.boolean() });
 export type ConversationAccess = z.infer<typeof ConversationAccessSchema>;
+// How a closed conversation's last finished compaction ended, by the codes of its
+// operation's result; null when no result is retained.
+export const ClosedHistorySchema = z.object({
+  last: z.object({ state: OperationStateSchema, code: z.string().optional(), reason: z.string().optional() }).nullable(),
+});
+export type ClosedHistory = z.infer<typeof ClosedHistorySchema>;
 export const sessionRpc = defineRpc({
   name: "auto-compact.session",
   input: z.object({ agentId: z.string().min(1) }),
-  output: z.object({ row: RowSchema.nullable(), access: ConversationAccessSchema.optional() }),
+  // `closedHistory` comes only with the null row of a closed conversation. A null
+  // row without it, all an earlier server sends, says nothing of its history.
+  output: z.object({ row: RowSchema.nullable(), access: ConversationAccessSchema.optional(),
+    closedHistory: ClosedHistorySchema.optional() }),
 });
 export const listRpc = defineRpc({
   name: "auto-compact.list",

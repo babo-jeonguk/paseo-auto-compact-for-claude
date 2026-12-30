@@ -6,7 +6,7 @@ import { storedOperation } from "../../tests/support/builders";
 import type { Job, Observation, State, StoredOperation } from "../state/model";
 import { dueAt } from "../compaction/policy";
 import { createReservationSkips } from "./reservation-skips";
-import { statusRow } from "./status-row";
+import { closedHistory, statusRow } from "./status-row";
 
 const ENDED_AT = 1_000;
 const DUE_AT = dueAt(ENDED_AT, DEFAULT_SETTINGS);
@@ -131,4 +131,13 @@ test("an undo is offered until the reservation's own due time, and its clock is 
   assert.deepEqual(rowOf({ job: scheduled }).asked, [`readiness ${DUE_AT}`], "a reservation that was not skipped");
   const running = rowOf({ job: skipped, operations: [operation({ state: "observing" })] });
   assert.deepEqual([running.row.undoSkip, running.asked], [null, []], "while a compaction runs");
+});
+
+test("closed history skips a newer pending attempt and never reports another conversation's result", () => {
+  const state: State = { version: 1, disabled: [], jobs: [], operations: [
+    operation({ id: "finished", state: "failed", result: { code: "failed_after_dispatch", message: "internal" } }),
+    operation({ id: "pending", state: "observing" }),
+    operation({ id: "other", agentId: "b" }),
+  ] };
+  assert.deepEqual(closedHistory("a", state), { last: { state: "failed", code: "failed_after_dispatch" } });
 });

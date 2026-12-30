@@ -1,5 +1,6 @@
 import { knownBlockedReason, knownCommandRefusal, knownCompactReason, knownSkipCause, operationPending, operationRowStatus,
-  sentNothing, type CommandResult, type CompactOperation, type CompactReason, type CompactResult, type ConversationAccess, type Row } from "../../shared/rpc";
+  sentNothing, type ClosedHistory, type CommandResult, type CompactOperation, type CompactReason, type CompactResult,
+  type ConversationAccess, type Row } from "../../shared/rpc";
 import type { Settings } from "../../shared/settings";
 import { HOUR_MS, MINUTE_MS, SECOND_MS } from "../../shared/units";
 import { isDenied, NO_ACCESS, type Denied } from "../common/access";
@@ -10,7 +11,7 @@ import { formatTokenThreshold } from "../common/format";
 // or the pill. The pill is the short form Paseo's composer shows, where a label
 // is cut off at 160px; the controls keep the full label as their title.
 export interface Presentation {
-  kind: "off" | "on" | "countdown" | "compacting" | "check";
+  kind: "off" | "on" | "countdown" | "compacting" | "check" | "closed";
   label: string;
   pill: string;
   description: string;
@@ -63,6 +64,8 @@ const check = (description: string): Presentation => ({
   kind: "check", label: "Check compact", pill: "Needs check", description,
 });
 const DENIED_STATUS: Presentation = { ...check(NO_ACCESS), label: "No access", pill: "No access" };
+const CLOSED_STATUS: Presentation = { kind: "closed", label: "Conversation closed", pill: "Closed",
+  description: "Send a message to reopen this conversation. The controls return with it." };
 const compacting = (description: string): Presentation => ({
   kind: "compacting", label: "Compacting…", pill: "Compacting…", description,
 });
@@ -180,7 +183,8 @@ export function pendingPresentation(previous: Presentation | null, elapsed: numb
   };
 }
 
-export type SessionStatus = Readonly<{ row: Row | null; access?: ConversationAccess | undefined }>;
+export type SessionStatus = Readonly<{ row: Row | null; access?: ConversationAccess | undefined;
+  closedHistory?: ClosedHistory | undefined }>;
 // The cached status once a command has answered with `row`. The answer stands
 // only on the status the command started from: a refusal, or another read since,
 // is newer, and it stays until the next read.
@@ -210,14 +214,56 @@ type ConversationStatus = Readonly<{
   nextAt(at: number, live: StatusMemory): number | null;
 }>;
 
+// A read's time as the current status, and what the view remembers of `current`.
+const freshness = (query: StatusRead, now: number) => {
+  const staleAt = query.dataUpdatedAt + STATUS_FRESH_MS;
+  return { staleAt, fresh: !query.isError && query.dataUpdatedAt > 0 && now < staleAt };
+};
+const remembered = (denied: boolean, current: Presentation | null, before: StatusMemory, now: number): StatusMemory =>
+  denied
+    ? { previous: null, pendingSince: null }
+    : current
+    ? { previous: current, pendingSince: null }
+    : { previous: before.previous, pendingSince: before.pendingSince ?? now };
+
+type ClosedStatus = Pick<ConversationStatus, "presentation" | "description" | "loading" | "memory" | "nextAt"> &
+  Readonly<{ lastCompaction: string | null }>;
+
+// The same for a conversation the directory lists as closed: only how its last
+// compaction ended. A row says its session is open again, which the directory
+// has yet to confirm, so the view waits for the two to agree.
+export function closedStatus(query: StatusRead, before: StatusMemory, now: number): ClosedStatus {
+  const denied = isDenied(query.data);
+  const { row = null, closedHistory } = isDenied(query.data) || !query.data ? {} : query.data;
+  const { staleAt, fresh } = freshness(query, now);
+  const current = fresh && closedHistory ? CLOSED_STATUS : null;
+  const memory = remembered(denied, current, before, now);
+  const { presentation, loading } = denied
+    ? { presentation: DENIED_STATUS, loading: false }
+    : current
+    ? { presentation: current, loading: false }
+    : fresh && !row
+    ? { presentation: check("The last compaction result is unavailable for this conversation. Refresh the status."), loading: false }
+    : pendingPresentation(memory.previous, now - (memory.pendingSince ?? now));
+  return {
+    presentation, loading, memory,
+    description: presentation?.description ?? "Loading compact status…",
+    lastCompaction: !closedHistory ? null
+      : closedHistory.last ? outcomeLine(closedHistory.last) : "No retained compaction result.",
+    nextAt: (at, live) => nextRenderAt({ now: at,
+      deadlines: [fresh ? staleAt : null, live.pendingSince !== null ? live.pendingSince + STATUS_FRESH_MS : null] }),
+  };
+}
+
 // What the view shows and when the clock should ask it to render again, from
 // the latest status read, its settings and the view's memory.
 export function conversationStatus(query: StatusRead, settings: StatusSettings, mutating: boolean,
   before: StatusMemory, now: number): ConversationStatus {
   const denied = isDenied(query.data);
   const row = isDenied(query.data) ? null : query.data?.row ?? null;
-  const staleAt = query.dataUpdatedAt + STATUS_FRESH_MS;
-  const fresh = !query.isError && query.dataUpdatedAt > 0 && now < staleAt;
+  // The session is closed, which the directory has yet to say.
+  const closing = !isDenied(query.data) && query.data?.closedHistory !== undefined;
+  const { staleAt, fresh } = freshness(query, now);
   // COMPAT(conversationAccess): added in Paseo v0.23.0; remove once the minimum is 0.23.0 or later and the
   // plugin's servers up to v1.3.2, which never send it, are no longer in use. An answer that says nothing of
   // the account's access offers every action, and the server decides.
@@ -225,11 +271,7 @@ export function conversationStatus(query: StatusRead, settings: StatusSettings, 
     : query.data ? query.data.access ?? FULL_ACCESS : null;
   const ready = fresh && !!row && settings.status === "ready";
   const current = ready ? sessionPresentation(row, settings.values, now) : null;
-  const memory: StatusMemory = denied
-    ? { previous: null, pendingSince: null }
-    : current
-    ? { previous: current, pendingSince: null }
-    : { previous: before.previous, pendingSince: before.pendingSince ?? now };
+  const memory = remembered(denied, current, before, now);
   const display = denied
     ? { presentation: DENIED_STATUS, loading: false }
     : current?.kind === "compacting"
@@ -238,7 +280,7 @@ export function conversationStatus(query: StatusRead, settings: StatusSettings, 
     ? pendingPresentation(memory.previous, 0, true)
     : settings.status === "invalid" || settings.status === "error"
     ? { presentation: check(SETTINGS_UNREADABLE), loading: false }
-    : fresh && !row
+    : fresh && !row && !closing
     ? { presentation: check("Automatic compaction is unavailable for this conversation. Refresh the status."), loading: false }
     : current
     ? { presentation: current, loading: false }
@@ -348,19 +390,20 @@ export function compactReplyOutcome(result: CompactResult): CompactOutcomeReport
 }
 
 // The last-compaction line for a finished operation, in the same words as its notice.
-const outcomeLine = (operation: Pick<CompactOperation, "state" | "result">): string | null => {
-  const text = outcomeText({ status: operationRowStatus(operation), code: operation.result?.code,
-    reason: operation.result?.reason });
+const outcomeLine = ({ state, code, reason }: NonNullable<ClosedHistory["last"]>): string | null => {
+  const text = outcomeText({ status: operationRowStatus({ state }), code, reason });
   return text === null ? null : `Last compaction: ${text}`;
 };
 
-// Why skip or undo skip changed nothing, from one of COMMAND_REFUSALS.
+// Why a command changed nothing, from one of COMMAND_REFUSALS.
 export function commandRefusalText(refusal: string | undefined): string {
   switch (knownCommandRefusal(refusal)) {
     case "reservation_changed":
       return "This schedule changed. Refresh and try again.";
     case "undo_expired":
       return "This skip can no longer be undone.";
+    case "conversation_closed":
+      return "This conversation is closed. Send a message to reopen it, then try again.";
     case undefined:
       return "This action could not be completed. Refresh and try again.";
   }
@@ -444,6 +487,6 @@ export function controlsModel(input: ControlsInput): Controls {
     : null;
   const lastCompaction = operation === null ? null
     : operationPending(operation) ? "Compaction requested"
-    : outcomeLine(operation);
+    : outcomeLine({ state: operation.state, code: operation.result?.code, reason: operation.result?.reason });
   return { locked, skip, undo, undoGone, compactNow, refresh, lastCompaction };
 }

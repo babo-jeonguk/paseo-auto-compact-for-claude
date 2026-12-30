@@ -1,5 +1,5 @@
 import { knownBlockedReason, operationPending, SESSION_RESUME_REQUIRED, type Blocked, type BlockedReason,
-  type Row } from "../../shared/rpc";
+  type ClosedHistory, type Row } from "../../shared/rpc";
 import type { Settings } from "../../shared/settings";
 import { OBSERVER_FAULT, observerFaulted, targetOf, terminal, type Gateway, type Observation,
   type State } from "../state/model";
@@ -104,4 +104,12 @@ export function statusRow(agent: Observation, state: State, config: Settings | n
     ...(status === "blocked" && reason ? { blockedReason: reason } : {}),
     operationId: linkedOperation ? publicOperation(linkedOperation).id : job?.operationId ?? null,
   };
+}
+
+// What a closed conversation's screen shows instead of a row.
+export function closedHistory(agentId: string, state: State): ClosedHistory {
+  const last = state.operations.findLast(operation => operation.agentId === agentId && !operationPending(operation));
+  if (!last) return { last: null };
+  const { code, reason } = last.result ?? {};
+  return { last: { state: last.state, ...(code === undefined ? {} : { code }), ...(reason === undefined ? {} : { reason }) } };
 }

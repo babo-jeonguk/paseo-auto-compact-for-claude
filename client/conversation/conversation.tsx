@@ -20,7 +20,7 @@ import { tokenLabel } from "../common/format";
 import { isDenied, readOrDenied, type Denied } from "../common/access";
 import { operationKey, sessionKey } from "../sync/query-keys";
 import { afterCommand, commandFailureText, commandNotice, compactCompletionNotice, compactOutcomeNotice,
-  compactReasonText, compactReplyOutcome, controlsModel, conversationStatus,
+  closedStatus, compactReasonText, compactReplyOutcome, controlsModel, conversationStatus,
   type SessionStatus, type StatusMemory } from "./session-state";
 import { compactSubmissions } from "./compact-submission";
 import { sessionFailures, sessionPollDelay } from "../common/cadence";
@@ -55,14 +55,21 @@ async function hostCall<T>(call: () => Promise<T>): Promise<T> {
   }
 }
 
-export function useConversation(hostId: string, agentId: string, subscribe: AgentChanges) {
+// One registration of a conversation's controls. What it read, and the requests
+// sent from it, are its own: neither shows in a registration that replaces it.
+export interface ControlsRegistration {
+  id: string;
+  submissions: Set<string>;
+}
+type ConversationView = { hostId: string; agentId: string; subscribe: AgentChanges; registration: ControlsRegistration };
+
+function useStatusQuery({ hostId, agentId, subscribe, registration }: ConversationView) {
   const read = useRpc(sessionRpc);
-  const settings = useSettings(compactSettings);
   const queryClient = useQueryClient();
   const report = useReport();
-  const key = useMemo(() => sessionKey(hostId, agentId), [hostId, agentId]);
+  const key = useMemo(() => sessionKey(hostId, agentId, registration.id), [hostId, agentId, registration.id]);
   const active = useSurfaceActive();
-  const failures = useMemo(() => sessionFailures(key.join(":")), [key]);
+  const failures = useMemo(() => sessionFailures(sessionKey(hostId, agentId).join(":")), [hostId, agentId]);
   useConversationChanges({ hostId, agentId });
   const query = useQuery({
     queryKey: key,
@@ -80,7 +87,6 @@ export function useConversation(hostId: string, agentId: string, subscribe: Agen
     refetchInterval: () => sessionPollDelay({ active, failures: failures.count() }),
     retry: false,
   });
-  const mutations = useIsMutating({ mutationKey: key });
   const previousActive = useRef(active);
   const memory = useRef<StatusMemory>({ previous: null, pendingSince: null });
   useEffect(() => {
@@ -100,11 +106,66 @@ export function useConversation(hostId: string, agentId: string, subscribe: Agen
     () => bindAgentStatus(subscribe, queryClient, { hostId, agentId }, report),
     [subscribe, agentId, hostId, queryClient, report]
   );
+  return { key, query, active, failures, memory, now };
+}
+
+// A closed conversation: its history, and nothing that could change it.
+export function useClosedConversation(view: ConversationView) {
+  const { query, memory, now } = useStatusQuery(view);
+  const status = closedStatus(query, memory.current, now);
+  memory.current = status.memory;
+  useClockRender(at => status.nextAt(at, memory.current));
+  return { query, presentation: status.presentation, description: status.description, loading: status.loading,
+    lastCompaction: status.lastCompaction };
+}
+
+export function useConversation(view: ConversationView) {
+  const { key, query, active, failures, memory, now } = useStatusQuery(view);
+  const settings = useSettings(compactSettings);
+  const mutations = useIsMutating({ mutationKey: key });
   const status = conversationStatus(query, settings, mutations > 0, memory.current, now);
   memory.current = status.memory;
   useClockRender(at => status.nextAt(at, memory.current));
-  return { row: status.row, query, settings, ready: status.ready, denied: status.denied, access: status.access, presentation: status.presentation,
+  return { key, failures, row: status.row, query, settings, ready: status.ready, denied: status.denied, access: status.access, presentation: status.presentation,
     description: status.description, loading: status.loading, mutations, now, active };
+}
+
+// The unconfirmed request sent from this registration, whose outcome it tells.
+function submittedFrom(registration: ControlsRegistration, hostId: string, agentId: string): string | null {
+  const id = compactSubmissions.get(hostId, agentId)?.operationId;
+  return id !== undefined && registration.submissions.has(id) ? id : null;
+}
+
+export function ConversationHistory({ agentId, host, theme, layout, subscribe, registration }:
+  PluginButtonContentProps & Omit<ConversationView, "hostId">) {
+  const { query, presentation, description, loading, lastCompaction } =
+    useClosedConversation({ hostId: host.id, agentId, subscribe, registration });
+  const report = useReport();
+  const { colors } = theme;
+  const textStyle = { color: colors.foreground, fontSize: 14 };
+  const mutedStyle = { color: colors.foregroundMuted, fontSize: 13, lineHeight: 19 };
+  return (
+    <ScrollView testID={`compact-conversation-${agentId}`} style={{ flexGrow: 1, flexShrink: 1, minHeight: 0, width: "100%", maxWidth: 360 }}
+      contentContainerStyle={{ padding: 16, gap: 16 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+        <View style={{ flex: 1, gap: 4 }}>
+          <Text testID={CONTROL_IDS.header} style={{ ...textStyle, fontSize: layout.compact ? 14 : 16, fontWeight: "600" }} accessibilityRole="header">{presentation?.label ?? "Auto Compact"}</Text>
+          <Text style={mutedStyle}>{description}</Text>
+        </View>
+        {loading ? <ActivityIndicator size="small" color={colors.foregroundMuted} /> : null}
+      </View>
+      {lastCompaction ? <Text style={mutedStyle}>{lastCompaction}</Text> : null}
+      {presentation?.kind === "check" ? <Pressable accessibilityRole="button" accessibilityLabel="Refresh status"
+        disabled={query.isFetching}
+        onPress={() => {
+          query.refetch().catch((error: unknown) => {
+            report("conversation history", error);
+          });
+        }}>
+        <Text style={textStyle}>Refresh status</Text>
+      </Pressable> : null}
+    </ScrollView>
+  );
 }
 
 export function ConversationControls({
@@ -113,10 +174,11 @@ export function ConversationControls({
   theme,
   layout,
   subscribe,
+  registration,
   onSettings,
-}: PluginButtonContentProps & { agentId: string; subscribe: AgentChanges; onSettings(): void }) {
-  const state = useConversation(host.id, agentId, subscribe);
-  const { row, query, settings, ready, presentation, access } = state;
+}: PluginButtonContentProps & Omit<ConversationView, "hostId"> & { onSettings(): void }) {
+  const state = useConversation({ hostId: host.id, agentId, subscribe, registration });
+  const { key, failures, row, query, settings, ready, presentation, access } = state;
   // What the account may do is unknown until the first status answer: its
   // controls show, disabled.
   const mayWrite = access?.write !== false;
@@ -126,21 +188,20 @@ export function ConversationControls({
   const toggle = useRpc(toggleRpc), skip = useRpc(skipRpc), compact = useRpc(compactRpc);
   const undoSkip = useRpc(undoSkipRpc);
   const readOperation = useRpc(operationRpc);
-  const key = useMemo(() => sessionKey(host.id, agentId), [host.id, agentId]);
   const [confirmRevision, setConfirmRevision] = useState<string | null>(null);
   const [compactOperationId, setCompactOperationId] = useState<string | null>(
-    () => compactSubmissions.get(host.id, agentId)?.operationId ?? null);
+    () => submittedFrom(registration, host.id, agentId));
   const [lookups] = useState(createOperationLookup);
   const lookup = lookups.follow(compactOperationId, row?.activeOperation, state.now);
   const trackedId = lookup.id;
   const readTracked = async () => trackedId === null ? { operation: null }
     : readFollowed(queryClient, key, () => readOperation({ operationId: trackedId, agentId }));
   const operationQuery = useQuery({
-    queryKey: operationKey(host.id, agentId, trackedId),
+    queryKey: operationKey(host.id, agentId, trackedId, registration.id),
     queryFn: readTracked,
     enabled: trackedId !== null,
     refetchInterval: query => lookup.pollDelay(query.state.data?.operation, state.active,
-      sessionFailures(key.join(":")).count(), sharedClock.now()),
+      failures.count(), sharedClock.now()),
     retry: false,
   });
   const tracked = operationQuery.data?.operation;
@@ -149,8 +210,8 @@ export function ConversationControls({
   const lookupExpired = lookup.timing(tracked, state.now).expired;
   useClockRender(at => lookup.timing(operationQuery.data?.operation, at).nextAt);
   useEffect(() => {
-    setCompactOperationId(compactSubmissions.get(host.id, agentId)?.operationId ?? null);
-  }, [host.id, agentId]);
+    setCompactOperationId(submittedFrom(registration, host.id, agentId));
+  }, [host.id, agentId, registration]);
   useEffect(() => setConfirmRevision(null), [row?.revision]);
   useEffect(() => {
     if (endedOperationId === null) return;
@@ -190,6 +251,7 @@ export function ConversationControls({
       const submission = compactSubmissions.prepare(host.id, {
         agentId, revision: input.revision, target: row?.target,
       });
+      registration.submissions.add(submission.operationId);
       setCompactOperationId(submission.operationId);
       const result = await hostCall(() => compact(submission));
       compactSubmissions.acknowledge(host.id, agentId, submission.operationId);

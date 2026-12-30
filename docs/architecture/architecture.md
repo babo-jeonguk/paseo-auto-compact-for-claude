@@ -7,7 +7,7 @@ Auto Compact for Claude runs in the Paseo app, the Paseo daemon and a Claude Cod
 | Module | Responsibility |
 | --- | --- |
 | [Client entry](client.md) | Installs the plugin surfaces in the Paseo app. |
-| [Conversation controls](conversation.md) | Presents status and actions for one Claude conversation. |
+| [Conversation controls](conversation.md) | Shows live controls or a closed conversation’s saved outcome. |
 | [Settings screen](settings.md) | Edits automation defaults and shows scheduled counts by provider. |
 | [Client sync](sync.md) | Keeps discovery and cached views aligned with host and plugin events. |
 | [Client utilities](common.md) | Supplies presentation, timing and diagnostic helpers to the app. |

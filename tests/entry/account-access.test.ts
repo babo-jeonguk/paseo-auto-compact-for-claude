@@ -28,17 +28,22 @@ const REVISION = new Date(1000).toISOString();
 const READ_ONLY = ["daemon.manage", "workspace.read"];
 // The message is what installed clients know a refusal by.
 const refused = sameAs(anInstanceOf(AccessDenied, { message: "AUTO_COMPACT_ACCESS_DENIED" }));
-async function plugin(t: TestContext, completed = false) {
+async function plugin(t: TestContext, history: "completed" | "empty" | "unknown" = "unknown") {
   const scope = cleanupScope(t);
   const home = await paseoHome(scope, "compact-account-access-");
   const data = join(home, "plugin-data", "auto-compact-for-claude"), file = join(data, "state.json");
   const own = randomUUID(), foreign = randomUUID();
   const ended = (id: string, agentId: string) => storedOperation({ id, agentId, createdAt: NOW, updatedAt: NOW });
+  const operations = [];
+  if (history === "completed") {
+    operations.push(ended(randomUUID(), "a"), { ...ended(own, "a"), state: "succeeded",
+      result: { code: "completed", reason: "completed", message: "private detail" } });
+  } else if (history === "unknown") operations.push(ended(own, "a"));
+  operations.push(ended(foreign, "b"));
   await mkdir(data, { recursive: true });
   await writeFile(file, JSON.stringify({ version: 1, disabled: [], jobs: [{ agentId: "a", revision: REVISION, endedAt: NOW - 60_000,
     status: "scheduled", detail: "due", activityKey: "activity-a", sessionId: "native-a" }],
-    operations: [completed ? { ...ended(own, "a"), state: "succeeded",
-      result: { code: "completed", reason: "completed", message: "private detail" } } : ended(own, "a"), ended(foreign, "b")] }));
+    operations }));
   const clock = testClock(NOW);
   const logged = testReporter(scope, clock.changed);
   const config = { get: async () => ({ config: { providers: {} } }) };
@@ -66,7 +71,7 @@ async function plugin(t: TestContext, completed = false) {
       if (id === "b" || !reach.a) throw accessRefused();
       return current();
     } }) } });
-  return { host, shutdown, clock, logged, serviceReads: () => serviceReads, onProviders(next: () => void) { atProviders = next; }, onRead(next: () => Promise<void>) { atRead = next; }, own, foreign, reach,
+  return { host, shutdown, clock, logged, file, serviceReads: () => serviceReads, onProviders(next: () => void) { atProviders = next; }, onRead(next: () => Promise<void>) { atRead = next; }, own, foreign, reach,
     as: (permissions: readonly string[] = OWNER, current?: () => readonly string[]) => requestOf(connection, permissions, current),
     saved: async () => {
       // Let startup recovery and any pending saves finish replacing the file
@@ -85,7 +90,7 @@ const changing = ({ host }: Plugin, agentId: string, context: HandlerContext, op
 ] as const;
 
 test("a closed conversation shows only its own retained outcome until it reopens or loses access", async t => {
-  const f = await plugin(t, true);
+  const f = await plugin(t, "completed");
   f.reach.closed = true;
   const status = () => f.host.handler(sessionRpc)({ agentId: "a" }, f.as(READ_ONLY));
   assert.deepEqual(await status(), { row: null, access: { write: false },
@@ -101,16 +106,25 @@ test("a closed conversation shows only its own retained outcome until it reopens
   assert.equal((await status()).row?.latestOperation?.id, f.own);
 });
 
+test("a closed conversation without retained operations never borrows another conversation’s result", async t => {
+  const f = await plugin(t, "empty");
+  f.reach.closed = true;
+  const response = await f.host.handler(sessionRpc)({ agentId: "a" }, f.as(READ_ONLY));
+  assert.deepEqual(response, { row: null, access: { write: false }, closedHistory: { last: null } });
+});
+
 test("a manager cannot change or compact a closed conversation", async t => {
   const f = await plugin(t);
   f.reach.closed = true;
   const writer = f.as();
-  const before = await f.saved();
+  await f.clock.to(f.clock.timers.now());
+  const before = await readState(f.file);
   for (const [name, call] of changing(f, "a", writer)) {
     const answer = await call();
     if ("changed" in answer) assert.equal(answer.changed, false, name);
     else assert.equal(answer.code, "blocked", name);
-    assert.deepEqual(await f.saved(), before, name);
+    await f.clock.to(f.clock.timers.now());
+    assert.deepEqual(await readState(f.file), before, name);
   }
 });
 

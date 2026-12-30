@@ -9,7 +9,7 @@ import { elapsedEnd, joinUntil, runUntil, WindowEnded, CLEANUP_TIMEOUT_MS, host,
   mapped, MARKER_SAVE_TIMEOUT_MS, observationEndBy, pauseUntil, pending, readUntil, SEND_TIMEOUT_MS, staged, Stopped,
   waitEnded, waitUntil, type Pending, type Step, type Timers } from "../runtime/deadline";
 import { AccountDenied } from "../runtime/report";
-import { compactionEligible } from "../../shared/eligibility";
+import { conversationMode } from "../../shared/eligibility";
 import { accessDenied } from "../../shared/host";
 import { claudeProvider } from "../../shared/providers";
 import { SESSION_RESUME_REQUIRED } from "../../shared/rpc";
@@ -152,7 +152,8 @@ export function createGateway(options: {
     }
     at(local("observer"));
     const tokens = agent.lastUsage?.contextWindowUsedTokens;
-    const eligible = compactionEligible(agent, claudeProvider(providers, agent.provider));
+    const mode = conversationMode(agent, claudeProvider(providers, agent.provider));
+    const eligible = mode === "live";
     // What reading the observer found; a read that fails travels on the
     // observation as that fault, with its error, for its consumer to own.
     let reading: ObserverReading | undefined;
@@ -171,6 +172,7 @@ export function createGateway(options: {
       revision: agent.lastUserMessageAt,
       tokens: typeof tokens === "number" && Number.isFinite(tokens) && tokens >= 0 ? tokens : null,
       eligible,
+      ...(mode === "closed" ? { closed: true } : {}),
       idle: hostIdle && !matched?.working,
       busyReason: permission ? 'permission' : matched?.hasInput ? 'input' : 'reply',
       inputIdleSince,

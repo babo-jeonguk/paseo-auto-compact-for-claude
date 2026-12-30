@@ -7,8 +7,11 @@ import { Icon } from "@getpaseo/plugin/client/react-native";
 import { ActivityIndicator, AppState } from "react-native";
 import { useEffect } from "react";
 import { hostFailed, hostReconnected, onHostReconnected, onSessionRecovered, surfaceActive } from "../common/cadence";
-import { ConversationControls, useConversation } from "./conversation";
+import { ConversationControls, ConversationHistory, useClosedConversation, useConversation,
+  type ControlsRegistration } from "./conversation";
 import { PILL_TITLE } from "./controls";
+import { randomOperationId } from "./operation-id";
+import type { ConversationMode } from "../../shared/eligibility";
 import type { DiscoveredAgent } from "../sync/directory-read";
 import { installDiscovery } from "../sync/discovery";
 import { ReporterContext, type ClientReport } from "../common/report";
@@ -16,10 +19,13 @@ import { onSurfaceChange } from "../common/surface";
 import { systemClockTimers } from "../common/clock";
 
 export function installConversationControls(client: PluginClientContext, report: ClientReport) {
-  function register(agent: DiscoveredAgent, workspaceId: string): { remove(): void } {
+  function register(agent: DiscoveredAgent, workspaceId: string, mode: ConversationMode): { remove(): void } {
+    const own: ControlsRegistration = { id: randomOperationId(), submissions: new Set() };
+    const useStatus = mode === "closed" ? useClosedConversation : useConversation;
     let registration: PluginButtonRegistration | undefined;
     function StatusIcon(props: PluginButtonIconProps) {
-      const state = useConversation(props.host.id, agent.id, discovery.subscribe);
+      const state = useStatus({ hostId: props.host.id, agentId: agent.id, subscribe: discovery.subscribe,
+        registration: own });
       useEffect(() => {
         registration?.update({
           label: state.presentation?.pill,
@@ -41,15 +47,21 @@ export function installConversationControls(client: PluginClientContext, report:
           kind: "popover",
           Content: (props) => (
             <ReporterContext.Provider value={report}>
-              <ConversationControls
+              {mode === "closed" ? <ConversationHistory
                 {...props}
                 agentId={agent.id}
                 subscribe={discovery.subscribe}
+                registration={own}
+              /> : <ConversationControls
+                {...props}
+                agentId={agent.id}
+                subscribe={discovery.subscribe}
+                registration={own}
                 onSettings={() => {
                   props.close();
                   client.openSettings("automation");
                 }}
-              />
+              />}
             </ReporterContext.Provider>
           ),
         },
