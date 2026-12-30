@@ -3,7 +3,7 @@
 // imports it. Every call is appended, in call order, as one JSON line
 // `{ file, args, input }` to the file named by FAKE_EXEC_LOG, so a test can
 // assert the exact commands a run issued and what each wrote to stdin.
-// `answer(file, args)` returns `{ stdout }` or `{ code, stderr }`; a command it
+// `answer(file, args, options)` returns `{ stdout }` or `{ code, stderr }`; a command it
 // does not recognize (`undefined`) fails with exit code 127, so a write the
 // test did not expect fails the run instead of passing unnoticed.
 // FAKE_EXEC_STDIN_ERROR names a command by its leading arguments (such as
@@ -17,7 +17,7 @@ import { Writable } from 'node:stream';
 export function installFakeExec(answer) {
   const log = process.env.FAKE_EXEC_LOG;
   const stdinError = process.env.FAKE_EXEC_STDIN_ERROR?.split(' ');
-  childProcess.execFile = (file, args, _options, callback) => {
+  childProcess.execFile = (file, args, options, callback) => {
     const failing = stdinError !== undefined && stdinError.every((word, index) => args[index] === word);
     const chunks = [];
     const stdin = new Writable({
@@ -29,7 +29,7 @@ export function installFakeExec(answer) {
     queueMicrotask(() => {
       const input = Buffer.concat(chunks).toString('utf8');
       if (log) appendFileSync(log, `${JSON.stringify({ file, args, input })}\n`);
-      const result = failing ? { stdout: '' } : answer(file, args)
+      const result = failing ? { stdout: '' } : answer(file, args, options)
         ?? { code: 127, stderr: `fake-exec: unexpected command ${file} ${args.join(' ')}\n` };
       if ('stdout' in result) callback(null, result.stdout, '');
       else callback(Object.assign(new Error(`Command failed: ${file}`), { code: result.code }), '', result.stderr);

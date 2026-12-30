@@ -14,6 +14,7 @@ import { runCommand } from './process-tree.mjs';
 import { realClock } from './real-clock.mjs';
 import { paseoPackages, requiredPaseoChecks } from './paseo-versions.mjs';
 import { MINUTE_MS } from '../../shared/units.ts';
+import { npmInstallEnv } from '../../scripts/npm-env.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const plugin = resolve(here, '../..');
@@ -65,7 +66,7 @@ await runChecks({
       if (tools !== here || !npm) throw error;
       console.log('Installing pinned simulation tools (first run)...');
       await runCommand(scope.run, 'npm ci', process.execPath, [npm, 'ci', '--prefix', here, '--ignore-scripts', '--no-audit', '--no-fund'],
-        { signal: scope.signal, timeout: TOOLS_INSTALL_MS });
+        { signal: scope.signal, timeout: TOOLS_INSTALL_MS, env: npmInstallEnv(process.env) });
       cli = await resolveCli(requireTools, paseoRequested);
     }
     extra.paseo = cli.version;

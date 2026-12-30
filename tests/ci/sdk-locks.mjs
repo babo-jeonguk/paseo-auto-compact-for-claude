@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { waitAll } from '../../shared/wait-all.ts';
+import { npmInstallEnv } from '../../scripts/npm-env.ts';
 import { compareStableVersions, isExactStableVersion, paseoPackages, stableVersions } from '../simulation/paseo-versions.mjs';
 
 const plugin = fileURLToPath(new URL('../..', import.meta.url));
@@ -146,15 +147,15 @@ const lockFiles = root => readdir(join(root, LOCKS));
 async function resolvePatch(root, npm, version) {
   const folder = await mkdtemp(join(tmpdir(), 'compact-sdk-lock-'));
   try {
-    const run = async (command, args, timeout) =>
-      (await promisify(execFile)(command, args, { cwd: folder, timeout, maxBuffer: OUTPUT_BYTES, windowsHide: true })).stdout;
+    const run = async (command, args, timeout, env) =>
+      (await promisify(execFile)(command, args, { cwd: folder, timeout, maxBuffer: OUTPUT_BYTES, windowsHide: true, env })).stdout;
     const git = (...args) => run('git', ['-c', 'core.autocrlf=false', ...args], GIT_MS);
     for (const name of INPUTS) await copyFile(join(root, name), join(folder, name));
     await git('init', '-q');
     await git('add', '-f', '--', ...INPUTS);
     const expected = await readJson(join(folder, 'package.json'));
     await run(process.execPath, [npm, 'install', '--package-lock-only', '--save-dev', '--save-exact', '--ignore-scripts', '--no-audit',
-      '--no-fund', ...SDK_PACKAGES.map(name => `${name}@${version}`)], RESOLVE_MS);
+      '--no-fund', ...SDK_PACKAGES.map(name => `${name}@${version}`)], RESOLVE_MS, npmInstallEnv(process.env));
     for (const name of SDK_PACKAGES) expected.devDependencies[name] = version;
     if (!isDeepStrictEqual(await readJson(join(folder, 'package.json')), expected)) throw new ManifestChanged(version);
     // One line of context: with more, the plugin's own version, two lines

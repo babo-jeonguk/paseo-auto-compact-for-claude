@@ -186,7 +186,7 @@ test('a passing candidate is committed on the bot branch and opens the bump PR l
     ...COMMIT_AND_PUSH,
     ['gh', 'pr', 'create', '--base', 'main', '--head', 'chore/claude-code-update', '--title', title,
       '--label', 'claude-code-update', '--body-file', '-'],
-  ], { npm_execpath: NPM });
+  ], { npm_execpath: NPM, npm_config_allow_scripts: 'esbuild' });
   assert.equal(run.calls.at(-1).input, prBody(CLAUDE_MATURE, pin, RUN_URL, ['0.16.2', '0.19.0']));
 });
 
