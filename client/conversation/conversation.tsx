@@ -23,6 +23,7 @@ import { afterCommand, commandFailureText, commandNotice, compactCompletionNotic
   closedStatus, compactReasonText, compactReplyOutcome, controlsModel, conversationStatus,
   type SessionStatus, type StatusMemory } from "./session-state";
 import { compactSubmissions } from "./compact-submission";
+import type { ControlsRegistration } from "./controls-registration";
 import { sessionFailures, sessionPollDelay } from "../common/cadence";
 import { createOperationLookup, readFollowed } from "./operation-lookup";
 import { sharedClock } from "../common/clock";
@@ -55,12 +56,6 @@ async function hostCall<T>(call: () => Promise<T>): Promise<T> {
   }
 }
 
-// One registration of a conversation's controls. What it read, and the requests
-// sent from it, are its own: neither shows in a registration that replaces it.
-export interface ControlsRegistration {
-  id: string;
-  submissions: Set<string>;
-}
 type ConversationView = { hostId: string; agentId: string; subscribe: AgentChanges; registration: ControlsRegistration };
 
 function useStatusQuery({ hostId, agentId, subscribe, registration }: ConversationView) {
@@ -130,12 +125,6 @@ export function useConversation(view: ConversationView) {
     description: status.description, loading: status.loading, mutations, now, active };
 }
 
-// The unconfirmed request sent from this registration, whose outcome it tells.
-function submittedFrom(registration: ControlsRegistration, hostId: string, agentId: string): string | null {
-  const id = compactSubmissions.get(hostId, agentId)?.operationId;
-  return id !== undefined && registration.submissions.has(id) ? id : null;
-}
-
 export function ConversationHistory({ agentId, host, theme, layout, subscribe, registration }:
   PluginButtonContentProps & Omit<ConversationView, "hostId">) {
   const { query, presentation, description, loading, lastCompaction } =
@@ -183,14 +172,15 @@ export function ConversationControls({
   // controls show, disabled.
   const mayWrite = access?.write !== false;
   const queryClient = useQueryClient();
-  const toast = useToast();
+  const hostToast = useToast();
+  const toast = useMemo(() => registration.notices(hostToast), [registration, hostToast]);
   const report = useReport();
   const toggle = useRpc(toggleRpc), skip = useRpc(skipRpc), compact = useRpc(compactRpc);
   const undoSkip = useRpc(undoSkipRpc);
   const readOperation = useRpc(operationRpc);
   const [confirmRevision, setConfirmRevision] = useState<string | null>(null);
   const [compactOperationId, setCompactOperationId] = useState<string | null>(
-    () => submittedFrom(registration, host.id, agentId));
+    () => compactSubmissions.ownedBy(registration.id, host.id, agentId));
   const [lookups] = useState(createOperationLookup);
   const lookup = lookups.follow(compactOperationId, row?.activeOperation, state.now);
   const trackedId = lookup.id;
@@ -210,7 +200,7 @@ export function ConversationControls({
   const lookupExpired = lookup.timing(tracked, state.now).expired;
   useClockRender(at => lookup.timing(operationQuery.data?.operation, at).nextAt);
   useEffect(() => {
-    setCompactOperationId(submittedFrom(registration, host.id, agentId));
+    setCompactOperationId(compactSubmissions.ownedBy(registration.id, host.id, agentId));
   }, [host.id, agentId, registration]);
   useEffect(() => setConfirmRevision(null), [row?.revision]);
   useEffect(() => {
@@ -250,8 +240,7 @@ export function ConversationControls({
       }
       const submission = compactSubmissions.prepare(host.id, {
         agentId, revision: input.revision, target: row?.target,
-      });
-      registration.submissions.add(submission.operationId);
+      }, registration.id);
       setCompactOperationId(submission.operationId);
       const result = await hostCall(() => compact(submission));
       compactSubmissions.acknowledge(host.id, agentId, submission.operationId);

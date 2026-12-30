@@ -1,6 +1,6 @@
-import { knownBlockedReason, knownCommandRefusal, knownCompactReason, knownSkipCause, operationPending, operationRowStatus,
+import { knownBlockedReason, knownCommandRefusal, knownCompactReason, knownSkipCause, operationFinished, operationPending, operationRowStatus,
   sentNothing, type ClosedHistory, type CommandResult, type CompactOperation, type CompactReason, type CompactResult,
-  type ConversationAccess, type Row } from "../../shared/rpc";
+  type ConversationAccess, type Row, type SessionAnswer } from "../../shared/rpc";
 import type { Settings } from "../../shared/settings";
 import { HOUR_MS, MINUTE_MS, SECOND_MS } from "../../shared/units";
 import { isDenied, NO_ACCESS, type Denied } from "../common/access";
@@ -183,14 +183,14 @@ export function pendingPresentation(previous: Presentation | null, elapsed: numb
   };
 }
 
-export type SessionStatus = Readonly<{ row: Row | null; access?: ConversationAccess | undefined;
-  closedHistory?: ClosedHistory | undefined }>;
+export type SessionStatus = Readonly<SessionAnswer>;
 // The cached status once a command has answered with `row`. The answer stands
 // only on the status the command started from: a refusal, or another read since,
 // is newer, and it stays until the next read.
 export const afterCommand = (cached: SessionStatus | Denied | undefined, started: SessionStatus | Denied | undefined,
   row: Row | null): SessionStatus | Denied | undefined =>
-  cached === undefined || isDenied(cached) || cached !== started ? cached : { ...cached, row };
+  cached === undefined || isDenied(cached) || cached !== started ? cached
+    : row === null ? { ...cached, row } : { row, ...cached.access ? { access: cached.access } : {} };
 const FULL_ACCESS: ConversationAccess = { write: true };
 
 // What the view remembers between renders: the last current status, even one a
@@ -486,7 +486,8 @@ export function controlsModel(input: ControlsInput): Controls {
     ? { operation: trackedId !== null }
     : null;
   const lastCompaction = operation === null ? null
-    : operationPending(operation) ? "Compaction requested"
-    : outcomeLine({ state: operation.state, code: operation.result?.code, reason: operation.result?.reason });
+    : operationFinished(operation)
+    ? outcomeLine({ state: operation.state, code: operation.result?.code, reason: operation.result?.reason })
+    : "Compaction requested";
   return { locked, skip, undo, undoGone, compactNow, refresh, lastCompaction };
 }

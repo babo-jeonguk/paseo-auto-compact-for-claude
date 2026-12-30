@@ -45,8 +45,12 @@ export type ResultCode = typeof RESULT_CODES[number];
 const SENT_NOTHING: readonly ResultCode[] = ["failed_before_dispatch", "expired_before_dispatch"];
 // Whether a result proves nothing was sent, so trying again is safe.
 export const sentNothing = (code: string | undefined) => SENT_NOTHING.includes(code as ResultCode);
+const PENDING_STATES = ["requested", "dispatching", "observing"] as const;
+const FinishedStateSchema = OperationStateSchema.exclude(PENDING_STATES);
 export const operationPending = (operation: Pick<CompactOperation, "state">) =>
-  ["requested", "dispatching", "observing"].includes(operation.state);
+  PENDING_STATES.some(state => state === operation.state);
+export const operationFinished = <T extends Pick<CompactOperation, "state">>(operation: T):
+  operation is T & { state: z.infer<typeof FinishedStateSchema> } => !operationPending(operation);
 // The two directions between an operation's state and a row/outcome status;
 // the only places these vocabularies are translated.
 export function operationRowStatus(operation: Pick<CompactOperation, "state">) {
@@ -176,7 +180,7 @@ export type ConversationAccess = z.infer<typeof ConversationAccessSchema>;
 // How a closed conversation's last finished compaction ended, by the codes of its
 // operation's result; null when no result is retained.
 export const ClosedHistorySchema = z.object({
-  last: z.object({ state: OperationStateSchema, code: z.string().optional(), reason: z.string().optional() }).nullable(),
+  last: z.object({ state: FinishedStateSchema, code: z.string().optional(), reason: z.string().optional() }).nullable(),
 });
 export type ClosedHistory = z.infer<typeof ClosedHistorySchema>;
 export const sessionRpc = defineRpc({
@@ -184,9 +188,12 @@ export const sessionRpc = defineRpc({
   input: z.object({ agentId: z.string().min(1) }),
   // `closedHistory` comes only with the null row of a closed conversation. A null
   // row without it, all an earlier server sends, says nothing of its history.
-  output: z.object({ row: RowSchema.nullable(), access: ConversationAccessSchema.optional(),
-    closedHistory: ClosedHistorySchema.optional() }),
+  output: z.union([
+    z.object({ row: RowSchema, access: ConversationAccessSchema.optional(), closedHistory: z.undefined().optional() }),
+    z.object({ row: z.null(), access: ConversationAccessSchema.optional(), closedHistory: ClosedHistorySchema.optional() }),
+  ]),
 });
+export type SessionAnswer = z.infer<typeof sessionRpc.output>;
 export const listRpc = defineRpc({
   name: "auto-compact.list",
   input: z.object({}),

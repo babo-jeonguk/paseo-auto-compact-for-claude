@@ -13,6 +13,7 @@ import type { HandlerContext } from "../../server/paseo/host";
 import { accessRefused, emptyQueue, hostAgent, OWNER, paseoHome, paseoHost, pluginHost, requestOf, startEntry } from "../support/plugin-host";
 import { storedOperation } from "../support/builders";
 import { changes } from "../support/changes";
+import { heldFiles } from "../support/files";
 import { gate } from "../support/gate";
 import { testReporter } from "../support/report";
 import { anInstanceOf, sameAs } from "../support/same";
@@ -57,7 +58,8 @@ async function plugin(t: TestContext, history: "completed" | "empty" | "unknown"
     agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }),
       ref: () => ({ refresh: async () => hostAgent(home), queue: emptyQueue }) } });
   const host = pluginHost(DEFAULT_SETTINGS, { service });
-  const shutdown = startEntry(scope, host.server, { clock, log: logged.log });
+  const disk = heldFiles(scope, clock.files);
+  const shutdown = startEntry(scope, host.server, { clock, files: () => disk.files, log: logged.log });
   const current = () => {
     const found = hostAgent(home);
     if (reach.closed) found.agent.status = "closed";
@@ -65,17 +67,18 @@ async function plugin(t: TestContext, history: "completed" | "empty" | "unknown"
     return found;
   };
   let atProviders = () => {}, atRead = async () => {};
+  let queues = 0;
   const connection = paseoHost({ config, providers: { snapshot: async () => {
     atProviders();
     return { entries: [] };
   } }, agents: { list: async () => ({ entries: [current()], pageInfo: { hasMore: false } }),
-    ref: id => ({ queue: emptyQueue, refresh: async () => {
+    ref: id => ({ queue: { list: async () => { queues++; return { items: [] }; } }, refresh: async () => {
       await atRead();
       if (id === "none") return null;
       if (id === "b" || !reach.a) throw accessRefused();
       return current();
     } }) } });
-  return { host, shutdown, clock, logged, file, serviceReads: () => serviceReads, onProviders(next: () => void) { atProviders = next; }, onRead(next: () => Promise<void>) { atRead = next; }, own, foreign, reach,
+  return { host, shutdown, clock, logged, file, disk, queues: () => queues, serviceReads: () => serviceReads, onProviders(next: () => void) { atProviders = next; }, onRead(next: () => Promise<void>) { atRead = next; }, own, foreign, reach,
     as: (permissions: readonly string[] = OWNER, current?: () => readonly string[]) => requestOf(connection, permissions, current),
     saved: async () => {
       // Let startup recovery and any pending saves finish replacing the file
@@ -103,6 +106,10 @@ test("a closed conversation shows only its own retained outcome until it reopens
     closedHistory: { last: { state: "succeeded", code: "completed", reason: "completed" } } });
   await f.clock.to(f.clock.timers.now());
   assert.deepEqual(await readState(f.file), before);
+  const reads = f.clock.disk.calls.length;
+  await status();
+  assert.deepEqual(f.clock.disk.calls.slice(reads), [], "a cached history read needs no observer or state file access");
+  assert.equal(f.queues(), 0);
   assert.deepEqual((await f.host.handler(listRpc)({}, f.as())).rows, []);
   f.reach.internal = true;
   assert.deepEqual(await status(), { row: null, access: { write: false } });
@@ -169,6 +176,37 @@ test("a legacy status request rejects a prefix before reading the matched conver
     assert.equal(reads, 0);
   }
 });
+
+for (const request of ["toggle", "skip", "history"]) {
+  test(`a queued ${request} follows the conversation confirmed after the wait`, async t => {
+    const f = await plugin(t, "completed");
+    await f.clock.to(f.clock.timers.now());
+    const before = await readState(f.file);
+    // Keep the state queue occupied with a write of the existing choice.
+    const held = f.disk.holdRename(f.file);
+    const earlier = f.host.handler(toggleRpc)({ agentId: "a", enabled: true }, f.as());
+    await held.reached;
+    f.reach.closed = request === "history";
+    let reads = 0;
+    f.onRead(async () => { reads++; });
+    const answer = request === "history"
+      ? f.host.handler(sessionRpc)({ agentId: "a" }, f.as(READ_ONLY))
+      : request === "toggle"
+      ? f.host.handler(toggleRpc)({ agentId: "a", enabled: false }, f.as())
+      : f.host.handler(skipRpc)({ agentId: "a", revision: REVISION }, f.as());
+    await f.clock.to(f.clock.timers.now());
+    assert.ok(reads > 0);
+    f.reach.closed = true;
+    f.reach.internal = request === "history";
+    held.release();
+    await earlier;
+    assert.deepEqual(await answer, request === "history"
+      ? { row: null, access: { write: false } }
+      : { changed: false, row: null, refusal: "conversation_closed" });
+    await f.clock.to(f.clock.timers.now());
+    assert.deepEqual(await readState(f.file), before);
+  });
+}
 
 test("every request and subscription is open only to accounts that manage the host", async (t) => {
   const { host } = await plugin(t);

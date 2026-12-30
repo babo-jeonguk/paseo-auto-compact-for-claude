@@ -2,7 +2,7 @@ import type { PluginHookEvents } from "@getpaseo/plugin/server";
 import { WRITE_PERMISSION, type GatewayPaseo, type HandlerContext } from "./host";
 import { createCommandView, pinnedCommand } from "./command-view";
 import { readRecentHistory, type RecentHistory } from "./recent-history";
-import { deadlineOf, Refusal, readable, targetOf, unchanged, unusableObserver, type AttemptEvidence, type CallerGateway, type CompactOutcome, type Conversations, type Gateway, type Observation, type ObserverReading, type DispatchGuard,
+import { deadlineOf, Refusal, readable, targetOf, unchanged, unusableObserver, type AttemptEvidence, type CallerGateway, type CompactOutcome, type Conversations, type Gateway, type Observation, type ObserverReading, type Reached, type DispatchGuard,
   type ExecutionContext, type LeftoverDecision, type StoredOperation } from "../state/model";
 import type { createObserver } from "../observer/observer";
 import { elapsedEnd, joinUntil, runUntil, WindowEnded, CLEANUP_TIMEOUT_MS, host, INSPECT_TIMEOUT_MS, LIVE_OBSERVATION_MS, local, LocalTimeout,
@@ -139,10 +139,10 @@ export function createGateway(options: {
   // request ID, splitting native completion from the durable operation.
   const staleLaunch = (agentId: string, launchId: string) =>
     !observer.startedHere(agentId, launchId);
-  // The parts a conversation's observation reads: the configuration unless the
-  // caller already read it, then the observer's files when the agent is eligible.
-  async function observation(connection: Connection, agent: Agent, providers: Record<string, unknown> | undefined,
-    at: (step: Step) => void): Promise<Observation> {
+  // How the plugin treats the agent, reading the configuration unless the caller
+  // already did.
+  async function modeOf(connection: Connection, agent: Agent, providers: Record<string, unknown> | undefined,
+    at: (step: Step) => void) {
     if (providers === undefined) {
       at(host("config"));
       // Which providers run Claude is the plugin's to know: an account needs no
@@ -150,10 +150,23 @@ export function createGateway(options: {
       const own = options.service ? requireService() : connection;
       providers = (await own.call(api => api.config.get())).config.providers;
     }
+    return conversationMode(agent, claudeProvider(providers, agent.provider));
+  }
+  // What Paseo's answer alone says of the agent.
+  function hostFacts(agent: Agent) {
+    const permission = agent.pendingPermissions.length > 0 || agent.attentionReason === 'permission';
+    return { closed: agent.status === "closed", permission,
+      idle: agent.status === 'idle' && !agent.activeTurn && !permission };
+  }
+  // The parts a conversation's observation reads: which providers run Claude,
+  // then the observer's files when the agent is eligible. That it is closed is
+  // Paseo's word alone, so no failing read can hide it.
+  async function observation(connection: Connection, agent: Agent, providers: Record<string, unknown> | undefined,
+    at: (step: Step) => void): Promise<Observation> {
+    const { closed, permission, idle: hostIdle } = hostFacts(agent);
+    const eligible = !closed && await modeOf(connection, agent, providers, at) === "live";
     at(local("observer"));
     const tokens = agent.lastUsage?.contextWindowUsedTokens;
-    const mode = conversationMode(agent, claudeProvider(providers, agent.provider));
-    const eligible = mode === "live";
     // What reading the observer found; a read that fails travels on the
     // observation as that fault, with its error, for its consumer to own.
     let reading: ObserverReading | undefined;
@@ -164,15 +177,14 @@ export function createGateway(options: {
     const live = reading?.kind === "live" ? reading.facts : undefined;
     // Only facts of the session the host names describe this conversation.
     const matched = live?.session === agent.persistence?.sessionId ? live : undefined;
-    const permission = agent.pendingPermissions.length > 0 || agent.attentionReason === 'permission';
-    const hostIdle = agent.status === 'idle' && !agent.activeTurn && !permission;
     const inputIdleSince = hostIdle ? matched?.inputOnlySince ?? null : null;
     return {
       agentId: agent.id, title: agent.title, workspace: agent.cwd, provider: agent.provider,
       revision: agent.lastUserMessageAt,
       tokens: typeof tokens === "number" && Number.isFinite(tokens) && tokens >= 0 ? tokens : null,
       eligible,
-      ...(mode === "closed" ? { closed: true } : {}),
+      ...(closed ? { closed: { shown: () => staged(host("config"), async at =>
+        await modeOf(connection, agent, providers, at) === "closed") } } : {}),
       idle: hostIdle && !matched?.working,
       busyReason: permission ? 'permission' : matched?.hasInput ? 'input' : 'reply',
       inputIdleSince,
@@ -195,8 +207,33 @@ export function createGateway(options: {
     const agent = await agentOf(connection, agentId);
     return agent ? observation(connection, agent, undefined, at) : null;
   }
+  // An agent's observation for a request, with the messages waiting in its queue.
+  async function withQueue(connection: Connection, agent: Agent, at: (step: Step) => void): Promise<Observation> {
+    const current = await observation(connection, agent, undefined, at);
+    if (!current.eligible || !current.idle || unusableObserver(current.observer)) return current;
+    // COMPAT(agentQueue): added in Paseo v0.19.0; remove once the minimum is 0.19.0 or later.
+    // Also require GatewayAgentHandle.queue; retire the messageQueue simulation skip and its
+    // version-policy expectation; update the Input overlap guidance and its README link.
+    const { queue } = connection.api.agents.ref(agent.id);
+    if (!queue) return current;
+    at(host("queue"));
+    const { items } = await connection.call(() => queue.list());
+    return items.some(item => !item.held) ? { ...current, idle: false, busyReason: "input" } : current;
+  }
+  const reached = (connection: Connection, agent: Agent): Reached => {
+    const { closed, permission, idle } = hostFacts(agent);
+    return {
+      closed,
+      // Whatever an observation takes from the agent, but for its title and
+      // size, which decide nothing and change while a reply runs.
+      version: JSON.stringify([agent.status, idle, permission, agent.provider, agent.cwd, agent.lastUserMessageAt,
+        agent.persistence?.sessionId, agent.archivedAt, agent.internal, agent.background, agent.providerUnavailable,
+        agent.labels["paseo.parent-agent-id"]]),
+      observe: () => staged(host("config"), at => withQueue(connection, agent, at)),
+    };
+  };
   // The conversation reads on one connection, asked for as each read starts.
-  const conversations = (connect: () => Connection): Conversations => ({
+  const conversations = (connect: () => Connection, { exact }: { exact: boolean }): Conversations => ({
     list: observe => staged(host("config"), async at => {
       const connection = connect();
       const { config } = await connection.call(api => api.config.get());
@@ -220,20 +257,14 @@ export function createGateway(options: {
     }),
     refresh: id => staged(host("agent"), async at => {
       const connection = connect();
-      const current = await observed(connection, id, at);
-      if (!current?.eligible || !current.idle || unusableObserver(current.observer)) return current;
-      // COMPAT(agentQueue): added in Paseo v0.19.0; remove once the minimum is 0.19.0 or later.
-      // Also require GatewayAgentHandle.queue; retire the messageQueue simulation skip and its
-      // version-policy expectation; update the Input overlap guidance and its README link.
-      const { queue } = connection.api.agents.ref(id);
-      if (!queue) return current;
-      at(host("queue"));
-      const { items } = await connection.call(() => queue.list());
-      return items.some(item => !item.held) ? { ...current, idle: false, busyReason: "input" } : current;
+      const agent = await agentOf(connection, id);
+      // An earlier host can answer an ID's prefix with another conversation. A
+      // request asked about this one, so nothing more is read of the other.
+      return agent && (!exact || agent.id === id) ? withQueue(connection, agent, at) : null;
     }),
   });
   const gateway: Required<Gateway> = {
-    ...conversations(requireService),
+    ...conversations(requireService, { exact: false }),
     automatic: (expected: Observation, guard: DispatchGuard | undefined, execution: ExecutionContext) =>
       compact(requireService(), expected.agentId, expected, true, guard, execution),
     readiness: (expected: Observation, dueAt?: number) => observer.readiness(expected, dueAt),
@@ -359,7 +390,7 @@ export function createGateway(options: {
       }
     };
     const own = requireService(), { timeline } = own.api.agents.ref(agentId);
-    const { refresh } = conversations(() => sender);
+    const { refresh } = conversations(() => sender, { exact: false });
     busy.add(agentId);
     const id = execution.id;
     let preparation: ReturnType<Observer['prepare']> | undefined;
@@ -621,13 +652,16 @@ export function createGateway(options: {
     caller({ paseo: api, account }: HandlerContext): CallerGateway {
       // An earlier host hands a request the plugin's own connection.
       const own = options.service, connection = own ? asAccount(api) : asPlugin(api);
-      const reads = conversations(() => connection);
+      const reads = conversations(() => connection, { exact: true });
       const write = account?.permissions?.includes(WRITE_PERMISSION) ?? false;
       return {
         ...reads,
         ...own ? {
           authority: { write, checks: (id, need) => {
-            const reach = () => pending(host("agent"), agentOf(connection, id));
+            const reach = () => pending(host("agent"), agentOf(connection, id).then(agent => {
+              if (!agent) throw new AccountDenied();
+              return reached(connection, agent);
+            }));
             const grant = () => {
               const { access } = api;
               if (!write || !access) throw new AccountDenied();

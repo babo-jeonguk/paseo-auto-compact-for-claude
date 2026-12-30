@@ -39,6 +39,12 @@ export type ObserverReading =
   | { kind: "placeholder"; preparedAt: number }
   | { kind: "live"; facts: NativeFacts }
   | { kind: "fault"; error: unknown };
+// What is left to ask of a closed conversation. Only its history needs more than
+// Paseo's word that it is closed, so a change is refused without this read.
+export interface ClosedSession {
+  // Whether it is a conversation the plugin shows, and so may tell the history of.
+  shown(): Pending<boolean>;
+}
 export interface Observation {
   agentId: string;
   title: string | null;
@@ -47,8 +53,9 @@ export interface Observation {
   revision: string | null;
   tokens: number | null;
   eligible: boolean;
-  // Not eligible only because its session is closed: its history can be shown.
-  closed?: true;
+  // Present once Paseo has ended its session, whatever else is true of it:
+  // nothing may be changed or compacted there.
+  closed?: ClosedSession;
   idle: boolean;
   busyReason?: Row['busyReason'];
   inputIdleSince?: number | null;
@@ -323,12 +330,21 @@ export interface Conversations {
   list(observe: (agentId: string, start: () => Pending<Observation>) => void): Pending<void>;
   refresh(agentId: string): Pending<Observation | null>;
 }
+// The conversation as Paseo answered it when it confirmed access.
+export interface Reached {
+  readonly closed: boolean;
+  // Equal for two answers a decision cannot tell apart, so that what was
+  // observed of the earlier one still holds for the later.
+  readonly version: string;
+  // Its observation. Reads what else it needs, never the conversation again.
+  observe(): Pending<Observation>;
+}
 // What the account behind a request may do. Absent where every request has the
 // plugin's one connection, which says nothing about an account.
 export interface Authority extends ConversationAccess {
   // Independent reads to confirm that the account can reach this conversation and,
-  // for `write`, still lets it write.
-  checks(agentId: string, need: "read" | "write"): readonly (() => Pending<unknown>)[];
+  // for `write`, still lets it write. The first gives the conversation it reached.
+  checks(agentId: string, need: "read" | "write"): readonly (() => Pending<Reached | void>)[];
 }
 // What a request does on the connection of the account that made it, valid only
 // until the request is answered. Manual work is sent through nothing else, so

@@ -540,6 +540,22 @@ test("skip only this revision; new activity can schedule again", async (t) => {
   assert.equal((await s.list())[0].enabled, true);
 });
 
+test("closing a conversation suspends undo without consuming its matching skip", async t => {
+  const f = fixture(t), s = f.make();
+  await s.ready;
+  const live = f.agents[0];
+  await s.observedTurn(live);
+  await s.skip("a", live.revision);
+  const skip = present((await sessionOf(s, "a")).undoSkip, "a reversible skip");
+  const before = structuredClone(f.state);
+  const closed = requestsOf(s, { ...f.gateway, refresh: () => pending(host("agent"), Promise.resolve({
+    ...live, eligible: false, idle: false, closed: { shown: () => pending(host("config"), Promise.resolve(true)) },
+  })) });
+  assert.equal(refusalOf(await closed.undoSkip("a", live.revision, skip.id)), "conversation_closed");
+  assert.deepEqual(f.state, before);
+  assert.equal((await s.undoSkip("a", live.revision, skip.id)).changed, true);
+});
+
 test("undo skip preserves the original time and executes only at that time", async (t) => {
   const f = fixture(t), s = f.make();
   await s.ready;
@@ -3709,7 +3725,10 @@ test("a Compact now whose access ends while its acceptance waits for the state q
   let earlier: Promise<void> | undefined;
   f.holdRefresh("a", async () => { earlier ??= scheduler.invalidate("none"); await ahead.reached; });
   const answer = f.clock.watch(outcomeOf(own.compactNow("a", f.agents[0].revision, "request-a")));
-  await f.clock.until(() => account.asked === 2);
+  // The second access check now supplies the conversation to inspect.
+  // Revoke only once the competing transaction actually owns the queue.
+  await ahead.reached;
+  await f.clock.to(f.clock.timers.now());
   account.allowed = false;
   ahead.release();
   await earlier;
