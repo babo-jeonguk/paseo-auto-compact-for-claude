@@ -15,6 +15,7 @@ import {
   parseIssuePages,
   type BotRecord,
 } from "./github-records";
+import { npmInstallEnv } from "./npm-env";
 
 // The npm registry answers a small `dist-tags` document in well under a second;
 // a stalled request should fail the run, which the next day's run repeats,
@@ -102,6 +103,7 @@ function execText(
   args: string[],
   input: string | undefined,
   toError: (stderr: string, cause: Error) => Error,
+  env?: NodeJS.ProcessEnv,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     let commandError: Error | null | undefined;
@@ -116,7 +118,7 @@ function execText(
       else if (stdinError) reject(toError(commandStderr, stdinError));
       else resolve(commandStdout);
     };
-    const child = execFile(command, args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const child = execFile(command, args, { maxBuffer: 16 * 1024 * 1024, env }, (error, stdout, stderr) => {
       commandError = error;
       commandStdout = stdout;
       commandStderr = stderr;
@@ -143,8 +145,8 @@ export function gh(args: string[], input?: string): Promise<string> {
   return execText("gh", args, input, (stderr, cause) => new GhCommandFailed(args, stderr, cause));
 }
 
-export function runCommand(command: string, args: string[], input?: string): Promise<string> {
-  return execText(command, args, input, (stderr, cause) => new ExternalCommandFailed(command, args, stderr, cause));
+export function runCommand(command: string, args: string[], input?: string, env?: NodeJS.ProcessEnv): Promise<string> {
+  return execText(command, args, input, (stderr, cause) => new ExternalCommandFailed(command, args, stderr, cause), env);
 }
 
 // npm is started only through the npm that runs this script, so every platform
@@ -152,7 +154,7 @@ export function runCommand(command: string, args: string[], input?: string): Pro
 export function runNpm(args: string[]): Promise<string> {
   const execPath = process.env.npm_execpath;
   if (!execPath) throw new NotRunThroughNpm();
-  return runCommand(process.execPath, [execPath, ...args]);
+  return runCommand(process.execPath, [execPath, ...args], undefined, npmInstallEnv(process.env));
 }
 
 const simulationManifestSchema = z.object({

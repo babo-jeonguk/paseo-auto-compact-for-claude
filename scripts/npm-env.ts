@@ -5,5 +5,7 @@
  * Without the variable npm still reads the setting from .npmrc.
  */
 export function npmInstallEnv(host: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return host;
+  const env = { ...host };
+  delete env.npm_config_allow_scripts;
+  return env;
 }

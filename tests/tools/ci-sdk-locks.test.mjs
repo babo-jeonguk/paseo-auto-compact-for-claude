@@ -188,7 +188,7 @@ async function generatorFixture(scope, edit) {
     return Object.fromEntries(texts);
   };
   const run = () => scope.run(process.execPath, [join(folder, 'tests/ci/sdk-locks.mjs'), 'generate'], { cwd: folder, timeout: GENERATE_MS,
-    env: { ...process.env, npm_config_allow_scripts: 'esbuild',
+    env: { ...process.env, npm_config_allow_scripts: 'esbuild', npm_config_registry: 'https://registry.test',
       npm_execpath: fileURLToPath(new URL('../support/fake-lock-npm.mjs', import.meta.url)) } });
   return { ...root, present, locks, run };
 }
