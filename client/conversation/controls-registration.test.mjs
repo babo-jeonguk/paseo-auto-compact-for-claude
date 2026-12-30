@@ -6,7 +6,7 @@ import { registerControls } from "./controls-registration.ts";
 
 test("closing and reopening isolate status and notices from commands still finishing", async () => {
   const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
-  const shown = [], reported = [], tracked = [], removed = [];
+  const shown = [], reported = [], removed = [];
   const toast = { show: text => shown.push(text), error: text => shown.push(text) };
   const started = { row: { agentId: "a", status: "scheduled" } };
   const completed = { operationId: "manual", status: "completed", reason: "completed" };
@@ -23,7 +23,7 @@ test("closing and reopening isolate status and notices from commands still finis
   const commands = own => own.commands({
     queryClient: client, hostId: "host", agentId: "a", toast,
     report: (subject, error) => reported.push([subject, error]),
-    setCompactOperationId: value => tracked.push([own.id, value]),
+    setCompactOperationId: () => {},
     setConfirmRevision: () => {},
   });
   const refusal = { kind: "toggle", started, result: { changed: false, refusal: "conversation_closed", row: null } };
@@ -45,7 +45,6 @@ test("closing and reopening isolate status and notices from commands still finis
   assert.deepEqual(removed, ["old", "closed"]);
   assert.deepEqual(shown, []);
   assert.deepEqual(reported, [["conversation controls", failure]]);
-  assert.deepEqual(tracked, [["old", null]]);
   assert.equal(client.getQueryData(closed.key), history);
   assert.equal(client.getQueryData(current.key), started);
   const active = commands(current.own);

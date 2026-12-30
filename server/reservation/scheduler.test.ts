@@ -4182,6 +4182,11 @@ test("a legacy status that waited for state cannot schedule a turn after closure
 test("a busy state queue leaves recording a legacy status to a fresh service observation", async t => {
   const f = fixture(t), s = f.make();
   await s.ready;
+  const persisted = new Set<string | undefined>();
+  f.use("write", async (next: State) => {
+    await f.own.write(next);
+    for (const job of next.jobs) persisted.add(job.activityKey);
+  });
   const live = nativeAgent(f, "a", "earlier");
   const reading = gate(cleanupScope(t));
   const own = requestsOf(s, { ...f.gateway, reach: () => pending(host("agent"),
@@ -4201,5 +4206,6 @@ test("a busy state queue leaves recording a legacy status to a fresh service obs
   held.release();
   await competing;
   await f.clock.to(f.clock.timers.now());
+  assert.deepEqual(persisted, new Set([latest.activityKey]));
   assert.deepEqual(f.state.jobs.map(job => job.activityKey), [latest.activityKey]);
 });
