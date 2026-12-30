@@ -7,7 +7,7 @@ import { PILL_TITLE } from '../../client/conversation/controls.ts';
 import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { WaitTimedOut, pause, waitFor } from '../simulation/scope.mjs';
 import { PluginApprovalError } from '../simulation/ui.mjs';
-import { PACKAGE, adbRefused, allNodes, approvalSheet, drawerOpen, nodeById, pillOf, systemDialog, uiTree } from './android-ui.mjs';
+import { PACKAGE, adbRefused, allNodes, approvalSheet, drawerOpen, nodeById, pillOf, screenUnread, systemDialog, uiTree } from './android-ui.mjs';
 
 const APP_NAME = 'Paseo';
 // How long an element of the app or the plugin may take to appear.
@@ -133,6 +133,43 @@ const labelled = label => tree => [...allNodes(tree)].find(n => [n.text, n.desc]
 // The field itself, not its visible label of the same name.
 const field = label => tree => [...allNodes(tree)].find(n => n.cls === 'android.widget.EditText' && n.desc === label) ?? null;
 
+// The app's nodes that `matches` names. A control's label can be a node inside
+// it, so a match within a match is the same control.
+function* controls(node, matches) {
+  for (const child of node.children) {
+    if (child.pkg === PACKAGE && matches(child)) yield child;
+    else yield* controls(child, matches);
+  }
+}
+// The one such control, or null when there is none or more than one.
+function only(tree, matches) {
+  const [first, ...others] = controls(tree, matches);
+  return first && others.length === 0 ? first : null;
+}
+const withId = id => node => node.resourceId === id;
+const says = label => node => [node.text, node.desc].includes(label);
+
+// The app's welcome offers Direct connection itself, or behind Connect manually,
+// whose menu lies over the welcome. The menu and its methods have test IDs, and
+// its title reads like the button.
+const DIRECT = 'Direct connection', MANUAL = 'Connect manually';
+const menuDirect = tree => only(tree, withId('add-host-method-direct'));
+// The next control on the way to the connection form, and whether it opens the
+// menu. A menu that is up is the only place to look; a welcome is read by its
+// test IDs, and one without them by its labels.
+function towardsForm(tree) {
+  const nodes = [...allNodes(tree)].filter(node => node.pkg === PACKAGE);
+  if (nodes.some(node => node.resourceId.startsWith('add-host-method-'))) {
+    const node = menuDirect(tree);
+    return node && { node, opensMenu: false };
+  }
+  const ids = ['welcome-direct-connection', 'welcome-connect-manually'];
+  const node = nodes.some(({ resourceId }) => ids.includes(resourceId))
+    ? only(tree, ({ resourceId }) => ids.includes(resourceId))
+    : only(tree, candidate => says(DIRECT)(candidate) || says(MANUAL)(candidate));
+  return node && { node, opensMenu: node.resourceId === ids[1] || (node.resourceId !== ids[0] && says(MANUAL)(node)) };
+}
+
 // Starts the installed app, connects it by direct connection to the daemon the
 // device reaches at 127.0.0.1:`port`, and gives the app once the conversation
 // whose drawer row has the test ID `row` is open.
@@ -143,6 +180,8 @@ const field = label => tree => [...allNodes(tree)].find(n => n.cls === 'android.
 export async function connectAndroidConversation({ adb, waits, subject, row, port, expected, trail }, connectSignal) {
   const { clock } = waits;
   let app;
+  // Why the last read of the screen that ended had no screen in it, or null.
+  let unread = null;
   const shell = (signal, ...args) => adb(['shell', ...args], { signal });
   const press = (node, signal) => shell(signal, 'input', 'tap', String(node.x), String(node.y));
 
@@ -150,7 +189,14 @@ export async function connectAndroidConversation({ adb, waits, subject, row, por
   // apps as stalled or crashed over whatever the app shows, so the system's
   // dialog and the approval sheet are answered before anything behind them.
   async function screen(signal) {
-    const tree = uiTree(await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty'], { signal }));
+    let output;
+    try { output = await adb(['exec-out', 'uiautomator', 'dump', '/dev/tty'], { signal }); } catch (error) {
+      // A read its wait cut says nothing; one the device refused is the wait's own cause.
+      if (!signal.aborted) unread = null;
+      throw error;
+    }
+    const tree = uiTree(output);
+    unread = screenUnread(output, tree);
     const dialog = systemDialog(tree, APP_NAME);
     if (dialog) {
       await press(dialog.answer, signal);
@@ -178,10 +224,13 @@ export async function connectAndroidConversation({ adb, waits, subject, row, por
     return readable(app, tree) ? tree : null;
   }
   async function watch(look, what, signal, timeout) {
+    unread = null;
     try {
       return await waitFor(attempt => look(() => screen(attempt.signal), attempt.signal), what, timeout,
         { ...waits, signal, retry: adbRefused });
     } catch (error) {
+      // A screen that could not be read is not a control that was missing from it.
+      if (error instanceof WaitTimedOut && unread) error.cause = unread;
       if (error instanceof WaitTimedOut && approvalFailed(app)) throw new PluginApprovalError(error);
       throw error;
     }
@@ -191,6 +240,12 @@ export async function connectAndroidConversation({ adb, waits, subject, row, por
     return tree && pick(tree);
   }, what, signal, timeout);
   const tap = async (pick, what, signal) => { await press(await find(pick, what, signal), signal); };
+  // Each button is tapped once, so a welcome that lingers behind its menu is not tapped again.
+  async function openDirectForm(signal) {
+    const first = await find(towardsForm, `${DIRECT} or ${MANUAL}`, signal);
+    await press(first.node, signal);
+    if (first.opensMenu) await tap(menuDirect, `${DIRECT} under ${MANUAL}`, signal);
+  }
   async function type(label, value, signal) {
     await tap(field(label), `${label} field`, signal);
     await shell(signal, 'input', 'keyevent', 'KEYCODE_MOVE_END', ...Array(24).fill('KEYCODE_DEL'));
@@ -228,7 +283,7 @@ export async function connectAndroidConversation({ adb, waits, subject, row, por
   }
 
   await launch(started('connect', expected, clock.now()), connectSignal);
-  await tap(labelled('Direct connection'), 'Direct connection', connectSignal);
+  await openDirectForm(connectSignal);
   await type('Host', '127.0.0.1', connectSignal);
   await type('Port', port, connectSignal);
   const connect = await find(labelled('Connect'), 'Connect', connectSignal);
