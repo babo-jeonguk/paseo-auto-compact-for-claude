@@ -134,6 +134,24 @@ test("a plain list and local listener do not receive agent updates without a str
   assert.deepEqual(updates, []);
 });
 
+test("a closed Claude conversation keeps its result pill across reopening and loses it on archive", async t => {
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("a", { status: "closed" }), agent("b")]);
+  await fixture.signal.until(() => fixture.pills.has("b"));
+  assert.equal(fixture.pills.get("a"), "w");
+  const status = mountStatus(scope, fixture, "a");
+  await status.until(() => status.result.isSuccess);
+  for (const [index, next] of ["idle", "closed"].entries()) {
+    fixture.upsert("live", agent("a", { status: next }));
+    await status.until(() => status.reads.length === index + 2 && !status.result.isFetching);
+    assert.equal(fixture.pills.get("a"), "w");
+  }
+  fixture.upsert("live", agent("a", { status: "closed", archivedAt: "2026-01-01" }));
+  await fixture.signal.until(() => !fixture.pills.has("a"));
+  assert.deepEqual(fixture.reports, []);
+});
+
 test("one stream adds, moves and removes pills and mounted status reads only its conversation", async t => {
   const scope = cleanupScope(t);
   const fixture = await discovery(scope);

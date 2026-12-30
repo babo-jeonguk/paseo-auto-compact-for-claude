@@ -28,7 +28,7 @@ const REVISION = new Date(1000).toISOString();
 const READ_ONLY = ["daemon.manage", "workspace.read"];
 // The message is what installed clients know a refusal by.
 const refused = sameAs(anInstanceOf(AccessDenied, { message: "AUTO_COMPACT_ACCESS_DENIED" }));
-async function plugin(t: TestContext) {
+async function plugin(t: TestContext, completed = false) {
   const scope = cleanupScope(t);
   const home = await paseoHome(scope, "compact-account-access-");
   const data = join(home, "plugin-data", "auto-compact-for-claude"), file = join(data, "state.json");
@@ -37,7 +37,8 @@ async function plugin(t: TestContext) {
   await mkdir(data, { recursive: true });
   await writeFile(file, JSON.stringify({ version: 1, disabled: [], jobs: [{ agentId: "a", revision: REVISION, endedAt: NOW - 60_000,
     status: "scheduled", detail: "due", activityKey: "activity-a", sessionId: "native-a" }],
-    operations: [ended(own, "a"), ended(foreign, "b")] }));
+    operations: [completed ? { ...ended(own, "a"), state: "succeeded",
+      result: { code: "completed", reason: "completed", message: "private detail" } } : ended(own, "a"), ended(foreign, "b")] }));
   const clock = testClock(NOW);
   const logged = testReporter(scope, clock.changed);
   const config = { get: async () => ({ config: { providers: {} } }) };
@@ -47,17 +48,23 @@ async function plugin(t: TestContext) {
       ref: () => ({ refresh: async () => hostAgent(home), queue: emptyQueue }) } });
   const host = pluginHost(DEFAULT_SETTINGS, { service });
   const shutdown = startEntry(scope, host.server, { clock, log: logged.log });
-  const reach = { a: true };
+  const reach = { a: true, closed: false, internal: false };
+  const current = () => {
+    const found = hostAgent(home);
+    if (reach.closed) found.agent.status = "closed";
+    found.agent.internal = reach.internal;
+    return found;
+  };
   let atProviders = () => {}, atRead = async () => {};
   const connection = paseoHost({ config, providers: { snapshot: async () => {
     atProviders();
     return { entries: [] };
-  } }, agents: { list: async () => ({ entries: [hostAgent(home)], pageInfo: { hasMore: false } }),
+  } }, agents: { list: async () => ({ entries: [current()], pageInfo: { hasMore: false } }),
     ref: id => ({ queue: emptyQueue, refresh: async () => {
       await atRead();
       if (id === "none") return null;
       if (id === "b" || !reach.a) throw accessRefused();
-      return hostAgent(home);
+      return current();
     } }) } });
   return { host, shutdown, clock, logged, serviceReads: () => serviceReads, onProviders(next: () => void) { atProviders = next; }, onRead(next: () => Promise<void>) { atRead = next; }, own, foreign, reach,
     as: (permissions: readonly string[] = OWNER, current?: () => readonly string[]) => requestOf(connection, permissions, current),
@@ -76,6 +83,36 @@ const changing = ({ host }: Plugin, agentId: string, context: HandlerContext, op
   ["undo", () => host.handler(undoSkipRpc)({ agentId, revision: REVISION, skipId: "skip" }, context)],
   ["compact", () => host.handler(compactRpc)({ agentId, revision: REVISION, operationId }, context)],
 ] as const;
+
+test("a closed conversation shows only its own retained outcome until it reopens or loses access", async t => {
+  const f = await plugin(t, true);
+  f.reach.closed = true;
+  const status = () => f.host.handler(sessionRpc)({ agentId: "a" }, f.as(READ_ONLY));
+  assert.deepEqual(await status(), { row: null, access: { write: false },
+    closedHistory: { last: { state: "succeeded", code: "completed", reason: "completed" } } });
+  assert.deepEqual((await f.host.handler(listRpc)({}, f.as())).rows, []);
+  f.reach.internal = true;
+  assert.deepEqual(await status(), { row: null, access: { write: false } });
+  f.reach.internal = false;
+  f.reach.a = false;
+  await assert.rejects(status, refused);
+  f.reach.a = true;
+  f.reach.closed = false;
+  assert.equal((await status()).row?.latestOperation?.id, f.own);
+});
+
+test("a manager cannot change or compact a closed conversation", async t => {
+  const f = await plugin(t);
+  f.reach.closed = true;
+  const writer = f.as();
+  const before = await f.saved();
+  for (const [name, call] of changing(f, "a", writer)) {
+    const answer = await call();
+    if ("changed" in answer) assert.equal(answer.changed, false, name);
+    else assert.equal(answer.code, "blocked", name);
+    assert.deepEqual(await f.saved(), before, name);
+  }
+});
 
 test("every request and subscription is open only to accounts that manage the host", async (t) => {
   const { host } = await plugin(t);
