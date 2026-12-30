@@ -10,7 +10,10 @@ Apply the [coding standards](CODING_STANDARDS.md) to code, tests, tooling and do
 
 Follow every applicable route. Read only the sections needed for the change.
 
-- **Setup, architecture or packaging** — Follow [Development](docs/development.md).
+- **Outside contributions or security reports** — Use [Contributing](CONTRIBUTING.md) or [Security](SECURITY.md).
+- **Domain vocabulary** — Use the [glossary](GLOSSARY.md).
+- **Module responsibilities or connections** — Follow [Architecture](docs/architecture/architecture.md). Update the map and affected module pages together.
+- **Setup or packaging** — Follow [Development](docs/development.md).
 - **Bug investigation or behavior change** — Identify the affected [runtime guarantees](docs/runtime.md) before editing.
 - **Observer source, embedded modules or generator** — Follow [Observer changes](docs/development.md#observer-changes).
 - **Tests** — Use the [test principles](CODING_STANDARDS.md#tests) to identify the failure each check must catch.
