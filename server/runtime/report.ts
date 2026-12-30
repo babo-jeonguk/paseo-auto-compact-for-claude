@@ -68,6 +68,18 @@ export const hostUnavailable = (error: unknown) =>
 // The one rule for taking a group apart, for the reporter and the worker.
 export const causesOf = (error: unknown): unknown[] =>
   error instanceof AggregateError ? error.errors.flatMap(causesOf) : [error];
+// Paseo refused the account a request came from. That is the request's answer
+// and never a fault, so nothing logs it. Only the connection the account made
+// the request on raises it (server/paseo/gateway.ts); `cause` is Paseo's own
+// refusal, where it gave one. Its code is a refusal's, so an attempt it ends is
+// classified as one.
+export class AccountDenied extends Error {
+  override readonly name = "AccountDenied";
+  readonly code = "access_denied";
+  constructor(cause?: unknown) {
+    super("Paseo refused the account that requested this", cause === undefined ? undefined : { cause });
+  }
+}
 
 // How long a logged cause stays quiet for the same subject before it is logged
 // again: a recurring failure is logged about 24 times a day at most, and a
@@ -100,6 +112,9 @@ export function attributedCauses<S>(subject: S, error: unknown): [S | string, un
   take(subject, error);
   return found;
 }
+// The refusal of the account among a failure's causes, if any.
+export const accountDenial = (error: unknown): AccountDenied | undefined =>
+  attributedCauses(null, error).map(([, cause]) => cause).find(cause => cause instanceof AccountDenied);
 export const conversationSubject = (agentId: string): string => `conversation ${agentId}`;
 export const operationSubject = (operationId: string): string => `operation ${operationId}`;
 
@@ -185,8 +200,8 @@ export function createReporter(log: (subject: string, error: unknown) => void,
 
   // The one way a failure is logged, before and after shutdown. A group is
   // taken apart cause by cause, and a failure inside it may name the subject it
-  // belongs to, which is the label it is logged under. A stop or an ended wait
-  // is never logged: neither is a failure.
+  // belongs to, which is the label it is logged under. A stop, an ended wait or
+  // a refused account is never logged: none is a failure.
   // Once shutdown has begun, the host closing is expected; before, the host not
   // answering goes to the outage. Any other cause is logged unless, within the
   // repeat window, any label logged the same error object, so one failure
@@ -194,7 +209,7 @@ export function createReporter(log: (subject: string, error: unknown) => void,
   // label logged the same signature, including twice in one call.
   const handle = (subject: string, failure: unknown, shuttingDown: boolean, at: number) => {
     for (const [label, cause] of attributedCauses(subject, failure)) {
-      if (cause instanceof Stopped || cause instanceof WindowEnded) continue;
+      if (cause instanceof Stopped || cause instanceof WindowEnded || cause instanceof AccountDenied) continue;
       if (hostUnavailable(cause)) {
         if (!shuttingDown) outage(label, cause, at);
         continue;

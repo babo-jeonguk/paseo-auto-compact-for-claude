@@ -8,14 +8,16 @@ import { dataLayout, paseoHome } from "./server/state/data-layout";
 import { createStateChanges } from "./server/state/state-changes";
 import { createObserver } from "./server/observer/observer";
 import { createDurableWrites } from "./server/runtime/durable";
-import { createReporter, clientDefect, clientSubject, conversationSubject, logLine } from "./server/runtime/report";
+import { accountDenial, createReporter, clientDefect, clientSubject, conversationSubject, logLine } from "./server/runtime/report";
 import { systemTimers, type Timers } from "./server/runtime/deadline";
 import { systemFiles, type Files } from "./server/runtime/files";
 import { failureOf } from "./server/runtime/group";
+import { ACCESS_DENIED } from "./shared/host";
 import { claudeProvider } from "./shared/providers";
 import {
   clientDefectRpc,
   compactRpc,
+  conversationChangedSubscription,
   listRpc,
   operationRpc,
   sessionRpc,
@@ -43,6 +45,16 @@ export class RequestFailed extends Error {
   readonly request: string;
   constructor(request: string) {
     super(REQUEST_FAILED);
+    this.request = request;
+  }
+}
+
+// Paseo refused what `request` reads for the account that made it.
+export class AccessDenied extends Error {
+  override readonly name = "AccessDenied";
+  readonly request: string;
+  constructor(request: string) {
+    super(ACCESS_DENIED);
     this.request = request;
   }
 }
@@ -98,7 +110,7 @@ export default function contribute(server: ServerHost,
     const observer = createObserver({ home, writes, files, now, intake: createModFaultIntake({ reporter }) });
     // The entry point wires in the timers it was given: the one real
     // implementation unless a test passes its own.
-    const host = createGateway({ observer, now, timers, answered: () => reporter.hostAnswered() });
+    const host = createGateway({ observer, now, timers, service: server.paseo, answered: () => reporter.hostAnswered() });
     releases.push(() => host.stop());
     // The one path every state save takes also feeds this, so screens hear about
     // changes no matter which part of the plugin saved them.
@@ -111,6 +123,7 @@ export default function contribute(server: ServerHost,
       gateway: host.gateway,
       receipts: { remove: observer.removeReceipt, sweep: observer.sweepReceipts },
       pruneLaunches: observer.pruneLaunches,
+      changes,
       settings: async () => {
         const state = await settings.read();
         return state.status === "ready" ? state.values : null;
@@ -201,18 +214,21 @@ export default function contribute(server: ServerHost,
       scheduler.tick(host.connected()).catch(reportAs("tick"));
     }));
     // The one boundary every RPC and the state subscription run through. For
-    // each call it attaches the host API, reports a failure with its cause under
-    // the request and its conversation, and rejects with the fixed message. A
+    // each call it hands the work what the caller's connection can do, reports a
+    // failure with its cause under the request and its conversation, and rejects
+    // with the fixed message. An account the host refuses is no failure: it
+    // hears that it has no access, whatever else failed beside it. A
     // subscription's work stays pending while it is open, so a failed push closes
     // it with the fixed message, and an abort or a stop ends it quietly.
-    const guarded = async <T>(name: string, agentId: string | undefined, { paseo }: HandlerContext,
-      work: () => T | Promise<T>): Promise<T> => {
-      host.attach(paseo);
+    const guarded = async <T>(name: string, agentId: string | undefined, context: HandlerContext,
+      work: (caller: ReturnType<typeof host.caller>) => T | Promise<T>): Promise<T> => {
+      host.attach(context.paseo);
       const subject = agentId === undefined ? name : `${conversationSubject(agentId)} ${name}`;
       try {
-        return await work();
+        return await work(host.caller(context));
       } catch (error) {
         reporter.report(subject, error);
+        if (accountDenial(error)) throw new AccessDenied(name);
       }
       // The cause is in the log, not on the error the screen receives.
       throw new RequestFailed(name);
@@ -220,22 +236,19 @@ export default function contribute(server: ServerHost,
     // The host owns these handlers: handle returns no cleanup in any supported
     // Paseo version.
     server.handle(sessionRpc, ({ agentId }, context) => guarded(sessionRpc.name, agentId, context,
-      async () => ({ row: await scheduler.session(agentId) })));
-    server.handle(listRpc, (_input, context) => guarded(listRpc.name, undefined, context, async () => ({
-      rows: await scheduler.list(),
-      providers: await host.providers(),
-      automaticDispatch: true,
-    })));
+      caller => scheduler.requests(caller).session(agentId)));
+    server.handle(listRpc, (_input, context) => guarded(listRpc.name, undefined, context,
+      caller => scheduler.requests(caller).list()));
     server.handle(toggleRpc, ({ agentId, enabled }, context) => guarded(toggleRpc.name, agentId, context,
-      () => scheduler.toggle(agentId, enabled)));
+      caller => scheduler.requests(caller).toggle(agentId, enabled)));
     server.handle(skipRpc, ({ agentId, revision }, context) => guarded(skipRpc.name, agentId, context,
-      () => scheduler.skip(agentId, revision)));
+      caller => scheduler.requests(caller).skip(agentId, revision)));
     server.handle(undoSkipRpc, ({ agentId, revision, skipId }, context) => guarded(undoSkipRpc.name, agentId, context,
-      () => scheduler.undoSkip(agentId, revision, skipId)));
+      caller => scheduler.requests(caller).undoSkip(agentId, revision, skipId)));
     server.handle(compactRpc, ({ agentId, revision, operationId, target }, context) =>
-      guarded(compactRpc.name, agentId, context, () => scheduler.compactNow(agentId, revision, operationId, target)));
-    server.handle(operationRpc, ({ operationId }, context) => guarded(operationRpc.name, undefined, context,
-      async () => ({ operation: await scheduler.operation(operationId) })));
+      guarded(compactRpc.name, agentId, context, caller => scheduler.requests(caller).compactNow(agentId, revision, operationId, target)));
+    server.handle(operationRpc, ({ operationId, agentId }, context) => guarded(operationRpc.name, agentId, context,
+      caller => scheduler.requests(caller).operation(operationId, agentId)));
     // The client has no log of its own, so its defect report is logged here.
     server.handle(clientDefectRpc, ({ subject, chain }, context) => guarded(clientDefectRpc.name, undefined, context,
       async () => {
@@ -245,6 +258,9 @@ export default function contribute(server: ServerHost,
     server.handle(stateChangedSubscription, (input, context) =>
       guarded(stateChangedSubscription.name, input.agentId, context,
         () => changes.subscribe(input, { push: context.push, signal: context.signal })));
+    server.handle(conversationChangedSubscription, ({ agentId }, context) =>
+      guarded(conversationChangedSubscription.name, agentId, context,
+        caller => scheduler.requests(caller).conversationEvents(agentId, { push: context.push, signal: context.signal })));
     const timer = timers.setInterval(() => {
       // Overlapping ticks are safe: state changes are serialized, the worker never
       // runs one operation twice, and a reservation phase re-checks fresh state.

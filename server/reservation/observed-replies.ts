@@ -15,16 +15,17 @@ type ObservedReplies = {
   // The same for a status read of one conversation, once all its reads
   // succeeded; null when the conversation was not found.
   beginStatus(agentId: string): (agent: Observation | null) => readonly ObservedTurn[];
+  // Whether any of the turns is missing from `state`. Records nothing.
+  missing(state: State, turns: readonly ObservedTurn[]): boolean;
   // Records the turns in `state`, which the caller read in the transaction that
   // saves it. Returns whether it changed.
   apply(state: State, turns: readonly ObservedTurn[]): boolean;
 };
 
-// Apply one finished native turn to the state in memory. Returns whether the
-// state changed; the caller decides when to persist it.
-function applyObservation(state: State, agent: Observation, endedAt: number) {
+// Whether a finished native turn is one the state does not hold yet.
+function isNew(state: State, agent: Observation, endedAt: number): agent is Observation & { revision: string } {
   const prior = state.jobs.find((job) => job.agentId === agent.agentId);
-  if (
+  return !(
     !agent.eligible ||
     !agent.idle ||
     !agent.revision ||
@@ -35,8 +36,13 @@ function applyObservation(state: State, agent: Observation, endedAt: number) {
       ? prior?.activityKey === agent.activityKey ||
         staleActivity(prior?.activityKey, agent.activityKey)
       : prior?.revision === agent.revision)
-  )
-    return false;
+  );
+}
+
+// Apply one finished native turn to the state in memory. Returns whether the
+// state changed; the caller decides when to persist it.
+function applyObservation(state: State, agent: Observation, endedAt: number) {
+  if (!isNew(state, agent, endedAt)) return false;
   state.jobs = state.jobs.filter((job) => job.agentId !== agent.agentId);
   state.jobs.push({
     agentId: agent.agentId,
@@ -90,6 +96,7 @@ export function createObservedReplies(): ObservedReplies {
         return turnsFor([agent], seq);
       };
     },
+    missing: (state, turns) => turns.some(({ agent, endedAt }) => isNew(state, agent, endedAt)),
     apply(state: State, turns: readonly ObservedTurn[]): boolean {
       let changed = false;
       for (const { agent, endedAt, seq } of turns) {

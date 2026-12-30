@@ -14,9 +14,11 @@ import { assertSame } from "../../tests/support/same.ts";
 import { cleanupScope } from "../../tests/support/scope.ts";
 import { fakeTimers } from "../../tests/support/timers.ts";
 import { waitAll } from "../../server/runtime/group.ts";
+import { accessDenied } from "../../shared/host.ts";
 
 async function discovery(scope, options) {
   const daemon = agentDirectory(scope, options);
+  if (options?.configRefused) daemon.refuseConfig();
   await daemon.connect();
   const signal = changes();
   const timers = fakeTimers();
@@ -289,6 +291,71 @@ test("a terminal restore error retires the stream and the next visible refresh r
   fixture.upsert("replacement", agent("current"));
   await fixture.signal.until(() => fixture.pills.has("current"));
   assert.deepEqual([...fixture.pills.keys()], ["new", "current"]);
+});
+
+test("a manager without configuration access sees built-in Claude until the directory refuses access", async t => {
+  const fixture = await discovery(cleanupScope(t), { configRefused: true });
+  await open(fixture, [agent("profile", { provider: "custom" }), agent("builtin")]);
+  await fixture.signal.until(() => fixture.pills.has("builtin"));
+  assert.deepEqual([...fixture.pills.keys()], ["builtin"]);
+  fixture.focus();
+  fixture.failList(await fixture.list(1), "access_denied");
+  await fixture.signal.until(() => fixture.pills.size === 0);
+});
+
+for (const refused of ["open", "restored stream", "refresh"]) {
+  test(`a ${refused} refused for lack of access takes the pills away quietly, and access given later brings them back`, async t => {
+    const fixture = await discovery(cleanupScope(t));
+    await open(fixture, [agent("a")]);
+    await fixture.signal.until(() => fixture.pills.has("a"));
+    let next = 1;
+    if (refused === "refresh") fixture.focus();
+    else {
+      fixture.disconnect();
+      await fixture.connect();
+    }
+    if (refused === "open") {
+      // The restored stream fails, so the next refresh opens another.
+      fixture.failList(await fixture.list(next++));
+      fixture.page(await fixture.list(next++), [agent("a"), agent("b")]);
+      await fixture.signal.until(() => fixture.pills.has("b"));
+      fixture.focus();
+    }
+    // The client's reporter leaves refusals out (its own test).
+    const defects = () => fixture.reports.filter(({ error }) => !accessDenied(error)).length;
+    const reported = defects();
+    fixture.failList(await fixture.list(next++), "access_denied");
+    await fixture.signal.until(() => fixture.pills.size === 0);
+    fixture.focus();
+    const again = await fixture.list(next);
+    // A lost stream is opened again. A plain read here would be a fallback
+    // made at once for the refused one.
+    assert.deepEqual(again.subscribe, refused === "refresh" ? undefined : {});
+    fixture.page(again, [agent("a")], refused === "refresh" ? {} : { subscriptionId: "allowed" });
+    await fixture.signal.until(() => fixture.pills.has("a"));
+    assert.equal(defects(), reported, "a refusal is no defect");
+  });
+}
+
+test("a pill whose removal failed when access ended is removed by the next refresh, or by the stop", async t => {
+  for (const retry of ["refresh", "stop"]) {
+    const fixture = await discovery(cleanupScope(t));
+    await open(fixture, [agent("a"), agent("b")]);
+    await fixture.signal.until(() => fixture.pills.has("b"));
+    const failure = new Error("removal failed");
+    fixture.breakRemoval("a", failure);
+    fixture.focus();
+    fixture.failList(await fixture.list(1), "access_denied");
+    await fixture.signal.until(() => !fixture.pills.has("b") && fixture.reports.some(({ error }) => error === failure));
+    assert.deepEqual([...fixture.pills.keys()], ["a"]);
+    fixture.repairRemoval();
+    if (retry === "stop") await fixture.stop();
+    else {
+      fixture.focus();
+      fixture.failList(await fixture.list(2), "access_denied");
+    }
+    await fixture.signal.until(() => fixture.pills.size === 0);
+  }
 });
 
 test("stopping before open completes aborts it and the SDK releases a late accepted stream", async t => {

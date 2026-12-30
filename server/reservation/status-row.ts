@@ -1,8 +1,9 @@
 import { knownBlockedReason, operationPending, SESSION_RESUME_REQUIRED, type Blocked, type BlockedReason,
   type Row } from "../../shared/rpc";
 import type { Settings } from "../../shared/settings";
-import { OBSERVER_FAULT, observerFaulted, publicOperation, targetOf, terminal, type Gateway, type Observation,
+import { OBSERVER_FAULT, observerFaulted, targetOf, terminal, type Gateway, type Observation,
   type State } from "../state/model";
+import { publicOperation } from "../state/operation-identity";
 import { dueAt } from "../compaction/policy";
 import type { createReservationSkips } from "./reservation-skips";
 
@@ -16,6 +17,7 @@ export function statusRow(agent: Observation, state: State, config: Settings | n
   const operations = state.operations.filter(operation => operation.agentId === agent.agentId);
   const latestOperation = operations.at(-1) ?? null;
   const activeOperation = operations.find(operationPending) ?? null;
+  const linkedOperation = activeOperation ?? operations.find(entry => entry.id === job?.operationId);
   // The observer's own read failed; a status row says so unless a compaction
   // is running, which keeps its own explanation.
   const observerFault = observerFaulted(agent.observer);
@@ -100,6 +102,6 @@ export function statusRow(agent: Observation, state: State, config: Settings | n
     status,
     detail,
     ...(status === "blocked" && reason ? { blockedReason: reason } : {}),
-    operationId: activeOperation?.id ?? job?.operationId ?? null,
+    operationId: linkedOperation ? publicOperation(linkedOperation).id : job?.operationId ?? null,
   };
 }

@@ -1,7 +1,8 @@
 import { knownBlockedReason, knownCommandRefusal, knownCompactReason, knownSkipCause, operationPending, operationRowStatus,
-  sentNothing, type CommandResult, type CompactOperation, type CompactReason, type CompactResult, type Row } from "../../shared/rpc";
+  sentNothing, type CommandResult, type CompactOperation, type CompactReason, type CompactResult, type ConversationAccess, type Row } from "../../shared/rpc";
 import type { Settings } from "../../shared/settings";
 import { HOUR_MS, MINUTE_MS, SECOND_MS } from "../../shared/units";
+import { isDenied, NO_ACCESS, type Denied } from "../common/access";
 import { countdownUnitMs, nextRenderAt, STATUS_FRESH_MS } from "../common/cadence";
 import { formatTokenThreshold } from "../common/format";
 
@@ -61,6 +62,7 @@ const on = (description: string): Presentation => ({
 const check = (description: string): Presentation => ({
   kind: "check", label: "Check compact", pill: "Needs check", description,
 });
+const DENIED_STATUS: Presentation = { ...check(NO_ACCESS), label: "No access", pill: "No access" };
 const compacting = (description: string): Presentation => ({
   kind: "compacting", label: "Compacting…", pill: "Compacting…", description,
 });
@@ -80,6 +82,8 @@ const countdown = (remaining: number, description: string): Presentation => {
     description,
   };
 };
+
+const SETTINGS_UNREADABLE = "Compact settings could not be read. Open Settings to check them.";
 
 // Describe automation now, rather than preserving a previous reservation's result.
 export function sessionPresentation(row: Row, settings: Settings, now: number): Presentation {
@@ -118,7 +122,7 @@ export function sessionPresentation(row: Row, settings: Settings, now: number): 
   // change. A row without a code, from an older server, gets the generic text.
   if (row.status === "blocked") switch (knownBlockedReason(row.blockedReason)) {
     case "settings_unreadable":
-      return check("Compact settings could not be read. Open Settings to check them.");
+      return check(SETTINGS_UNREADABLE);
     case "observer_missing":
       return check("Automatic compaction is unavailable in this session. Reopen the conversation session with a Claude executable and settings that can load the observer.");
     case "observer_fault":
@@ -176,14 +180,27 @@ export function pendingPresentation(previous: Presentation | null, elapsed: numb
   };
 }
 
+export type SessionStatus = Readonly<{ row: Row | null; access?: ConversationAccess | undefined }>;
+// The cached status once a command has answered with `row`. The answer stands
+// only on the status the command started from: a refusal, or another read since,
+// is newer, and it stays until the next read.
+export const afterCommand = (cached: SessionStatus | Denied | undefined, started: SessionStatus | Denied | undefined,
+  row: Row | null): SessionStatus | Denied | undefined =>
+  cached === undefined || isDenied(cached) || cached !== started ? cached : { ...cached, row };
+const FULL_ACCESS: ConversationAccess = { write: true };
+
 // What the view remembers between renders: the last current status, even one a
 // change in flight hid, and when it began waiting for the next.
 export type StatusMemory = Readonly<{ previous: Presentation | null; pendingSince: number | null }>;
-type StatusRead = Readonly<{ data?: { row: Row | null } | undefined; dataUpdatedAt: number; isError: boolean }>;
+type StatusRead = Readonly<{ data?: SessionStatus | Denied | undefined; dataUpdatedAt: number; isError: boolean }>;
 type StatusSettings = Readonly<{ status: "ready"; values: Settings } | { status: "loading" | "invalid" | "error" }>;
 type ConversationStatus = Readonly<{
   row: Row | null;
   ready: boolean;
+  denied: boolean;
+  // What the account may do, null until a status read has said. It decides what
+  // is offered, never what is allowed.
+  access: ConversationAccess | null;
   presentation: Presentation | null;
   description: string;
   loading: boolean;
@@ -197,27 +214,37 @@ type ConversationStatus = Readonly<{
 // the latest status read, its settings and the view's memory.
 export function conversationStatus(query: StatusRead, settings: StatusSettings, mutating: boolean,
   before: StatusMemory, now: number): ConversationStatus {
-  const row = query.data?.row ?? null;
+  const denied = isDenied(query.data);
+  const row = isDenied(query.data) ? null : query.data?.row ?? null;
   const staleAt = query.dataUpdatedAt + STATUS_FRESH_MS;
   const fresh = !query.isError && query.dataUpdatedAt > 0 && now < staleAt;
+  // COMPAT(conversationAccess): added in Paseo v0.23.0; remove once the minimum is 0.23.0 or later and the
+  // plugin's servers up to v1.3.2, which never send it, are no longer in use. An answer that says nothing of
+  // the account's access offers every action, and the server decides.
+  const access = isDenied(query.data) ? { write: false }
+    : query.data ? query.data.access ?? FULL_ACCESS : null;
   const ready = fresh && !!row && settings.status === "ready";
   const current = ready ? sessionPresentation(row, settings.values, now) : null;
-  const memory: StatusMemory = current
+  const memory: StatusMemory = denied
+    ? { previous: null, pendingSince: null }
+    : current
     ? { previous: current, pendingSince: null }
     : { previous: before.previous, pendingSince: before.pendingSince ?? now };
-  const display = current?.kind === "compacting"
+  const display = denied
+    ? { presentation: DENIED_STATUS, loading: false }
+    : current?.kind === "compacting"
     ? { presentation: current, loading: false }
     : mutating
     ? pendingPresentation(memory.previous, 0, true)
     : settings.status === "invalid" || settings.status === "error"
-    ? { presentation: check("Compact settings could not be read. Open Settings to check them."), loading: false }
+    ? { presentation: check(SETTINGS_UNREADABLE), loading: false }
     : fresh && !row
     ? { presentation: check("Automatic compaction is unavailable for this conversation. Refresh the status."), loading: false }
     : current
     ? { presentation: current, loading: false }
     : pendingPresentation(memory.previous, now - (memory.pendingSince ?? now));
   return {
-    row, ready, presentation: display.presentation,
+    row, ready, denied, access, presentation: display.presentation,
     description: display.presentation?.description ?? "Loading compact status…",
     loading: display.loading, memory,
     nextAt: (at, live) => nextRenderAt({
@@ -354,8 +381,13 @@ export function commandNotice(kind: CommandKind, result: CommandResult): Compact
   }
 }
 
-// The one fixed sentence for a command whose call was rejected.
-export function commandFailureText(kind: CommandKind | "compact"): string {
+// The one fixed sentence for a command whose call was rejected. Paseo checks
+// the account again after the plugin has answered, so a refused compaction may
+// still have been sent.
+export function commandFailureText(kind: CommandKind | "compact", denied = false): string {
+  if (denied) return kind === "compact"
+    ? `${NO_ACCESS} ${compactReasonText("unconfirmed")}`
+    : NO_ACCESS;
   switch (kind) {
     case "toggle":
       return "Couldn’t update this conversation. Try again.";

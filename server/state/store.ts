@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { JobSchema, missing, StoredOperationSchema, type State, type StateStore } from "./model";
+import { identityFault } from "./operation-identity";
 import { finishedState } from "../../shared/rpc";
 import type { DurableWrites } from "../runtime/durable";
 import type { Files } from "../runtime/files";
@@ -29,9 +30,8 @@ export const LegacyStateSchema = z.object({
 export const StateSchema = LegacyStateSchema.extend({
   operations: z.array(StoredOperationSchema),
 }).superRefine((state, context) => {
-  const ids = state.operations.map(operation => operation.id);
-  if (new Set(ids).size !== ids.length)
-    context.addIssue({ code: "custom", message: "Duplicate operation identities" });
+  const fault = identityFault(state.operations);
+  if (fault) context.addIssue({ code: "custom", message: fault });
 });
 
 function decode(value: unknown): State {

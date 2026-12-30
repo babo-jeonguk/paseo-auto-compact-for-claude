@@ -4,6 +4,7 @@ export const PILL_TITLE = "Auto Compact";
 
 export const CONTROL_IDS = Object.freeze({
   header: "auto-compact-header",
+  readOnly: "auto-compact-read-only",
   toggle: "auto-compact-toggle",
   skip: "auto-compact-skip",
   undoSkip: "auto-compact-undo-skip",

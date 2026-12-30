@@ -23,7 +23,7 @@ When you return, Claude can work from the summary instead of reprocessing the fu
 
 ## Requirements
 
-- **Paseo 0.16.2 or later** for both the daemon and the app.
+- **Paseo 0.16.2 or later** for both the daemon and the app. From Paseo 0.23, your account also needs permission to manage the host.
 - A Claude provider or profile using a native Claude Code CLI with Mods support. See [provider setup](docs/runtime.md#compatibility).
 - The Paseo web, desktop or Android app. The iOS app hasn’t been verified.
 
@@ -58,6 +58,8 @@ Open the pill beside the message box to manage the current conversation, even be
 - **Undo skip** — Restore the original scheduled time if you change your mind. Do this before the countdown would have ended, while the conversation is still idle and the delay is unchanged.
 - **Compact now** — Manually compact the conversation, even when automatic compaction is disabled or the token threshold hasn’t been reached. Wait for ongoing work to finish, then confirm when prompted. On hosts with a [message queue](docs/runtime.md#input-overlap), wait for unheld messages too.
 
+If your Paseo account has read-only access to the conversation, you see its status and results without these actions.
+
 If the countdown is about to end and you want to keep chatting, select **Skip this time** and wait for confirmation before sending your message.
 
 ### What the pill means
@@ -69,6 +71,7 @@ If the countdown is about to end and you want to keep chatting, select **Skip th
 | **Compacting…** | Claude is summarizing the conversation. Wait for it to finish before sending a message. |
 | **Compact off** | Automatic compaction is off. Open the pill to see whether it’s disabled for this conversation, its provider or all conversations on this host. |
 | **Needs check** | Open the pill for an explanation and the next step. |
+| **No access** | Your Paseo account can’t view this conversation’s status. Ask the host’s owner for [access](#requirements). |
 
 ## Settings
 

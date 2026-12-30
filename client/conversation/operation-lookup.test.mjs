@@ -3,7 +3,10 @@
 // never found is looked for, and what Refresh starts over.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createOperationLookup } from "./operation-lookup.ts";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { createOperationLookup, readFollowed } from "./operation-lookup.ts";
+import { gate } from "../../tests/support/gate.ts";
+import { cleanupScope } from "../../tests/support/scope.ts";
 
 const T = 1_000_000;
 const active = id => ({ id });
@@ -81,4 +84,35 @@ test("a Refresh left behind by an earlier render starts that render's operation 
   const earlier = window.follow("a", null, T);
   window.follow("b", null, T + 1_000);
   assert.deepEqual(missing(earlier, T + 30_500), { expired: false, nextAt: T + 31_000, poll: 10_000 });
+});
+
+test("a refused operation read takes the conversation's earlier status away, and no other failure does", async () => {
+  const client = new QueryClient(), key = ["status"], status = { row: { agentId: "a" } };
+  const refusal = Object.assign(new Error("denied"), { requestId: "request", userMessage: "denied", code: "access_denied" });
+  const failure = new Error("disconnected");
+  client.setQueryData(key, status);
+  assert.deepEqual(await readFollowed(client, key, async () => ({ operation: active("a") })), { operation: active("a") });
+  await assert.rejects(readFollowed(client, key, async () => { throw failure; }), error => error === failure);
+  assert.equal(client.getQueryData(key), status);
+  assert.deepEqual(await readFollowed(client, key, async () => { throw refusal; }), { operation: null });
+  assert.deepEqual(client.getQueryData(key), { denied: true });
+  client.clear();
+});
+
+test("a status read under way when an operation is refused shows nothing, and the read after it decides", async t => {
+  const scope = cleanupScope(t), key = ["status"], refusal = Object.assign(new Error("denied"),
+    { requestId: "request", userMessage: "denied", code: "access_denied" });
+  for (const later of [{ row: { agentId: "a" }, read: "later" }, { denied: true }]) {
+    const client = new QueryClient(), shown = [], earlier = gate(scope);
+    let overtaken;
+    scope.defer(() => client.clear());
+    const reads = [() => overtaken = earlier.pass().then(() => ({ row: { agentId: "a" }, read: "earlier" })), async () => later];
+    const observer = new QueryObserver(client, { queryKey: key, queryFn: () => reads.shift()(), retry: false });
+    scope.defer(observer.subscribe(({ data }) => { if (data) shown.push(data); }));
+    await earlier.reached;
+    assert.deepEqual(await readFollowed(client, key, async () => { throw refusal; }), { operation: null });
+    earlier.release();
+    await overtaken;
+    assert.deepEqual([shown[0], client.getQueryData(key), shown.some(({ read }) => read === "earlier")], [{ denied: true }, later, false]);
+  }
 });

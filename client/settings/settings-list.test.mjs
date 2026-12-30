@@ -4,6 +4,7 @@ import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { settingsListQuery } from "./settings-list.ts";
 import { changedQueries, refetchChanged } from "../sync/state-events.ts";
 import { listKey } from "../sync/query-keys.ts";
+import { isDenied } from "../common/access.ts";
 import { SESSION_POLL_MS } from "../common/cadence.ts";
 import { stateChangedSubscription } from "../../shared/rpc.ts";
 import { cleanupScope } from "../../tests/support/scope.ts";
@@ -48,4 +49,37 @@ test("a change refetches the mounted Settings list through its own query, and a 
   assert.equal(reads, 3);
   assert.deepEqual(client.getQueryData(listKey("h")), { rows: [{ id: "a" }] });
   assert.equal(options.refetchInterval(failed), false, "once a read succeeds, the live subscription takes over again");
+});
+
+test("a refused Settings listing takes the earlier one away, also after a later failure, and is asked for again until it succeeds", async (t) => {
+  const scope = cleanupScope(t);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  scope.defer(() => client.clear());
+  const refusal = Object.assign(new Error("denied"), { requestId: "request", userMessage: "denied", code: "access_denied" });
+  const listing = { rows: [{ id: "a" }], providers: [] };
+  const answers = [listing, refusal, new Error("disconnected"), listing];
+  const options = settingsListQuery({ hostId: "h", live: true, active: true, read: async () => {
+    const answer = answers.shift();
+    if (answer instanceof Error) throw answer;
+    return answer;
+  } });
+  const observer = new QueryObserver(client, { ...options, enabled: false });
+  scope.defer(observer.subscribe(() => {}));
+  const query = client.getQueryCache().find({ queryKey: listKey("h") });
+  assert.deepEqual((await observer.refetch()).data, listing);
+  for (const isError of [false, true]) {
+    const result = await observer.refetch();
+    assert.deepEqual([result.isError, isDenied(result.data)], [isError, true]);
+    assert.equal(options.refetchInterval(query), SESSION_POLL_MS);
+  }
+  assert.deepEqual((await observer.refetch()).data, listing);
+});
+
+test("only a refusal inside the manager-only list handler leaves defaults available", async () => {
+  for (const [code, manage] of [["handler_error", true], ["access_denied", false]]) {
+    const userMessage = "Request failed: AUTO_COMPACT_ACCESS_DENIED";
+    const refusal = Object.assign(new Error(userMessage), { requestId: "request", code, userMessage });
+    const options = settingsListQuery({ hostId: "h", live: true, active: true, read: async () => { throw refusal; } });
+    assert.deepEqual(await options.queryFn(), { denied: true, manage });
+  }
 });

@@ -1,4 +1,4 @@
-import { Stopped, waitWindow, WindowEnded, type Timers } from "../../server/runtime/deadline";
+import { Stopped, waitUntil, WindowEnded, type Timers } from "../../server/runtime/deadline";
 import { createGroup } from "../../server/runtime/group";
 
 // The clock a wait, a join, a drain and the list of open works read: elapsed
@@ -100,7 +100,7 @@ export function trackedWorks({ note, clock }: { note: (failure: TrackedNote) => 
     deadline: unknown): Promise<{ result: Result } | { ended: unknown }> => {
     try {
       // The outcome never rejects, so nothing arrives late.
-      return { result: await waitWindow(outcome, ms, waitClock, () => {}, signal) };
+      return { result: await waitUntil(outcome, waitClock.now() + ms, waitClock, () => {}, signal) };
     } catch (error) {
       if (error instanceof WindowEnded) return { ended: deadline };
       if (error instanceof Stopped && signal) return { ended: signal.reason };

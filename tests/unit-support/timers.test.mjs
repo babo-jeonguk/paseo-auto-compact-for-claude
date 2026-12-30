@@ -155,6 +155,7 @@ test('the handle fakes keep the forms a wait must clear by: no handle, and a reu
   assert.equal(reused.setTimeout(() => ran.push('first'), 10), 1);
   assert.equal(reused.setTimeout(() => ran.push('second'), 10), 2);
   reused.fire(1);
+  assert.equal(reused.now(), 10);
   assert.equal(reused.setTimeout(() => ran.push('third'), 10), 1, 'the lowest free number is reused');
   reused.clearTimeout(2);
   assert.equal(reused.pending, 1);

@@ -169,10 +169,14 @@ export const RowSchema = z.object({
     deadline: z.number(), observedAt: z.number().optional(), mixed: z.boolean().optional() }).nullable().optional(),
 });
 export type Row = z.infer<typeof RowSchema>;
+// What the account that asked may do here: whether it may change this
+// conversation. Absent where the host tells no accounts apart.
+export const ConversationAccessSchema = z.object({ write: z.boolean() });
+export type ConversationAccess = z.infer<typeof ConversationAccessSchema>;
 export const sessionRpc = defineRpc({
   name: "auto-compact.session",
   input: z.object({ agentId: z.string().min(1) }),
-  output: z.object({ row: RowSchema.nullable() }),
+  output: z.object({ row: RowSchema.nullable(), access: ConversationAccessSchema.optional() }),
 });
 export const listRpc = defineRpc({
   name: "auto-compact.list",
@@ -234,7 +238,8 @@ export const compactRpc = defineRpc({
 export type CompactResult = z.infer<typeof compactRpc.output>;
 export const operationRpc = defineRpc({
   name: "auto-compact.operation",
-  input: z.object({ operationId: z.string().min(1) }),
+  // Clients of earlier releases leave the conversation out.
+  input: z.object({ operationId: z.string().min(1), agentId: z.string().min(1).optional() }),
   output: z.object({ operation: CompactOperationSchema.nullable() }),
 });
 // Pushed when a save changes what a screen shows of the plugin's state. It
@@ -248,6 +253,14 @@ export const stateChangedSubscription = defineSubscription({
   name: "auto-compact.state-changed",
   input: z.object({ agentId: z.string().min(1).optional() }),
   event: z.object({ agentId: z.string().min(1).nullable(), revision: z.number().int().nonnegative() }),
+});
+// The same for one conversation alone, while the account may read it. It says
+// only that this conversation is to be read again, and its revision counts only
+// its own events.
+export const conversationChangedSubscription = defineSubscription({
+  name: "auto-compact.conversation-changed",
+  input: z.object({ agentId: z.string().min(1) }),
+  event: z.object({ agentId: z.string().min(1), revision: z.number().int().nonnegative() }),
 });
 
 // The size of a client defect's report, so a malformed or huge report cannot

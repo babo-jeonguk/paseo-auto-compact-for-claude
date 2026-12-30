@@ -464,7 +464,9 @@ export const scenarios = [
   {
     name: 'aged terminal records and receipts are pruned without replay; recent and pending records survive',
     async run({ fixture: f, model }) {
-      const id = await f.agent();
+      // The stored result of a conversation is answered only while Paseo has
+      // that conversation, so each cloned record belongs to a real one.
+      const id = await f.agent(), recentAgent = await f.agent(), pendingAgent = await f.agent();
       await f.turn(id, 'RETENTION_READY: reply without tools.');
       const row = await scheduled(f, id);
       const operationId = randomUUID();
@@ -472,8 +474,8 @@ export const scenarios = [
       await waitFor(async () => (await f.rpc('operation', { operationId })).operation?.state === 'succeeded', 'retention compaction', STEP_MS, f.waits);
       const receipt = await f.receipt(id, operationId);
       const statePath = join(f.home, 'plugin-data/auto-compact-for-claude/state.json');
-      const files = f.observerFiles(id), recentFiles = f.observerFiles('retention-recent-fixture');
-      const pendingFiles = f.observerFiles('retention-pending-fixture');
+      const files = f.observerFiles(id), recentFiles = f.observerFiles(recentAgent);
+      const pendingFiles = f.observerFiles(pendingAgent);
       const recentId = randomUUID(), orphanId = randomUUID(), recentOrphanId = randomUUID();
       await turnClosed(f, id);
       // Age and clone records only while the plugin is stopped. These are
@@ -483,7 +485,7 @@ export const scenarios = [
       const old = state.operations.find(entry => entry.id === operationId);
       assert(old);
       old.createdAt = old.updatedAt = f.clock.wallNow() - 8 * DAY_MS;
-      state.operations.push({ ...structuredClone(old), id: recentId, agentId: 'retention-recent-fixture',
+      state.operations.push({ ...structuredClone(old), id: recentId, agentId: recentAgent,
         createdAt: f.clock.wallNow(), updatedAt: f.clock.wallNow() });
       await mkdir(dirname(recentFiles.receiptPath(recentId)), { recursive: true });
       await writeFile(recentFiles.receiptPath(recentId), JSON.stringify({ ...receipt, id: recentId }));
@@ -506,8 +508,10 @@ export const scenarios = [
       await f.client.disablePlugin('auto-compact-for-claude');
       const pendingState = JSON.parse(await readFile(statePath, 'utf8'));
       const pendingId = randomUUID(), future = f.clock.wallNow() + HOUR_MS;
-      // Work not sent yet, so its retry time keeps it untouched for this check.
-      pendingState.operations.push({ ...structuredClone(old), id: pendingId, agentId: 'retention-pending-fixture',
+      // Automatic work not sent yet, so its retry time keeps it untouched for
+      // this check. A manual request would end here: its connection is gone.
+      pendingState.operations.push({ ...structuredClone(old), id: pendingId, agentId: pendingAgent, kind: 'automatic',
+        inputFingerprint: null, reservationEndedAt: old.createdAt, deliveryExpiresAt: future,
         state: 'requested', result: null, evidence: undefined, sendBy: future, nextAttemptAt: future });
       await mkdir(dirname(pendingFiles.receiptPath(pendingId)), { recursive: true });
       // Old enough to be pruned, so only its pending record keeps it.
@@ -825,15 +829,15 @@ export const scenarios = [
       }, 'missing observer after a completed reply', STEP_MS, f.waits);
       assert(row.tokens !== null);
       const requests = model.count, operationId = randomUUID();
+      // Accepted, then refused at once: the answer already says it failed before
+      // dispatch, not retried until its send deadline expires.
       const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target, operationId });
-      assert.equal(accepted.status, 'running');
-      // Refused at once: failed before dispatch, not retried until its send deadline expires.
-      const operation = await waitFor(async () => {
-        const value = (await f.rpc('operation', { operationId })).operation;
-        return value && value.state !== 'requested' && value.state !== 'dispatching' ? value : null;
-      }, 'refused Compact now', STEP_MS, f.waits);
-      assert.equal(operation.state, 'failed');
-      assert.equal(operation.result.code, 'failed_before_dispatch');
+      assert.deepEqual([accepted.code, accepted.status, accepted.operationId], ['accepted', 'failed', operationId]);
+      const { operation } = await f.rpc('operation', { operationId });
+      for (const { state, result } of [accepted.operation, operation]) {
+        assert.equal(state, 'failed');
+        assert.equal(result.code, 'failed_before_dispatch');
+      }
       assert.equal(model.count, requests, 'nothing may be sent to the model');
       assert.equal((await f.timeline(id)).filter(entry =>
         entry.item.type === 'user_message' && entry.item.text === '/compact').length, 0);
@@ -1435,11 +1439,30 @@ return () => undefined;
       const sessionBefore = (await f.refresh(id)).persistence.sessionId;
       const observerBefore = await f.ledger(id);
 
+      // Moves the conversation to `target` and sends it `text`. Where the host
+      // switches without a prompt, `switched` runs between the two.
+      const switchProvider = async (target, text, switched = async () => {}) => {
+        // COMPAT(imperativeProviderSwitch): added in Paseo v0.23.0, whose client ignores a prompt given
+        // with the switch; remove the combined request once the minimum is 0.23.0 or later.
+        if (f.client.getLastServerInfoMessage()?.features?.imperativeProviderSwitch !== true) {
+          await f.client.switchAgentProvider(id, { ...target, text });
+          return;
+        }
+        await f.client.switchAgentProvider(id, target);
+        await switched();
+        await f.send(id, text);
+      };
       // Switch Claude -> non-Claude on the same conversation ID.
-      await f.client.switchAgentProvider(id, {
-        provider: providerId,
-        model: 'sim-other-model',
-        text: 'SWITCH_OTHER_1: reply on non-claude.',
+      const statePath = join(f.home, 'plugin-data/auto-compact-for-claude/state.json');
+      const reservationInvalidated = when => waitFor(async () => {
+        const state = JSON.parse(await readFile(statePath, 'utf8'));
+        const job = state.jobs.find(entry => entry.agentId === id);
+        return job?.status === 'skipped' ? job : null;
+      }, `invalidated reservation in state.json after ${when}`, STEP_MS, f.waits);
+      await switchProvider({ provider: providerId, model: 'sim-other-model' }, 'SWITCH_OTHER_1: reply on non-claude.', async () => {
+        // The switch alone ends the reservation, before the other provider is sent anything.
+        assert.equal(await f.row(id), null, 'a switched conversation must not return an eligible Auto Compact row');
+        await reservationInvalidated('a switch without a prompt');
       });
       const other = await waitFor(async () => {
         const agent = await f.refresh(id);
@@ -1453,12 +1476,7 @@ return () => undefined;
       // Old Claude reservation must be invalidated, session RPC must return null
       // for the ineligible provider, and Compact now must be refused on non-Claude.
       assert.equal(await f.row(id), null, 'non-Claude conversation must not return an eligible Auto Compact row');
-      const statePath = join(f.home, 'plugin-data/auto-compact-for-claude/state.json');
-      const stateAfterSwitch = await waitFor(async () => {
-        const state = JSON.parse(await readFile(statePath, 'utf8'));
-        const job = state.jobs.find(entry => entry.agentId === id);
-        return job?.status === 'skipped' ? job : null;
-      }, 'invalidated reservation in state.json after switch to non-Claude', STEP_MS, f.waits);
+      const stateAfterSwitch = await reservationInvalidated('switch to non-Claude');
       assert.equal(stateAfterSwitch.status, 'skipped', JSON.stringify(stateAfterSwitch));
       // Use the current identity so the request reaches provider eligibility.
       const refusedId = randomUUID();
@@ -1475,12 +1493,8 @@ return () => undefined;
       const repliesBeforeReturn = new Set(
         (await f.timeline(id)).filter(e => e.item.type === 'assistant_message').map(e => e.item.text),
       );
-      await f.client.switchAgentProvider(id, {
-        provider: 'claude',
-        model: 'claude-sonnet-4-6[1m]',
-        modeId: 'default',
-        text: 'SWITCH_CLAUDE_2: reply without tools.',
-      });
+      await switchProvider({ provider: 'claude', model: 'claude-sonnet-4-6[1m]', modeId: 'default' },
+        'SWITCH_CLAUDE_2: reply without tools.');
       await waitFor(async () => {
         const agent = await f.refresh(id);
         const rows = await f.timeline(id);

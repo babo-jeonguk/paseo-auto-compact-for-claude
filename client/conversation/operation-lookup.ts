@@ -1,5 +1,7 @@
+import type { QueryClient } from "@tanstack/react-query";
 import { operationPending, type CompactOperation } from "../../shared/rpc";
 import { SECOND_MS } from "../../shared/units";
+import { isDenied, readOrDenied, type Denied } from "../common/access";
 import { sessionPollDelay } from "../common/cadence";
 
 // Bound for an operation that is never found. Changes arrive through the
@@ -7,6 +9,20 @@ import { sessionPollDelay } from "../common/cadence";
 const OPERATION_LOOKUP_MS = 30 * SECOND_MS;
 
 type ReadOperation = Pick<CompactOperation, "state"> | null | undefined;
+
+// One read of the followed operation. A refusal is the conversation's, so it
+// also takes the place of the status read earlier, with every result in it.
+// Which of two overlapping reads Paseo decided last is not known: a status read
+// under way is dropped and a new one decides.
+export async function readFollowed<T extends object>(queryClient: QueryClient, statusKey: readonly unknown[],
+  read: () => Promise<T>): Promise<T | { operation: null }> {
+  const answer = await readOrDenied(read);
+  if (!isDenied(answer)) return answer;
+  await queryClient.cancelQueries({ queryKey: statusKey });
+  queryClient.setQueryData<Denied>(statusKey, answer);
+  await queryClient.invalidateQueries({ queryKey: statusKey });
+  return { operation: null };
+}
 
 // What `follow` gives a render reads the start of the wait live: Refresh starts
 // it over, and the poll and the clock ask before the control renders again.

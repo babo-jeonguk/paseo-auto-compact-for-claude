@@ -10,7 +10,7 @@ import contribute from "../../index.server";
 import type { Timers } from "../../server/runtime/deadline";
 import type { Files } from "../../server/runtime/files";
 import { testClock, type TestClock } from "./test-clock";
-import type { GatewayAgentHandle, GatewayAgentRefetch, GatewayPaseo, HandlerContext, HookHandlers, HookName, RpcHandler, ServerHost,
+import type { GatewayAgentHandle, GatewayAgentRefetch, GatewayPaseo, GatewayTimelineOptions, GatewayTimelinePage, HandlerContext, HookHandlers, HookName, RpcHandler, ServerHost,
   SubscriptionHandler } from "../../server/paseo/host";
 
 // A Paseo home for the plugin under test. PASEO_HOME points at it until the
@@ -82,15 +82,17 @@ type Call = (input: unknown, context: HandlerContext,
 // registration of one hook or handler throw, as a host that refuses it does;
 // `failRelease` makes one hook's cleanup throw once it has counted the call. As
 // in Paseo, a handler and the settings registration give the plugin no cleanup:
-// the host owns them.
-export function pluginHost(settings?: Settings, { refuse, failRelease, changed = () => {} }:
-  { refuse?: HostFault; failRelease?: HostFault; changed?: () => void } = {}) {
+// the host owns them. `service` is the plugin's own connection, which hosts
+// before Paseo 0.23 do not give.
+export function pluginHost(settings?: Settings, { refuse, failRelease, service, changed = () => {} }:
+  { refuse?: HostFault; failRelease?: HostFault; service?: GatewayPaseo; changed?: () => void } = {}) {
   // Each hook's cleanup count, in registration order, and its handler, keyed
   // by the hook so `hook(name)` gives back that hook's own type.
   const hooks = new Map<HookName, { stops: number }>();
   const hookHandlers: { [Name in HookName]?: HookHandlers[Name] } = {};
   const calls = new Map<string, Call>();
   const settingsListeners = new Set<(state: PluginSettingsState<typeof SettingsSchema>) => unknown>();
+  const handled = new Map<string, object>();
   let listenerReleases = 0;
   let settingsReads = 0;
 
@@ -109,6 +111,7 @@ export function pluginHost(settings?: Settings, { refuse, failRelease, changed =
     handler: SubscriptionHandler<PluginSubscriptionContract> | RpcHandler<PluginRpcContract>) {
     assert(!calls.has(contract.name), `${contract.name} is handled once`);
     refused(contract.name);
+    handled.set(contract.name, contract);
     calls.set(contract.name, "event" in contract
       ? (input, context, push, signal) => {
         const parsed = contract.input.parse(input);
@@ -119,6 +122,7 @@ export function pluginHost(settings?: Settings, { refuse, failRelease, changed =
   }
 
   const server: ServerHost = {
+    ...service ? { paseo: service } : {},
     registerSettings(definition: SettingsDefinition<typeof SettingsSchema>) {
       return {
         read: async () => {
@@ -173,6 +177,9 @@ export function pluginHost(settings?: Settings, { refuse, failRelease, changed =
   }
 
   return {
+    // The permissions each contract was handled with; undefined is Paseo's
+    // default, an account that manages the host.
+    permissionsOf: (name: string): unknown => Reflect.get(present(handled.get(name), `the ${name} contract`), "permissions"),
     server,
     hooks,
     hook,
@@ -191,8 +198,16 @@ export function pluginHost(settings?: Settings, { refuse, failRelease, changed =
 }
 
 type AgentParts = Partial<Pick<GatewayAgentHandle, "refresh" | "send" | "queue">> & {
-  timeline?: Partial<GatewayAgentHandle["timeline"]>;
+  timeline?: Partial<Pick<GatewayAgentHandle["timeline"], "subscribe">> & {
+    refetch?: (options?: GatewayTimelineOptions) => Promise<TestPage>;
+  };
 };
+
+// A history page as a test writes it: unless it says more, one page that holds
+// the whole conversation.
+export type TestPage = Partial<GatewayTimelinePage> & Pick<GatewayTimelinePage, "entries">;
+export const historyPage = (page: TestPage): GatewayTimelinePage =>
+  ({ epoch: "epoch", reset: false, window: { maxSeq: page.entries.length }, startCursor: null, hasOlder: false, ...page });
 
 // The parts of the Paseo API a test uses. A member a test does not give throws
 // when called, so a test fails at the call rather than on a quiet wrong answer.
@@ -206,11 +221,12 @@ export function paseoHost(parts: PaseoParts = {}): GatewayPaseo {
   const missing = (member: string) => () => { throw new UnexpectedHostCall(member); };
   const ref = (agent: string): GatewayAgentHandle => {
     const handle = parts.agents?.ref?.(agent);
+    const refetch = handle?.timeline?.refetch;
     return {
       refresh: handle?.refresh ?? missing(`agents.ref(${agent}).refresh`),
       send: handle?.send ?? missing(`agents.ref(${agent}).send`),
       timeline: {
-        refetch: handle?.timeline?.refetch ?? missing(`agents.ref(${agent}).timeline.refetch`),
+        refetch: refetch ? async options => historyPage(await refetch(options)) : missing(`agents.ref(${agent}).timeline.refetch`),
         subscribe: handle?.timeline?.subscribe ?? missing(`agents.ref(${agent}).timeline.subscribe`),
       },
       queue: handle?.queue ?? { list: missing(`agents.ref(${agent}).queue.list`) },
@@ -221,6 +237,55 @@ export function paseoHost(parts: PaseoParts = {}): GatewayPaseo {
     providers: { snapshot: parts.providers?.snapshot ?? missing("providers.snapshot") },
     agents: { list: parts.agents?.list ?? missing("agents.list"), ref },
   };
+}
+
+// The Paseo client's own error for a call on a connection that has closed.
+export const connectionLost = () => Object.assign(new Error("Connection closed"), { code: "DAEMON_CONNECTION_LOST" });
+
+// `paseo` as Paseo 0.23 hands it to a request: once `close` is called, as when
+// the request is answered, every call on it fails and those under way do too.
+export function requestPaseo(paseo: GatewayPaseo): { paseo: GatewayPaseo; close(): void } {
+  const closing = new AbortController();
+  const during = <T>(work: () => Promise<T>) => new Promise<T>((resolve, reject) => {
+    const closed = () => { reject(connectionLost()); };
+    if (closing.signal.aborted) { closed(); return; }
+    const answer = work();
+    closing.signal.addEventListener("abort", closed, { once: true });
+    answer.finally(() => { closing.signal.removeEventListener("abort", closed); }).then(resolve, reject);
+  });
+  const { access } = paseo;
+  return { close: () => { closing.abort(); }, paseo: {
+    ...access ? { access: { status: () => during(() => access.status()) } } : {},
+    config: { get: () => during(() => paseo.config.get()) },
+    providers: { snapshot: () => during(() => paseo.providers.snapshot()) },
+    agents: { list: options => during(() => paseo.agents.list(options)), ref: id => {
+      const { refresh, send, timeline, queue } = paseo.agents.ref(id);
+      return {
+        refresh: () => during(refresh), send: (text, options) => during(() => send(text, options)),
+        ...queue ? { queue: { list: () => during(() => queue.list()) } } : {},
+        timeline: { refetch: options => during(() => timeline.refetch(options)),
+          subscribe: () => { throw new UnexpectedHostCall("a subscription on a request's connection"); } },
+      };
+    } },
+  } };
+}
+// What a request of an account brings on Paseo 0.23: its connection, and the
+// permissions it came with. `current` is what the account holds when asked
+// again, such as after its owner took one away.
+export const OWNER = ["daemon.manage", "workspace.read", "workspace.write"];
+export const requestOf = (paseo: GatewayPaseo, permissions: readonly string[] = OWNER,
+  current: () => readonly string[] = () => permissions): HandlerContext => ({ account: { permissions },
+  paseo: { ...paseo, access: { status: async () => ({ currentAccount: { permissions: current() } }) } } });
+
+// Paseo's own answer to a call the account may not make.
+export const accessRefused = () =>
+  Object.assign(new Error("denied"), { requestId: "request", userMessage: "denied", code: "access_denied" });
+
+// A connection its request has already left.
+export function closedPaseo(): GatewayPaseo {
+  const request = requestPaseo(paseoHost());
+  request.close();
+  return request.paseo;
 }
 
 // The message queue of a conversation with nothing waiting in Paseo.

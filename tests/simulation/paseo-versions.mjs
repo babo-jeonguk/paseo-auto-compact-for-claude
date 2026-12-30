@@ -9,6 +9,7 @@ export const paseoPackages = new Map([
   ['0.20.3', '@getpaseo/cli-0-20-3'],
   ['0.21.6', '@getpaseo/cli-0-21-6'],
   ['0.22.4', '@getpaseo/cli-0-22-4'],
+  ['0.23.0', '@getpaseo/cli-0-23-0'],
 ]);
 
 // Stable versions among `versions`: those without a prerelease suffix. This

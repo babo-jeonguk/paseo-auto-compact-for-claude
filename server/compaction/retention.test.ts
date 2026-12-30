@@ -2,12 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { join } from "node:path";
 import { createHistorySweep, HISTORY_RETENTION_MS, type OperationReceipts } from "./retention";
-import { createScheduler } from "../reservation/scheduler";
 import { createStore } from "../state/store";
 import { host, local, pending } from "../runtime/deadline";
 import { DEFAULT_SETTINGS } from "../../shared/settings";
 import { DAY_MS, HOUR_MS } from "../../shared/units";
-import type { Gateway, Observation, State, StoredOperation } from "../state/model";
+import type { Observation, State, StoredOperation } from "../state/model";
 import { fakeTimers } from "../../tests/support/timers";
 import { recorder, testClock, type Call } from "../../tests/support/test-clock";
 import { diskOf } from "../../tests/support/recorded-files";
@@ -15,6 +14,7 @@ import { failuresOf } from "../../tests/support/failures";
 import { present } from "../../tests/support/present";
 import { assertSame } from "../../tests/support/same";
 import { testReporter } from "../../tests/support/report";
+import { schedulerWithCaller, type TestGateway } from "../../tests/support/requests";
 import { cleanupScope, type CleanupScope } from "../../tests/support/scope";
 
 const now = HISTORY_RETENTION_MS + 1000;
@@ -164,12 +164,12 @@ test("a failed history save still delivers the removal failures the pass already
   let state = stateWith(operation("blocked"), operation("clean"));
   const denied = new Error("permission denied"), full = new Error("disk full");
   const reporter = testReporter(scope);
-  const scheduler = createScheduler({
+  const scheduler = schedulerWithCaller({
     store: { read: async () => structuredClone(state), write: async next => {
       if (next.operations.length < state.operations.length) throw full;
       state = structuredClone(next);
     } },
-    gateway: { list: async () => {}, refresh: () => pending(host("agent"), Promise.resolve(null)), compact: async () => ({ status: "completed", reason: "completed", detail: "" }),
+    gateway: { list: () => pending(host("list"), Promise.resolve()), refresh: () => pending(host("agent"), Promise.resolve(null)), compact: async () => ({ status: "completed", reason: "completed", detail: "" }),
       automatic: async () => ({ status: "completed", reason: "completed", detail: "" }) },
     receipts: { remove: async (_agent, id) => { if (id === "blocked") throw denied; }, sweep: async () => {} },
     settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }), now: () => now, timers: fakeTimers(), reporter,
@@ -210,7 +210,7 @@ async function fixture(scope: CleanupScope) {
   const removed: string[] = [];
   const agent: Observation = { agentId: "a", title: null, workspace: "/work", provider: "claude", revision: old.revision,
     tokens: 500_000, idle: true, eligible: true, sessionId: "native-a", activityKey: "generation:1" };
-  const gateway: Gateway = { list: async (observe) => { observe(agent.agentId, pending(local("observer"), Promise.resolve(agent))); },
+  const gateway: TestGateway = { list: observe => { observe(agent.agentId, () => pending(local("observer"), Promise.resolve(agent))); return pending(host("list"), Promise.resolve()); },
     refresh: () => pending(host("agent"), Promise.resolve(agent)),
     compact: async () => { sends++; return { status: "completed", reason: "completed", detail: "completed" }; },
     automatic: async () => { sends++; return { status: "completed", reason: "completed", detail: "completed" }; } };
@@ -246,9 +246,9 @@ async function fixture(scope: CleanupScope) {
     make() {
       // Registered first, so a test body still running after its test ended
       // cannot start a scheduler the scope would not stop.
-      let scheduler: ReturnType<typeof createScheduler> | undefined;
+      let scheduler: ReturnType<typeof schedulerWithCaller> | undefined;
       scope.defer(() => scheduler?.stop());
-      scheduler = createScheduler({ store, gateway, receipts, now: clock.now, timers: clock.timers,
+      scheduler = schedulerWithCaller({ store, gateway, receipts, now: clock.now, timers: clock.timers,
         settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }), reporter });
       return scheduler;
     },

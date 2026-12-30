@@ -1,5 +1,5 @@
 diff --git a/package-lock.json b/package-lock.json
-index 1d9cd0354f7586345f71428f89d31e6e0749ec96..61dde2c1e400a827707bd4f058cca23b5cd6dd17 100644
+index 2c39f978579f284a6a75458cfb191772d18a3ce0..35b966d3c74ee13cca1f2547eaa8dcaa53651a9b 100644
 --- a/package-lock.json
 +++ b/package-lock.json
 @@ -12,5 +12,5 @@
@@ -150,10 +150,10 @@ index 1d9cd0354f7586345f71428f89d31e6e0749ec96..61dde2c1e400a827707bd4f058cca23b
 +      "integrity": "sha512-ytENFjIJFl2UwYglde2jchW2Hwm4GJFLDiSXWdTrJQBIN9Fcyp7n4DhxJEiWNAJMV1/BqWfW/kkg71UDcHJyTQ==",
        "dev": true,
 diff --git a/package.json b/package.json
-index c610851c72af312ddf4f46a1d8e6bde3a4b7765b..013e1bb6525732c7ff2a396fa8dc4791f89f446e 100644
+index a0ee1b0e55ddc99ba65e5aeaf2811c30c75f050a..14df72e6a910b16b4d71ead89d437d31e297ba50 100644
 --- a/package.json
 +++ b/package.json
-@@ -45,5 +45,5 @@
+@@ -47,5 +47,5 @@
      "@eslint/js": "^10.0.1",
 -    "@getpaseo/client": "0.16.2",
 -    "@getpaseo/plugin": "0.16.2",

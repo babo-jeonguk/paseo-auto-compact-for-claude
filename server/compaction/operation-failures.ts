@@ -1,6 +1,6 @@
 import { LocalTimeout, waitEnded, WindowEnded } from "../runtime/deadline";
 import { Refusal } from "../state/model";
-import { causesOf } from "../runtime/report";
+import { accountDenial, AccountDenied, causesOf } from "../runtime/report";
 
 // Where a failure a run throws, or its work meets late, goes: to the log, or to
 // the run's request as the cause it carries. The worker decides and saves what
@@ -14,6 +14,8 @@ type Route = "report" | "refused" | "carry";
 type Caught = {
   // The refusal among the thrown failures, if any.
   readonly refusal: Refusal | undefined;
+  // Paseo's refusal of the account that asked, if any: the caller's answer.
+  readonly denial: AccountDenied | undefined;
   // Called once. The cause is chosen now, so failures met since the catch count.
   conclude(route: Route): void;
 };
@@ -36,6 +38,10 @@ type OperationFailures = {
   // The worker's lifetime has ended.
   stop(): void;
 };
+
+// A condition that ends an attempt with nothing sent, and never a fault.
+const isRefusal = (failure: unknown): failure is Refusal =>
+  failure instanceof Refusal || failure instanceof AccountDenied;
 
 export function createOperationFailures(live: () => boolean,
   reportOperation: (id: string, error: unknown) => void): OperationFailures {
@@ -91,7 +97,7 @@ export function createOperationFailures(live: () => boolean,
       // A group of failures counts as its separate failures.
       const late = (error: unknown) => {
         for (const failure of causesOf(error)) {
-          if (failure instanceof Refusal) continue;
+          if (isRefusal(failure)) continue;
           if (failure instanceof LocalTimeout) {
             if (ended || !handed) noteLocal(failure);
             else carry(id, failure);
@@ -119,9 +125,9 @@ export function createOperationFailures(live: () => boolean,
           // request: dropping either would hide a defect.
           // A combined read can group a refusal with other failures; the refusal
           // still decides the attempt, and those failures still reach their owner.
-          const refusal = causesOf(error).find((cause): cause is Refusal => cause instanceof Refusal);
+          const refusal = causesOf(error).find(isRefusal);
           const settle = (): Cause => {
-            const met = [...causesOf(error).filter(failure => !(failure instanceof Refusal) && !(failure instanceof LocalTimeout)),
+            const met = [...causesOf(error).filter(failure => !isRefusal(failure) && !(failure instanceof LocalTimeout)),
               ...joined.splice(0)];
             const at = met.findIndex(fault => !waitEnded(fault));
             if (at >= 0) {
@@ -132,6 +138,7 @@ export function createOperationFailures(live: () => boolean,
           };
           return {
             refusal,
+            denial: accountDenial(error),
             conclude(route) {
               if (route === "refused") {
                 // A refusal is not a fault, but a fault that joined it still is:

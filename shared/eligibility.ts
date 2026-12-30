@@ -1,8 +1,6 @@
 // Which conversations the plugin may compact, for the server and the screens.
-import { claudeProvider } from "./providers";
 
 export type EligibilityAgent = {
-  provider: string;
   archivedAt?: string | null;
   internal?: boolean | null;
   background?: boolean | null;
@@ -11,9 +9,10 @@ export type EligibilityAgent = {
   status: string;
 };
 
-// True for a live, visible Claude conversation of the user's own.
-export function compactionEligible(agent: EligibilityAgent, providers: Record<string, unknown>): boolean {
-  return claudeProvider(providers, agent.provider) &&
+// True for a live, visible Claude conversation of the user's own. `runsClaude`
+// is whether its provider runs Claude, from whoever may tell.
+export function compactionEligible(agent: EligibilityAgent, runsClaude: boolean): boolean {
+  return runsClaude &&
     !agent.archivedAt &&
     !agent.internal &&
     agent.background !== true &&

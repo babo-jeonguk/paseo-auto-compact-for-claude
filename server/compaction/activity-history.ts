@@ -1,5 +1,6 @@
 import { operationRowStatus, type CompactOperation, type CompactResult } from "../../shared/rpc";
-import { existingResult, targetOf, type Observation, type State, type StoredOperation } from "../state/model";
+import { existingResult } from "../state/operation-identity";
+import { targetOf, type Observation, type State, type StoredOperation } from "../state/model";
 
 // How a stored operation, or the job left after it expired, answers for the
 // activity it was made for. A manual request repeats only work that sent

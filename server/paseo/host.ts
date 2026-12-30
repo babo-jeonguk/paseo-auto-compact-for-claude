@@ -31,9 +31,18 @@ export type GatewayAgentRefetch = { agent: GatewayAgent };
 // command carries.
 export type TimelineItem = { type: string; status?: string; trigger?: string; clientMessageId?: string };
 
+export type GatewayTimelineCursor = { epoch: string; seq: number };
+export type GatewayTimelineOptions = { limit?: number; direction?: "before"; cursor?: GatewayTimelineCursor };
+
 // A history page as the gateway reads it. `retirements` is not in the SDK's
 // 0.16.2 timeline payload; the gateway reads it only when the host sends it.
 export type GatewayTimelinePage = {
+  epoch: string;
+  // The page answers from the newest entry instead of the cursor it was given.
+  reset: boolean;
+  window: { maxSeq: number };
+  startCursor: GatewayTimelineCursor | null;
+  hasOlder: boolean;
   entries: Array<{ turnId?: string | null; item: TimelineItem }>;
   agent?: { persistence?: Pick<SdkPersistence, "sessionId"> | null } | null;
   retirements?: unknown;
@@ -53,7 +62,7 @@ export type GatewayAgentHandle = {
   refresh(): Promise<GatewayAgentRefetch | null>;
   send(text: string, options: { messageId: string }): Promise<void>;
   timeline: {
-    refetch(options?: { limit?: number }): Promise<GatewayTimelinePage>;
+    refetch(options?: GatewayTimelineOptions): Promise<GatewayTimelinePage>;
     subscribe(handler: (event: GatewayTimelineEvent) => void): GatewayTimelineSubscription;
   };
   // Not in the SDK's 0.16.2 handle.
@@ -63,6 +72,9 @@ export type GatewayAgentHandle = {
 // The Paseo API the gateway and the entry call. The compile-time proof below
 // checks it stays a supertype of the SDK's handler context.
 export type GatewayPaseo = {
+  // Not in the SDK before 0.23.0. The account's permissions now, without the
+  // limits of its session.
+  access?: { status(): Promise<{ currentAccount: { permissions: readonly string[] } }> };
   config: { get(): Promise<{ config: { providers: Record<string, unknown> } }> };
   providers: { snapshot(): Promise<{ entries: Array<{ provider: string; label?: string | null }> }> };
   agents: {
@@ -72,7 +84,9 @@ export type GatewayPaseo = {
   };
 };
 
-export type HandlerContext = { paseo: GatewayPaseo };
+// `account` holds the permissions Paseo lets the request use, its session's
+// limits applied. Not in the SDK before 0.23.0.
+export type HandlerContext = { paseo: GatewayPaseo; account?: { permissions?: readonly string[] } };
 export type HookContext = { paseo: GatewayPaseo; signal?: AbortSignal };
 
 // The eight hooks the plugin registers. A hook handler takes its own payload,
@@ -103,7 +117,14 @@ export type SubscriptionHandler<Contract extends PluginSubscriptionContract> = (
 // fake returns, so a partial test needs no settings schema of its own.
 export type HostSettings = PluginSettings<typeof SettingsSchema>;
 
+// Paseo's permission to change a conversation. Managing the host, which each of
+// the plugin's requests needs, does not include it.
+export const WRITE_PERMISSION = "workspace.write";
+
 export interface ServerHost {
+  // The plugin's own connection, open until the plugin stops. Not in the SDK
+  // before 0.23.0.
+  readonly paseo?: GatewayPaseo;
   registerSettings(definition: SettingsDefinition<typeof SettingsSchema>): HostSettings;
   addHook<Name extends HookName>(name: Name, handler: HookHandler<Name>): () => void;
   handle<InputSchema extends ZodType, EventSchema extends ZodType>(
