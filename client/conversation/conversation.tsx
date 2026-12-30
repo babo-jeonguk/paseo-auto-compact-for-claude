@@ -15,14 +15,12 @@ import {
 } from "@tanstack/react-query";
 import { operationRowStatus, operationPending, compactRpc, operationRpc, sessionRpc, skipRpc, toggleRpc, undoSkipRpc } from "../../shared/rpc";
 import { compactSettings } from "../../shared/settings";
-import { accessDenied, hostDisconnected } from "../../shared/host";
 import { tokenLabel } from "../common/format";
 import { isDenied, readOrDenied, type Denied } from "../common/access";
 import { operationKey, sessionKey } from "../sync/query-keys";
-import { afterCommand, commandFailureText, commandNotice, compactCompletionNotice, compactOutcomeNotice,
-  closedStatus, compactReasonText, compactReplyOutcome, controlsModel, conversationStatus,
-  type SessionStatus, type StatusMemory } from "./session-state";
+import { closedStatus, commandFailureText, controlsModel, conversationStatus, type SessionStatus, type StatusMemory } from "./session-state";
 import { compactSubmissions } from "./compact-submission";
+import { createCommandCallbacks, hostCall, refused } from "./command-callbacks";
 import type { ControlsRegistration } from "./controls-registration";
 import { sessionFailures, sessionPollDelay } from "../common/cadence";
 import { createOperationLookup, readFollowed } from "./operation-lookup";
@@ -34,27 +32,6 @@ import { bindAgentStatus } from "../sync/agent-status";
 import type { AgentChanges } from "../sync/discovery";
 import { useReport } from "../common/report";
 import { CONTROL_IDS } from "./controls";
-
-// The host's own rejection of an RPC call, kept as its cause so the one error
-// path can tell it from this client's own failure and report what the host said.
-class HostRejection extends Error {
-  override readonly name = "HostRejection";
-  constructor(cause: unknown) {
-    super("The host rejected the call", { cause });
-  }
-}
-
-const refused = (error: unknown): boolean => error instanceof HostRejection && accessDenied(error.cause);
-
-// Only the host's call is inside this: its rejection becomes a HostRejection,
-// while anything else that fails in the mutation stays this client's own.
-async function hostCall<T>(call: () => Promise<T>): Promise<T> {
-  try {
-    return await call();
-  } catch (error) {
-    throw new HostRejection(error);
-  }
-}
 
 type ConversationView = { hostId: string; agentId: string; subscribe: AgentChanges; registration: ControlsRegistration };
 
@@ -172,8 +149,7 @@ export function ConversationControls({
   // controls show, disabled.
   const mayWrite = access?.write !== false;
   const queryClient = useQueryClient();
-  const hostToast = useToast();
-  const toast = useMemo(() => registration.notices(hostToast), [registration, hostToast]);
+  const toast = useToast();
   const report = useReport();
   const toggle = useRpc(toggleRpc), skip = useRpc(skipRpc), compact = useRpc(compactRpc);
   const undoSkip = useRpc(undoSkipRpc);
@@ -181,6 +157,10 @@ export function ConversationControls({
   const [confirmRevision, setConfirmRevision] = useState<string | null>(null);
   const [compactOperationId, setCompactOperationId] = useState<string | null>(
     () => compactSubmissions.ownedBy(registration.id, host.id, agentId));
+  const callbacks = useMemo(() => createCommandCallbacks({
+    setStatus: change => { queryClient.setQueryData<SessionStatus | Denied>(key, change); },
+    notices: registration.notices(toast), report, setConfirmRevision, setCompactOperationId,
+  }), [queryClient, key, registration, toast, report]);
   const [lookups] = useState(createOperationLookup);
   const lookup = lookups.follow(compactOperationId, row?.activeOperation, state.now);
   const trackedId = lookup.id;
@@ -246,35 +226,8 @@ export function ConversationControls({
       compactSubmissions.acknowledge(host.id, agentId, submission.operationId);
       return { kind: input.kind, ...result } as const;
     },
-    onSuccess: (result) => {
-      if (result.kind === "compact") {
-        setConfirmRevision(null);
-        const outcome = compactReplyOutcome(result);
-        if (outcome.status === "running") {
-          setCompactOperationId(result.operationId);
-          toast.show("Compaction requested");
-          return;
-        }
-        setCompactOperationId(null);
-        const notice = compactOutcomeNotice(outcome) ?? { variant: "error", message: compactReasonText(undefined) };
-        if (notice.variant === "success") toast.show(notice.message, { variant: "success" });
-        else toast.error(notice.message);
-        return;
-      }
-      // The server's row, changed or refused alike: the component builds none.
-      queryClient.setQueryData<SessionStatus | Denied>(key, cached => afterCommand(cached, result.started, result.result.row));
-      const notice = commandNotice(result.kind, result.result);
-      if (!notice) return;
-      if (notice.variant === "success") toast.show(notice.message);
-      else toast.error(notice.message);
-    },
-    onError: (error, input) => {
-      const host = error instanceof HostRejection ? error.cause : null;
-      if (!(host !== null && hostDisconnected(host))) report("conversation controls", host ?? error);
-      if (refused(error)) toast.error(commandFailureText(input.kind, true));
-      else if (input.kind === "compact") toast.show("Request status unconfirmed. Checking compaction status.");
-      else toast.error(commandFailureText(input.kind));
-    },
+    onSuccess: callbacks.succeeded,
+    onError: (error, input) => callbacks.failed(error, input.kind),
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: key }).catch((error: unknown) => {
         report("conversation controls", error);
@@ -293,17 +246,13 @@ export function ConversationControls({
       if (actionFailed && actionKind === "compact") resetAction();
     }
     if (actionPending) return;
-    const notice = compactCompletionNotice(operationId === null || operationStatus === null ? null : {
+    callbacks.completed(operationId === null || operationStatus === null ? null : {
       operationId,
       status: operationStatus,
       code: resultCode,
       reason: resultReason,
     }, compactOperationId);
-    if (!notice) return;
-    setCompactOperationId(null);
-    if (notice.variant === "success") toast.show(notice.message, { variant: "success" });
-    else toast.error(notice.message);
-  }, [compactOperationId, operationId, operationStatus, resultCode, resultReason, toast, host.id, agentId, resetAction,
+  }, [compactOperationId, operationId, operationStatus, resultCode, resultReason, callbacks, host.id, agentId, resetAction,
     actionPending, actionFailed, actionKind]);
   const { colors } = theme;
   const textStyle = { color: colors.foreground, fontSize: 14 };

@@ -7,14 +7,14 @@ test('unconfirmed submissions survive remount and keep their ID only for the sam
   const submissions = createCompactSubmissions(() => `request-${++count}`);
   const input = { agentId: 'a', revision: 'rev', target: { sessionId: 'native-a', activityKey: 'activity-1' } };
   const original = submissions.prepare('host-a', input, 'first');
-  assert.deepEqual(submissions.get('host-a', 'a'), original);
+  assert.equal(submissions.ownedBy('first', 'host-a', 'a'), original.operationId);
   assert.deepEqual(submissions.prepare('host-a', structuredClone(input), 'first'), original);
   assert.notEqual(submissions.prepare('host-b', { agentId: 'a', revision: 'rev' }, 'other').operationId, original.operationId);
   assert.notEqual(submissions.prepare('host-a', { agentId: 'b', revision: 'rev' }, 'other').operationId, original.operationId);
   submissions.acknowledge('host-a', 'a', 'foreign');
-  assert.deepEqual(submissions.get('host-a', 'a'), original);
+  assert.equal(submissions.ownedBy('first', 'host-a', 'a'), original.operationId);
   submissions.acknowledge('host-a', 'a', original.operationId);
-  assert.equal(submissions.get('host-a', 'a'), undefined);
+  assert.equal(submissions.ownedBy('first', 'host-a', 'a'), null);
   assert.notEqual(submissions.prepare('host-a', input, 'first').operationId, original.operationId);
 });
 
@@ -27,11 +27,11 @@ test('changed input replaces an unconfirmed submission instead of resending the 
     { revision: 'rev', target: { ...target, sessionId: 'native-b' } }, { revision: 'rev' }]) {
     const next = submissions.prepare('host-a', { agentId: 'a', ...changed }, 'first');
     assert.notEqual(next.operationId, original.operationId);
-    assert.deepEqual(submissions.get('host-a', 'a'), next);
+    assert.equal(submissions.ownedBy('first', 'host-a', 'a'), next.operationId);
     assert.equal(next.revision, changed.revision);
   }
   submissions.acknowledge('host-a', 'a', original.operationId);
-  assert.notEqual(submissions.get('host-a', 'a'), undefined, 'the replaced ID no longer acknowledges the new one');
+  assert.notEqual(submissions.ownedBy('first', 'host-a', 'a'), null, 'the replaced ID no longer acknowledges the new one');
 });
 
 test('retrying from a replacement transfers the pending notice without adding the owner to the request', () => {

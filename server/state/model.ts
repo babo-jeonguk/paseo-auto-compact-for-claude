@@ -39,12 +39,6 @@ export type ObserverReading =
   | { kind: "placeholder"; preparedAt: number }
   | { kind: "live"; facts: NativeFacts }
   | { kind: "fault"; error: unknown };
-// What is left to ask of a closed conversation. Only its history needs more than
-// Paseo's word that it is closed, so a change is refused without this read.
-export interface ClosedSession {
-  // Whether it is a conversation the plugin shows, and so may tell the history of.
-  shown(): Pending<boolean>;
-}
 export interface Observation {
   agentId: string;
   title: string | null;
@@ -53,9 +47,6 @@ export interface Observation {
   revision: string | null;
   tokens: number | null;
   eligible: boolean;
-  // Present once Paseo has ended its session, whatever else is true of it:
-  // nothing may be changed or compacted there.
-  closed?: ClosedSession;
   idle: boolean;
   busyReason?: Row['busyReason'];
   inputIdleSince?: number | null;
@@ -330,14 +321,24 @@ export interface Conversations {
   list(observe: (agentId: string, start: () => Pending<Observation>) => void): Pending<void>;
   refresh(agentId: string): Pending<Observation | null>;
 }
-// The conversation as Paseo answered it when it confirmed access.
+// What one attempt of a request has read beside Paseo's answer. A later answer
+// within the attempt is observed with the same reads, and only what they lack is
+// read then.
+export interface Gathered {
+  providers?: Promise<Record<string, unknown>>;
+  reading?: Promise<ObserverReading>;
+  queued?: Promise<boolean>;
+}
+// The conversation as Paseo answered it once.
 export interface Reached {
+  // Whether Paseo has ended its session, whatever else is true of it: nothing
+  // may be changed or compacted there.
   readonly closed: boolean;
-  // Equal for two answers a decision cannot tell apart, so that what was
-  // observed of the earlier one still holds for the later.
-  readonly version: string;
-  // Its observation. Reads what else it needs, never the conversation again.
-  observe(): Pending<Observation>;
+  // Its observation from this answer; the conversation is not asked for again.
+  observe(gathered: Gathered): Pending<Observation>;
+  // Whether it is a closed conversation the plugin shows, and so may tell the
+  // history of.
+  shown(gathered: Gathered): Pending<boolean>;
 }
 // What the account behind a request may do. Absent where every request has the
 // plugin's one connection, which says nothing about an account.
@@ -353,6 +354,9 @@ export interface Authority extends ConversationAccess {
 // throw: a Refusal when a reading shows sending would be wrong, anything else
 // when it could not be checked.
 export interface CallerGateway extends Conversations {
+  // The conversation with exactly this ID as Paseo answers now, before anything
+  // else is read of it; null when there is none.
+  reach(agentId: string): Pending<Reached | null>;
   readonly authority?: Authority;
   // The providers that run Claude. Each call it takes is waited on through
   // `read`, so one that never answers does not hide how the other failed.

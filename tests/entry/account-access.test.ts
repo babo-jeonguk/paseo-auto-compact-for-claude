@@ -48,10 +48,11 @@ async function plugin(t: TestContext, history: "completed" | "empty" | "unknown"
   const clock = testClock(NOW);
   const logged = testReporter(scope, clock.changed);
   const config = { get: async () => ({ config: { providers: {} } }) };
-  let serviceReads = 0;
+  let serviceReads = 0, atConfig = async () => {};
   const reach = { a: true, closed: false, internal: false, configFault: false };
   const service = paseoHost({ config: { get: async () => {
     serviceReads++;
+    await atConfig();
     if (reach.configFault) throw new Error("configuration unavailable");
     return config.get();
   } },
@@ -78,7 +79,8 @@ async function plugin(t: TestContext, history: "completed" | "empty" | "unknown"
       if (id === "b" || !reach.a) throw accessRefused();
       return current();
     } }) } });
-  return { host, shutdown, clock, logged, file, disk, queues: () => queues, serviceReads: () => serviceReads, onProviders(next: () => void) { atProviders = next; }, onRead(next: () => Promise<void>) { atRead = next; }, own, foreign, reach,
+  return { host, shutdown, clock, logged, file, disk, queues: () => queues, serviceReads: () => serviceReads,
+    onConfig(next: () => Promise<void>) { atConfig = next; }, onProviders(next: () => void) { atProviders = next; }, onRead(next: () => Promise<void>) { atRead = next; }, own, foreign, reach,
     as: (permissions: readonly string[] = OWNER, current?: () => readonly string[]) => requestOf(connection, permissions, current),
     saved: async () => {
       // Let startup recovery and any pending saves finish replacing the file
@@ -95,6 +97,18 @@ const changing = ({ host }: Plugin, agentId: string, context: HandlerContext, op
   ["undo", () => host.handler(undoSkipRpc)({ agentId, revision: REVISION, skipId: "skip" }, context)],
   ["compact", () => host.handler(compactRpc)({ agentId, revision: REVISION, operationId }, context)],
 ] as const;
+
+test("slow provider reads allow a live status after the account reconfirms the conversation", async t => {
+  const f = await plugin(t);
+  await f.clock.to(f.clock.timers.now());
+  const before = f.serviceReads();
+  let reads = 0;
+  f.onRead(async () => { reads++; });
+  f.onConfig(async () => { await f.clock.jump(1_500); });
+  const answer = await f.host.handler(sessionRpc)({ agentId: "a" }, f.as(READ_ONLY));
+  assert.deepEqual([answer.row?.agentId, answer.access, f.serviceReads() - before], ["a", { write: false }, 1]);
+  assert.ok(reads > 1, "authority was renewed");
+});
 
 test("a closed conversation shows only its own retained outcome until it reopens or loses access", async t => {
   const f = await plugin(t, "completed");

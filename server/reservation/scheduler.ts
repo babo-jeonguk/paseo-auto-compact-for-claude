@@ -4,7 +4,7 @@ import { ACCESS_CONFIRMED_MS, createLifetime, DeadlineExceeded, INSPECT_TIMEOUT_
 import type { Settings } from "../../shared/settings";
 import { operationPending, SESSION_RESUME_REQUIRED, type BlockedReason,
   type CommandResult, type CompactReason, type CompactResult, type CompactTarget, type Row, type SessionAnswer } from "../../shared/rpc";
-import { targetOf, terminal, unchanged, unusableObserver, type CallerGateway, type ClosedSession, type Gateway, type Job, type Observation, type Reached, type State, type StateStore,
+import { targetOf, terminal, unchanged, unusableObserver, type CallerGateway, type Gathered, type Gateway, type Job, type Observation, type Reached, type State, type StateStore,
   type StoredOperation } from "../state/model";
 import type { StateChanges } from "../state/state-changes";
 import { existingResult, lookup, manualIntent, publicOperation } from "../state/operation-identity";
@@ -28,6 +28,11 @@ const stopOnly = (failure: unknown): boolean =>
 // What a collection that met failures ends with: the plugin's own stop when
 // that is all it met, else every failure, even beside a stop.
 const delivered = (failures: unknown[]): unknown => failures.every(stopOnly) ? new Stopped() : failureOf(failures);
+// Starts `work` the first time it is asked for, and gives that one from then on.
+const once = <T>(work: () => T): (() => T) => {
+  let started: { value: T } | undefined;
+  return () => (started ??= { value: work() }).value;
+};
 const UNAVAILABLE = "This conversation is unavailable for compaction";
 const POLICY_CHANGED = "Automation policy or idle delay changed before dispatch";
 const LATE_DURING_INSPECTION = "Delivery window passed during inspection";
@@ -57,6 +62,18 @@ export type ObservationScope =
   | { kind: "agent"; agentId: string }
   | { kind: "periodic" }
   | { kind: "full" };
+
+// What one attempt of a request reads of a conversation beside its access.
+type Attempt = {
+  // The conversation as Paseo answers: the one just confirmed, where there is one.
+  reach(reached: Reached | undefined): Promise<Reached | null>;
+  observe(reached: Reached): Promise<Observation>;
+  shown(reached: Reached): Promise<boolean>;
+  // Read once, however often the attempt asks.
+  settings(): Promise<Settings | null>;
+  // Whether there is time to read anything more.
+  open(): boolean;
+};
 
 export function createScheduler(options: {
   store: StateStore;
@@ -88,10 +105,13 @@ export function createScheduler(options: {
   const reportAs = (subject: string) => (error: unknown) => report(subject, error);
   // An observation's observer reading is the scheduler's to report as soon as
   // the raw read lands, even after a bounded wait on it ended.
-  const intake = (observation: Pending<Observation | null>): Pending<Observation | null> =>
+  // `told` holds the faults an earlier observation from the same reading reported.
+  const intake = <T extends Observation | null>(observation: Pending<T>, told = new Set<unknown>()): Pending<T> =>
     mapped(observation, agent => {
-      if (agent?.observer?.kind === "fault")
+      if (agent?.observer?.kind === "fault" && !told.has(agent.observer.error)) {
+        told.add(agent.observer.error);
         report(conversationSubject(agent.agentId), agent.observer.error);
+      }
       return agent;
     });
   const lifetime = createLifetime(timers, reportAs("scheduler"));
@@ -170,25 +190,47 @@ export function createScheduler(options: {
     };
     const readFor = <T>(subject: string, work: () => Pending<T>): Promise<T> =>
       readUntil(work, end, timers, reportAs(subject), stop);
-    // Asks Paseo for the conversation as the account. Anything but the
+    // The account's access to a conversation, asked of Paseo. Anything but the
     // conversation itself ends the request: a host that fails to answer has not
-    // allowed it. An earlier host tells the plugin of no account to ask for.
-    // Gives when access was confirmed, and the conversation as answered then.
-    const confirm = async (agentId: string, need: "read" | "write"): Promise<{ at: number; reached?: Reached }> => {
-      if (!authority) return { at: Infinity };
-      const checks = authority.checks(agentId, need).map(start => ({ start, at: -Infinity, reached: undefined as Reached | void }));
-      for (;;) {
-        const at = proceed();
-        const stale = checks.filter(check => at - check.at > ACCESS_CONFIRMED_MS);
-        if (!stale.length) {
-          const reached = checks.find(check => check.reached)?.reached;
-          return { at: Math.min(...checks.map(check => check.at)), ...reached ? { reached } : {} };
-        }
-        await waitAll(stale.map(async check => {
-          check.reached = await readFor(conversationSubject(agentId), check.start);
-          check.at = elapsed();
-        }));
-      }
+    // allowed it. An earlier host tells the plugin of no account to ask for, so
+    // nothing is asked and nothing expires.
+    const accessTo = (agentId: string, need: "read" | "write") => {
+      const checks = (authority?.checks(agentId, need) ?? [])
+        .map(start => ({ start, at: -Infinity, reached: undefined as Reached | void }));
+      const expired = (at: number) => checks.filter(check => at - check.at > ACCESS_CONFIRMED_MS);
+      return {
+        expired: (at: number) => expired(at).length > 0,
+        // Asks for what has expired. Gives the conversation as last answered.
+        async confirm(): Promise<Reached | undefined> {
+          for (;;) {
+            const stale = expired(proceed());
+            if (!stale.length) return checks.find(check => check.reached)?.reached ?? undefined;
+            await waitAll(stale.map(async check => {
+              check.reached = await readFor(conversationSubject(agentId), check.start);
+              check.at = elapsed();
+            }));
+          }
+        },
+      };
+    };
+    // Where the host confirms no account, the conversation is looked up here, and
+    // that lookup and what is read after it have one read's time together.
+    const attemptOn = (agentId: string): Attempt => {
+      const subject = conversationSubject(agentId), gathered: Gathered = {}, faults = new Set<unknown>();
+      let lookupEnd: number | undefined;
+      const read = <T>(about: string, work: () => Pending<T>): Promise<T> =>
+        runUntil(work, end, lookupEnd ?? elapsed() + INSPECT_TIMEOUT_MS, timers, reportAs(about), stop);
+      const lookup = once(() => {
+        lookupEnd = elapsed() + INSPECT_TIMEOUT_MS;
+        return read(subject, () => caller.reach(agentId));
+      });
+      return {
+        reach: async (reached: Reached | undefined) => reached ?? lookup(),
+        observe: (reached: Reached) => read(subject, () => intake(reached.observe(gathered), faults)),
+        shown: (reached: Reached) => read(subject, () => reached.shown(gathered)),
+        settings: once(() => read("settings", settingsRead)),
+        open: () => live() && !stop.aborted && elapsed() < Math.min(end, lookupEnd ?? Infinity),
+      };
     };
     const turn = async <R>(fn: () => Promise<R>): Promise<R> => {
       proceed();
@@ -203,45 +245,49 @@ export function createScheduler(options: {
     // conversation: `work` runs in the state queue, on access confirmed when its
     // turn came and on what `look` saw of the conversation confirmed then. The
     // queue never waits on Paseo for this, so a request that had to wait for its
-    // turn, or for the state, asks again, looks again and lines up anew.
+    // turn, or for the state, starts over: nothing it read before is used.
     const decide = async <S, T>(agentId: string, need: "read" | "write",
-      look: (reached: Reached | undefined) => Promise<S>, work: (state: State, seen: S) => Promise<T>): Promise<T> => {
-      let last: { seen: S; version: string | undefined } | undefined;
+      looking: (attempt: Attempt) => (reached: Reached | undefined) => Promise<S>,
+      work: (state: State, seen: S) => Promise<T>): Promise<T> => {
       for (;;) {
         const waiting = unfinished > 0;
-        const { at: confirmedAt, reached } = await confirm(agentId, need);
-        // A look can take longer than access stays confirmed. It holds for as
-        // long as Paseo answers the same, or a slow host would never be done.
-        if (!waiting && (last?.version === undefined || last.version !== reached?.version))
-          last = { seen: await look(reached), version: reached?.version };
-        if (waiting || !last || unfinished > 0) {
-          last = undefined;
-          await turn(async () => {});
-          continue;
+        const access = accessTo(agentId, need), look = looking(attemptOn(agentId));
+        let reached = await access.confirm();
+        if (!waiting) {
+          let seen = await look(reached);
+          // Reading can outlast the access. What was read then stands, and the
+          // conversation is looked at as Paseo answers now.
+          while (access.expired(proceed())) {
+            reached = await access.confirm();
+            seen = await look(reached);
+          }
+          if (unfinished === 0) {
+            const done = await turn(async () => {
+              const { state, at } = await stateInTurn();
+              return access.expired(at) ? null : { value: await work(state, seen) };
+            });
+            if (done) return done.value;
+            continue;
+          }
         }
-        const { seen } = last;
-        const done = await turn(async () => {
-          const { state, at } = await stateInTurn();
-          return at - confirmedAt > ACCESS_CONFIRMED_MS ? null : { value: await work(state, seen) };
-        });
-        if (done) return done.value;
+        await turn(async () => {});
       }
     };
     // The same for work that needs nothing of the conversation but access to it.
     const atState = async <T>(agentId: string, need: "read" | "write", work: (state: State) => Promise<T>): Promise<T> =>
-      authority ? decide(agentId, need, async () => {}, work) : turn(async () => work((await stateInTurn()).state));
+      authority ? decide(agentId, need, () => async () => {}, work) : turn(async () => work((await stateInTurn()).state));
     // Which of these conversations the account may read, all at one moment: an
     // answer Paseo gave for one is asked for again when the others took so long
     // that it no longer counts.
     const readable = async (agentIds: readonly string[]): Promise<ReadonlySet<string>> => {
-      const confirmed = new Map(agentIds.map(id => [id, authority ? -Infinity : Infinity]));
+      const confirmed = new Map(agentIds.map(id => [id, accessTo(id, "read")]));
       for (;;) {
         const at = proceed();
-        const stale = [...confirmed].filter(([, confirmedAt]) => at - confirmedAt > ACCESS_CONFIRMED_MS);
+        const stale = [...confirmed].filter(([, access]) => access.expired(at));
         if (!stale.length) return new Set(confirmed.keys());
-        await waitAll(stale.map(async ([id]) => {
+        await waitAll(stale.map(async ([id, access]) => {
           try {
-            confirmed.set(id, (await confirm(id, "read")).at);
+            await access.confirm();
           } catch (error) {
             // Only this conversation is out of reach. What else failed is no
             // answer about it.
@@ -253,13 +299,8 @@ export function createScheduler(options: {
       }
     };
     return {
-      caller, end, confirm, decide, atState, readable,
+      caller, end, accessTo, attemptOn, decide, atState, readable,
       settings: () => readFor("settings", settingsRead),
-      // The conversation's observation: of the one just confirmed, where the host
-      // confirms any.
-      observe: (agentId: string, reached: Reached | undefined) =>
-        readFor(conversationSubject(agentId), () => intake(reached ? reached.observe() : caller.refresh(agentId))),
-      shown: (agentId: string, closed: ClosedSession) => readFor(conversationSubject(agentId), closed.shown),
       // The state as it is, for a read that says nothing of a conversation yet or
       // is confirmed afterwards. The read holds the queue until it ends, and is
       // not started once its turn comes too late.
@@ -689,64 +730,70 @@ export function createScheduler(options: {
   // the plugin has access of its own, it reads and records the reply itself: an
   // account's access is no ground to schedule anything. A closed conversation has
   // no row: its history is all that is given, while the host says it is closed.
-  async function status(request: Request, agentId: string,
-    read = (reached: Reached | undefined) => request.observe(agentId, reached)): Promise<SessionAnswer> {
-    const look = async (reached: Reached | undefined) => {
-      const finish = observed.beginStatus(agentId);
-      const { agent, config } = await withSettings(request, reached, read(reached));
-      const entries = finish(agent);
-      return { agent, config, entries, shown: !!agent?.closed && await request.shown(agentId, agent.closed) };
+  async function status(request: Request, agentId: string, unread?: { error: unknown }): Promise<SessionAnswer> {
+    // One place in the order of reads, however often this one has to start over.
+    const finish = observed.beginStatus(agentId);
+    const looking = (attempt: Attempt) => async (reached: Reached | undefined) => {
+      const seen = await withSettings(attempt, unread ? Promise.reject<never>(unread.error) : attempt.reach(reached));
+      return { ...seen, shown: !!seen.reached?.closed && await attempt.shown(seen.reached) };
     };
-    type Seen = Awaited<ReturnType<typeof look>>;
+    type Seen = Awaited<ReturnType<ReturnType<typeof looking>>>;
     const answer = async ({ agent, config, shown }: Seen, state: State): Promise<SessionAnswer> => {
       if (shown) return { row: null, closedHistory: closedHistory(agentId, state) };
       const row = await rowOf(agent, state, config);
       return row ? { row } : { row };
     };
     if (request.caller.authority) {
-      const { given, missing } = await request.decide(agentId, "read", look, async (state, seen) =>
-        ({ given: await answer(seen, state), missing: observed.missing(state, seen.entries) }));
+      const { given, missing } = await request.decide(agentId, "read", looking, async (state, seen) =>
+        ({ given: await answer(seen, state), missing: observed.missing(state, finish(seen.agent)) }));
       if (missing) observe({ kind: "agent", agentId }).catch(reportAs(OBSERVATION));
       return given;
     }
     for (;;) {
       const waiting = unfinished > 0;
-      const [state, seen] = await waitAll([request.state(), look(undefined)]);
+      const [state, seen] = await waitAll([request.state(), looking(request.attemptOn(agentId))(undefined)]);
       // The conversation may have changed while the state was waited for.
       if (seen.shown && waiting) continue;
-      if (seen.entries.length) await observedTurns(seen.entries);
-      return answer(seen, seen.entries.length ? await serialize(() => store.read()) : state);
+      const entries = finish(seen.agent);
+      if (entries.length) await observedTurns(entries);
+      return answer(seen, entries.length ? await serialize(() => store.read()) : state);
     }
   }
-  // A conversation with the settings its answer needs, read side by side so that
-  // each has the request's whole time and every failure is told. One the host
-  // already said is closed needs none.
-  async function withSettings(request: Request, reached: Reached | undefined, observing: Promise<Observation | null>) {
-    const [config, agent] = await waitAll([reached?.closed ? null : request.settings(), observing]);
-    return { agent, config };
+  // A conversation and, unless it is closed or not found, the settings its
+  // answer needs, read side by side with its observation. Every failure is told,
+  // also the settings' beside a conversation that could not be reached.
+  async function withSettings(attempt: Attempt, reaching: Promise<Reached | null>) {
+    const reached = await reaching.catch(async (error: unknown) => {
+      if (stopOnly(error) || !attempt.open()) throw error;
+      const [, none] = await waitAll([attempt.settings(), Promise.reject<never>(error)]);
+      return none;
+    });
+    if (!reached) return { reached, agent: null, config: null };
+    const [config, agent] = await waitAll([reached.closed ? null : attempt.settings(), attempt.observe(reached)]);
+    return { reached, agent, config };
   }
   // The row a screen shows for a conversation: none for one that cannot be
   // read or is not eligible.
   const rowOf = (agent: Observation | null, state: State, config: Settings | null) =>
     agent?.eligible ? view(agent, state, config) : null;
-  // The conversation a change is asked for. One that could not be read is no
-  // evidence against the change: null is read, with the failure it met.
-  const observeForChange = async (request: Request, agentId: string, reached: Reached | undefined) => {
-    try { return { agent: await request.observe(agentId, reached), failed: null }; }
-    catch (error) {
+  // Reads of the conversation a change is asked for. A failure is no evidence
+  // against the change: null is read, and `failed` hears of it.
+  const readForChange = <T>(reading: Promise<T>, failed: (error: unknown) => void) =>
+    reading.catch((error: unknown) => {
       // A refused account may not change what it may not read, whatever else
       // failed beside the refusal.
       if (accountDenial(error) || causesOf(error).some(cause => cause instanceof Stopped)) throw error;
-      return { agent: null, failed: { error } };
-    }
-  };
+      failed(error);
+      return null;
+    });
   const CLOSED: CommandResult = { changed: false, refusal: "conversation_closed", row: null };
+  type SeenForSkip = { reached: Reached | null; agent: Observation | null; config: Settings | null };
   // The store half of skip and undo skip: judge the request against the job
   // stored now, and save the job it leaves.
   const changeSkip = (request: Request, agentId: string, asked: SkipRequest,
-    look: (reached: Reached | undefined) => Promise<{ agent: Observation | null; config: Settings | null }>) =>
-    request.decide(agentId, "write", look, async (state, { agent, config }): Promise<CommandResult> => {
-      if (agent?.closed) return CLOSED;
+    looking: (attempt: Attempt) => (reached: Reached | undefined) => Promise<SeenForSkip>) =>
+    request.decide(agentId, "write", looking, async (state, { reached, agent, config }): Promise<CommandResult> => {
+      if (reached?.closed) return CLOSED;
       const index = state.jobs.findIndex(job => job.agentId === agentId &&
         (asked.kind === "undo" || job.revision === asked.revision));
       const result = skips.command(state.jobs[index], asked, agent, config);
@@ -793,24 +840,22 @@ export function createScheduler(options: {
     },
     toggle: async (agentId: string, enabled: boolean): Promise<CommandResult> => {
       const request = ordinary();
-      const { closed, failed } = await request.decide(agentId, "write", async reached => {
-        // Where the host confirms the conversation, that says whether it is closed.
-        if (reached) return { closed: reached.closed, failed: null };
-        const { agent, failed } = await observeForChange(request, agentId, reached);
-        return { closed: !!agent?.closed, failed };
-      }, async (state, seen) => {
-        if (seen.closed) return seen;
+      let unread: { error: unknown } | undefined;
+      const closed = await request.decide(agentId, "write", attempt => async reached => {
+        unread = undefined;
+        return (await readForChange(attempt.reach(reached), error => { unread = { error }; }))?.closed === true;
+      }, async (state, closed) => {
+        if (closed) return true;
         state.disabled = state.disabled.filter((id) => id !== agentId);
         if (!enabled) state.disabled.push(agentId);
         await request.commit(state);
-        return seen;
+        return false;
       });
       if (closed) return CLOSED;
       try {
         // A conversation that could not be read is not read again for its row:
         // the answer has that failure.
-        const { row } = await (failed ? status(request, agentId, () => Promise.reject(failed.error)) : status(request, agentId));
-        return { changed: true, row };
+        return { changed: true, row: (await status(request, agentId, unread)).row };
       } catch (error) {
         // The change is saved. Reading it back may take longer than the request
         // has, which is no reason to say that it failed.
@@ -829,7 +874,7 @@ export function createScheduler(options: {
       signal.addEventListener("abort", close);
       lifetime.signal.addEventListener("abort", close);
       try {
-        const confirmed = () => createRequest(caller, elapsed() + INSPECT_TIMEOUT_MS, stop).confirm(agentId, "read");
+        const confirmed = () => createRequest(caller, elapsed() + INSPECT_TIMEOUT_MS, stop).accessTo(agentId, "read").confirm();
         try { await confirmed(); }
         catch (error) {
           if (stop.aborted && stopOnly(error)) return;
@@ -875,23 +920,28 @@ export function createScheduler(options: {
     },
     skip: async (agentId: string, revision: string): Promise<CommandResult> => {
       const request = ordinary();
-      return changeSkip(request, agentId, { kind: "skip", revision }, async reached => {
-        const [{ agent, failed }, config] = await waitAll([
-          observeForChange(request, agentId, reached),
-          request.settings().catch((error: unknown) => {
-            if (stopOnly(error)) throw error;
-            report("settings", error);
-            return null;
-          }),
-        ]);
-        if (failed) report(conversationSubject(agentId), failed.error);
-        return { agent, config };
+      return changeSkip(request, agentId, { kind: "skip", revision }, attempt => {
+        // A part that failed is told once and not read again in this attempt.
+        const failed = reportAs(conversationSubject(agentId));
+        const settings = once(() => attempt.settings().catch((error: unknown) => {
+          if (stopOnly(error)) throw error;
+          report("settings", error);
+          return null;
+        }));
+        let unread = false;
+        return async given => {
+          const reached = await readForChange(attempt.reach(given), failed);
+          if (reached?.closed || !reached && !attempt.open()) return { reached, agent: null, config: null };
+          const [config, agent] = await waitAll([settings(), !reached || unread ? null
+            : readForChange(attempt.observe(reached), error => { unread = true; failed(error); })]);
+          return { reached, agent, config };
+        };
       });
     },
     undoSkip: async (agentId: string, revision: string, skipId: string): Promise<CommandResult> => {
       const request = ordinary();
       return changeSkip(request, agentId, { kind: "undo", revision, skipId },
-        reached => withSettings(request, reached, request.observe(agentId, reached)));
+        attempt => reached => withSettings(attempt, attempt.reach(reached)));
     },
     compactNow: async (agentId: string, revision: string, operationId: string = randomUUID(),
       target?: CompactTarget): Promise<CompactResult> => {
@@ -919,12 +969,12 @@ export function createScheduler(options: {
       try {
         // Host and observer reads stay outside the state queue: one conversation's
         // slow inspection must not delay another conversation's state changes.
-        const look = (reached: Reached | undefined) => withSettings(request, reached, request.observe(agentId, reached));
-        const prepared = await request.decide(agentId, "write", look, async (state, { agent, config }): Promise<{ result: CompactAnswer } | { operation: StoredOperation; submission: Submission }> => {
+        const looking = (attempt: Attempt) => (reached: Reached | undefined) => withSettings(attempt, attempt.reach(reached));
+        const prepared = await request.decide(agentId, "write", looking, async (state, { reached, agent, config }): Promise<{ result: CompactAnswer } | { operation: StoredOperation; submission: Submission }> => {
           const answered = storedAnswer(state);
           if (answered) return { result: answered };
           // First, which activity the request is about: without it nothing can be answered.
-          if (!agent || agent.closed) return { result: blockedAnswer({ reason: "conversation_unavailable", detail: UNAVAILABLE }) };
+          if (!agent || reached?.closed) return { result: blockedAnswer({ reason: "conversation_unavailable", detail: UNAVAILABLE }) };
           const unidentified = agent.observer?.kind === "torn"
             ? { reason: "observer_unreadable" as const, detail: "Claude observer status unavailable. Try again" }
             : agent.observer?.kind === "fault"

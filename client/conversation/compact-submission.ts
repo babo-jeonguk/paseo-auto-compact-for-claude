@@ -18,7 +18,6 @@ export function createCompactSubmissions(makeId: () => string) {
   const pending = new Map<string, { submission: CompactSubmission; owner: string }>();
   const key = (hostId: string, agentId: string) => JSON.stringify([hostId, agentId]);
   return {
-    get: (hostId: string, agentId: string) => pending.get(key(hostId, agentId))?.submission,
     // The ID of the unconfirmed submission `owner` sent, if it is the one held.
     ownedBy(owner: string, hostId: string, agentId: string): string | null {
       const held = pending.get(key(hostId, agentId));
