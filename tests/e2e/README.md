@@ -48,7 +48,7 @@ npm run test:e2e -- --paseo 0.16.2 --to <branch, tag or commit>
 | Flag | Meaning |
 |---|---|
 | `--paseo` | A version pinned in `tests/simulation/paseo-versions.mjs`, such as `0.16.2` or `0.20.3` (default `0.16.2`) |
-| `--from` | Release installed first and rolled back to (default `v1.3.1`). Use `v1.0.2` to check migration from state without operation history. |
+| `--from` | Release installed first and rolled back to (default `v1.3.2`). Use `v1.0.2` to check migration from state without operation history. |
 | `--to` | Ref under test (default `main`) |
 | `--source` | Plugin Git source (default `git:babo-jeonguk/paseo-auto-compact-for-claude`) |
 | `--min 1` | Skips the two scenarios that wait for real one-minute deadlines |

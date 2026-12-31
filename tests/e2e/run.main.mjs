@@ -26,7 +26,7 @@ import { checkInstalledRevision } from './revision.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const simulation = resolve(here, '../simulation');
-const arg = parseOptions('run.mjs', [['--paseo', '0.16.2'], ['--from', 'v1.3.1'], ['--to', 'main'],
+const arg = parseOptions('run.mjs', [['--paseo', '0.16.2'], ['--from', 'v1.3.2'], ['--to', 'main'],
   ['--source', DEFAULT_SOURCE], ['--expect-platform', process.platform],
   ['--claude', process.env.SIMULATION_CLAUDE_BINARY ?? ''], ['--tools', simulation],
   ['--report-dir', join(resolve(here, '../..'), 'test-results', 'e2e')], ['--min', '0']]);
