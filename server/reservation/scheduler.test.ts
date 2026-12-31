@@ -6,11 +6,14 @@ import {
   SettingsSchema,
   type Settings,
 } from "../../shared/settings";
-import { createScheduler, FULL_SCAN_INTERVAL_MS, TICK_INTERVAL_MS } from "./scheduler";
+import { FULL_SCAN_INTERVAL_MS, TICK_INTERVAL_MS } from "./scheduler";
 import { waitAll } from "../runtime/group";
-import { host, HostTimeout, local, LocalTimeout, staged, Stopped, WindowEnded, type Timers } from "../runtime/deadline";
+import { ACCESS_CONFIRMED_MS, host, HostTimeout, local, LocalTimeout, INSPECT_TIMEOUT_MS, MANUAL_REQUEST_MS, pending, staged, Stopped, WindowEnded, type Timers } from "../runtime/deadline";
+import { createGateway } from "../paseo/gateway";
+import { observerFake } from "../../tests/support/builders";
+import { hostAgent, paseoHost } from "../../tests/support/plugin-host";
 import { dueAt } from "../compaction/policy";
-import { causesOf as everyCause } from "../runtime/report";
+import { AccountDenied, attributedCauses, causesOf as everyCause } from "../runtime/report";
 import { HISTORY_RETENTION_MS, type OperationReceipts } from "../compaction/retention";
 import { failuresOf } from "../../tests/support/failures";
 import { listOf, refreshOf, type ListFake, type RefreshFake } from "../../tests/support/pending";
@@ -21,8 +24,10 @@ import { recorder, testClock, type Call } from "../../tests/support/test-clock";
 import { retrySaves, type RetrySave } from "../../tests/support/retry-saves";
 import { gate, held, type Gate } from "../../tests/support/gate";
 import { present } from "../../tests/support/present";
+import { causeChain } from "../../shared/causes";
 import { cleanupScope, type ScopeContext } from "../../tests/support/scope";
 import { testReporter, type Report } from "../../tests/support/report";
+import { reachedAgent, requestsOf, schedulerWithCaller, type TestGateway } from "../../tests/support/requests";
 import { type Blocked, type CommandResult, type CompactTarget } from "../../shared/rpc";
 import { Refusal, type DispatchGuard, type ExecutionContext, type Gateway, type Observation, type State,
   type StateStore } from "../state/model";
@@ -36,7 +41,7 @@ function revisionOf(agent: { agentId: string; revision: string | null }): string
   return present(agent.revision, `conversation ${agent.agentId}'s revision`);
 }
 // The status the scheduler reports for a conversation a test made known to it.
-async function sessionOf(s: ReturnType<typeof createScheduler>, agentId: string) {
+async function sessionOf(s: ReturnType<typeof schedulerWithCaller>, agentId: string) {
   return present(await s.session(agentId), `conversation ${agentId}'s status`);
 }
 // Why a command changed nothing, or null when it changed something.
@@ -130,9 +135,10 @@ function fixture(t: ScopeContext) {
     read: record("read", () => storeInUse.read()),
     write: record("write", (next: State) => storeInUse.write(next)),
   };
-  const compact: Gateway["compact"] = async (agentId) => {
+  const compact: TestGateway["compact"] = async (agentId, _expected, execution) => {
     calls++;
     sent.push(agentId);
+    execution.submitted();
     clock.changed();
     await compactHolds.get(agentId)?.();
     return { status: "completed", reason: "completed", detail: "same session, completed boundary" };
@@ -167,14 +173,14 @@ function fixture(t: ScopeContext) {
         }
         for (const agent of listed) {
           hostCalls.push(`listed ${agent.agentId}`);
-          observe(agent.agentId, (async () => {
+          observe(agent.agentId, async () => {
             try {
               await listedHolds.get(agent.agentId)?.();
               return agent;
             } finally {
               hostCalls.push(`listed ${agent.agentId} ended`);
             }
-          })());
+          });
         }
       } finally {
         activeLists--;
@@ -182,11 +188,11 @@ function fixture(t: ScopeContext) {
   };
   // Records a listing, and each conversation it hands over as it does.
   const recordList = (fake: ListFake): Gateway["list"] =>
-    record("list", (observe: Parameters<Gateway["list"]>[0]) =>
-      listOf(fake)((agentId, observation) => { record.event(`handover ${agentId}`); observe(agentId, observation); }));
+    listOf(record("list", (observe: Parameters<ListFake>[0]) =>
+      fake((agentId, observation) => { record.event(`handover ${agentId}`); observe(agentId, observation); })));
   const ownAutomatic: Gateway["automatic"] = async (expected, _guard, execution) =>
     compact(expected.agentId, expected, execution);
-  const gateway: Gateway = {
+  const gateway: TestGateway = {
     list: recordList(list),
     refresh: refreshOf(record.per, refresh),
     compact: record.per("send", compact),
@@ -225,9 +231,9 @@ function fixture(t: ScopeContext) {
   const make = (options: { receipts?: boolean; launches?: boolean; timers?: Timers; clockStep?: number } = {}) => {
     // Registered first, so a test body still running after its test ended
     // cannot start a scheduler the scope would not stop.
-    let scheduler: ReturnType<typeof createScheduler> | undefined;
+    let scheduler: ReturnType<typeof schedulerWithCaller> | undefined;
     scope.defer(() => scheduler?.stop());
-    scheduler = createScheduler({
+    scheduler = schedulerWithCaller({
       store,
       reporter,
       ...options.receipts ? { receipts } : {},
@@ -257,17 +263,17 @@ function fixture(t: ScopeContext) {
     scope,
     agents,
     // Read-only but for readiness: a test replaces a fake through `use`.
-    gateway: gateway as Readonly<Omit<Gateway, "readiness">> & Pick<Gateway, "readiness">,
+    gateway: gateway as Readonly<Omit<TestGateway, "readiness">> & Pick<Gateway, "readiness">,
     // Puts `fake` in place of the gateway's or the state store's `name`,
     // recorded as the fixture's own fakes are; only the function given is
     // wrapped, so an optional capability stays present or absent as before.
     use<K extends Replaceable | StoreFunction>(name: K,
       fake: K extends StoreFunction ? StateStore[K] : K extends "refresh" ? RefreshFake : K extends "list" ? ListFake
-        : NonNullable<Gateway[K & Replaceable]>) {
+        : NonNullable<TestGateway[K & Replaceable]>) {
       if (name === "read" || name === "write") { Object.assign(storeInUse, { [name]: fake }); return; }
-      const replaced: Partial<Gateway> = name === "list" ? { list: recordList(fake as ListFake) }
+      const replaced: Partial<TestGateway> = name === "list" ? { list: recordList(fake as ListFake) }
         : name === "refresh" ? { refresh: refreshOf(record.per, fake as RefreshFake) }
-        : name === "compact" ? { compact: record.per("send", fake as Gateway["compact"]) }
+        : name === "compact" ? { compact: record.per("send", fake as TestGateway["compact"]) }
         : { automatic: (expected, guard, execution) =>
           record(`automatic ${expected.agentId}`, fake as NonNullable<Gateway["automatic"]>)(expected, guard, execution) };
       Object.assign(gateway, replaced);
@@ -537,6 +543,21 @@ test("skip only this revision; new activity can schedule again", async (t) => {
   assert.equal((await s.list())[0].enabled, true);
 });
 
+test("closing a conversation suspends undo without consuming its matching skip", async t => {
+  const f = fixture(t), s = f.make();
+  await s.ready;
+  const live = f.agents[0];
+  await s.observedTurn(live);
+  await s.skip("a", live.revision);
+  const skip = present((await sessionOf(s, "a")).undoSkip, "a reversible skip");
+  const before = structuredClone(f.state);
+  const closed = requestsOf(s, { ...f.gateway, reach: () => pending(host("agent"),
+    Promise.resolve(reachedAgent({ ...live, eligible: false, idle: false }, () => true))) });
+  assert.equal(refusalOf(await closed.undoSkip("a", live.revision, skip.id)), "conversation_closed");
+  assert.deepEqual(f.state, before);
+  assert.equal((await s.undoSkip("a", live.revision, skip.id)).changed, true);
+});
+
 test("undo skip preserves the original time and executes only at that time", async (t) => {
   const f = fixture(t), s = f.make();
   await s.ready;
@@ -801,7 +822,7 @@ test("ambiguous in-flight restart and failed compact never retry automatically",
   let sends = 0;
   f.use("automatic", async (_agent, _guard, execution) => {
     sends++;
-    await execution.dispatch({}, unabandoned);
+    await execution.dispatch({}, unabandoned, Infinity);
     return new Promise(() => {});
   });
   await f.clock.jump(55 * 60_000);
@@ -1016,7 +1037,8 @@ test("the agreed periodic pass interval is ten seconds and the full scan interva
 test("Compact now answers while the backend's send is still held", async (t) => {
   const f = fixture(t);
   const step = gate(f.scope);
-  f.use("compact", async () => {
+  f.use("compact", async (_id, _agent, execution) => {
+    execution.submitted();
     await step.pass();
     return { status: "completed", reason: "completed", detail: "Completed boundary" };
   });
@@ -1056,14 +1078,30 @@ test("stopping the plugin while its worker reads the settings before sending lea
   const step = gate(f.scope);
   // Compact now reads the settings once before it saves the request; the worker's read is the next.
   f.holdSettings(1, step.pass);
-  assert.equal((await s.compactNow("a", f.agents[0].revision, "request-a")).code, "accepted");
+  const request = s.compactNow("a", f.agents[0].revision, "request-a");
   await step.reached;
   s.stop();
+  await assert.rejects(request, Stopped);
   assert.equal(f.timers.pending, 0, "the worker's read and any bound around it end with the plugin");
   step.release();
   await s.idle();
   assert.equal(f.calls, 0);
   assert.equal(f.timers.pending, 0);
+});
+
+test("a Compact now whose first read ends late gives the reads after it only the rest of its 25 seconds", async (t) => {
+  const f = fixture(t), s = f.make(); await s.ready;
+  const queued = f.holdRead(), refresh = gate(f.scope);
+  f.holdRefresh("a", refresh.pass);
+  const request = f.clock.watch(s.compactNow("a", f.agents[0].revision, "request-a"));
+  await queued.reached;
+  await f.clock.to(24_000);
+  queued.release();
+  await refresh.reached;
+  await assert.rejects(f.clock.endsAt(request, 25_000, "the request"), WindowEnded);
+  refresh.release();
+  await s.idle();
+  assert.deepEqual([f.calls, f.state.operations], [0, []]);
 });
 
 test("a known short TTL or expired cache prevents automatic dispatch", async (t) => {
@@ -1265,8 +1303,9 @@ test("lost acknowledgement retries return the same operation before live eligibi
   await s.ready;
   const step = gate(f.scope);
   let sends = 0;
-  f.use("compact", async () => {
+  f.use("compact", async (_id, _agent, execution) => {
     sends++;
+    execution.submitted();
     await step.pass();
     return { status: "completed", reason: "completed", detail: "Completed" };
   });
@@ -1321,7 +1360,8 @@ test("new requests reject stale native identity even when host revision is uncha
 test("operation completion survives reservation replacement and remains queryable without the agent", async (t) => {
   const f = fixture(t), s = f.make(); await s.ready;
   const step = gate(f.scope);
-  f.use("compact", async () => {
+  f.use("compact", async (_id, _agent, execution) => {
+    execution.submitted();
     await step.pass();
     return { status: "completed", reason: "completed", detail: "Completed" };
   });
@@ -1360,7 +1400,8 @@ test("restart observes a dispatched operation and an old worker cannot overwrite
   const f = fixture(t), first = f.make(); await first.ready;
   const step = gate(f.scope);
   f.use("compact", async (_id, _agent, execution) => {
-    await execution.dispatch({}, unabandoned);
+    await execution.dispatch({}, unabandoned, Infinity);
+    execution.submitted();
     await step.pass();
     return { status: "completed", reason: "completed", detail: "Late completion" };
   });
@@ -1442,7 +1483,8 @@ test("every write derives the jobs' attempt fields from their operations", async
   const f = fixture(t), s = f.make(); await s.ready;
   const step = gate(f.scope);
   f.use("compact", async (_id, _agent, execution) => {
-    await execution.dispatch({}, unabandoned);
+    await execution.dispatch({}, unabandoned, Infinity);
+    execution.submitted();
     await step.pass();
     return { status: "completed", reason: "completed", detail: "Completed" };
   });
@@ -1543,11 +1585,11 @@ test("a Compact now that cannot be prepared retries at its saved time and expire
   f.use("compact", async () => { throw preparation; });
   const revision = f.agents[0].revision;
   const acceptedAt = f.clock.timers.now();
-  assert.equal((await s.compactNow("a", revision, "request-a")).code, "accepted");
-  const { createdAt, sendBy } = f.state.operations[0];
-  assert.equal(present(sendBy, "the send deadline") - createdAt, 10_000, "a manual request must start sending within 10 seconds");
+  const request = s.compactNow("a", revision, "request-a");
   // The first attempt fails and saves its retry before the clock moves.
   const firstAt = await f.started("send a");
+  const { createdAt, sendBy } = f.state.operations[0];
+  assert.equal(present(sendBy, "the send deadline") - createdAt, 10_000, "a manual request must start sending within 10 seconds");
   assert.equal(firstAt, acceptedAt, "the first attempt starts at once");
   const save = await f.retrySaved("request-a");
   // request-a's first backoff: the 1-second base plus its 96 ms jitter.
@@ -1569,6 +1611,8 @@ test("a Compact now that cannot be prepared retries at its saved time and expire
   const operation = await s.operation("request-a");
   assert.equal(operation?.state, "expired");
   assert.equal(operation?.result?.code, "expired_before_dispatch");
+  const answer = await request;
+  assert.deepEqual([answer.code, answer.operation?.state], ["accepted", "expired"], "the request waited for its command and says it was never sent");
   f.reporter.assertReports([{ subject: "operation request-a", error: preparation }],
     "the fault that ended the request is reported once, under its operation");
   f.use("compact", compact);
@@ -1783,7 +1827,7 @@ test("periodic observation also watches a conversation with a pending operation"
   const f = fixture(t);
   f.agents.splice(0, 1, nativeAgent(f, "a"), nativeAgent(f, "b"));
   const step = gate(f.scope);
-  f.use("compact", async () => { await step.pass(); return { status: "completed", reason: "completed", detail: "Completed boundary" }; });
+  f.use("compact", async (_id, _agent, execution) => { execution.submitted(); await step.pass(); return { status: "completed", reason: "completed", detail: "Completed boundary" }; });
   const s = f.make();
   await s.ready;
   await s.observe({ kind: "periodic" });
@@ -2910,7 +2954,7 @@ test("an observation pass reports every failure it met, not only the first", asy
   const s = f.make();
   await s.ready;
   const first = new Error("EIO: a"), second = new Error("EIO: b");
-  f.use("list", async observe => { observe("a", Promise.reject(first)); observe("b", Promise.reject(second)); });
+  f.use("list", async observe => { observe("a", () => Promise.reject(first)); observe("b", () => Promise.reject(second)); });
   await s.observe({ kind: "full" });
   f.reporter.assertReports([{ subject: "conversation a", error: first }, { subject: "conversation b", error: second }],
     "each once, under the conversation it belongs to");
@@ -2921,7 +2965,7 @@ test("a pass with an observation that times out and one that fails reports both"
   const s = f.make();
   await s.ready;
   const fault = new Error("EACCES: ledger");
-  f.use("list", async observe => { observe("a", new Promise<never>(() => {})); observe("b", Promise.reject(fault)); });
+  f.use("list", async observe => { observe("a", () => new Promise<never>(() => {})); observe("b", () => Promise.reject(fault)); });
   const outcome = f.clock.watch(s.observe({ kind: "full" }));
   const handedAt = await f.started("handover a");
   await f.clock.endsAt(outcome, handedAt + 5_000, "the pass, at a's read bound");
@@ -2935,7 +2979,7 @@ test("a listing or observation that fails after the pass stopped waiting on it r
   await s.ready;
   const listingStep = held<never>(f.scope), readStep = held<never>(f.scope);
   f.use("list", observe => {
-    observe("a", readStep.promise);
+    observe("a", () => readStep.promise);
     return listingStep.promise;
   });
   // Each wait's own time is checked where it ends alone; here, that both
@@ -2962,7 +3006,7 @@ test("an observation that starts and fails after its pass completed reaches the 
   await s.ready;
   const page = gate(scope);
   const late = new Error("EIO: ledger read on a later page");
-  f.use("list", async observe => { await page.pass(); observe("b", Promise.reject(late)); });
+  f.use("list", async observe => { await page.pass(); observe("b", () => Promise.reject(late)); });
   const outcome = f.clock.watch(s.observe({ kind: "full" }));
   await page.reached;
   const listedAt = await f.started("list");
@@ -2980,8 +3024,8 @@ test("a full scan whose listing page fails records nothing, and still reports th
   await s.ready;
   const read = new Error("EIO: ledger of b"), page = new Error("listing page failed");
   f.use("list", async observe => {
-    observe("a", Promise.resolve(structuredClone(f.agents[0])));
-    observe("b", Promise.reject(read));
+    observe("a", () => Promise.resolve(structuredClone(f.agents[0])));
+    observe("b", () => Promise.reject(read));
     throw page;
   });
   await s.observe({ kind: "full" });
@@ -3000,7 +3044,7 @@ test("the settings list fails with the failures of the conversations it could no
     const page = gate(scope);
     const observation = new Error("EIO: ledger"), listing = new Error("listing page failed");
     f.use("list", async observe => {
-      observe("b", Promise.reject(observation));
+      observe("b", () => Promise.reject(observation));
       await page.pass();
       if (later === "fails") throw listing;
     });
@@ -3037,7 +3081,7 @@ test("a settings list whose conversation read outlasts its one deadline fails at
   const observation = new Error("EIO: ledger");
   const failing = held<never>(scope);
   f.use("list", async observe => {
-    observe("b", failing.promise);
+    observe("b", () => failing.promise);
     await page.pass();
   });
   const outcome = f.clock.watch(failureOf(s.list()));
@@ -3073,7 +3117,7 @@ test("an incomplete settings list fails at its state read's bound when that read
   const s = f.make();
   await s.ready;
   const observation = new Error("EIO: ledger");
-  f.use("list", async observe => { observe("b", Promise.reject(observation)); });
+  f.use("list", async observe => { observe("b", () => Promise.reject(observation)); });
   const read = f.holdRead();
   const reads = f.startsOf("read").length;
   const outcome = f.clock.watch(failureOf(s.list()));
@@ -3210,9 +3254,9 @@ test("the settings list ends at one deadline, however late a listing page hands 
   const page = gate(scope);
   const a = held<Observation>(scope);
   f.use("list", async observe => {
-    observe("a", a.promise);
+    observe("a", () => a.promise);
     await page.pass();
-    observe("b", new Promise<never>(() => {}));
+    observe("b", () => new Promise<never>(() => {}));
   });
   const outcome = f.clock.watch(failureOf(s.list()));
   await page.reached;
@@ -3235,9 +3279,9 @@ test("the settings list's one deadline is elapsed time, so a wall clock stepping
   const page = gate(scope);
   const a = held<Observation>(scope);
   f.use("list", async observe => {
-    observe("a", a.promise);
+    observe("a", () => a.promise);
     await page.pass();
-    observe("b", new Promise<never>(() => {}));
+    observe("b", () => new Promise<never>(() => {}));
   });
   const outcome = f.clock.watch(failureOf(s.list()));
   await page.reached;
@@ -3369,12 +3413,15 @@ test("a session read whose observer fault arrives after the read's bound still r
   const scope = cleanupScope(t);
   const f = fixture(t), s = f.make(); await s.ready;
   const held = gate(scope);
-  f.holdRefresh("a", held.pass);
-  const status = f.clock.watch(failureOf(s.session("a")));
+  const own = requestsOf(s, { ...f.gateway, reach: () => pending(host("agent"), Promise.resolve({
+    ...reachedAgent(f.agents[0]),
+    observe: () => pending(local("observer"), held.pass().then(() => f.agents[0])),
+  })) });
+  const status = f.clock.watch(failureOf(own.session("a")));
   await held.reached;
-  const readAt = await f.started("refresh a");
-  assertSame(failuresOf(await f.clock.endsAt(status, readAt + 5_000, "the status read, at its host read's bound")),
-    [[null, hostTimeout]], "the read timed out");
+  const readAt = f.clock.timers.now();
+  assertSame(failuresOf(await f.clock.endsAt(status, readAt + INSPECT_TIMEOUT_MS, "the observer read's bound")),
+    [[null, localTimeout("observer")]], "the read timed out");
   const fault = new Error("EACCES: ledger");
   faulty(f, fault);
   held.release();
@@ -3476,7 +3523,7 @@ test("a skip is recorded whatever the conversation's or the settings' read gave,
       const host = new Error("EIO: host read"), settings = new Error("EACCES: settings");
       f.holdRefresh("a", async () => { throw host; });
       f.holdSettings(0, async () => { throw settings; });
-      return [["conversation a", host], ["settings", settings]];
+      return [["settings", settings], ["conversation a", host]];
     }, false],
     ["the settings are not ready", f => { f.config = null; return []; }, true],
     ["the conversation is no longer eligible", f => { f.agents[0].eligible = false; return []; }, false],
@@ -3493,7 +3540,9 @@ test("a skip is recorded whatever the conversation's or the settings' read gave,
       ["skipped", "user", undefined], `${name}: skipped by the user, with no undo window`);
     assert.equal(result.row === null, !rowRead, `${name}: the row is there exactly when the conversation was read`);
     assert.equal(result.row?.undoSkip ?? null, null, name);
-    assertReportsOf(f, reported, `${name}: each failed read is logged under what it read`);
+    const bySubject = ([a]: readonly [string, unknown], [b]: readonly [string, unknown]) => a.localeCompare(b);
+    f.reporter.assertReported(all => all.map(({ subject, error }) => [subject, error] as const).sort(bySubject),
+      reported.sort(bySubject), `${name}: each failed read is logged under what it read`);
   }
 });
 
@@ -3542,8 +3591,8 @@ test("a pass whose reads time out names the part each was waiting on", async (t)
   await s.ready;
   const never = () => new Promise<never>(() => {});
   f.use("list", async observe => {
-    observe("a", staged(host("config"), never));
-    observe("b", staged(host("config"), async at => { at(local("observer")); return await never(); }));
+    observe("a", () => staged(host("config"), never));
+    observe("b", () => staged(host("config"), async at => { at(local("observer")); return await never(); }));
   });
   const outcome = f.clock.watch(s.observe({ kind: "full" }));
   const handedAt = await f.started("handover b");
@@ -3621,4 +3670,542 @@ test("a startup settings read that never ends is reported as local work, once, a
   await f.clock.endsAt(ready, await f.started("settings") + 5_000, "startup, at its settings read's bound");
   assert.equal(f.state.jobs[0].status, "scheduled", "recovery went on as if the settings were not ready");
   f.reporter.assertReports([{ subject: "recovery", error: localTimeout("settings") }]);
+});
+
+// The requests of an account on a host that tells accounts apart, which it can
+// be refused at any time. `asked` counts how often Paseo was asked for it.
+function accountOf(f: ReturnType<typeof fixture>, scheduler: ReturnType<ReturnType<typeof fixture>["make"]>) {
+  const account = { allowed: true, asked: 0 };
+  const confirm = async () => {
+    account.asked++;
+    f.clock.changed();
+    if (!account.allowed) throw new AccountDenied();
+  };
+  return { account, own: requestsOf(scheduler, { ...f.gateway, authority: { write: true,
+    checks: () => [() => pending(host("agent"), confirm())] } }) };
+}
+const outcomeOf = (work: Promise<unknown>) => work.then(() => null, (error: unknown) => error);
+
+for (const revoked of [true, false]) {
+  test(`a request that waited its turn in the state queue ${revoked ? "does nothing once its access was taken away meanwhile"
+    : "is asked for again and then served"}`, async (t) => {
+    const requests: [string, (own: ReturnType<typeof accountOf>["own"], revision: string) => Promise<unknown>][] = [
+      ["toggle", own => own.toggle("a", false)],
+      ["skip", (own, revision) => own.skip("a", revision)],
+      ["undo", (own, revision) => own.undoSkip("a", revision, "skip")],
+      ["compact", (own, revision) => own.compactNow("a", revision, "request-a")],
+      ["status", own => own.session("a")],
+      ["result", own => own.operation("request-a", "a")],
+    ];
+    for (const [name, request] of requests) {
+      const f = fixture(t);
+      const scheduler = f.make();
+      await scheduler.ready;
+      f.agents[0] = nativeAgent(f, "a");
+      await scheduler.observedTurn(f.agents[0]);
+      const before = structuredClone(f.state);
+      const { account, own } = accountOf(f, scheduler);
+      const ahead = f.holdRead();
+      const earlier = scheduler.invalidate("none");
+      await ahead.reached;
+      const answer = f.clock.watch(outcomeOf(request(own, f.agents[0].revision)));
+      await f.clock.until(() => account.asked === 1);
+      account.allowed = !revoked;
+      ahead.release();
+      await earlier;
+      const error = await answer.outcome;
+      assert.equal(error instanceof AccountDenied, revoked, name);
+      assert.ok(account.asked > 1, name);
+      if (revoked) assert.deepEqual([f.state, f.calls], [before, 0], name);
+      else assert.equal(error, null, name);
+    }
+  });
+}
+
+test("a Compact now whose access ends while its acceptance waits for the state queue is not accepted", async (t) => {
+  const f = fixture(t);
+  const scheduler = f.make();
+  await scheduler.ready;
+  const { account, own } = accountOf(f, scheduler);
+  const ahead = f.holdRead(() => f.counts.refreshes.length > 0);
+  // Another change takes the queue while this request reads its conversation.
+  let earlier: Promise<void> | undefined;
+  f.holdRefresh("a", async () => { earlier ??= scheduler.invalidate("none"); await ahead.reached; });
+  const answer = f.clock.watch(outcomeOf(own.compactNow("a", f.agents[0].revision, "request-a")));
+  // The second access check now supplies the conversation to inspect.
+  // Revoke only once the competing transaction actually owns the queue.
+  await ahead.reached;
+  await f.clock.to(f.clock.timers.now());
+  account.allowed = false;
+  ahead.release();
+  await earlier;
+  assert.ok(await answer.outcome instanceof AccountDenied);
+  assert.deepEqual([f.state.operations, f.state.jobs, f.calls], [[], [], 0]);
+});
+
+test("access confirmed before a slow state read is asked for again after it, until the request's time ends", async (t) => {
+  for (const [late, asked] of [[0, 1], [1, 2]] as const) {
+    const f = fixture(t);
+    const scheduler = f.make();
+    await scheduler.ready;
+    const { account, own } = accountOf(f, scheduler);
+    const reading = f.holdRead();
+    const answer = f.clock.watch(outcomeOf(own.operation("none", "a")));
+    await reading.reached;
+    await f.clock.jump(ACCESS_CONFIRMED_MS + late);
+    reading.release();
+    assert.equal(await answer.outcome, null);
+    assert.equal(account.asked, asked);
+  }
+  // The request's own state read outlasts it: access is still recent, but
+  // nobody waits for the change any longer.
+  for (const change of ["toggle", "skip"] as const) {
+    const f = fixture(t);
+    const scheduler = f.make();
+    await scheduler.ready;
+    f.agents[0] = nativeAgent(f, "a");
+    await scheduler.observedTurn(f.agents[0]);
+    const before = structuredClone(f.state);
+    const { account, own } = accountOf(f, scheduler);
+    const ahead = f.holdRead();
+    const earlier = scheduler.invalidate("none");
+    await ahead.reached;
+    const answer = f.clock.watch(outcomeOf(change === "toggle" ? own.toggle("a", false) : own.skip("a", f.agents[0].revision)));
+    await f.clock.until(() => account.asked === 1);
+    await f.clock.jump(MANUAL_REQUEST_MS - 100);
+    const reading = f.holdRead();
+    ahead.release();
+    await reading.reached;
+    assert.equal(account.asked, 2);
+    await f.clock.jump(200);
+    assertSame(await answer.outcome, anInstanceOf(WindowEnded));
+    reading.release();
+    await scheduler.invalidate("none");
+    await earlier;
+    assert.deepEqual(f.state, before, change);
+    f.reporter.assertReported(all => all.every(({ error }) => error instanceof WindowEnded), true);
+  }
+  const f = fixture(t);
+  const scheduler = f.make();
+  await scheduler.ready;
+  const { own } = accountOf(f, scheduler);
+  const stuck = f.holdRead();
+  const earlier = scheduler.invalidate("none");
+  await stuck.reached;
+  const answer = f.clock.watch(outcomeOf(own.toggle("a", false)));
+  await f.clock.jump(MANUAL_REQUEST_MS);
+  assertSame(await answer.outcome, anInstanceOf(WindowEnded));
+  stuck.release();
+  await earlier;
+  await scheduler.idle();
+  assert.deepEqual(f.state.disabled, []);
+});
+
+test("a request whose turn to read the state comes after it gave up reads nothing", async (t) => {
+  type Own = ReturnType<typeof schedulerWithCaller>;
+  for (const [name, ask] of [
+    ["list", (own: Own) => own.list()],
+    ["operation of no conversation", (own: Own) => own.operation("request-a")],
+    ["status on an earlier host", (own: Own) => own.session("a")],
+  ] as const) {
+    const f = fixture(t), scheduler = f.make();
+    await scheduler.ready;
+    const ahead = f.holdRead();
+    const earlier = scheduler.invalidate("none");
+    await ahead.reached;
+    const answer = f.clock.watch(outcomeOf(ask(scheduler)));
+    const from = f.clock.timers.now();
+    assertSame(everyCause(await f.clock.endsAt(answer, from + INSPECT_TIMEOUT_MS, name)), [localTimeout("state")], name);
+    const reads = f.counts.reads;
+    ahead.release();
+    await earlier;
+    await scheduler.idle();
+    assert.equal(f.counts.reads, reads, name);
+  }
+});
+
+// A list of conversations "a" and "b" whose last look at the account's access
+// `asking` answers: `nth` counts the times Paseo was asked for that one.
+function listOfTwo(t: ScopeContext, asking: (f: ReturnType<typeof fixture>, id: string, nth: number) => Promise<void>) {
+  const f = fixture(t), scheduler = f.make();
+  f.addAgent("b");
+  const asked: string[] = [];
+  const own = requestsOf(scheduler, { ...f.gateway, authority: { write: true, checks: id => [() => {
+    asked.push(id);
+    f.clock.changed();
+    return pending(host("agent"), asking(f, id, asked.filter(other => other === id).length));
+  }] } });
+  return { f, scheduler, asked, list: async () => { await scheduler.ready; return (await own.list()).map(row => row.agentId); } };
+}
+
+test("a list gives only conversations the account may read at one moment, however long each answer took", async (t) => {
+  // Whose answer is slow, by how much, and whether the other's access ends meanwhile.
+  for (const [slow, waited, lost, listed, asked] of [
+    ["b", ACCESS_CONFIRMED_MS, true, ["a", "b"], ["a", "b"]],
+    ["b", ACCESS_CONFIRMED_MS + 1, true, ["b"], ["a", "b", "a"]],
+    ["a", ACCESS_CONFIRMED_MS + 1, true, ["a"], ["a", "b", "b"]],
+    ["b", ACCESS_CONFIRMED_MS + 1, false, ["a", "b"], ["a", "b", "a"]],
+  ] as const) {
+    const held = gate(cleanupScope(t));
+    const two = listOfTwo(t, async (_f, id, nth) => {
+      if (id === slow) await held.pass();
+      else if (nth > 1 && lost) throw new AccountDenied();
+    });
+    const list = two.list();
+    await held.reached;
+    await two.f.clock.until(() => two.asked.length === 2);
+    await two.f.clock.jump(waited);
+    held.release();
+    assert.deepEqual([await list, two.asked], [listed, asked], `${slow} ${waited} ${lost}`);
+  }
+});
+
+test("a list read slowly is still given, and one that cannot be confirmed in its 5 seconds fails whole", async (t) => {
+  const two = listOfTwo(t, async () => {});
+  const listing = two.f.holdList();
+  const list = two.list();
+  await two.f.clock.until(() => two.f.counts.lists === 1);
+  await two.f.clock.jump(INSPECT_TIMEOUT_MS - 1_000);
+  listing();
+  assert.deepEqual([await list, two.asked], [["a", "b"], ["a", "b"]]);
+
+  // "b" answers late enough that "a" is asked for again, which never answers.
+  const held = gate(cleanupScope(t)), never = gate(cleanupScope(t));
+  const stuck = listOfTwo(t, async (_f, id, nth) => { if (id === "b") await held.pass(); else if (nth > 1) await never.pass(); });
+  const answer = stuck.f.clock.watch(outcomeOf(stuck.list()));
+  await held.reached;
+  await stuck.f.clock.jump(INSPECT_TIMEOUT_MS - 100);
+  held.release();
+  await never.reached;
+  const failure = await stuck.f.clock.endsAt(answer, INSPECT_TIMEOUT_MS, "the list");
+  assert.ok(failure instanceof Error);
+  never.release();
+  await stuck.f.clock.drained();
+  assert.deepEqual(stuck.asked, ["a", "b", "a"], "nothing is asked for a list nobody waits for");
+});
+
+test("a conversation Paseo cannot answer for fails the list beside one it refuses, and a stop ends the list quietly", async (t) => {
+  const broken = new Error("directory unavailable");
+  const two = listOfTwo(t, async (_f, id) => { throw id === "a" ? new AccountDenied() : broken; });
+  assertSame(attributedCauses("list", await outcomeOf(two.list())), [["conversation b", broken]]);
+
+  const held = gate(cleanupScope(t));
+  const stopped = listOfTwo(t, held.pass);
+  const answer = outcomeOf(stopped.list());
+  await held.reached;
+  stopped.scheduler.stop();
+  assert.ok(everyCause(await answer).every(cause => causeChain(cause).some(link => link instanceof Stopped)));
+});
+
+test("a switch that was saved is answered as changed, with its row only if that could be read in the request's time", async (t) => {
+  const saved = async (f: ReturnType<typeof fixture>, at: number) => {
+    const scheduler = f.make();
+    await scheduler.ready;
+    const { account, own } = accountOf(f, scheduler);
+    const write = f.holdWrite();
+    const writes = f.counts.writes;
+    const answer = f.clock.watch(own.toggle("a", false).then(value => ({ value }), (error: unknown) => ({ error })));
+    await write.reached;
+    await f.clock.to(at);
+    return { account, answer, release: write.release, writes: () => f.counts.writes - writes, scheduler };
+  };
+  const slow = fixture(t), reading = gate(slow.scope);
+  const late = await saved(slow, MANUAL_REQUEST_MS - 1_000);
+  slow.holdRefresh("a", reading.pass);
+  late.release();
+  await reading.reached;
+  assert.deepEqual(await slow.clock.endsAt(late.answer, MANUAL_REQUEST_MS, "the request, whose change was saved in time"),
+    { value: { changed: true, row: null } });
+  const asked = late.account.asked;
+  await slow.clock.to(MANUAL_REQUEST_MS + 5_000);
+  reading.release();
+  await slow.clock.drained();
+  assert.deepEqual([slow.state.disabled, late.writes(), late.account.asked], [["a"], 1, asked], "saved once, and nothing more is asked");
+
+  const never = fixture(t), unsaved = await saved(never, 0);
+  assertSame(await never.clock.endsAt(unsaved.answer, MANUAL_REQUEST_MS, "the request, whose change is still being saved"),
+    { error: anInstanceOf(WindowEnded) });
+  unsaved.release();
+  await unsaved.scheduler.idle();
+
+  const revoked = fixture(t), refused = await saved(revoked, 0);
+  refused.account.allowed = false;
+  refused.release();
+  assertSame(await refused.answer.outcome, { error: anInstanceOf(AccountDenied) });
+  assert.deepEqual(revoked.state.disabled, ["a"], "saved while it was allowed");
+
+  const failing = fixture(t), failed = await saved(failing, 0), broken = new Error("directory unavailable");
+  failing.holdRefresh("a", async () => { throw broken; });
+  failed.release();
+  assertSame(await failed.answer.outcome, { error: broken });
+});
+
+test("a skip or its undo whose first read ends late saves nothing once its 25 seconds are over", async (t) => {
+  for (const change of ["skip", "undo"] as const) {
+    const f = fixture(t), scheduler = f.make();
+    await scheduler.ready;
+    f.agents[0] = nativeAgent(f, "a");
+    await scheduler.observedTurn(f.agents[0]);
+    const { revision } = f.agents[0], { account, own } = accountOf(f, scheduler);
+    const skipId = change === "undo" ? present((await own.skip("a", revision)).row?.undoSkip?.id, "a skip to undo") : "";
+    const before = structuredClone(f.state), asked = account.asked, refresh = gate(f.scope);
+    f.holdRefresh("a", refresh.pass);
+    const startedAt = f.clock.timers.now();
+    const answer = f.clock.watch(outcomeOf(change === "skip" ? own.skip("a", revision) : own.undoSkip("a", revision, skipId)));
+    await refresh.reached;
+    await f.clock.jump(INSPECT_TIMEOUT_MS - 1_000);
+    const ahead = f.holdRead(), earlier = scheduler.invalidate("none");
+    await ahead.reached;
+    refresh.release();
+    await f.clock.until(() => account.asked === asked + 1);
+    await f.clock.jump(MANUAL_REQUEST_MS - (f.clock.timers.now() - startedAt));
+    ahead.release();
+    assertSame(await answer.outcome, anInstanceOf(WindowEnded));
+    await earlier;
+    await scheduler.idle();
+    assert.deepEqual(f.state, before, change);
+    f.reporter.assertReported(all => all.every(({ error }) => error instanceof WindowEnded), true);
+  }
+});
+
+test("a lookup without a conversation ends with its state read's bound, and asks Paseo nothing afterwards", async (t) => {
+  const f = fixture(t);
+  const scheduler = f.make();
+  await scheduler.ready;
+  await scheduler.compactNow("a", f.agents[0].revision, "request-a");
+  await waitForStatus(f, "completed");
+  const { account, own } = accountOf(f, scheduler);
+  const reading = f.holdRead();
+  const answer = f.clock.watch(outcomeOf(own.operation("request-a")));
+  await reading.reached;
+  await f.clock.jump(INSPECT_TIMEOUT_MS);
+  assertSame(await answer.outcome, localTimeout("state"));
+  reading.release();
+  await scheduler.idle();
+  assert.equal(account.asked, 0);
+});
+
+test("an account's status read records nothing itself: the plugin reads and records the reply it saw", async (t) => {
+  const f = fixture(t);
+  const scheduler = f.make();
+  await scheduler.ready;
+  f.agents[0] = nativeAgent(f, "a");
+  const { own } = accountOf(f, scheduler);
+  // The plugin's own read of the conversation, after the account's.
+  const reading = gate(f.scope);
+  f.holdRefresh("a", async () => { if (f.counts.refreshes.length > 1) await reading.pass(); });
+  const row = await own.session("a");
+  await reading.reached;
+  assert.deepEqual([row?.agentId, f.state.jobs], ["a", []]);
+  reading.release();
+  await f.clock.until(() => f.state.jobs.length === 1);
+  assert.equal(f.state.jobs[0].activityKey, f.agents[0].activityKey);
+  // A reply already recorded is not read again.
+  f.counts.reset();
+  await own.session("a");
+  assert.deepEqual(f.counts.refreshes, ["a"]);
+});
+
+test("a targeted read includes synchronous acquisition in the five seconds", async t => {
+  const f = fixture(t);
+  let spent = 0;
+  const s = f.make({ timers: { ...f.timers, now: () => f.timers.now() + spent } });
+  await s.ready;
+  f.use("refresh", () => {
+    spent = 2_000;
+    return new Promise<never>(() => {});
+  });
+  const pass = f.clock.watch(s.observe({ kind: "agent", agentId: "a" }));
+  const at = await f.started("refresh a");
+  await f.clock.endsAt(pass, at + 3_000, "the remaining read time");
+  f.reporter.assertReports([{ subject: "conversation a", error: anInstanceOf(HostTimeout, { step: "agent" }) }]);
+});
+
+test("a toggle that spends its remaining time preparing the change starts no write", async t => {
+  const f = fixture(t);
+  let spent = 0;
+  const s = f.make({ timers: { ...f.timers, now: () => f.timers.now() + spent } });
+  await s.ready;
+  const { own } = accountOf(f, s);
+  f.use("read", async () => {
+    const state = await f.own.read();
+    // Reading the saved entries takes the last of the request's time.
+    Object.defineProperty(state.disabled, 0, { get() { spent = MANUAL_REQUEST_MS; return "b"; } });
+    return state;
+  });
+  const before = f.startsOf("write").length;
+  await assert.rejects(own.toggle("a", false), WindowEnded);
+  assert.equal(f.startsOf("write").length, before);
+  assert.deepEqual(f.state.disabled, []);
+});
+
+test("the second permission check gets its own read time within the same request", async t => {
+  const f = fixture(t);
+  let spent = 0;
+  const s = f.make({ timers: { ...f.timers, now: () => f.timers.now() + spent } });
+  await s.ready;
+  const own = requestsOf(s, { ...f.gateway, authority: { write: true,
+    checks: () => [
+      () => {
+        spent = 2_000;
+        return pending(host("agent"), Promise.resolve());
+      },
+      () => pending(host("access-status"), new Promise<never>(() => {})),
+    ],
+  } });
+  const answer = f.clock.watch(failureOf(own.toggle("a", false)));
+  const fault = await f.clock.endsAt(answer, 5_000, "the status check");
+  assertSame(fault, anInstanceOf(HostTimeout, { step: "access-status" }));
+});
+
+test("closed conversation history and refusals on older hosts are independent of automation settings", async t => {
+  const f = fixture(t), s = f.make();
+  await s.ready;
+  const live = f.agents[0];
+  const closed = reachedAgent({ ...live, eligible: false, idle: false }, () => true);
+  const own = s.requests({ ...f.gateway, providers: async () => [],
+    reach: () => pending(host("agent"), Promise.resolve(closed)) });
+  const before = f.counts.settings;
+  f.holdSettings(0, async () => { throw new Error("settings unavailable"); });
+  assert.deepEqual(await own.session("a"), { row: null, closedHistory: { last: null } });
+  assert.equal(refusalOf(await own.skip("a", live.revision)), "conversation_closed");
+  assert.equal(refusalOf(await own.undoSkip("a", live.revision, "skip")), "conversation_closed");
+  assert.equal((await own.compactNow("a", live.revision, "manual")).reason, "conversation_unavailable");
+  assert.equal(f.counts.settings, before);
+});
+
+test("an expired state read cannot reuse the old Claude profile classification", async t => {
+  const f = fixture(t), s = f.make();
+  await s.ready;
+  let claude = true, reads = 0;
+  const service = paseoHost({ config: { get: async () => {
+    reads++;
+    return { config: { providers: { profile: { extends: claude ? "claude" : "other" } } } };
+  } } });
+  const paseo = paseoHost({ agents: { ref: () => ({ refresh: async () => {
+    const found = hostAgent("/work");
+    found.agent.provider = "profile";
+    found.agent.status = "closed";
+    return found;
+  } }) } });
+  const gateway = createGateway({ service, observer: observerFake(), now: f.clock.now, timers: f.timers, answered: () => {} });
+  const own = s.requests(gateway.caller({ paseo, account: { permissions: [] } }));
+  const held = f.holdRead();
+  const answer = own.session("a");
+  await held.reached;
+  await f.clock.jump(ACCESS_CONFIRMED_MS + 1);
+  assert.equal(reads, 1);
+  claude = false;
+  held.release();
+  assert.deepEqual([await answer, reads], [{ row: null, access: { write: false } }, 2]);
+});
+
+for (const action of ["undo", "compact"]) {
+  test(`a queued ${action} cannot act on the live conversation after it has closed`, async t => {
+    const f = fixture(t), s = f.make();
+    await s.ready;
+    const live = nativeAgent(f, "a");
+    f.agents[0] = live;
+    await s.observedTurn(live);
+    if (action === "undo") await s.skip("a", live.revision);
+    const before = structuredClone(f.state);
+    let closed = false;
+    const inspection = gate(cleanupScope(t));
+    const snapshot = () => closed
+      ? reachedAgent({ ...live, eligible: false, idle: false }, () => true)
+      : { ...reachedAgent(live), observe: () => pending(local("observer"), inspection.pass().then(() => live)) };
+    const own = requestsOf(s, { ...f.gateway, authority: { write: true,
+      checks: () => [() => pending(host("agent"), Promise.resolve(snapshot()))] } });
+    const answer = action === "undo"
+      ? own.undoSkip("a", live.revision, present(f.state.jobs[0].skip, "matching skip").id)
+      : own.compactNow("a", live.revision, "new-manual");
+    // Only acceptance inspects the live turn. The stored-answer lookup has finished.
+    await inspection.reached;
+    const held = f.holdRead();
+    const earlier = s.invalidate("none");
+    await held.reached;
+    inspection.release();
+    await f.clock.to(f.clock.timers.now());
+    closed = true;
+    held.release();
+    await earlier;
+    const response = await answer;
+    if ("changed" in response) assert.equal(refusalOf(response), "conversation_closed");
+    else assert.deepEqual([response.code, response.reason, response.operationId], ["blocked", "conversation_unavailable", null]);
+    assert.deepEqual([f.state, f.calls], [before, 0]);
+  });
+}
+
+test("a delayed account reply cannot start a service scan after a newer status saw no finished turn", async t => {
+  const f = fixture(t), s = f.make();
+  await s.ready;
+  const slow = gate(cleanupScope(t));
+  const live = nativeAgent(f, "a");
+  const own = (agent: Observation, delay: boolean) => requestsOf(s, { ...f.gateway, authority: { write: false,
+    checks: () => [() => pending(host("agent"), (async () => {
+      if (delay) await slow.pass();
+      return reachedAgent(agent);
+    })())] } });
+  const before = [...f.counts.refreshes];
+  const older = own(live, true).session("a");
+  await slow.reached;
+  await own({ ...live, idle: false, observedEndedAt: null, activityKey: null }, false).session("a");
+  slow.release();
+  await older;
+  await f.clock.to(f.clock.timers.now());
+  assert.deepEqual(f.counts.refreshes, before);
+});
+
+test("a legacy status that waited for state cannot schedule a turn after closure", async t => {
+  const f = fixture(t), s = f.make();
+  await s.ready;
+  const live = nativeAgent(f, "a");
+  const before = structuredClone(f.state);
+  const held = f.holdRead(), read = gate(cleanupScope(t));
+  let closed = false;
+  const own = s.requests({ ...f.gateway, providers: async () => [], reach: () => {
+    const captured = closed ? reachedAgent({ ...live, eligible: false, idle: false }, () => true) : reachedAgent(live);
+    return pending(host("agent"), read.pass().then(() => captured));
+  } });
+  const earlier = s.invalidate("none");
+  await held.reached;
+  const answer = own.session("a");
+  await read.reached;
+  read.release();
+  await f.clock.to(f.clock.timers.now());
+  closed = true;
+  held.release();
+  await earlier;
+  assert.deepEqual([await answer, f.state], [{ row: null, closedHistory: { last: null } }, before]);
+});
+
+test("a busy state queue leaves recording a legacy status to a fresh service observation", async t => {
+  const f = fixture(t), s = f.make();
+  await s.ready;
+  const persisted = new Set<string | undefined>();
+  f.use("write", async (next: State) => {
+    await f.own.write(next);
+    for (const job of next.jobs) persisted.add(job.activityKey);
+  });
+  const live = nativeAgent(f, "a", "earlier");
+  const reading = gate(cleanupScope(t));
+  const own = requestsOf(s, { ...f.gateway, reach: () => pending(host("agent"),
+    reading.pass().then(() => reachedAgent(live))) });
+  const answer = f.clock.watch(own.session("a"));
+  await reading.reached;
+  const held = f.holdRead();
+  const competing = s.invalidate("none");
+  await held.reached;
+  const latest = nativeAgent(f, "a", "later");
+  f.agents[0] = latest;
+  reading.release();
+  await f.clock.to(f.clock.timers.now());
+  assert.equal(answer.settled, true);
+  assert.equal((await answer.outcome)?.agentId, "a");
+  assert.equal(f.state.jobs.length, 0);
+  held.release();
+  await competing;
+  await f.clock.to(f.clock.timers.now());
+  assert.deepEqual(persisted, new Set([latest.activityKey]));
+  assert.deepEqual(f.state.jobs.map(job => job.activityKey), [latest.activityKey]);
 });

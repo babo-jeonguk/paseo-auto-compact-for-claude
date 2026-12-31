@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { HostTimeout, INSPECT_TIMEOUT_MS, local, LocalTimeout, mapped, type HostStep, type LocalStep, type Pending, WindowEnded, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "../runtime/deadline";
+import { HostTimeout, INSPECT_TIMEOUT_MS, local, LocalTimeout, mapped, type HostStep, type LocalStep, type Pending, readUntil, WindowEnded, MARKER_SAVE_TIMEOUT_MS, OBSERVATION_MS, SEND_DEADLINE_MS, Stopped, type Timers } from "../runtime/deadline";
 import { ObserverFileFault, Refusal, targetOf, type AttemptEvidence, type CompactOutcome, type ExecutionContext, type NativeFacts, type Observation, type OperationEvidence, type State,
   type StoredOperation } from "../state/model";
-import { createGateway, HostNotAttached, SendWindowPassed, TimelineViewFailed } from "./gateway";
+import { createGateway, HostNotAttached, PluginDenied, SendWindowPassed, TimelineViewFailed } from "./gateway";
 import { createObserver } from "../observer/observer";
 import { createModFaultIntake } from "../observer/mod-faults";
 import { QUERY_RESTARTED_REFUSAL } from "../../shared/observer";
 import { createOperationWorker } from "../compaction/operations";
-import { createScheduler } from "../reservation/scheduler";
+import { accessDenied } from "../../shared/host";
+import { AccountDenied } from "../runtime/report";
 import { createKeyedQueue, createQueue } from "../../shared/queue";
 import { DEFAULT_SETTINGS } from "../../shared/settings";
 import { compactRpc, operationRpc, stateChangedSubscription } from "../../shared/rpc";
@@ -25,11 +25,13 @@ import { recorder, testClock, type Call, type TestClock, type Watched } from "..
 import { diskOf } from "../../tests/support/recorded-files";
 import { cleanupScope, type CleanupScope } from "../../tests/support/scope";
 import { testReporter } from "../../tests/support/report";
+import { executionOf, schedulerWithCaller, type TestExecution } from "../../tests/support/requests";
 import { gate, held } from "../../tests/support/gate";
-import { emptyQueue, hostAgent, paseoHome, paseoHost, pluginHost, startEntry } from "../../tests/support/plugin-host";
-import { readManifest, readRequest as readStoredRequest, readState } from "../../tests/support/stored-files";
+import { observerFiles } from "../../tests/support/observer-files";
+import { OWNER, emptyQueue, hostAgent, paseoHome, paseoHost, closedPaseo, pluginHost, startEntry, type TestPage } from "../../tests/support/plugin-host";
+import { readState } from "../../tests/support/stored-files";
 import { observerFake, preparedRequest, storedOperation } from "../../tests/support/builders";
-import type { GatewayAgent, GatewayAgentRefetch, GatewayTimelineEvent, TimelineItem } from "./host";
+import type { GatewayAgent, GatewayAgentRefetch, GatewayPaseo, GatewayTimelineEvent, GatewayTimelineOptions, TimelineItem } from "./host";
 import { waitAll } from "../runtime/group";
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
 
@@ -65,9 +67,11 @@ function fixture(
   liveItems = items,
   // The fixture supplies its clock, its timers and an observer whose receipt
   // says Claude completed the compaction; a test may give its own, and gives
-  // its clock when it builds a real observer on that clock's files first.
-  { clock = testClock(START), ...options }: Omit<Parameters<typeof createGateway>[0], "answered" | "now" | "timers" | "observer"> &
-    { clock?: TestClock; now?: () => number; timers?: Timers; observer?: Observer } = {}
+  // its clock when it builds a real observer on that clock's files first. With
+  // `service`, its host is the plugin's own connection, and the one a hook or
+  // request gave last is closed.
+  { clock = testClock(START), service = false, ...options }: Omit<Parameters<typeof createGateway>[0], "answered" | "now" | "timers" | "observer" | "service"> &
+    { service?: boolean; clock?: TestClock; now?: () => number; timers?: Timers; observer?: Observer } = {}
 ) {
   // Every call the gateway makes to the fixture's host, observer and worker
   // fakes, whichever fake a test put in place, as `recorder` keeps them.
@@ -77,12 +81,6 @@ function fixture(
   let answers = 0;
   // A short live budget and a poll every millisecond unless the test gives its
   // own; a test that passes `undefined` gets the gateway's own default.
-  const host = createGateway({ timeoutMs: 40, pollMs: 1, now: clock.now, timers: clock.timers, ...options,
-    observer: recordingObserver(options.observer ?? observer({ status: "completed", reason: "completed", detail: "Native PostCompact" }), recorded),
-    answered: () => { answers++; } });
-  // An attempt a test leaves polling waits on its timer, so the gateway stops
-  // when the test ends, before anything it was given is released.
-  scope.defer(() => host.stop());
   let sends = 0;
   let native = "native-a";
   const agent: GatewayAgent = {
@@ -111,7 +109,7 @@ function fixture(
   const ref = {
     queue: { list: async () => ({ items: [] as { held: boolean; state: string }[] }) },
     timeline: {
-      refetch: async () => ({ entries: [] as Array<{ turnId: string | null; item: TimelineItem }> }),
+      refetch: async (_options?: GatewayTimelineOptions): Promise<TestPage> => ({ entries: [] }),
       subscribe: (listener: (message: GatewayTimelineEvent) => void) => {
         liveListener = listener;
         return Object.assign(() => {}, {
@@ -151,7 +149,7 @@ function fixture(
   const recordedRef = {
     queue: { list: recorded("queue", () => ref.queue.list()) },
     timeline: {
-      refetch: recorded("refetch", () => ref.timeline.refetch()),
+      refetch: recorded("refetch", (options?: GatewayTimelineOptions) => ref.timeline.refetch(options)),
       // Subscribing answers at once; its readiness is waited on from then.
       subscribe: (listener: (message: GatewayTimelineEvent) => void) => {
         const at = clock.timers.now();
@@ -164,11 +162,18 @@ function fixture(
     refresh: recorded("refresh", () => ref.refresh()),
     send: recorded("send", (text: string, options: { messageId: string }) => ref.send(text, options)),
   };
-  host.attach(paseoHost({
+  const paseo = paseoHost({
     config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => recordedRef },
-  }));
-  return { ...host, ...attempts(host, clock.now, recorded), ref, clock, sendCount: () => sends, answers: () => answers,
+  });
+  const host = createGateway({ timeoutMs: 40, pollMs: 1, now: clock.now, timers: clock.timers, ...options, ...service ? { service: paseo } : {},
+    observer: recordingObserver(options.observer ?? observer({ status: "completed", reason: "completed", detail: "Native PostCompact" }), recorded),
+    answered: () => { answers++; } });
+  // An attempt a test leaves polling waits on its timer, so the gateway stops
+  // when the test ends, before anything it was given is released.
+  scope.defer(() => host.stop());
+  host.attach(service ? closedPaseo() : paseo);
+  return { ...host, ...attempts(host, paseo, clock.now, recorded), ref, clock, sendCount: () => sends, answers: () => answers,
     // When each call named `name` started, in order.
     starts: (name: string) => calls.filter(call => call.name === name).map(call => call.startedAt),
     // When each call named `name` that has ended ended, in the order they started.
@@ -178,7 +183,7 @@ function fixture(
       await clock.until(() => calls.filter(call => call.name === name).length >= nth);
       return present(calls.filter(call => call.name === name)[nth - 1], `${name} call ${nth}`).startedAt;
     },
-    inspect: (operation: StoredOperation) => host.gateway.inspect(operation, work => work()),
+    inspect: (operation: StoredOperation) => host.gateway.inspect(operation, work => work().result),
     setAgent: (patch: Record<string, unknown>) => Object.assign(agent, patch),
     // Sends a message on the live timeline the attempt subscribed to last.
     emit: (message: HostMessage) => present(liveListener, "the attempt's live timeline")(message) };
@@ -189,22 +194,23 @@ function fixture(
 // an owner that keeps the faults the attempt hands it (`faults`).
 // The marker's admission and each checkpoint the attempt asks of it are
 // recorded as `dispatch` and `checkpoint` calls.
-function attempts(host: ReturnType<typeof createGateway>, now: () => number, recorded: ReturnType<typeof recorder>) {
+function attempts(host: ReturnType<typeof createGateway>, paseo: GatewayPaseo, now: () => number, recorded: ReturnType<typeof recorder>) {
   const faults: unknown[] = [], cleanups: unknown[] = [];
   const fault = (error: unknown) => { faults.push(error); };
   const cleanupFault = (error: unknown) => { cleanups.push(error); };
-  const execution = (kind: keyof typeof SEND_DEADLINE_MS): ExecutionContext => ({
+  const execution = (kind: keyof typeof SEND_DEADLINE_MS): TestExecution => ({
     id: randomUUID(), sendBy: now() + SEND_DEADLINE_MS[kind], dispatch: admit, checkpoint: async () => {}, current: () => true,
     fault, cleanupFault,
   });
-  const record = (execution: ExecutionContext): ExecutionContext => ({ ...execution,
+  const record = (execution: TestExecution): ExecutionContext => executionOf({ ...execution,
     dispatch: recorded("dispatch", execution.dispatch), checkpoint: recorded("checkpoint", execution.checkpoint) });
-  const { compact, automatic } = host.gateway;
+  const { automatic } = host.gateway;
+  const { compact } = host.caller({ paseo });
   return { faults, fault, cleanups, cleanupFault, gateway: { ...host.gateway,
-    compact: (id: string, expected?: Parameters<typeof compact>[1], given?: ExecutionContext) =>
+    compact: (id: string, expected?: Parameters<typeof compact>[1], given?: TestExecution) =>
       compact(id, expected, record(given ?? execution("manual"))),
     automatic: (expected: Parameters<typeof automatic>[0], guard?: Parameters<typeof automatic>[1],
-      given?: ExecutionContext) => automatic(expected, guard, record(given ?? execution("automatic"))),
+      given?: TestExecution) => automatic(expected, guard, record(given ?? execution("automatic"))),
   } };
 }
 
@@ -269,7 +275,7 @@ test("a reservation whose agent later becomes hidden background is skipped inste
   const host = fixture(scope, []);
   let time = 1_000_000;
   let state: import("../state/model").State = { version: 1, disabled: [], jobs: [], operations: [] };
-  const scheduler = createScheduler({
+  const scheduler = schedulerWithCaller({
     store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
     gateway: host.gateway,
     settings: async () => ({ ...DEFAULT_SETTINGS }),
@@ -294,7 +300,7 @@ test("Compact now refuses a conversation with a message waiting in Paseo's queue
   const scope = cleanupScope(t);
   const host = fixture(scope, []);
   let state: import("../state/model").State = { version: 1, disabled: [], jobs: [], operations: [] };
-  const scheduler = createScheduler({
+  const scheduler = schedulerWithCaller({
     store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
     gateway: host.gateway,
     settings: async () => ({ ...DEFAULT_SETTINGS }),
@@ -312,6 +318,59 @@ test("Compact now refuses a conversation with a message waiting in Paseo's queue
   assert.equal(refused.code, "blocked");
   assert.equal(refused.reason, "conversation_busy");
   assert.equal(await scheduler.operation("queued-behind"), null);
+  assert.equal(host.sendCount(), 0);
+});
+
+test("with a connection of its own the plugin sends automatic work there, whatever became of the last request's", async (t) => {
+  const host = fixture(cleanupScope(t), [BOUNDARY_ITEM], undefined, false, [BOUNDARY_ITEM], { service: true });
+  const expected = await observation(host.gateway, "a");
+  assert.equal((await host.clock.finish(host.gateway.automatic(expected), 40)).status, "completed");
+  assert.equal(host.sendCount(), 1);
+});
+
+test("Paseo refusing the plugin's own connection is a fault of the attempt, not a refusal of the caller", async (t) => {
+  const host = fixture(cleanupScope(t), [], undefined, false, [], { service: true });
+  const refusal = Object.assign(new Error("denied"), { requestId: "request", userMessage: "denied", code: "access_denied" });
+  const { subscribe } = host.ref.timeline;
+  host.ref.timeline.subscribe = listener => Object.assign(subscribe(listener), { ready: Promise.reject(refusal) });
+  await assert.rejects(host.clock.finish(host.gateway.compact("a"), 40), error => {
+    assertSame(error, anInstanceOf(PluginDenied, { cause: refusal }));
+    assert.equal(accessDenied(error), false);
+    return true;
+  });
+  assert.equal(host.sendCount(), 0);
+});
+
+test("a refusal met after an attempt's read ended says whose connection Paseo refused", async (t) => {
+  const refusal = Object.assign(new Error("denied"), { requestId: "request", userMessage: "denied", code: "access_denied" });
+  // The read before preparing, and the one before sending.
+  for (const [at, service] of [[1, true], [2, true], [1, false]] as const) {
+    const scope = cleanupScope(t), host = fixture(scope, [], undefined, false, [], { service }), held = gate(scope), faults: unknown[] = [];
+    const { refresh } = host.ref;
+    let reads = 0;
+    host.ref.refresh = async () => {
+      if (++reads !== at) return refresh();
+      await held.pass();
+      throw refusal;
+    };
+    const attempt = host.clock.watch(host.gateway.compact("a", undefined, { id: "refused-late", sendBy: host.clock.now() + 30_000,
+      dispatch: admit, checkpoint: async () => {}, current: () => true, fault: error => { faults.push(error); }, cleanupFault: host.cleanupFault }));
+    await held.reached;
+    await assert.rejects(host.clock.endsAt(attempt, host.clock.timers.now() + 5_000, "the attempt"), HostTimeout);
+    held.release();
+    await host.clock.drained();
+    assertSame(faults, [anInstanceOf(service ? AccountDenied : PluginDenied, { cause: refusal })], `read ${at}`);
+    assert.equal(host.sendCount(), 0);
+  }
+});
+
+test("a caller whose time ends while the dispatch marker is saved gets nothing sent", async (t) => {
+  const host = fixture(cleanupScope(t), []);
+  let left = 5_000;
+  const outcome = await host.gateway.compact("a", undefined, { id: "left", sendBy: START + 10_000, current: () => true,
+    sendUntil: () => left, dispatch: () => Promise.resolve().then(() => { left = 0; return Infinity; }), checkpoint: async () => {},
+    fault: host.fault, cleanupFault: host.cleanupFault });
+  assert.equal(outcome.status, "unknown", "its marker may stand for a send");
   assert.equal(host.sendCount(), 0);
 });
 
@@ -1340,11 +1399,11 @@ for (const phase of ["queued", "applied"] as const) {
     const worker = createOperationWorker({
       store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
       update, settings: async () => ({ ...DEFAULT_SETTINGS }), now: host.clock.now,
-      gateway: { ...host.gateway, compact: (id, expected, execution) => host.gateway.compact(id, expected,
-        { ...execution, dispatch: (evidence, signal) => { admitting = true; return execution.dispatch(evidence, signal); } }) },
-      timers: host.clock.timers, reporter,
+      gateway: host.gateway, timers: host.clock.timers, reporter,
     });
     scope.defer(() => worker.stop());
+    worker.admit(state.operations[0].id, { ...host.gateway, compact: (id, expected, execution) => host.gateway.compact(id, expected,
+      { ...execution, dispatch: (evidence, signal, end) => { admitting = true; return execution.dispatch(evidence, signal, end); } }) }, Infinity);
     const run = worker.reconcile();
     // The gateway's wait on the admission is armed once it has asked for it.
     await seen.until(() => admissionAsked);
@@ -1597,8 +1656,8 @@ test("the full list still observes every agent, but reads native ledgers only fo
   // gateway's contract asks of its caller.
   const listed: Promise<{ agent: Observation } | { error: unknown }>[] = [];
   await host.gateway.list((_agentId, observation) => {
-    listed.push(observation.result.then(agent => ({ agent }), (error: unknown) => ({ error })));
-  });
+    listed.push(observation().result.then(agent => ({ agent }), (error: unknown) => ({ error })));
+  }).result;
   const outcomes = await waitAll(listed);
   assert.deepEqual(outcomes.flatMap(outcome => "error" in outcome ? [outcome.error] : []), [], "no observation fails");
   const observations = outcomes.flatMap(outcome => "agent" in outcome ? [outcome.agent] : []);
@@ -1626,9 +1685,9 @@ test("each listed agent's observation settles on its own, so a slow or failing o
   // failure, which can arrive while later pages are listed, is never unhandled.
   const listed: Promise<{ agent: string } | { error: [string, unknown] }>[] = [];
   await host.gateway.list((agentId, observation) => {
-    listed.push(observation.result.then(agent => ({ agent: agent.agentId }),
+    listed.push(observation().result.then(agent => ({ agent: agent.agentId }),
       (error: unknown): { error: [string, unknown] } => ({ error: [agentId, error] })));
-  });
+  }).result;
   assert.equal(dir.listCalls, Math.ceil((3 + INELIGIBLE.length) / 2), "every page is listed without waiting for b");
   assert.equal(listed.length, 3 + INELIGIBLE.length, "b is still listed");
   // Everything but b settles while b's read is still held.
@@ -1655,13 +1714,17 @@ function directoryScheduler(scope: CleanupScope, dir: ReturnType<typeof director
   let listing: Promise<void> | undefined;
   const timers = fakeTimers();
   const reporter = testReporter(scope);
-  const scheduler = createScheduler({
+  const scheduler = schedulerWithCaller({
     store: { read: async () => structuredClone(state), write: async next => { state = structuredClone(next); } },
     // The scheduler handles each observation as it is handed over; recording a
     // fulfilled one is a step of that same chain.
-    gateway: { ...host.gateway, list: observe => (listing = host.gateway.list((agentId, observation) => {
-      observe(agentId, mapped(observation, agent => { dir.calls.push(`observed ${agent.agentId}`); return agent; }));
-    })) },
+    gateway: { ...host.gateway, compact: () => assert.fail("listing compacts nothing"), list: observe => {
+      const work = host.gateway.list((agentId, observation) => {
+        observe(agentId, () => mapped(observation(), agent => { dir.calls.push(`observed ${agent.agentId}`); return agent; }));
+      });
+      listing = work.result;
+      return work;
+    } },
     settings: async () => ({ ...DEFAULT_SETTINGS }),
     now: () => 1_000_000,
     timers,
@@ -1744,6 +1807,25 @@ test("a listed conversation's read is bounded from when it starts, not from when
   await ended;
   assert.equal(settledAt, readAt + 5_000, "the scan saw the read time out five seconds after it started");
   assert.deepEqual(reserved(), ["b", "c"], "every other listed reply is still reserved");
+});
+
+test("a page that answers after the scan stopped waiting, or after a stop, is read no further", async (t) => {
+  for (const ends of ["time", "stop"]) {
+    const scope = cleanupScope(t), page = held<void>(scope);
+    const dir = directory(scope, 1, { holdPage: start => start === 1 ? page.promise : undefined });
+    const { scheduler, timers, drained, reporter } = directoryScheduler(scope, dir);
+    await scheduler.ready;
+    const scan = scheduler.observe({ kind: "full" }).then(() => null, (error: unknown) => error);
+    await drained();
+    assert.deepEqual([dir.reads, dir.listCalls], [["a"], 2], "the second page is held");
+    if (ends === "time") await timers.tick(5_000);
+    else scheduler.stop();
+    page.resolve();
+    await drained();
+    await scan;
+    assert.deepEqual([dir.reads, dir.listCalls], [["a"], 2], ends);
+    reporter.assertReports(ends === "time" ? [{ subject: "observation", error: anInstanceOf(HostTimeout, { step: "list" }) }] : []);
+  }
 });
 
 test("refreshing an ineligible agent does not read its ledger; an eligible one still does", async (t) => {
@@ -2138,6 +2220,7 @@ async function settle(scope: CleanupScope, path: "live" | "restart", evidence: S
     gateway: host.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: clock.now, timers: clock.timers, reporter,
   });
   scope.defer(() => worker.stop());
+  worker.admit(state.operations[0].id, host.gateway, Infinity);
   if (path === "restart" && crossing) clock.stepWall(OBSERVATION_MS + 1);
   await clock.finish(worker.reconcile(), 1_000);
   // Past the deadline one pass settles it; before it, the next pass after the deadline does.
@@ -2229,6 +2312,7 @@ test("a boundary withdrawn after a lost view never completes the request, whatev
         update, gateway: host.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: clock.now, timers: clock.timers, reporter,
       });
       scope.defer(() => worker.stop());
+      worker.admit(state.operations[0].id, host.gateway, Infinity);
       const run = clock.watch(worker.reconcile());
       // Past the live budget and the cleanup's wait, so what follows the
       // attempt reads the state while a queued withdrawal still waits.
@@ -2331,6 +2415,64 @@ test("after a lost live view, history is read at most once a second of elapsed t
   }
 });
 
+test("no further evidence is read once an attempt's observation is over", async (t) => {
+  const scope = cleanupScope(t), receipt = gate(scope), native = observer(null), { result } = native;
+  let results = 0;
+  native.receipt = async () => { await receipt.pass(); return null; };
+  native.result = async (...asked) => { results++; return result(...asked); };
+  const host = fixture(scope, [], undefined, false, [], { observer: native, timeoutMs: 100 });
+  const send = host.ref.send;
+  host.ref.send = async (text, options) => { await send(text, options); host.emit(lostEvent("error")); };
+  const attempt = host.clock.watch(host.gateway.automatic(await observation(host.gateway, "a")));
+  const sentAt = await host.startOf("send");
+  await receipt.reached;
+  assert.equal((await host.clock.endsAt(attempt, sentAt + 100, "the attempt, at the end of its live observation")).status, "unknown");
+  await host.clock.drained();
+  assert.deepEqual([results, host.starts("refetch")], [0, []]);
+});
+
+test("history that comes once an attempt's observation is over decides nothing, though its timer has yet to run", async (t) => {
+  const scope = cleanupScope(t);
+  const host = fixture(scope, [], undefined, false, [], { timeoutMs: 100 });
+  const send = host.ref.send;
+  host.ref.send = async (text, options) => { await send(text, options); host.emit(lostEvent("error")); };
+  // The page would show that the conversation is in another Claude session.
+  const page = gate(scope);
+  host.ref.timeline.refetch = async () => {
+    await page.pass();
+    return { entries: [], agent: { persistence: { sessionId: "native-b" } } };
+  };
+  const attempt = host.gateway.automatic(await observation(host.gateway, "a"));
+  await page.reached;
+  const moved = host.clock.tick(100);
+  page.release();
+  await moved;
+  assert.equal((await host.clock.finish(attempt, 1)).status, "unknown");
+  assert.equal(host.starts("refetch").length, 1);
+});
+
+test("a page of history that comes after the attempt stopped waiting for it is the last one asked for", async (t) => {
+  const scope = cleanupScope(t), page = gate(scope);
+  const host = fixture(scope, [], undefined, false, [], { timeoutMs: 100 });
+  const send = host.ref.send;
+  host.ref.send = async (text, options) => { await send(text, options); host.emit(lostEvent("error")); };
+  host.ref.timeline.refetch = async () => {
+    await page.pass();
+    return { entries: [command("someone-else")], window: { maxSeq: 9 }, hasOlder: true, startCursor: { epoch: "epoch", seq: 9 } };
+  };
+  const attempt = host.clock.watch(host.gateway.automatic((await observation(host.gateway, "a")), undefined, {
+    id: "short", sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {}, current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
+  }));
+  const sentAt = await host.startOf("send");
+  await page.reached;
+  assert.equal((await host.clock.endsAt(attempt, sentAt + 100, "the attempt, at the end of its live observation")).status, "unknown");
+  await host.clock.to(sentAt + 200);
+  page.release();
+  await host.clock.drained();
+  assert.deepEqual(host.starts("refetch"), [sentAt]);
+  assert.equal(host.sendCount(), 1);
+});
+
 test("another user message seen live, before or after a lost live view, does not end the attempt", async (t) => {
   const scope = cleanupScope(t);
   const message = { type: "user_message", clientMessageId: "someone-else" };
@@ -2364,6 +2506,7 @@ test("an attempt that ends unknown after a lost live view stays open for reconci
     update: change => queue.run(async () => { const next = structuredClone(state); const value = change(next); state = next; return value; }),
     gateway: host.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: host.clock.now, timers: host.clock.timers, reporter,
   });
+  worker.admit(state.operations[0].id, host.gateway, Infinity);
   await host.clock.finish(worker.reconcile(), 40);
   worker.stop();
   host.stop();
@@ -2402,7 +2545,7 @@ test("live rewind retiring the command in the same session prevents completion w
       return current;
     };
     host.ref.timeline.refetch = async () =>
-      ({ entries: [], retirements: [{ seq: 4, retireFromSeq: 2 }] } as { entries: HistoryEntry[] });
+      ({ entries: [], retirements: [{ seq: 4, retireFromSeq: 2 }] });
     const result = await host.clock.finish(host.gateway.automatic(await observation(host.gateway, "a"), undefined, {
       id: `rewind-${when}`, sendBy: host.clock.now() + 30_000, dispatch: admit, checkpoint: async () => {},
       current: () => true, fault: host.fault, cleanupFault: host.cleanupFault,
@@ -2575,7 +2718,7 @@ test("rewind during a gated checkpoint clears stored boundary proof before recon
       observer: observer({ status: "completed", reason: "completed", detail: "Native PostCompact" }),
       timeoutMs: 40,
     });
-    host.ref.timeline.refetch = async () => ({ entries: [], retirements: [{ seq: 4, retireFromSeq: 2 }] } as { entries: HistoryEntry[] });
+    host.ref.timeline.refetch = async () => ({ entries: [], retirements: [{ seq: 4, retireFromSeq: 2 }] });
     const agent = await observation(host.gateway, "a");
     const time = host.clock.now();
     let state: State = { version: 1, disabled: [], jobs: [], operations: [{
@@ -2612,6 +2755,7 @@ test("rewind during a gated checkpoint clears stored boundary proof before recon
       now: host.clock.now, timers: host.clock.timers, reporter,
     });
     scope.defer(() => worker.stop());
+    worker.admit(state.operations[0].id, host.gateway, Infinity);
     const running = worker.reconcile();
     await hold.reached;
     host.emit({ agentId: "a", event: { type: "rewind", epoch: "epoch-1", seq: 4, retireFromSeq: 2 }, subscriptionId: "s" });
@@ -2931,30 +3075,6 @@ async function realObserverFixture(scope: CleanupScope, now: () => number, clock
   const opened = await native.beginInteractiveOpen(claudeOpenRequest(home)).prepare(true);
   assert.equal(opened.kind, "opened");
   return { native, ...await observerFiles(home, now) };
-}
-
-async function observerFiles(home: string, now?: () => number) {
-  const parent = join(home, "plugin-data/auto-compact-for-claude/observers",
-    (await readdir(join(home, "plugin-data/auto-compact-for-claude/observers")))[0]);
-  const manifest = await readManifest(parent);
-  const recordedAt = now ?? (() => present(manifest.preparedAt, "the manifest's preparedAt"));
-  const directory = join(parent, manifest.launchId);
-  const ledger = {
-    version: 1, launchId: manifest.launchId, generation: "gen-1", sessionId: "native-a",
-    updatedAt: recordedAt(), revision: 2, activeTurns: [] as string[], pendingInputs: 0,
-    ordinaryEndedAt: recordedAt(), ordinaryRevision: 2, clockEpoch: 0, transcriptPath: null,
-    cacheRequest: { startedAt: recordedAt(), model: "claude-sonnet-4-6", policy: { ttl: "1h", source: "settings" } },
-    compact: null as Record<string, unknown> | null, closed: false,
-  };
-  const saveLedger = () => writeFile(join(directory, "ledger.json"), JSON.stringify({ ...ledger, updatedAt: recordedAt() }));
-  await saveLedger();
-  const readRequest = () => readStoredRequest(directory);
-  const writeReceipt = (id: string, value: Record<string, unknown>) =>
-    writeFile(join(parent, "receipts", `${encodeURIComponent(id)}.json`), JSON.stringify(value));
-  return {
-    home, parent, directory, launchId: manifest.launchId, ledger,
-    saveLedger, readRequest, writeReceipt,
-  };
 }
 
 for (const failureOrder of ["before", "after"] as const) {
@@ -3487,6 +3607,7 @@ test("a call after the gateway stopped is the plugin's own stop: nothing is sent
     gateway: host.gateway, settings: async () => ({ ...DEFAULT_SETTINGS }), now: host.clock.now, timers: host.clock.timers, reporter,
   });
   const first = worker();
+  first.admit(state.operations[0].id, host.gateway, Infinity);
   await first.reconcile();
   assert.equal(state.operations[0].state, "requested", "a stop is retried like any bound, not refused");
   // A worker that stops hands on the cause its request carries; a stop is not
@@ -3548,7 +3669,7 @@ test("a conversation's read names the part it is running: the host's agent, its 
   assert.deepEqual(refreshed.step(), local("observer"));
   // A listing has read the configuration already, so a row starts at its files.
   const rows: Pending<Observation>[] = [];
-  await host.gateway.list((_agentId, row) => { rows.push(row); });
+  await host.gateway.list((_agentId, row) => { rows.push(row()); }).result;
   assert.deepEqual(rows.map(row => row.step()), [local("observer")]);
   ledger.release();
   await rows[0].result;
@@ -3558,13 +3679,77 @@ test("a conversation's read names the part it is running: the host's agent, its 
   await refreshed.result;
 });
 
+test("a conversation's read given up while Paseo answers for one part asks for no further part", async (t) => {
+  for (const [stuck, timeout, asked] of [["agent", hostTimeout("agent"), ["agent"]], ["config", hostTimeout("config"), ["agent", "config"]],
+    ["observer", localTimeout("observer"), ["agent", "config", "observer"]]] as const) {
+    const scope = cleanupScope(t), clock = testClock(START), answer = gate(scope), calls: string[] = [];
+    const part = async (name: string) => { calls.push(name); if (name === stuck) await answer.pass(); };
+    const native = observer(null), { read } = native;
+    native.read = async id => { await part("observer"); return read(id); };
+    const host = createGateway({ observer: native, now: clock.now, timers: clock.timers, answered: () => {} });
+    scope.defer(() => host.stop());
+    host.attach(paseoHost({ config: { get: async () => { await part("config"); return { config: { providers: {} } }; } },
+      agents: { ref: () => ({ refresh: async () => { await part("agent"); return hostAgent("/work"); },
+        queue: { list: async () => { await part("queue"); return { items: [] }; } } }) } }));
+    const late: unknown[] = [];
+    const waiting = clock.watch(assert.rejects(readUntil(() => host.gateway.refresh("a"), INSPECT_TIMEOUT_MS, clock.timers, error => { late.push(error); }), timeout));
+    await clock.endsAt(waiting, INSPECT_TIMEOUT_MS, `the read held at its ${stuck}`);
+    answer.release();
+    await clock.drained();
+    assert.deepEqual([calls, late], [asked, []], stuck);
+  }
+});
+
+test("a listing whose wait is over asks for no further page and starts no further observation", async (t) => {
+  for (const [stuck, ends, asked, read] of [
+    ["config", "time", ["config"], []], ["config", "stop", ["config"], []],
+    ["page 2", "time", ["config", "page 1", "page 2"], ["a", "b"]], ["page 2", "stop", ["config", "page 1", "page 2"], ["a", "b"]],
+  ] as const) {
+    const scope = cleanupScope(t), clock = testClock(START), answer = gate(scope), stop = new AbortController();
+    const calls: string[] = [], rows: string[] = [];
+    const part = async (name: string) => { calls.push(name); if (name === stuck) await answer.pass(); };
+    const host = createGateway({ observer: observer(null), now: clock.now, timers: clock.timers, answered: () => {} });
+    scope.defer(() => host.stop());
+    let page = 0;
+    host.attach(paseoHost({ config: { get: async () => { await part("config"); return { config: { providers: {} } }; } }, agents: {
+      list: async () => {
+        await part(`page ${++page}`);
+        return { entries: ["a", "b"].map(id => ({ agent: { ...hostAgent("/work").agent, id: page === 1 ? id : `${id}${page}` } })),
+          pageInfo: { hasMore: true, nextCursor: `after ${page}` } };
+      } } }));
+    const late: unknown[] = [];
+    const waiting = clock.watch(assert.rejects(readUntil(() => host.gateway.list(agentId => { rows.push(agentId); }), INSPECT_TIMEOUT_MS, clock.timers,
+      error => { late.push(error); }, stop.signal), ends === "time" ? hostTimeout(stuck === "config" ? "config" : "list") : sameAs(anInstanceOf(Stopped))));
+    await clock.drained();
+    if (ends === "time") await clock.endsAt(waiting, INSPECT_TIMEOUT_MS, `the listing held at its ${stuck}`);
+    else stop.abort();
+    await waiting.outcome;
+    answer.release();
+    await clock.drained();
+    assert.deepEqual([calls, rows, late], [asked, read, []], `${stuck}, ${ends}`);
+  }
+});
+
+test("a listing whose time runs out while a page is handed over starts no observation of its next conversation", async () => {
+  const timers = fakeTimers(), host = createGateway({ observer: observer(null), now: () => START, timers, answered: () => {} });
+  let pages = 0;
+  host.attach(paseoHost({ config: { get: async () => ({ config: { providers: {} } }) }, agents: {
+    list: async () => { pages++; return { entries: ["a", "b"].map(id => ({ agent: { ...hostAgent("/work").agent, id } })),
+      pageInfo: { hasMore: true, nextCursor: "next" } }; } } }));
+  const rows: string[] = [];
+  await assert.rejects(readUntil(() => host.gateway.list(agentId => { rows.push(agentId); timers.stepClock(INSPECT_TIMEOUT_MS); }),
+    INSPECT_TIMEOUT_MS, timers, error => assert.fail(String(error))), hostTimeout("list"));
+  assert.deepEqual([rows, pages], [["a"], 1]);
+  host.stop();
+});
+
 // Each wait before the send, held with a minute to the send deadline.
 for (const [held, expected, ms] of [
   ["refresh", hostTimeout("agent"), 5_000],
   ["queue", hostTimeout("queue"), 5_000],
   ["subscribe", hostTimeout("subscription"), 5_000],
-  ["checkpoint", localTimeout("state"), 60_000],
-] as const) test(`a send whose ${held} never ends fails with what it was waiting on`, async (t) => {
+  ["checkpoint", sameAs(anInstanceOf(WindowEnded)), 60_000],
+] as const) test(`a send whose ${held} never ends fails at the earlier of the operation and dispatch limits`, async (t) => {
   const scope = cleanupScope(t);
   const host = fixture(scope, []);
   const never = () => new Promise<never>(() => {});
@@ -3631,8 +3816,8 @@ test("evidence reads cut short by the end of observation, and a history the host
 
 // The check that the session is still the same reads the host and then the
 // observer, for as long as observation lasts.
-for (const [held, faults] of [["host", []], ["observer", [anInstanceOf(LocalTimeout, { step: "observer" })]]] as const)
-  test(`a completion whose last check never gets past the ${held} ends unknown, ${faults.length ? "with that as its fault" : "quietly"}`, async (t) => {
+for (const held of ["host", "observer"])
+  test(`a completion whose last check never gets past the ${held} ends unknown when observation ends`, async (t) => {
     const scope = cleanupScope(t);
     const native = observer({ status: "completed", reason: "completed", detail: "Native PostCompact" });
     const never = () => new Promise<never>(() => {});
@@ -3646,5 +3831,23 @@ for (const [held, faults] of [["host", []], ["observer", [anInstanceOf(LocalTime
       else native.read = never;
     };
     assert.equal((await host.clock.finish(host.gateway.compact("a"), 11_000)).status, "unknown");
-    assertSame(host.faults, faults);
+    assertSame(host.faults, []);
   });
+
+test("write confirmation identifies the outstanding account status read after the agent answers", async (t) => {
+  const scope = cleanupScope(t), status = gate(scope);
+  const f = fixture(scope, [], undefined, false, [], { service: true });
+  const paseo = {
+    ...paseoHost({ agents: { ref: () => ({ refresh: async () => hostAgent("/work") }) } }),
+    access: { status: async () => { await status.pass(); return { currentAccount: { permissions: OWNER } }; } },
+  };
+  const caller = f.caller({ paseo, account: { permissions: OWNER } });
+  const check = waitAll(present(caller.authority, "account").checks("a", "write").map(
+    start => readUntil(start, Infinity, f.clock.timers, f.fault)));
+  const timedOut = assert.rejects(check, sameAs(anInstanceOf(HostTimeout, { step: "access-status" })));
+  await status.reached;
+  await f.clock.to(f.clock.timers.now());
+  await f.clock.tick(INSPECT_TIMEOUT_MS);
+  status.release();
+  await timedOut;
+});

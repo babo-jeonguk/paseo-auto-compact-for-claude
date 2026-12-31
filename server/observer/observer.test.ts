@@ -12,7 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { observerAsset } from './observer-assets.generated';
 import type { PluginSessionOpenRequest } from '@getpaseo/plugin/server';
-import type { ExecutionContext, Observation } from '../state/model';
+import type { Observation } from '../state/model';
 import { cleanupScope, type CleanupScope } from '../../tests/support/scope';
 import { createDurableWrites } from '../runtime/durable';
 import { systemFiles, type Files } from '../runtime/files';
@@ -27,6 +27,7 @@ import { gate } from '../../tests/support/gate';
 import { fakeTimers } from '../../tests/support/timers';
 import { modRuntime } from '../../tests/support/mod';
 import { testReporter } from '../../tests/support/report';
+import { executionOf } from '../../tests/support/requests';
 import { createModFaultIntake } from './mod-faults';
 import { testClock } from '../../tests/support/test-clock';
 import { drainer } from '../../tests/support/drained';
@@ -816,8 +817,9 @@ test('what the ledger records of Claude\'s activity is what the conversation\'s 
   scope.defer(() => host.stop());
   const agent: GatewayAgent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
     pendingPermissions: [], lastUserMessageAt: f.agent.revision, persistence: { sessionId: 'native-a' } };
-  host.attach(paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
-    agents: { ref: () => ({ refresh: async () => ({ agent }), queue: emptyQueue }) } }));
+  const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
+    agents: { ref: () => ({ refresh: async () => ({ agent }), queue: emptyQueue }) } });
+  host.attach(paseo);
   const finished = { ...f.ledger };
   const key = `${f.manifest.launchId}:generation-1:1`;
   const settled = { idle: true, busyReason: 'reply', inputIdleSince: null, activityKey: key, observedEndedAt: 1_000_000 };
@@ -1081,16 +1083,17 @@ test('after a reload the gateway sends nothing to the running launch until this 
   const sent = changes();
   const agent: GatewayAgent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
     pendingPermissions: [], lastUserMessageAt: f.agent.revision, persistence: { sessionId: 'native-a' } };
-  host.attach(paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
+  const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => ({ agent }), queue: emptyQueue, send: async () => { sends++; sent.changed(); },
       timeline: { subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }) } }) },
-  }));
+  });
+  host.attach(paseo);
   // The worker's part in each attempt; nothing here is late, so its owner is handed nothing.
   const faults: unknown[] = [];
-  const execution = (id: string): ExecutionContext => ({ id, sendBy: f.now() + 10_000, dispatch: admitted, checkpoint: async () => {},
+  const execution = (id: string) => executionOf({ id, sendBy: f.now() + 10_000, dispatch: admitted, checkpoint: async () => {},
     current: () => true, fault: error => { faults.push(error); }, cleanupFault: error => { faults.push(error); } });
   assert.equal((await host.gateway.refresh('a').result)?.resumeRequired, true);
-  await assert.rejects(host.gateway.compact('a', undefined, execution('stale')),
+  await assert.rejects(host.caller({ paseo }).compact('a', undefined, execution('stale')),
     sameAs(anInstanceOf(Refusal, { code: 'resume_required' })));
   // An ordinary message has Paseo open the session again, which keeps the
   // running launch, so no reopen is needed.
@@ -1100,7 +1103,7 @@ test('after a reload the gateway sends nothing to the running launch until this 
   assert.equal(present(await host.gateway.refresh('a').result, "a's observation").resumeRequired, undefined);
   assert.equal(sends, 0);
   // The next request then goes to that launch.
-  const compacting = host.gateway.compact('a', undefined, execution('fresh'));
+  const compacting = host.caller({ paseo }).compact('a', undefined, execution('fresh'));
   await sent.until(() => sends > 0);
   assert.equal(sends, 1);
   const parsed = await readRequest(join(f.parent, launchId));
@@ -1735,19 +1738,20 @@ test('while Paseo has not started this instance\'s newer launch, the gateway sen
   let sends = 0;
   const agent: GatewayAgent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle', activeTurn: null,
     pendingPermissions: [], lastUserMessageAt: f.agent.revision, persistence: { sessionId: 'native-a' } };
-  host.attach(paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
+  const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
     agents: { ref: () => ({ refresh: async () => ({ agent }), queue: emptyQueue, send: async () => { sends++; },
       timeline: { subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }) } }) },
-  }));
+  });
+  host.attach(paseo);
   const faults: unknown[] = [];
-  const execution: ExecutionContext = { id: 'pending', sendBy: f.now() + 10_000, dispatch: admitted,
+  const execution = executionOf({ id: 'pending', sendBy: f.now() + 10_000, dispatch: admitted,
     checkpoint: async () => {}, current: () => true, fault: error => { faults.push(error); },
-    cleanupFault: error => { faults.push(error); } };
+    cleanupFault: error => { faults.push(error); } });
   // The plugin updated and this instance prepared a new launch, but Paseo kept
   // the running process.
   await openAfterUpdate(f);
   assert.equal((await host.gateway.refresh('a').result)?.resumeRequired, true);
-  await assert.rejects(host.gateway.compact('a', undefined, execution),
+  await assert.rejects(host.caller({ paseo }).compact('a', undefined, execution),
     sameAs(anInstanceOf(Refusal, { code: 'resume_required' })));
   assert.equal(sends, 0);
   assert.deepEqual(faults, []);
@@ -2263,17 +2267,18 @@ test('a send whose marker is held across a reopen that fails, is ineligible or i
     const sent = changes();
     const agent: GatewayAgent = { id: 'a', provider: 'claude', cwd: f.home, title: null, labels: {}, status: 'idle',
       activeTurn: null, pendingPermissions: [], lastUserMessageAt: f.agent.revision, persistence: { sessionId: 'native-a' } };
-    host.attach(paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
+    const paseo = paseoHost({ config: { get: async () => ({ config: { providers: {} } }) },
       agents: { ref: () => ({ refresh: async () => ({ agent }), queue: emptyQueue, send: async () => { sends++; sent.changed(); },
         timeline: { subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }) } }) },
-    }));
+    });
+    host.attach(paseo);
     const marker = gate(scope);
     const faults: unknown[] = [];
-    const execution: ExecutionContext = { id: 'operation', sendBy: f.now() + 10_000, dispatch: async () => { await marker.pass(); return Infinity; },
+    const execution = executionOf({ id: 'operation', sendBy: f.now() + 10_000, dispatch: async () => { await marker.pass(); return Infinity; },
       checkpoint: async () => {}, current: () => true, fault: error => { faults.push(error); },
-      cleanupFault: error => { faults.push(error); } };
+      cleanupFault: error => { faults.push(error); } });
     let settled = false;
-    const compacting = host.gateway.compact('a', undefined, execution)
+    const compacting = host.caller({ paseo }).compact('a', undefined, execution)
       .finally(() => { settled = true; sent.changed(); });
     await marker.reached;
     await reopen(f);

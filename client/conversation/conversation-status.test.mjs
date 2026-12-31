@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { STATUS_FRESH_MS } from "../common/cadence.ts";
-import { conversationStatus, INPUT_IDLE_GRACE_MS } from "./session-state.ts";
+import { afterCommand, closedStatus, commandFailureText, compactReasonText, controlsModel, conversationStatus, INPUT_IDLE_GRACE_MS } from "./session-state.ts";
+import { NO_ACCESS } from "../common/access.ts";
 import { DEFAULT_SETTINGS } from "../../shared/settings.ts";
 
 const now = 1_000_000;
@@ -153,4 +154,65 @@ test("a countdown ticks while a change hides it, and a remembered one does not",
   assert.equal(hidden.nextAt(now, hidden.memory), now + 1_000);
   const remembered = status({ ...counting, isError: true }, { memory: hidden.memory });
   assert.equal(remembered.nextAt(now, remembered.memory), now + STATUS_FRESH_MS);
+});
+
+test("a status read refused for lack of access shows only that, whatever was read before, until a read succeeds", () => {
+  const before = status(read(row));
+  // A failure after the refusal leaves the refusal as the last answer.
+  for (const [isError, options] of [[false, {}], [true, {}], [false, { mutating: true }], [false, { settings: { status: "error" } }]]) {
+    const refused = status({ data: { denied: true }, dataUpdatedAt: now, isError }, { memory: before.memory, ...options });
+    assert.deepEqual([refused.denied, refused.row, refused.ready, refused.description, refused.loading],
+      [true, null, false, NO_ACCESS, false]);
+    assert.equal(refused.memory.previous, null, "the earlier status does not come back as a refresh");
+    const controls = controlsModel({ row: refused.row, presentation: refused.presentation, ready: refused.ready, mutating: false,
+      now, operation: null, trackedId: null, lookupExpired: false, queryError: true, queryPending: false });
+    assert.deepEqual([controls.locked, controls.compactNow, controls.refresh], [true, null, { operation: false }]);
+  }
+  assert.equal(status(read(row, { isError: true })).denied, false);
+  assert.equal(status(read(row)).denied, false);
+});
+
+test("a refused compaction is shown as unconfirmed, since Paseo can refuse the answer to one it sent", () => {
+  assert.equal(commandFailureText("toggle", true), NO_ACCESS);
+  assert.ok(commandFailureText("compact", true).includes(compactReasonText("unconfirmed")));
+});
+
+test("an account is offered no more than the host says it may do, and everything where the host says nothing", () => {
+  const readOnly = status({ ...read(row), data: { row, access: { write: false } } });
+  assert.deepEqual([readOnly.ready, readOnly.presentation.kind, readOnly.access], [true, "countdown", { write: false }]);
+  assert.deepEqual(status(read(row)).access, { write: true });
+  assert.deepEqual(status({ ...read(row), data: { denied: true } }).access, { write: false });
+});
+
+test("what an account may do stays unknown until a status read succeeds, however the first ones fail", () => {
+  for (const isError of [false, true]) {
+    const first = status({ data: undefined, dataUpdatedAt: 0, isError });
+    assert.deepEqual([first.access, first.ready, first.denied, ...shown(first)], [null, false, false, null, true]);
+  }
+  // A later failure leaves the last answer standing.
+  assert.deepEqual(status(read(row, { isError: true })).access, { write: true });
+});
+
+test("a command's answer changes only the status it started from, never a refusal, a newer read or an empty cache", () => {
+  const started = { row, access: { write: true } };
+  const changed = { ...row, enabled: false };
+  assert.deepEqual(afterCommand(started, started, changed), { row: changed, access: started.access });
+  for (const cached of [undefined, { denied: true }, { row, access: { write: false } }]) {
+    assert.equal(afterCommand(cached, started, changed), cached);
+    assert.equal(afterCommand(cached, undefined, changed), cached);
+  }
+  const refused = { denied: true };
+  assert.equal(afterCommand(refused, refused, changed), refused);
+});
+
+test("only a closed history answer can show a saved outcome or confirm empty history", () => {
+  const history = last => read(null, { data: { row: null, closedHistory: { last } } });
+  const answer = history({ state: "succeeded", code: "completed" });
+  const shownResult = closedStatus(answer, nothing, now);
+  assert.equal(shownResult.lastCompaction, "Last compaction: Conversation compacted");
+  assert.equal(shownResult.presentation.kind, "closed");
+  assert.equal(closedStatus(history(null), nothing, now).lastCompaction, "No retained compaction result.");
+  for (const query of [read(null), read(row), read(null, { data: { denied: true } })])
+    assert.equal(closedStatus(query, shownResult.memory, now).lastCompaction, null);
+  assert.equal(status(answer, { memory: status(read(row)).memory }).ready, false);
 });

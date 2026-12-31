@@ -122,3 +122,17 @@ test("any other failure of a report's send reaches the platform as an unhandled 
   assert.deepEqual(JSON.parse(stdout).sort(), ["defect", "invalid", "refused", "thrown"],
     "each failure reaches the platform once, as itself");
 });
+
+test("a refusal for lack of access is neither reported nor, as the report's own answer, a defect", async t => {
+  const denied = Object.assign(new Error("denied"), { requestId: "request", userMessage: "denied", code: "access_denied" });
+  const { sent, send } = recording();
+  createClientReporter(send)("discovery", denied);
+  assert.deepEqual(sent, []);
+  const unhandled = [];
+  const seen = error => { unhandled.push(error); };
+  process.on("unhandledRejection", seen);
+  cleanupScope(t).defer(() => process.off("unhandledRejection", seen));
+  createClientReporter(async () => { throw denied; })("discovery", new Error("a defect"));
+  await drainer()();
+  assert.deepEqual(unhandled, []);
+});

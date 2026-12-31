@@ -40,7 +40,8 @@
     "test:simulation:0.19": "node --no-maglev tests/simulation/run.mjs --paseo 0.19.3",
     "test:simulation:0.20": "node --no-maglev tests/simulation/run.mjs --paseo 0.20.3",
     "test:simulation:0.21": "node --no-maglev tests/simulation/run.mjs --paseo 0.21.6",
-    "test:simulation:0.22": "node --no-maglev tests/simulation/run.mjs --paseo 0.22.4"
+    "test:simulation:0.22": "node --no-maglev tests/simulation/run.mjs --paseo 0.22.4",
+    "test:simulation:0.23": "node --no-maglev tests/simulation/run.mjs --paseo 0.23.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

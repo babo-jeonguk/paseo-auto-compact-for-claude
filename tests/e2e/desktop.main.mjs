@@ -23,6 +23,7 @@ import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { CONTROL_IDS, PILL_TITLE } from '../../client/conversation/controls.ts';
 import { checkPluginReports, installedPlugin, parseOptions, PLUGIN, refusingProxy, revisionOf,
   SOURCE as DEFAULT_SOURCE, stderrOf } from './common.mjs';
+import { profileState, rendererEvidence, sameId, unread, windowState } from './desktop-evidence.mjs';
 import { desktopLog } from './desktop-log.mjs';
 import { awaitDesktopReady, desktopScreen } from './desktop-start.mjs';
 import { checkInstalledRevision } from './revision.mjs';
@@ -56,6 +57,8 @@ const COMPACTION_MS = 2 * MINUTE_MS;
 const RUNTIME_QUERY_MS = MINUTE_MS;
 // The runner's own report fields, filled as the run learns them.
 const extra = { to: TO, source: SOURCE, app: appDir, revisionChecks: {}, appStartupRetries: [], blocked: [], appBlocked: [],
+  // What the window, the profile and the daemon showed at each step, passing or not (`observe`).
+  observations: [],
   model: 'synthetic-loopback; no paid model requests', requests: [] };
 const checks = [];
 const check = (name, fn) => checks.push({ name, run: fn });
@@ -67,6 +70,8 @@ const pidFile = () => join(fixture?.home ?? join(root, 'paseo'), 'paseo.pid');
 const daemonInstance = async () => JSON.parse(await readFile(pidFile(), 'utf8'));
 // How long a question to the OS about one process may take.
 const INSPECT_MS = 10 * SECOND_MS;
+// How long one look at the window, the profile or the daemon may take for the report.
+const OBSERVE_MS = 10 * SECOND_MS;
 // How long the app may take to quit once its window has closed.
 const APP_QUIT_MS = MINUTE_MS;
 // How long the window may take to answer a request over DevTools, and the DevTools connection to close.
@@ -130,6 +135,11 @@ function createDesktop(scope) {
   const stopping = { clock: scope.run.clock, owner: scope.run };
   // The run owns every approval a UI session starts, and keeps their evidence.
   const ui = { owner: scope.run, evidence: scope.run.evidence.approvals };
+  // What each launch's window reports, from the first moment the run holds it;
+  // what came before is in that launch's app log.
+  const renderer = rendererEvidence({ clock });
+  extra.renderer = renderer;
+  let stopListening = () => {};
   // The app that is running, and whether its window closed it by itself.
   let current = null;
   // A slow host reaches the app's startup error while its daemon is still
@@ -153,6 +163,7 @@ function createDesktop(scope) {
   async function closeWindow() {
     const app = current?.app, window = page, connection = browser;
     browser = page = undefined;
+    stopListening();
     if (!app) return true;
     const failures = [];
     let graceful = false;
@@ -178,8 +189,16 @@ function createDesktop(scope) {
       assert(page, 'desktop app window is not open');
       return withUiSession(page, fn, ui);
     },
+    // The window's state now.
+    look: subject => (page ? windowState(page, subject(page)) : 'no window'),
+    launches: () => launches,
+    profile: () => profileState(userData),
     // What the window shows, when there is a window.
-    async screenshot(path) { if (page) await page.screenshot({ path }); },
+    async screenshot(path) {
+      if (!page) return 'no window';
+      await page.screenshot({ path });
+      return 'taken';
+    },
     // Closes the window and says whether the app quit by itself; the
     // fixture's next start launches the app again.
     closeApp: closeWindow,
@@ -209,6 +228,9 @@ function createDesktop(scope) {
             PASEO_ELECTRON_FLAGS: `--proxy-server=http://127.0.0.1:${appProxy.port} --proxy-bypass-list=localhost;127.0.0.1;[::1] --lang=en-US` };
           for (const name of ['DISPLAY', 'XAUTHORITY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'USERNAME', 'COMPUTERNAME', 'SystemDrive'])
             if (process.env[name]) env[name] = process.env[name];
+          // The profile's path is not ASCII, so whether the app gets a UTF-8 locale is kept beside it.
+          await observe(`before launch ${launches + 1}`, { profile: () => profileState(userData),
+            app: () => ({ utf8Locale: /utf-?8/i.test(env.LC_ALL || env.LC_CTYPE || env.LANG || '') }) });
           const log = openSync(logPath.replace(/\.log$/, `-app-${++launches}.log`), 'w');
           try {
             // Playwright's _electron.launch adds --inspect, which the app's CLI passthrough rejects;
@@ -237,6 +259,7 @@ function createDesktop(scope) {
           }, 'desktop app DevTools', DEVTOOLS_MS, { ...waits, retry: running });
           page = await waitFor(() => browser.contexts().flatMap(c => c.pages()).find(p => p.url().startsWith('paseo://')),
             'desktop app window', DEVTOOLS_MS, waits);
+          stopListening = renderer.attach(page, launches);
           signal.throwIfAborted();
           await page.waitForLoadState('domcontentloaded');
           await withUiSession(page, activePage => appReady(activePage, signal), ui);
@@ -273,6 +296,41 @@ const openConversation = async (page) => {
   const skip = page.getByText('Skip setup', { exact: true });
   if (await skip.isVisible()) await skip.click();
   await page.getByTestId(fixture.workspaceRow(state.id)).click({ timeout: UI_MS });
+};
+// One entry of the report: what each of `looks` gives, or the kind of error that
+// kept it from being read. It never fails its caller. The window is asked
+// first: what the daemon then says of itself is no evidence of what the window shows.
+async function observe(step, looks) {
+  const entry = { step, launch: desktop?.launches() ?? 0, at: new Date(clock.wallNow()).toISOString() };
+  extra.observations.push(entry);
+  for (const [name, look] of Object.entries(looks)) {
+    try {
+      entry[name] = await bounded(`desktop observation: ${name}`, async () => look(), { ms: OBSERVE_MS, clock, owner: harness });
+    } catch (error) { entry[name] = unread(error); }
+  }
+  return entry;
+}
+const NO_CONVERSATION = 'no conversation yet';
+// The conversation's part of the window.
+const windowLook = () => (!state.id ? NO_CONVERSATION : desktop.look(page => ({
+  // The row's test ID ends with the workspace's ID.
+  workspaceId: fixture.workspaceRow(state.id).split(':').at(-1),
+  serverId: fixture.client.getLastServerInfoMessage().serverId, pluginId: PLUGIN,
+  controls: { workspaceRow: page.getByTestId(fixture.workspaceRow(state.id)), pill: pill(page),
+    boundary: page.getByText('Context manually compacted', { exact: true }),
+    approvalSheet: page.getByTestId('plugin-execution-approval-allow'), pluginBlocked: page.getByTestId('plugin-blocked-state') },
+})));
+const daemonLooks = {
+  async plugin() {
+    const info = await installedPlugin(fixture);
+    return { status: info.status, sameRevision: sameId(revisionOf(info), extra.revision) };
+  },
+  async conversation() {
+    if (!state.id) return NO_CONVERSATION;
+    const { status, latestOperation } = await fixture.row(state.id);
+    return { status, operation: latestOperation?.state ?? null, sameOperation: sameId(latestOperation?.id, state.operation?.id) };
+  },
+  async requests() { return model.count; },
 };
 // The running daemon's plugin log, as Paseo holds it.
 const liveLog = () => fixture.client.getPluginLogs(PLUGIN);
@@ -329,12 +387,14 @@ check('confirmed Compact now in the desktop window compacts once in the same ses
     { sessionId: state.sessionId, requestsBefore: requests, requestsNow: model.count });
 }));
 const lastResultVisible = async (page, name) => {
+  await observe(`${name}: before the conversation`, { window: windowLook });
   await openConversation(page);
   await page.getByText('Context manually compacted', { exact: true }).waitFor({ timeout: UI_MS });
   await pill(page).click({ timeout: UI_MS });
   await page.getByText(/^Last compaction:/).waitFor({ timeout: UI_MS });
   const body = await page.locator('body').innerText();
   assert.doesNotMatch(body, /Request status unconfirmed|compaction failed/i);
+  await observe(`${name}: last result shown`, { window: windowLook });
   await shot(page, name);
 };
 check('the desktop window shows the last compaction after reload', () => desktop.run(async (page) => {
@@ -347,6 +407,7 @@ check('closing the window quits the app and its daemon; reopening restores the l
     assert(await desktop.closeApp(), 'the app quits when its window closes');
     // Default desktop setting: a desktop-managed daemon stops with the app (keepRunningAfterQuit off).
     await waitFor(() => !alive(before.pid), 'desktop daemon stopping with the app', APP_QUIT_MS, fixture.waits);
+    await observe('app closed', { profile: desktop.profile });
     await fixture.restart({ onStopped: seal });
   });
   const after = await daemonInstance();
@@ -405,6 +466,9 @@ await runChecks({
     return {};
   },
   checks,
-  // What the window showed when a check failed.
-  diagnose: () => desktop.screenshot(join(reportDir, 'failure.png')),
+  // What the window showed when a check failed, then what the profile and the daemon say.
+  async diagnose() {
+    await observe('failure', { window: windowLook, screenshot: () => desktop.screenshot(join(reportDir, 'failure.png')),
+      profile: desktop.profile, ...daemonLooks });
+  },
 });

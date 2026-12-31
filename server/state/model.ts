@@ -1,8 +1,10 @@
 import { join } from "node:path";
 import { z } from "zod";
-import { BLOCKED_REASONS, CompactOperationSchema, operationRowStatus, StatusSchema, type Blocked, type CompactOperation,
+import { BLOCKED_REASONS, CompactOperationSchema, StatusSchema, type Blocked, type ConversationAccess,
   type CompactReason, type CompactTarget, type Row } from "../../shared/rpc";
 import { observationEndBy, type Pending } from "../runtime/deadline";
+import type { AccountDenied } from "../runtime/report";
+import { identityFields } from "./operation-identity";
 
 export type Status = Row["status"];
 export type CacheWindow = NonNullable<Row["cache"]>;
@@ -113,11 +115,17 @@ export interface ExecutionContext {
   // send deadline has passed, or `abandoned` was aborted before the
   // transaction ran.
   // Resolves with the observation deadline of the record it marked.
-  dispatch(evidence: AttemptEvidence, abandoned: AbortSignal): Promise<number>;
+  dispatch(evidence: AttemptEvidence, abandoned: AbortSignal, admitUntil: number): Promise<number>;
   checkpoint(evidence: AttemptEvidence): Promise<void>;
   // Whether the worker that started the attempt still holds it at `at`, the
   // time of the gate that asks, so one gate decides on one time.
   current(at: number): boolean;
+  // Elapsed end of the sender's authority. Observation outlasts it.
+  sendUntil(): number;
+  // Told once the send has answered, or the wait on it has ended; `refused` is
+  // Paseo's refusal of the sender. Paseo can refuse the answer to a send it
+  // made, so the attempt goes on observing all the same.
+  submitted(refused?: AccountDenied): void;
   // The owners of the attempt's late and cleanup faults: the worker run that
   // started the attempt. `fault` takes a fault the attempt's work meets after
   // a wait on it ended, which can explain why the attempt failed;
@@ -130,7 +138,7 @@ export interface ExecutionContext {
 export type CompactOutcome = { status: "completed" | "failed" | "unknown"; reason: CompactReason; detail: string };
 // One source of recovery evidence, read within the operation worker's shared
 // inspection window. The worker owns read faults. An unavailable source is null.
-export type InspectionRead = <T>(work: () => Promise<T>) => Promise<T | null>;
+export type InspectionRead = <T>(work: () => Pending<T>) => Promise<T | null>;
 // A condition that makes sending wrong, not a fault: the attempt ends without
 // retry. Any other error before the dispatch marker is a fault, retried until
 // the send deadline. The worker alone makes this distinction.
@@ -139,7 +147,7 @@ export type InspectionRead = <T>(work: () => Promise<T>) => Promise<T | null>;
 // reason is its code (refusalReason).
 export const REFUSAL_CODES = [...BLOCKED_REASONS, "compaction_running", "session_unavailable", "session_unidentified",
   "session_busy", "session_ineligible", "session_changed", "reservation_cancelled", "observer_unavailable",
-  "observer_other_session", "observer_not_set_up"] as const;
+  "observer_other_session", "observer_not_set_up", "access_denied"] as const;
 export type RefusalCode = typeof REFUSAL_CODES[number];
 // The public reason a refusal gives (Compact now's blocked reason, a finished
 // operation's result reason): the one translation of the refusal vocabulary.
@@ -153,6 +161,7 @@ export function refusalReason(code: RefusalCode): CompactReason {
     case "session_unavailable":
     case "session_unidentified":
     case "session_ineligible":
+    case "access_denied":
       return "conversation_unavailable";
     case "session_changed":
       return "conversation_changed";
@@ -259,8 +268,7 @@ export const unchanged = (expected: { revision: string | null; target: CompactTa
   expected.revision === agent.revision && expected.target.sessionId === agent.sessionId &&
   expected.target.activityKey === (agent.activityKey ?? null);
 export const StoredOperationSchema = CompactOperationSchema.extend({
-  // Canonical caller input; null identifies legacy records with no request token contract.
-  inputFingerprint: z.string().nullable(),
+  ...identityFields,
   // The dispatch marker must be written by this time (see server/runtime/deadline.ts).
   sendBy: z.number().optional(),
   deliveryExpiresAt: z.number().optional(),
@@ -281,19 +289,6 @@ export const deadlineOf = (operation: Pick<StoredOperation, "sendBy" | "evidence
   operation.evidence?.dispatchStartedAt !== undefined
     ? observationEndBy(operation.evidence.dispatchStartedAt)
     : sendByOf(operation);
-// What the operation RPC returns of a stored operation: the fields kept only
-// for the worker are left out.
-export function publicOperation(operation: StoredOperation): CompactOperation {
-  const { id, agentId, revision, target, kind, state, createdAt, updatedAt, result } = operation;
-  return { id, agentId, revision, target, kind, state, createdAt, updatedAt, result };
-}
-// The answer a repeated request gets for work already accepted.
-export function existingResult(operation: StoredOperation) {
-  return {
-    status: operationRowStatus(operation), detail: operation.result?.message ?? "Compaction requested",
-    operationId: operation.id, operation: publicOperation(operation), code: "existing" as const,
-  };
-}
 // Version 1 with additive fields: v1.0.2 drops what it does not know and keeps
 // working. Bump the version only for a change older readers would misread.
 export interface State {
@@ -314,22 +309,66 @@ export interface DispatchGuard {
   expiresAt: number;
   allowed(): Promise<boolean>;
 }
-// `compact` and `automatic` return an outcome only once the dispatch marker is
-// written. Before it they throw: a Refusal when a reading shows sending would be
-// wrong, anything else when it could not be checked.
-export interface Gateway {
+// The conversation reads, on whichever connection they were made for.
+export interface Conversations {
   // Pages the host's agent listing and hands each listed agent's observation to
-  // `observe` synchronously, as soon as that observation starts. Each
+  // `observe` synchronously, to start it within its own time limit. Each
   // observation names the part it is reading. Resolves once every page is
   // read; rejects if the config read or a listing page fails. Each observation
   // settles on its own, so one slow or failing read does not hide the others.
-  list(observe: (agentId: string, observation: Pending<Observation>) => void): Promise<void>;
+  // Once the wait on the listing is over, no page is asked for and no
+  // observation starts.
+  list(observe: (agentId: string, start: () => Pending<Observation>) => void): Pending<void>;
   refresh(agentId: string): Pending<Observation | null>;
+}
+// What one attempt of a request has read beside Paseo's answer. A later answer
+// within the attempt is observed with the same reads, and only what they lack is
+// read then.
+export interface Gathered {
+  providers?: Promise<Record<string, unknown>>;
+  reading?: Promise<ObserverReading>;
+  queued?: Promise<boolean>;
+}
+// The conversation as Paseo answered it once.
+export interface Reached {
+  // Whether Paseo has ended its session, whatever else is true of it: nothing
+  // may be changed or compacted there.
+  readonly closed: boolean;
+  // Its observation from this answer; the conversation is not asked for again.
+  observe(gathered: Gathered): Pending<Observation>;
+  // Whether it is a closed conversation the plugin shows, and so may tell the
+  // history of.
+  shown(gathered: Gathered): Pending<boolean>;
+}
+// What the account behind a request may do. Absent where every request has the
+// plugin's one connection, which says nothing about an account.
+export interface Authority extends ConversationAccess {
+  // Independent reads to confirm that the account can reach this conversation and,
+  // for `write`, still lets it write. The first gives the conversation it reached.
+  checks(agentId: string, need: "read" | "write"): readonly (() => Pending<Reached | void>)[];
+}
+// What a request does on the connection of the account that made it, valid only
+// until the request is answered. Manual work is sent through nothing else, so
+// it cannot outlive its caller's authority. `compact`, like `automatic` below,
+// returns an outcome only once the dispatch marker is written. Before it they
+// throw: a Refusal when a reading shows sending would be wrong, anything else
+// when it could not be checked.
+export interface CallerGateway extends Conversations {
+  // The conversation with exactly this ID as Paseo answers now, before anything
+  // else is read of it; null when there is none.
+  reach(agentId: string): Pending<Reached | null>;
+  readonly authority?: Authority;
+  // The providers that run Claude. Each call it takes is waited on through
+  // `read`, so one that never answers does not hide how the other failed.
+  providers(read: <T>(call: () => Pending<T>) => Promise<T>): Promise<{ id: string; label: string }[]>;
   compact(
     agentId: string,
     expected: Observation | undefined,
     execution: ExecutionContext
   ): Promise<CompactOutcome>;
+}
+// The plugin's own connection: observation, automatic work and recovery.
+export interface Gateway extends Conversations {
   /** Automatic dispatch observes native activity; TTL may use the disclosed default. */
   readiness?: (expected: Observation, dueAt?: number) => Blocked | null;
   automatic: (

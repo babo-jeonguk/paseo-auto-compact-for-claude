@@ -1,0 +1,305 @@
+{
+  "version": 1,
+  "disabled": [],
+  "jobs": [
+    {
+      "agentId": "done",
+      "revision": "2026-12-29T00:00:00.000Z",
+      "endedAt": 1799999400000,
+      "status": "completed",
+      "detail": "Compaction completed in the same Claude session",
+      "operationId": "11111111-0000-4000-8000-000000000001",
+      "activityKey": "launch:generation:1",
+      "sessionId": "native-done",
+      "attemptedAt": 1799999400000
+    },
+    {
+      "agentId": "sent",
+      "revision": "2026-12-29T00:00:00.000Z",
+      "endedAt": 1799999960000,
+      "status": "running",
+      "detail": "Compaction requested; waiting for completed compaction boundary",
+      "operationId": "11111111-0000-4000-8000-000000000002",
+      "activityKey": "launch:generation:1",
+      "sessionId": "native-sent",
+      "attemptedAt": 1799999960000
+    },
+    {
+      "agentId": "waiting",
+      "revision": "2026-12-29T00:00:00.000Z",
+      "endedAt": 1799999999000,
+      "status": "running",
+      "detail": "Compaction requested; waiting for completed compaction boundary",
+      "operationId": "11111111-0000-4000-8000-000000000003",
+      "activityKey": "launch:generation:1",
+      "sessionId": "native-waiting"
+    },
+    {
+      "agentId": "unsent",
+      "revision": "2026-12-29T00:00:00.000Z",
+      "endedAt": 1799999940000,
+      "status": "failed",
+      "detail": "The conversation is busy",
+      "operationId": "11111111-0000-4000-8000-000000000004",
+      "activityKey": "launch:generation:1",
+      "sessionId": "native-unsent"
+    },
+    {
+      "agentId": "twin",
+      "revision": "2026-12-29T00:00:00.000Z",
+      "endedAt": 1799999400000,
+      "status": "completed",
+      "detail": "Compaction completed in the same Claude session",
+      "operationId": "11111111-0000-4000-8000-000000000005",
+      "activityKey": "launch:generation:1",
+      "sessionId": "native-twin",
+      "attemptedAt": 1799999400000
+    },
+    {
+      "agentId": "direct",
+      "revision": "2026-12-29T00:00:00.000Z",
+      "endedAt": 1799999400000,
+      "status": "completed",
+      "detail": "Compaction completed in the same Claude session",
+      "operationId": "dddddddd-0000-4000-8000-000000000006",
+      "activityKey": "launch:generation:1",
+      "sessionId": "native-direct",
+      "attemptedAt": 1799999400000
+    },
+    {
+      "agentId": "clash",
+      "revision": "2026-12-29T00:00:00.000Z",
+      "endedAt": 1799999400000,
+      "status": "completed",
+      "detail": "Compaction completed in the same Claude session",
+      "operationId": "11111111-0000-4000-8000-000000000007",
+      "activityKey": "launch:generation:1",
+      "sessionId": "native-clash",
+      "attemptedAt": 1799999400000
+    }
+  ],
+  "operations": [
+    {
+      "id": "11111111-0000-4000-8000-000000000001",
+      "agentId": "done",
+      "revision": "2026-12-29T00:00:00.000Z",
+      "target": {
+        "sessionId": "native-done",
+        "activityKey": "launch:generation:1"
+      },
+      "kind": "manual",
+      "state": "succeeded",
+      "createdAt": 1799999400000,
+      "updatedAt": 1799999420000,
+      "result": {
+        "code": "completed",
+        "message": "Compaction completed in the same Claude session",
+        "reason": "completed"
+      },
+      "inputFingerprint": "a317018c056d70a44a4f1527f0392061b26bf7236f94a7bfc308aa82eb2f7281",
+      "requestId": "aaaaaaaa-0000-4000-8000-000000000001",
+      "sendBy": 1799999410000,
+      "reservationEndedAt": 1799999400000,
+      "attempt": 1,
+      "evidence": {
+        "native": {
+          "id": "11111111-0000-4000-8000-000000000001",
+          "launchId": "launch",
+          "generation": "generation",
+          "sessionId": "native-done",
+          "revision": 1,
+          "preparation": "preparation-done"
+        },
+        "boundary": true,
+        "invalidated": false,
+        "dispatchStartedAt": 1799999401000,
+        "turnId": "turn-done"
+      }
+    },
+    {
+      "id": "11111111-0000-4000-8000-000000000002",
+      "agentId": "sent",
+      "revision": "2026-12-29T00:00:00.000Z",
+      "target": {
+        "sessionId": "native-sent",
+        "activityKey": "launch:generation:1"
+      },
+      "kind": "manual",
+      "state": "observing",
+      "createdAt": 1799999960000,
+      "updatedAt": 1799999961000,
+      "result": null,
+      "inputFingerprint": "e28b9cf9be2912118b59647c35408c03075153019f768b8c8cce9b231e45da5a",
+      "requestId": "aaaaaaaa-0000-4000-8000-000000000002",
+      "sendBy": 1799999970000,
+      "reservationEndedAt": 1799999960000,
+      "attempt": 1,
+      "owner": "cccccccc-0000-4000-8000-000000000002",
+      "evidence": {
+        "native": {
+          "id": "11111111-0000-4000-8000-000000000002",
+          "launchId": "launch",
+          "generation": "generation",
+          "sessionId": "native-sent",
+          "revision": 1,
+          "preparation": "preparation-sent"
+        },
+        "boundary": false,
+        "invalidated": false,
+        "dispatchStartedAt": 1799999961000
+      }
+    },
+    {
+      "id": "11111111-0000-4000-8000-000000000003",
+      "agentId": "waiting",
+      "revision": "2026-12-29T00:00:00.000Z",
+      "target": {
+        "sessionId": "native-waiting",
+        "activityKey": "launch:generation:1"
+      },
+      "kind": "manual",
+      "state": "requested",
+      "createdAt": 1799999999000,
+      "updatedAt": 1799999999000,
+      "result": null,
+      "inputFingerprint": "344923ae920f617990a8535d0208fbf31e5df82a59e0e654548fda3bc0ea9ee1",
+      "requestId": "aaaaaaaa-0000-4000-8000-000000000003",
+      "sendBy": 1800000009000,
+      "reservationEndedAt": 1799999999000,
+      "attempt": 0
+    },
+    {
+      "id": "11111111-0000-4000-8000-000000000004",
+      "agentId": "unsent",
+      "revision": "2026-12-29T00:00:00.000Z",
+      "target": {
+        "sessionId": "native-unsent",
+        "activityKey": "launch:generation:1"
+      },
+      "kind": "manual",
+      "state": "failed",
+      "createdAt": 1799999940000,
+      "updatedAt": 1799999945000,
+      "result": {
+        "code": "failed_before_dispatch",
+        "message": "The conversation is busy",
+        "reason": "conversation_busy"
+      },
+      "inputFingerprint": "0f2f09283fc5e1726b18b0e931e43aa054629dca82e4b34829ddd735511d6719",
+      "requestId": "aaaaaaaa-0000-4000-8000-000000000004",
+      "sendBy": 1799999950000,
+      "reservationEndedAt": 1799999940000,
+      "attempt": 1
+    },
+    {
+      "id": "11111111-0000-4000-8000-000000000005",
+      "agentId": "twin",
+      "revision": "2026-12-29T00:00:00.000Z",
+      "target": {
+        "sessionId": "native-twin",
+        "activityKey": "launch:generation:1"
+      },
+      "kind": "manual",
+      "state": "succeeded",
+      "createdAt": 1799999400000,
+      "updatedAt": 1799999420000,
+      "result": {
+        "code": "completed",
+        "message": "Compaction completed in the same Claude session",
+        "reason": "completed"
+      },
+      "inputFingerprint": "2d763a85b8b1fe69603a6ab8dc36178a4b7fa1a7db091185dc31bd93e1aa0f36",
+      "requestId": "aaaaaaaa-0000-4000-8000-000000000001",
+      "sendBy": 1799999410000,
+      "reservationEndedAt": 1799999400000,
+      "attempt": 1,
+      "evidence": {
+        "native": {
+          "id": "11111111-0000-4000-8000-000000000005",
+          "launchId": "launch",
+          "generation": "generation",
+          "sessionId": "native-twin",
+          "revision": 1,
+          "preparation": "preparation-twin"
+        },
+        "boundary": true,
+        "invalidated": false,
+        "dispatchStartedAt": 1799999401000,
+        "turnId": "turn-twin"
+      }
+    },
+    {
+      "id": "dddddddd-0000-4000-8000-000000000006",
+      "agentId": "direct",
+      "revision": "2026-12-29T00:00:00.000Z",
+      "target": {
+        "sessionId": "native-direct",
+        "activityKey": "launch:generation:1"
+      },
+      "kind": "manual",
+      "state": "succeeded",
+      "createdAt": 1799999400000,
+      "updatedAt": 1799999420000,
+      "result": {
+        "code": "completed",
+        "message": "Compaction completed in the same Claude session",
+        "reason": "completed"
+      },
+      "inputFingerprint": "4e6d06bdb8d20fbe74f69246871d9ee0968ce1c779302354b386199047e9a403",
+      "sendBy": 1799999410000,
+      "reservationEndedAt": 1799999400000,
+      "attempt": 1,
+      "evidence": {
+        "native": {
+          "id": "dddddddd-0000-4000-8000-000000000006",
+          "launchId": "launch",
+          "generation": "generation",
+          "sessionId": "native-direct",
+          "revision": 1,
+          "preparation": "preparation-direct"
+        },
+        "boundary": true,
+        "invalidated": false,
+        "dispatchStartedAt": 1799999401000,
+        "turnId": "turn-direct"
+      }
+    },
+    {
+      "id": "11111111-0000-4000-8000-000000000007",
+      "agentId": "clash",
+      "revision": "2026-12-29T00:00:00.000Z",
+      "target": {
+        "sessionId": "native-clash",
+        "activityKey": "launch:generation:1"
+      },
+      "kind": "manual",
+      "state": "succeeded",
+      "createdAt": 1799999400000,
+      "updatedAt": 1799999420000,
+      "result": {
+        "code": "completed",
+        "message": "Compaction completed in the same Claude session",
+        "reason": "completed"
+      },
+      "inputFingerprint": "67fd56d8b2afce7b70cd46d17581c344ff197b8c507dcdad21eb695cbc3d4dd2",
+      "requestId": "dddddddd-0000-4000-8000-000000000006",
+      "sendBy": 1799999410000,
+      "reservationEndedAt": 1799999400000,
+      "attempt": 1,
+      "evidence": {
+        "native": {
+          "id": "11111111-0000-4000-8000-000000000007",
+          "launchId": "launch",
+          "generation": "generation",
+          "sessionId": "native-clash",
+          "revision": 1,
+          "preparation": "preparation-clash"
+        },
+        "boundary": true,
+        "invalidated": false,
+        "dispatchStartedAt": 1799999401000,
+        "turnId": "turn-clash"
+      }
+    }
+  ]
+}

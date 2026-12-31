@@ -112,12 +112,19 @@ export function createOperationTransitions(now: () => number) {
     delete operation.owner;
   }
   return {
-    claim(state: State, id: string, remembered: Ending | undefined): Claim {
+    // `sendable` says whether this worker holds what the record's kind sends
+    // through. Unsent work it cannot send ends here, whatever its retry time.
+    claim(state: State, id: string, remembered: Ending | undefined, sendable: (record: StoredOperation) => boolean): Claim {
       const current = state.operations.find(entry => entry.id === id);
       if (!current) return { kind: "none" };
       if (!operationPending(current))
         return remembered === undefined ? { kind: "none" } : { kind: "finish", ending: remembered };
       const at = now();
+      if (remembered === undefined && current.evidence?.dispatchStartedAt === undefined && !sendable(current)) {
+        current.owner = owner;
+        current.updatedAt = at;
+        return { kind: "finish", ending: "expired" };
+      }
       // A snapshot read before a fault must not skip the wait that fault wrote.
       if (pendingRetryAt(current, remembered !== undefined, at) !== null) return { kind: "none" };
       // Startup recovery clears owners, so a claim only ever replaces an earlier
@@ -161,12 +168,12 @@ export function createOperationTransitions(now: () => number) {
       // recovery and reconciliation also use.
       return deadlineOf(current);
     },
-    afterFault(state: State, id: string, refusal: Refusal | undefined): FailureDecision {
+    afterFault(state: State, id: string, refusal: Refusal | undefined, sendable: (record: StoredOperation) => boolean): FailureDecision {
       const current = state.operations.find(entry => entry.id === id);
       if (!held(current) || current.evidence?.dispatchStartedAt !== undefined) return { kind: "not-classified" };
       if (refusal) return { kind: "refused", refusal };
       const at = now();
-      if (expiredUnsent(current, at)) return { kind: "expired" };
+      if (!sendable(current) || expiredUnsent(current, at)) return { kind: "expired" };
       // Never wait past the send deadline. Once this is saved, the wake-up
       // is armed for what is left until the saved time, at once if it has
       // passed, and the periodic pass checks the saved time again.

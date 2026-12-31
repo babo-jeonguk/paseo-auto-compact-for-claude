@@ -30,7 +30,7 @@ export function agentDirectory(scope, { holdInitialConfig = false, afterStreamRe
   const configs = [];
   const connections = [];
   let holdRelease = false;
-  let providers = {};
+  let providers = {}, configRefused = false;
 
   const client = new DaemonClient({
     url: "ws://127.0.0.1:6767/ws", clientId: "agent-directory-test",
@@ -64,7 +64,9 @@ export function agentDirectory(scope, { holdInitialConfig = false, afterStreamRe
           }
           const message = outbound.message;
           if (message?.type === "get_daemon_config_request") {
-            const finish = () => emit("get_daemon_config_response", {
+            const finish = () => configRefused ? emit("rpc_error", {
+              requestId: message.requestId, requestType: message.type, code: "access_denied", error: "Not allowed",
+            }) : emit("get_daemon_config_response", {
               requestId: message.requestId, config: { mcp: { injectIntoAgents: false }, providers },
             });
             configs.push(finish);
@@ -128,6 +130,8 @@ export function agentDirectory(scope, { holdInitialConfig = false, afterStreamRe
     close: () => client.close(),
     sdkFailed: () => signal.until(() => sdkErrors.length > 0),
     setProviders: next => { providers = next; },
+    // Paseo refuses the configuration to an account that may only read conversations.
+    refuseConfig: (refused = true) => { configRefused = refused; },
     async initialConfig() {
       await signal.until(() => configs.length > 0);
       return present(configs[0], "initial config request");

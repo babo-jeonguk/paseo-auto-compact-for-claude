@@ -15,17 +15,17 @@ import {
 } from "@tanstack/react-query";
 import { operationRowStatus, operationPending, compactRpc, operationRpc, sessionRpc, skipRpc, toggleRpc, undoSkipRpc } from "../../shared/rpc";
 import { compactSettings } from "../../shared/settings";
-import { hostDisconnected } from "../../shared/host";
 import { tokenLabel } from "../common/format";
+import { isDenied, readOrDenied, type Denied } from "../common/access";
 import { operationKey, sessionKey } from "../sync/query-keys";
-import { commandFailureText, commandNotice, compactCompletionNotice, compactOutcomeNotice,
-  compactReasonText, compactReplyOutcome, controlsModel, conversationStatus,
-  type StatusMemory } from "./session-state";
+import { closedStatus, commandFailureText, controlsModel, conversationStatus, type SessionStatus, type StatusMemory } from "./session-state";
 import { compactSubmissions } from "./compact-submission";
+import { hostCall, refused } from "./command-callbacks";
+import type { ControlsRegistration } from "./controls-registration";
 import { sessionFailures, sessionPollDelay } from "../common/cadence";
-import { createOperationLookup } from "./operation-lookup";
+import { createOperationLookup, readFollowed } from "./operation-lookup";
 import { sharedClock } from "../common/clock";
-import { useStateChanges } from "../sync/state-events";
+import { useConversationChanges } from "../sync/state-events";
 import { useClockRender, useSurfaceActive } from "../common/surface";
 import { Toggle } from "./toggle";
 import { bindAgentStatus } from "../sync/agent-status";
@@ -33,40 +33,23 @@ import type { AgentChanges } from "../sync/discovery";
 import { useReport } from "../common/report";
 import { CONTROL_IDS } from "./controls";
 
-// The host's own rejection of an RPC call, kept as its cause so the one error
-// path can tell it from this client's own failure and report what the host said.
-class HostRejection extends Error {
-  override readonly name = "HostRejection";
-  constructor(cause: unknown) {
-    super("The host rejected the call", { cause });
-  }
-}
+type ConversationView = { hostId: string; agentId: string; subscribe: AgentChanges; registration: ControlsRegistration };
 
-// Only the host's call is inside this: its rejection becomes a HostRejection,
-// while anything else that fails in the mutation stays this client's own.
-async function hostCall<T>(call: () => Promise<T>): Promise<T> {
-  try {
-    return await call();
-  } catch (error) {
-    throw new HostRejection(error);
-  }
-}
-
-export function useConversation(hostId: string, agentId: string, subscribe: AgentChanges) {
+function useStatusQuery({ hostId, agentId, subscribe, registration }: ConversationView) {
   const read = useRpc(sessionRpc);
-  const settings = useSettings(compactSettings);
   const queryClient = useQueryClient();
   const report = useReport();
-  const key = useMemo(() => sessionKey(hostId, agentId), [hostId, agentId]);
+  const key = useMemo(() => registration.statusKey(hostId, agentId), [registration, hostId, agentId]);
   const active = useSurfaceActive();
-  const failures = useMemo(() => sessionFailures(key.join(":")), [key]);
-  useStateChanges({ hostId, agentId });
+  const failures = useMemo(() => sessionFailures(sessionKey(hostId, agentId).join(":")), [hostId, agentId]);
+  useConversationChanges({ hostId, agentId });
   const query = useQuery({
     queryKey: key,
     queryFn: async () => {
       try {
-        const result = await read({ agentId });
-        failures.record("success");
+        const result = await readOrDenied(() => read({ agentId }));
+        // A refused read is repeated no more often than a failed one.
+        failures.record(isDenied(result) ? "failure" : "success");
         return result;
       } catch (error) {
         failures.record("failure");
@@ -76,7 +59,6 @@ export function useConversation(hostId: string, agentId: string, subscribe: Agen
     refetchInterval: () => sessionPollDelay({ active, failures: failures.count() }),
     retry: false,
   });
-  const mutations = useIsMutating({ mutationKey: key });
   const previousActive = useRef(active);
   const memory = useRef<StatusMemory>({ previous: null, pendingSince: null });
   useEffect(() => {
@@ -96,11 +78,60 @@ export function useConversation(hostId: string, agentId: string, subscribe: Agen
     () => bindAgentStatus(subscribe, queryClient, { hostId, agentId }, report),
     [subscribe, agentId, hostId, queryClient, report]
   );
+  return { key, query, active, failures, memory, now };
+}
+
+// A closed conversation: its history, and nothing that could change it.
+export function useClosedConversation(view: ConversationView) {
+  const { query, memory, now } = useStatusQuery(view);
+  const status = closedStatus(query, memory.current, now);
+  memory.current = status.memory;
+  useClockRender(at => status.nextAt(at, memory.current));
+  return { query, presentation: status.presentation, description: status.description, loading: status.loading,
+    lastCompaction: status.lastCompaction };
+}
+
+export function useConversation(view: ConversationView) {
+  const { key, query, active, failures, memory, now } = useStatusQuery(view);
+  const settings = useSettings(compactSettings);
+  const mutations = useIsMutating({ mutationKey: key });
   const status = conversationStatus(query, settings, mutations > 0, memory.current, now);
   memory.current = status.memory;
   useClockRender(at => status.nextAt(at, memory.current));
-  return { row: status.row, query, settings, ready: status.ready, presentation: status.presentation,
+  return { key, failures, row: status.row, query, settings, ready: status.ready, denied: status.denied, access: status.access, presentation: status.presentation,
     description: status.description, loading: status.loading, mutations, now, active };
+}
+
+export function ConversationHistory({ agentId, host, theme, layout, subscribe, registration }:
+  PluginButtonContentProps & Omit<ConversationView, "hostId">) {
+  const { query, presentation, description, loading, lastCompaction } =
+    useClosedConversation({ hostId: host.id, agentId, subscribe, registration });
+  const report = useReport();
+  const { colors } = theme;
+  const textStyle = { color: colors.foreground, fontSize: 14 };
+  const mutedStyle = { color: colors.foregroundMuted, fontSize: 13, lineHeight: 19 };
+  return (
+    <ScrollView testID={`compact-conversation-${agentId}`} style={{ flexGrow: 1, flexShrink: 1, minHeight: 0, width: "100%", maxWidth: 360 }}
+      contentContainerStyle={{ padding: 16, gap: 16 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+        <View style={{ flex: 1, gap: 4 }}>
+          <Text testID={CONTROL_IDS.header} style={{ ...textStyle, fontSize: layout.compact ? 14 : 16, fontWeight: "600" }} accessibilityRole="header">{presentation?.label ?? "Auto Compact"}</Text>
+          <Text style={mutedStyle}>{description}</Text>
+        </View>
+        {loading ? <ActivityIndicator size="small" color={colors.foregroundMuted} /> : null}
+      </View>
+      {lastCompaction ? <Text style={mutedStyle}>{lastCompaction}</Text> : null}
+      {presentation?.kind === "check" ? <Pressable accessibilityRole="button" accessibilityLabel="Refresh status"
+        disabled={query.isFetching}
+        onPress={() => {
+          query.refetch().catch((error: unknown) => {
+            report("conversation history", error);
+          });
+        }}>
+        <Text style={textStyle}>Refresh status</Text>
+      </Pressable> : null}
+    </ScrollView>
+  );
 }
 
 export function ConversationControls({
@@ -109,39 +140,47 @@ export function ConversationControls({
   theme,
   layout,
   subscribe,
+  registration,
   onSettings,
-}: PluginButtonContentProps & { agentId: string; subscribe: AgentChanges; onSettings(): void }) {
-  const state = useConversation(host.id, agentId, subscribe);
-  const { row, query, settings, ready, presentation } = state;
+}: PluginButtonContentProps & Omit<ConversationView, "hostId"> & { onSettings(): void }) {
+  const state = useConversation({ hostId: host.id, agentId, subscribe, registration });
+  const { key, failures, row, query, settings, ready, presentation, access } = state;
+  // What the account may do is unknown until the first status answer: its
+  // controls show, disabled.
+  const mayWrite = access?.write !== false;
   const queryClient = useQueryClient();
   const toast = useToast();
   const report = useReport();
   const toggle = useRpc(toggleRpc), skip = useRpc(skipRpc), compact = useRpc(compactRpc);
   const undoSkip = useRpc(undoSkipRpc);
   const readOperation = useRpc(operationRpc);
-  const key = useMemo(() => sessionKey(host.id, agentId), [host.id, agentId]);
   const [confirmRevision, setConfirmRevision] = useState<string | null>(null);
   const [compactOperationId, setCompactOperationId] = useState<string | null>(
-    () => compactSubmissions.get(host.id, agentId)?.operationId ?? null);
+    () => compactSubmissions.ownedBy(registration.id, host.id, agentId));
+  const callbacks = useMemo(() => registration.commands({
+    queryClient, hostId: host.id, agentId, toast, report, setConfirmRevision, setCompactOperationId,
+  }), [registration, queryClient, host.id, agentId, toast, report]);
   const [lookups] = useState(createOperationLookup);
   const lookup = lookups.follow(compactOperationId, row?.activeOperation, state.now);
   const trackedId = lookup.id;
+  const readTracked = async () => trackedId === null ? { operation: null }
+    : readFollowed(queryClient, key, () => readOperation({ operationId: trackedId, agentId }));
   const operationQuery = useQuery({
-    queryKey: operationKey(host.id, agentId, trackedId),
-    queryFn: async () => trackedId === null ? { operation: null } : readOperation({ operationId: trackedId }),
+    queryKey: operationKey(host.id, agentId, trackedId, registration.id),
+    queryFn: readTracked,
     enabled: trackedId !== null,
     refetchInterval: query => lookup.pollDelay(query.state.data?.operation, state.active,
-      sessionFailures(key.join(":")).count(), sharedClock.now()),
+      failures.count(), sharedClock.now()),
     retry: false,
   });
   const tracked = operationQuery.data?.operation;
-  const operation = tracked ?? row?.activeOperation ?? row?.latestOperation;
+  const operation = state.denied ? undefined : tracked ?? row?.activeOperation ?? row?.latestOperation;
   const endedOperationId = tracked && !operationPending(tracked) ? tracked.id : null;
   const lookupExpired = lookup.timing(tracked, state.now).expired;
   useClockRender(at => lookup.timing(operationQuery.data?.operation, at).nextAt);
   useEffect(() => {
-    setCompactOperationId(compactSubmissions.get(host.id, agentId)?.operationId ?? null);
-  }, [host.id, agentId]);
+    setCompactOperationId(compactSubmissions.ownedBy(registration.id, host.id, agentId));
+  }, [host.id, agentId, registration]);
   useEffect(() => setConfirmRevision(null), [row?.revision]);
   useEffect(() => {
     if (endedOperationId === null) return;
@@ -165,54 +204,29 @@ export function ConversationControls({
     ) => {
       // Prevent a pre-mutation poll from overwriting the acknowledged result.
       await queryClient.cancelQueries({ queryKey: key });
+      const started = queryClient.getQueryData<SessionStatus | Denied>(key);
       if (input.kind === "toggle") {
         const result = await hostCall(() => toggle({ agentId, enabled: input.enabled }));
-        return { kind: input.kind, result } as const;
+        return { kind: input.kind, result, started } as const;
       }
       if (input.kind === "skip") {
         const result = await hostCall(() => skip({ agentId, revision: input.revision }));
-        return { kind: input.kind, result } as const;
+        return { kind: input.kind, result, started } as const;
       }
       if (input.kind === "undo-skip") {
         const result = await hostCall(() => undoSkip({ agentId, revision: input.revision, skipId: input.skipId }));
-        return { kind: input.kind, result } as const;
+        return { kind: input.kind, result, started } as const;
       }
       const submission = compactSubmissions.prepare(host.id, {
         agentId, revision: input.revision, target: row?.target,
-      });
+      }, registration.id);
       setCompactOperationId(submission.operationId);
       const result = await hostCall(() => compact(submission));
       compactSubmissions.acknowledge(host.id, agentId, submission.operationId);
       return { kind: input.kind, ...result } as const;
     },
-    onSuccess: (result) => {
-      if (result.kind === "compact") {
-        setConfirmRevision(null);
-        const outcome = compactReplyOutcome(result);
-        if (outcome.status === "running") {
-          setCompactOperationId(result.operationId);
-          toast.show("Compaction requested");
-          return;
-        }
-        setCompactOperationId(null);
-        const notice = compactOutcomeNotice(outcome) ?? { variant: "error", message: compactReasonText(undefined) };
-        if (notice.variant === "success") toast.show(notice.message, { variant: "success" });
-        else toast.error(notice.message);
-        return;
-      }
-      // The server's row, changed or refused alike: the component builds none.
-      queryClient.setQueryData(key, { row: result.result.row });
-      const notice = commandNotice(result.kind, result.result);
-      if (!notice) return;
-      if (notice.variant === "success") toast.show(notice.message);
-      else toast.error(notice.message);
-    },
-    onError: (error, input) => {
-      const host = error instanceof HostRejection ? error.cause : null;
-      if (!(host !== null && hostDisconnected(host))) report("conversation controls", host ?? error);
-      if (input.kind === "compact") toast.show("Request status unconfirmed. Checking compaction status.");
-      else toast.error(commandFailureText(input.kind));
-    },
+    onSuccess: callbacks.succeeded,
+    onError: (error, input) => callbacks.failed(error, input.kind),
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: key }).catch((error: unknown) => {
         report("conversation controls", error);
@@ -231,17 +245,13 @@ export function ConversationControls({
       if (actionFailed && actionKind === "compact") resetAction();
     }
     if (actionPending) return;
-    const notice = compactCompletionNotice(operationId === null || operationStatus === null ? null : {
+    callbacks.completed(operationId === null || operationStatus === null ? null : {
       operationId,
       status: operationStatus,
       code: resultCode,
       reason: resultReason,
     }, compactOperationId);
-    if (!notice) return;
-    setCompactOperationId(null);
-    if (notice.variant === "success") toast.show(notice.message, { variant: "success" });
-    else toast.error(notice.message);
-  }, [compactOperationId, operationId, operationStatus, resultCode, resultReason, toast, host.id, agentId, resetAction,
+  }, [compactOperationId, operationId, operationStatus, resultCode, resultReason, callbacks, host.id, agentId, resetAction,
     actionPending, actionFailed, actionKind]);
   const { colors } = theme;
   const textStyle = { color: colors.foreground, fontSize: 14 };
@@ -289,7 +299,10 @@ export function ConversationControls({
       </View>
       {row?.tokens != null && settings.status === "ready"
         ? <Text style={mutedStyle}>{tokenLabel(row.tokens)} / {tokenLabel(settings.values.threshold)} context tokens</Text> : null}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 16 }}>
+      {!mayWrite && !state.denied ? <Text testID={CONTROL_IDS.readOnly} style={mutedStyle}>
+        You can view this conversation’s compaction. Changing it needs write access.
+      </Text> : null}
+      {mayWrite ? <View style={{ flexDirection: "row", alignItems: "center", gap: 16 }}>
         <View style={{ flex: 1, gap: 4 }}>
           <Text style={textStyle}>Auto compact this conversation</Text>
           {automaticOff ? <Text style={mutedStyle}>Also enable automation in Settings.</Text> : null}
@@ -297,21 +310,21 @@ export function ConversationControls({
         <Toggle testID={CONTROL_IDS.toggle} theme={theme} value={row?.enabled ?? false} disabled={controls.locked}
           accessibilityLabel="Auto compact this conversation"
           onValueChange={(enabled) => action.mutate({ kind: "toggle", enabled })} />
-      </View>
+      </View> : null}
       {action.isError && action.variables ? <Text accessibilityRole="alert" style={{ ...mutedStyle, color: colors.statusDanger }}>
-        {commandFailureText(action.variables.kind)}
+        {commandFailureText(action.variables.kind, refused(action.error))}
       </Text> : null}
       {lookupExpired && !(action.isError && action.variables?.kind === "compact")
         ? <Text accessibilityRole="alert" style={{ ...mutedStyle, color: colors.statusDanger }}>
           {commandFailureText("compact")}
         </Text> : null}
       {controls.lastCompaction ? <Text style={mutedStyle}>{controls.lastCompaction}</Text> : null}
-      {button("Skip this time", () => {
+      {mayWrite ? button("Skip this time", () => {
         const skip = controls.skip;
         if (skip === null) return;
         action.mutate({ kind: "skip", revision: skip.revision });
-      }, controls.locked || controls.skip === null, "SkipForward", CONTROL_IDS.skip)}
-      {controls.undo ? <View style={{ gap: 6 }}>
+      }, controls.locked || controls.skip === null, "SkipForward", CONTROL_IDS.skip) : null}
+      {mayWrite && controls.undo ? <View style={{ gap: 6 }}>
         {button("Undo skip", () => {
           const undo = controls.undo;
           if (undo === null) return;
@@ -320,7 +333,7 @@ export function ConversationControls({
         <Text style={mutedStyle}>Restores the skipped schedule.</Text>
       </View> : null}
       {controls.undoGone ? <Text style={mutedStyle}>This skip can no longer be undone.</Text> : null}
-      <View style={{ borderTopWidth: 1, borderColor: colors.border, paddingTop: 16 }}>
+      {mayWrite ? <View style={{ borderTopWidth: 1, borderColor: colors.border, paddingTop: 16 }}>
       {confirmRevision && confirmRevision === row?.revision ? <View style={{ gap: 10 }}>
         <Text style={textStyle}>Compact this conversation? Older messages will be summarized.</Text>
         <Text style={mutedStyle}>Keep this conversation idle until compaction finishes.</Text>
@@ -333,7 +346,7 @@ export function ConversationControls({
         if (compactNow === null) return;
         setConfirmRevision(compactNow.revision);
       }, controls.locked || controls.compactNow === null, "Minimize2", CONTROL_IDS.compactNow)}
-      </View>
+      </View> : null}
       {controls.refresh ? button("Refresh status", () => {
         const refresh = controls.refresh;
         if (refresh === null) return;

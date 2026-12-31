@@ -6,7 +6,21 @@ A **reservation** schedules automatic compaction for one completed Claude activi
 
 Paseo 0.16.2 or later is required on the daemon and client. This minimum protects steered messages during [input overlap](#input-overlap). A Claude provider or profile must use a native Claude Code executable that supports [Mods](https://code.claude.com/docs/en/plugins/mods/overview). The bundled executable may lack that capability. Hooks and managed policy must allow the plugin’s observer to load.
 
-Only available, open, unarchived Claude conversations belonging to the user qualify. Internal agents, background agents and child agents are excluded. The same eligibility rules govern controls and execution.
+Only available, unarchived Claude conversations belonging to the user qualify. Internal agents, background agents and child agents are excluded.
+
+Only open conversations qualify for scheduling, changes and compaction. A closed conversation can still show the last retained terminal outcome for that conversation. It has no live status row or Settings entry. Viewing the result cannot reopen a session or start an observer. An empty history means no result is retained. A refusal or an older server without history support must not be presented as empty history.
+
+### Access
+
+Every plugin request and subscription requires permission to manage the host (`daemon.manage`). From Paseo 0.23, an account with that permission can still be limited to certain conversations or to reading them. The plugin applies those limits to each conversation. Settings also reads the provider list, which requires `daemon.read`. Without it, the app can identify the built-in Claude provider but cannot verify custom profiles. Earlier hosts give the plugin no account information to apply.
+
+- **Reach.** Confirm the exact conversation with the account’s own access before returning or changing saved state. Report a conversation out of reach the same way as one that does not exist.
+- **Changes.** Also require `workspace.write`. Confirm again after waiting for saved state. Both the conversation and write permission must have been confirmed within the last second when the saved state is ready. Otherwise check again before changing it.
+- **Conversation events.** Confirm access before each event. A refusal ends the subscription.
+- **Conversation switch.** Changing the switch and reading its status back share 25 seconds. A saved change succeeds even when the status could not be read back in time. The next status read shows it.
+- **Whose access applies.** Check and send **Compact now** with the requesting account’s access. Automatic compaction, observation and recovery use the plugin’s own.
+
+A manager who can edit defaults but cannot list providers can still change automation, the threshold and the idle delay. A refused listing shows no provider names or counts.
 
 ## Session setup
 
@@ -99,7 +113,7 @@ Persist an operation before acknowledging it. Each conversation permits one pend
 
 Resolve retained IDs and previous attempts before checking current eligibility. Within one state store, identical input under the same ID returns the existing operation. Conflicting reuse returns `idempotency_conflict`. A new ID for activity already attempted returns the prior outcome unless a manual retry is safe under [Outcomes](#outcomes).
 
-A lost acknowledgement leaves submission unconfirmed. Within the same app process, the controls reuse the ID for unchanged input, even after closing and reopening. Changed input requires a new ID. Older clients without an ID cannot recover by ID. Restarting the app loses unconfirmed local input, but accepted operations remain discoverable. Closing the controls or continuing the conversation does not erase the result.
+A lost acknowledgement leaves submission unconfirmed. Within the same app process, the controls reuse the ID for unchanged input, even after closing and reopening. Changed input requires a new ID. A refusal for lack of access can also arrive after sending, so keep observing the operation. Older clients without an ID cannot recover by ID. Restarting the app loses unconfirmed local input, but accepted operations remain discoverable. Closing the controls or continuing the conversation does not erase the result.
 
 ### Dispatch and deadlines
 
@@ -109,15 +123,16 @@ Before sending, durably mark the operation as possibly sent. Admit that marker o
 | --- | --- |
 | Manual dispatch admission | 10 seconds from acceptance |
 | Automatic dispatch admission | 3 minutes from acceptance, capped by the [delivery grace period](#cache-evidence) |
+| A **Compact now** request, answered once its command is sent | 25 seconds |
 | Each pre-dispatch read | 5 seconds |
 | Saving the dispatch marker and calling Paseo | 30 seconds each |
 | Live observation | 2 minutes from send |
 | Cleanup | 1 additional second |
 | Completion evidence | 3 minutes from the dispatch marker |
 
-A timeout bounds waiting. It cannot cancel work already issued or establish non-delivery.
+Each request keeps its original deadline through queueing, reads and submission. At that deadline, start no further work for the request and discard late answers. A timeout bounds waiting. It cannot cancel work already issued or establish non-delivery.
 
-- **Before the marker**, retry transient failures with bounded backoff until the dispatch deadline. Unsent work can resume after restart. A definitive refusal, busy or changed session, missing observer or required reopen ends the attempt.
+- **Before the marker**, retry transient failures with bounded backoff until the dispatch deadline. Unsent automatic work can resume after restart. An unsent manual request expires once the client’s request ends, including on restart. A definitive refusal, busy or changed session, missing observer or required reopen ends the attempt.
 - **After admission**, a late save may still permit sending if the wait remains active, the observation window is open and the authorized launch still matches. An abandoned save cannot initiate a send.
 - **With a stored marker**, recovery can only observe the outcome. Discard any earlier retry schedule. If the marker’s persistence is uncertain, establish durable state before deciding what to do.
 
@@ -135,7 +150,7 @@ A successful send call, unrelated turn or missing history cannot establish succe
 
 **Query restart.** A matching refusal from a restarted Claude query in the same launch and session establishes failure. A generation change alone, generic cancellation or unrelated receipt cannot settle the operation.
 
-**Lost timeline.** Reconnecting, replacing or rewinding the timeline, or losing its subscription invalidates prior live boundary evidence, even if saving that revocation fails. Preserve established failures. Recheck the latest 200 entries by request ID at most once per second. A further loss during a read invalidates its boundary and session snapshot.
+**Lost timeline.** Reconnecting, replacing or rewinding the timeline, or losing its subscription invalidates prior live boundary evidence, even if saving that revocation fails. Preserve established failures. Recheck the latest 200 entries by request ID at most once per second, across as many pages as the host needs. Pages count only as one unchanged history of one Claude session. A further loss during a read invalidates its boundary and session snapshot. A read that cannot be completed proves nothing.
 
 **Recovery.** Wait for host attachment. Check Claude and timeline evidence independently. After confirming Claude’s completion, fetch history again within the same inspection window. Hosts that support rewind must still show the command and boundary. Older hosts that lose IDs on restart may use a stored boundary. If history omits the session, check the current session. An absent session leaves success unconfirmed.
 
@@ -182,6 +197,9 @@ The pill reflects current state even below the threshold. An active compaction t
 | **Compact 55m** | A valid future reservation meets the threshold. Show remaining minutes, seconds in the final minute or whole hours beyond an hour. |
 | **Compacting…** | An operation is running. |
 | **Needs check** | The controls explain the problem and next action under **Check compact**. |
+| **No access** | Paseo refuses this account the status. Hide earlier results until a read succeeds. |
+
+An account with read-only [access](#access) sees status and results without the actions.
 
 Actionable problems include failed or uncertain outcomes, unreadable settings, persistent refresh failures, an incompatible delay and observer faults. Pending input a minute after a reply while otherwise idle warrants checking the conversation. It does not prove lost input.
 
@@ -192,10 +210,11 @@ Controls use structured state and reason codes. Unknown codes fall back to gener
 ### Refresh and reconnect
 
 - Discover eligible conversations while Paseo is visible. Only a complete listing or explicit change can remove a missing conversation’s pill. Older pages cannot override newer changes. Refresh on return to visibility and every five minutes while visible.
+- When Paseo refuses this account the listing, remove the pills and ask again at the next refresh.
 - Refresh affected views after confirmed changes and on subscription or reconnection. Global changes refresh all views. Failed saves publish nothing. Discard stale reads after commands. Changes arriving during a read require a follow-up read without delaying unrelated views.
 - Poll only while the view is active. Check conversation status every ten seconds even with a live subscription. Back off after repeated failures and reset the backoff across conversations on recovery. Poll Settings counts only when updates are unavailable or a read failed.
 - Follow a pending manual operation until it finishes. If the record is missing 30 seconds after tracking begins, stop polling for it. An active operation in the conversation status still counts as in progress.
-- A failed Settings listing offers retry rather than partial counts. Listing and all its reads share five seconds. A stopped installation or obsolete subscription cannot change visible state.
+- A failed Settings listing offers retry rather than partial counts. The provider choices and conversation counts share five seconds. Leave out conversations no longer in [reach](#access). If access cannot be confirmed in time, fail the whole listing. Closing a conversation subscription or stopping the plugin ends even a pending subscription opening quietly. A stopped installation or obsolete subscription cannot change visible state.
 
 ## Diagnostics
 
@@ -204,20 +223,28 @@ Report failures with their subject, stack and causes in the host plugin log. Pre
 | Condition | Reporting |
 | --- | --- |
 | Host does not answer | Report after 30 uninterrupted seconds without a response. |
-| Local timeout or failed claim | Report immediately. Merely exhausting the shared Settings listing budget is not a host fault. |
+| Local timeout or failed claim | Report immediately. Attribute a timeout to an operation only when its own limit is reached. The directory listing has five seconds from request arrival. A shorter shared deadline can end a dependent read without indicating a host fault. |
 | Retriable pre-dispatch fault | Carry the latest cause until expiry or stop. Report a failed retry save and its associated fault immediately. |
 | Post-dispatch observation fault | Preserve the failure for diagnosis and continue checking independent evidence. |
-| Expected refusal, plugin stop or host shutdown | Do not report as a defect. |
+| Expected refusal, refusal for lack of access, plugin stop or host shutdown | Do not report as a defect. |
 
 Observer faults stay out of the transcript and do not invalidate unrelated evidence. Report each recorded fault once per launch per plugin instance, increases in dropped faults and invalid fault records. Screen requests expose fixed error text while the log retains diagnostic detail.
 
 Client defects use bounded reports including up to five causes. Do not retry failed reports. Drop them when the host does not answer and surface other reporting failures to the app. Failed settings saves remain visible to the user.
 
+## Upgrade and rollback
+
+State from earlier versions needs no conversion.
+
+An operation’s own ID identifies its message, receipt and recovery evidence. A manual operation may also store the ID its client requested. Controls and lookups then use the requested ID, unique within its conversation. This version gives new manual operations a single ID for both purposes. It preserves requested IDs already in state through every save, restart and retry.
+
+Roll back only to a version that preserves requested IDs once state contains any. v1.3.2 and earlier discard them on save, so lookup by those IDs stops working permanently. These versions can also send an accepted but unsent manual request after restart. An operation already marked as possibly sent is still not sent again by v1.3.2.
+
 ## Upgrading from the previous execution path
 
 Older installations that replaced the Claude command must restore it using the previous version or its saved command receipt before removing referenced files. This plugin does not own or restore that command. Migration expires old reservations and preserves settings, conversation choices, completed history and explicit skips.
 
-State remains readable by v1.0.2. Rolling back loses detailed operation history. Finished activities cannot run again and pending attempts become uncertain. Upgrading again treats prior attempts as legacy history. Unknown state versions and invalid state block execution.
+v1.0.2 can still read the state, with less protection than [rollback](#upgrade-and-rollback) to a supported version. Detailed operation history is lost, finished activities cannot run again and pending attempts become uncertain. Upgrading again treats prior attempts as legacy history. Unknown state versions and invalid state block execution.
 
 Older running observers may support live execution without durable completion or restart evidence. Reopen sessions to load the updated observer.
 

@@ -1,6 +1,6 @@
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useSubscription } from "@getpaseo/plugin/client";
-import { stateChangedSubscription } from "../../shared/rpc";
+import { conversationChangedSubscription, stateChangedSubscription } from "../../shared/rpc";
 import { waitAll } from "../../shared/wait-all";
 import { listKey, sessionKey } from "./query-keys";
 import { useReport, type ClientReport } from "../common/report";
@@ -75,17 +75,23 @@ export function stateChangeHandler(queryClient: QueryClient, view: StateChangeVi
   };
 }
 
-export function useStateChanges(view: StateChangeView): boolean {
+// Both subscriptions start with an event that has their surface read again,
+// including one the app makes again after a reconnect without replaying what
+// was missed, so the first event covers becoming live. While one is not live,
+// the surface's safety poll covers what it would have heard.
+
+// Every change, for a surface about the whole host.
+export function useStateChanges({ hostId }: { hostId: string }): boolean {
   const queryClient = useQueryClient();
   const report = useReport();
-  // Every subscription starts with a null event, including one the app makes
-  // again after a reconnect without replaying what was missed, so the first
-  // event covers becoming live. While it is not live, the surface's safety
-  // poll covers what the subscription would have heard.
-  const { status } = useSubscription(
-    stateChangedSubscription,
-    view.agentId ? { agentId: view.agentId } : {},
-    stateChangeHandler(queryClient, view, report),
-  );
-  return status === "live";
+  return useSubscription(stateChangedSubscription, {},
+    stateChangeHandler(queryClient, { hostId }, report)).status === "live";
+}
+
+// One conversation's changes.
+export function useConversationChanges({ hostId, agentId }: { hostId: string; agentId: string }): void {
+  const queryClient = useQueryClient();
+  const report = useReport();
+  useSubscription(conversationChangedSubscription, { agentId },
+    stateChangeHandler(queryClient, { hostId, agentId }, report));
 }

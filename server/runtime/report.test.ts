@@ -4,7 +4,7 @@ import { DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import { HostTimeout, LocalTimeout, Stopped, WindowEnded } from "./deadline";
 import { ObserverFileFault } from "../state/model";
 import { assertSame } from "../../tests/support/same";
-import { createReporter, REPORT_GRACE_MS, REPORT_REPEAT_MS, SubjectFailure, conversationSubject, operationSubject } from "./report";
+import { AccountDenied, createReporter, REPORT_GRACE_MS, REPORT_REPEAT_MS, SubjectFailure, conversationSubject, operationSubject } from "./report";
 
 // A reporter on a clock the test moves, with every entry it logs.
 function reporter() {
@@ -123,6 +123,24 @@ test("a group is logged cause by cause, each under the subject it belongs to", (
   assertSame(lines, [{ subject: "conversation a", error: a }, { subject: "conversation b", error: b },
     { subject: "observation", error: page }]);
   assert.equal(operationSubject("x"), "operation x");
+});
+
+test("a refused account is never logged, and what failed beside it is, once", () => {
+  const { reporter: r, lines } = reporter();
+  const broken = new Error("EIO"), refusal = Object.assign(new Error("denied"), { code: "access_denied" });
+  const group = () => new AggregateError([new AccountDenied(refusal), broken, new SubjectFailure("conversation a", broken)]);
+  r.report("status", new AccountDenied(refusal));
+  r.report("status", group());
+  assertSame(lines, [{ subject: "status", error: broken }]);
+  r.dispose();
+  const later = new Error("EACCES");
+  r.report("status", group());
+  r.teardown(new AggregateError([new AccountDenied(), later]));
+  assertSame(lines, [{ subject: "status", error: broken }, { subject: "shutdown", error: later }], "nor after shutdown began");
+  // Only the connection says so: the same code on another error is a fault.
+  const { reporter: other, lines: logged } = reporter();
+  other.report("status", refusal);
+  assertSame(logged, [{ subject: "status", error: refusal }]);
 });
 
 test("the host being unavailable is logged once it has stayed unavailable for the grace period", () => {

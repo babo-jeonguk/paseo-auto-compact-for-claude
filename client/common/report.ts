@@ -2,7 +2,7 @@ import { createContext, useContext } from "react";
 import { CLIENT_DEFECT_LIMITS, type ClientDefectEntry, type ClientDefectReport } from "../../shared/rpc";
 import { causeChain } from "../../shared/causes";
 import { describe } from "../../shared/describe";
-import { hostDisconnected } from "../../shared/host";
+import { accessDenied, hostDisconnected } from "../../shared/host";
 
 // Reports a defect in the client's own background work, naming the work it
 // came from, to the plugin server's one log.
@@ -37,6 +37,9 @@ const chainOf = (error: unknown): ClientDefectEntry[] =>
 
 export function createClientReporter(send: (input: ClientDefectReport) => Promise<unknown>): ClientReport {
   return (subject, error) => {
+    // A refused account meets Paseo's answer, which its screen shows, not a
+    // defect; this report would be refused as well.
+    if (accessDenied(error)) return;
     // Built before the send: a defect in serializing this report is the
     // caller's, not the host's.
     const input: ClientDefectReport = {
@@ -45,10 +48,11 @@ export function createClientReporter(send: (input: ClientDefectReport) => Promis
     };
     // A report the host does not answer is the expected host condition the
     // server's reporter also stays quiet about, so it is not retried, shown or
-    // printed. Any other failure of the send is a defect with no owner in the
+    // printed, and neither is one the host refuses to take from this account.
+    // Any other failure of the send is a defect with no owner in the
     // plugin and reaches the platform as an unhandled rejection.
     (async () => send(input))().catch((error: unknown) => {
-      if (!hostDisconnected(error)) throw error;
+      if (!hostDisconnected(error) && !accessDenied(error)) throw error;
     });
   };
 }

@@ -1,6 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { hostDisconnected } from "../../shared/host";
-import { compactionEligible } from "../../shared/eligibility";
+import { accessDenied, hostDisconnected } from "../../shared/host";
+import { claudeProvider } from "../../shared/providers";
+import { conversationMode, type ConversationMode } from "../../shared/eligibility";
 import { createQueue } from "../../shared/queue";
 import { directoryRefreshDelay, type DirectoryTrigger, type SessionSignals } from "../common/cadence";
 import type { ClockTimers } from "../common/clock";
@@ -18,20 +19,23 @@ type StatusSubscription = { listener: StatusListener };
 export type AgentChanges = (agentId: string, listener: StatusListener) => () => void;
 
 type SdkFailure = { kind: "sdk-failure"; error: unknown; disconnected: boolean };
-type Failure = SdkFailure | { kind: "local-failure"; error: unknown };
+// Paseo answered, and refused this account: neither an outage nor a defect.
+type Denied = { kind: "denied"; error: unknown };
+type HostFailure = SdkFailure | Denied;
+type Failure = HostFailure | { kind: "local-failure"; error: unknown };
 type Ready = { kind: "ready" };
 type Superseded = { kind: "superseded" };
 type RefreshOutcome = { kind: "committed" } | Failure | Superseded;
 
-function sdkFailure(error: unknown): SdkFailure {
-  return { kind: "sdk-failure", error, disconnected: hostDisconnected(error) };
+function hostFailure(error: unknown): HostFailure {
+  return accessDenied(error) ? { kind: "denied", error } : { kind: "sdk-failure", error, disconnected: hostDisconnected(error) };
 }
 
-async function readSdk<T>(read: () => Promise<T>): Promise<{ kind: "read"; value: T } | SdkFailure> {
+async function readSdk<T>(read: () => Promise<T>): Promise<{ kind: "read"; value: T } | HostFailure> {
   try {
     return { kind: "read", value: await read() };
   } catch (error) {
-    return sdkFailure(error);
+    return hostFailure(error);
   }
 }
 
@@ -60,8 +64,9 @@ interface Stream {
 
 export interface DiscoveryOptions {
   paseo: { config: Pick<Paseo["config"], "get">; agents: Pick<Paseo["agents"], "list"> };
-  // Adds the controls of an eligible conversation, in the workspace it belongs to.
-  register(agent: DiscoveredAgent, workspaceId: string): { remove(): void };
+  // Adds the controls of a conversation in the workspace it belongs to, or only
+  // its history where it is closed.
+  register(agent: DiscoveredAgent, workspaceId: string, mode: ConversationMode): { remove(): void };
   surface: { active: boolean; onChange(listener: (active: boolean) => void): () => void };
   signals: Pick<SessionSignals, "hostFailed" | "hostReconnected" | "onHostReconnected" | "onSessionRecovered">;
   timers: Pick<ClockTimers, "setTimeout" | "clearTimeout">;
@@ -69,11 +74,11 @@ export interface DiscoveryOptions {
 }
 
 export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<void>; subscribe: AgentChanges } {
-  const registrations = new Map<string, { workspaceId: string; registration: { remove(): void } }>();
+  const registrations = new Map<string, { workspaceId: string; mode: ConversationMode; registration: { remove(): void } }>();
   const listeners = new Map<string, Set<StatusSubscription>>();
   const lifetime = new AbortController();
   const queue = createQueue();
-  let providers: Record<string, unknown> | null = null;
+  let runsClaude: ((provider: string) => boolean) | null = null;
   let stream: Stream | null = null;
   let stopping: Promise<void> | null = null;
   let waitingTrigger: DirectoryTrigger | null = null;
@@ -91,10 +96,19 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
   };
 
   function reportFailure(failure: Failure) {
-    if (failure.kind === "local-failure" || !failure.disconnected) options.report("discovery", failure.error);
+    if (failure.kind !== "sdk-failure" || !failure.disconnected) options.report("discovery", failure.error);
   }
 
   function recordRefreshFailure(failure: Failure) {
+    if (failure.kind === "denied") {
+      // No control may stay for what the account cannot read. The next refresh
+      // asks again, so access given later brings the controls back.
+      retryNeeded = false;
+      sdkFailureEpisode = false;
+      runsClaude = null;
+      removeAll();
+      return;
+    }
     retryNeeded = true;
     if (failure.kind === "sdk-failure") {
       // A plain commit starts a new episode without consuming the pending
@@ -113,6 +127,7 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
         }
         return;
       case "sdk-failure":
+      case "denied":
       case "local-failure":
         if (current(attempt)) recordRefreshFailure(outcome);
         reportFailure(outcome);
@@ -136,16 +151,28 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
     registrations.delete(agentId);
   }
 
+  function removeAll() {
+    // A pill that could not be removed stays registered, for the next refresh
+    // or the stop to remove.
+    for (const agentId of registrations.keys()) {
+      try {
+        remove(agentId);
+      } catch (error) {
+        options.report("discovery", error);
+      }
+    }
+  }
+
   function reconcile(agent: DiscoveredAgent) {
-    if (!providers) return;
+    if (!runsClaude) return;
     const workspaceId = agent.workspaceId ?? "";
     // The shared rule, and a workspace for the controls to register under.
-    const eligible = compactionEligible(agent, providers) && workspaceId !== "";
+    const mode = workspaceId === "" ? null : conversationMode(agent, runsClaude(agent.provider));
     const old = registrations.get(agent.id);
-    if (!eligible || (old && old.workspaceId !== workspaceId)) remove(agent.id);
-    if (!eligible || registrations.has(agent.id)) return;
-    const registration = options.register(agent, workspaceId);
-    registrations.set(agent.id, { workspaceId, registration });
+    if (!mode || (old && (old.workspaceId !== workspaceId || old.mode !== mode))) remove(agent.id);
+    if (!mode || registrations.has(agent.id)) return;
+    const registration = options.register(agent, workspaceId, mode);
+    registrations.set(agent.id, { workspaceId, mode, registration });
   }
 
   const subscribe: AgentChanges = (agentId, listener) => {
@@ -175,15 +202,13 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
     }
   }
 
-  async function readProviders(attempt: Stream | null): Promise<Ready | SdkFailure | Superseded> {
-    let answer: Awaited<ReturnType<Paseo["config"]["get"]>>;
-    try {
-      answer = await options.paseo.config.get();
-    } catch (error) {
-      return sdkFailure(error);
-    }
+  async function readProviders(attempt: Stream | null): Promise<Ready | HostFailure | Superseded> {
+    const answer = await readSdk(() => options.paseo.config.get());
+    if (answer.kind === "sdk-failure") return answer;
     if (!current(attempt)) return { kind: "superseded" };
-    providers = answer.config.providers;
+    runsClaude = answer.kind === "denied"
+      ? provider => provider === "claude"
+      : provider => claudeProvider(answer.value.config.providers, provider);
     return { kind: "ready" };
   }
 
@@ -205,7 +230,7 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
     do {
       if (!page) {
         const answer = await readSdk(() => options.paseo.agents.list(directoryRequest(cursor)));
-        if (answer.kind === "sdk-failure") return answer;
+        if (answer.kind !== "read") return answer;
         if (!current(attempt)) return { kind: "superseded" };
         page = answer.value;
         directory.addPage(page.entries);
@@ -282,7 +307,7 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
       try {
         await attempt.subscription?.release();
       } catch (error) {
-        reportFailure(sdkFailure(error));
+        reportFailure(hostFailure(error));
       }
     })();
     return attempt.closing;
@@ -301,7 +326,7 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
       await closeStream(attempt);
       if (!owns(attempt)) return;
       stream = null;
-      if (active) await refreshDirectory(null);
+      if (active && failure.kind !== "denied") await refreshDirectory(null);
     });
   }
 
@@ -314,7 +339,7 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
         subscribe: {},
         signal: attempt.lifetime.signal,
       }));
-      if (answer.kind === "sdk-failure") {
+      if (answer.kind !== "read") {
         const { error } = answer;
         // The SDK's ready teardown supplies only this plain, uncoded error.
         // A different settled rejection still belongs to the request.
@@ -341,7 +366,7 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
             if (message.type === "agent_update") receiveUpdate(attempt, message.payload);
           },
           error(error) {
-            if (current(attempt)) retireStream(attempt, sdkFailure(error));
+            if (current(attempt)) retireStream(attempt, hostFailure(error));
           },
         });
       } catch (error) {
@@ -420,14 +445,7 @@ export function installDiscovery(options: DiscoveryOptions): { stop(): Promise<v
       stopSurface();
       stopping = stream ? closeStream(stream) : Promise.resolve();
       stream = null;
-      for (const agentId of registrations.keys()) {
-        try {
-          remove(agentId);
-        } catch (error) {
-          options.report("discovery", error);
-        }
-      }
-      registrations.clear();
+      removeAll();
       return stopping;
     },
   };

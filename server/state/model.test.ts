@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { deadlineOf, existingResult, filesystemErrorCode, missing, publicOperation, sendByOf } from "./model";
+import { deadlineOf, filesystemErrorCode, missing, sendByOf } from "./model";
+import { existingResult, publicOperation } from "./operation-identity";
 import { OBSERVATION_MS } from "../runtime/deadline";
 import { storedOperation } from "../../tests/support/builders";
 

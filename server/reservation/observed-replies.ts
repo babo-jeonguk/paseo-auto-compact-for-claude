@@ -15,16 +15,18 @@ type ObservedReplies = {
   // The same for a status read of one conversation, once all its reads
   // succeeded; null when the conversation was not found.
   beginStatus(agentId: string): (agent: Observation | null) => readonly ObservedTurn[];
+  // Whether any of the turns, unless a newer read has followed the one that saw
+  // it, is missing from `state`. Records nothing.
+  missing(state: State, turns: readonly ObservedTurn[]): boolean;
   // Records the turns in `state`, which the caller read in the transaction that
   // saves it. Returns whether it changed.
   apply(state: State, turns: readonly ObservedTurn[]): boolean;
 };
 
-// Apply one finished native turn to the state in memory. Returns whether the
-// state changed; the caller decides when to persist it.
-function applyObservation(state: State, agent: Observation, endedAt: number) {
+// Whether a finished native turn is one the state does not hold yet.
+function isNew(state: State, agent: Observation, endedAt: number): agent is Observation & { revision: string } {
   const prior = state.jobs.find((job) => job.agentId === agent.agentId);
-  if (
+  return !(
     !agent.eligible ||
     !agent.idle ||
     !agent.revision ||
@@ -35,8 +37,13 @@ function applyObservation(state: State, agent: Observation, endedAt: number) {
       ? prior?.activityKey === agent.activityKey ||
         staleActivity(prior?.activityKey, agent.activityKey)
       : prior?.revision === agent.revision)
-  )
-    return false;
+  );
+}
+
+// Apply one finished native turn to the state in memory. Returns whether the
+// state changed; the caller decides when to persist it.
+function applyObservation(state: State, agent: Observation, endedAt: number) {
+  if (!isNew(state, agent, endedAt)) return false;
   state.jobs = state.jobs.filter((job) => job.agentId !== agent.agentId);
   state.jobs.push({
     agentId: agent.agentId,
@@ -63,12 +70,7 @@ export function createObservedReplies(): ObservedReplies {
   // because no read survives one.
   let reads = 0;
   const latestRead = new Map<string, number>();
-  const freshRead = (agentId: string, seq?: number) => {
-    if (seq === undefined) return true;
-    if (seq < (latestRead.get(agentId) ?? 0)) return false;
-    latestRead.set(agentId, seq);
-    return true;
-  };
+  const superseded = (agentId: string, seq?: number) => seq !== undefined && seq < (latestRead.get(agentId) ?? 0);
   // A successful read fences older reads of the same conversation even when it
   // saw no finished reply.
   const fence = (agentId: string, seq: number) => {
@@ -90,10 +92,13 @@ export function createObservedReplies(): ObservedReplies {
         return turnsFor([agent], seq);
       };
     },
+    missing: (state, turns) => turns.some(({ agent, endedAt, seq }) =>
+      !superseded(agent.agentId, seq) && isNew(state, agent, endedAt)),
     apply(state: State, turns: readonly ObservedTurn[]): boolean {
       let changed = false;
       for (const { agent, endedAt, seq } of turns) {
-        if (!freshRead(agent.agentId, seq)) continue;
+        if (superseded(agent.agentId, seq)) continue;
+        if (seq !== undefined) fence(agent.agentId, seq);
         if (applyObservation(state, agent, endedAt)) changed = true;
       }
       return changed;

@@ -66,14 +66,22 @@ For a GitHub source (`git:owner/repo` or `github:owner/repo`), each installed re
 | # | Item |
 |---|---|
 | 1 | `--from` installs from GitHub at the expected revision and answers its RPCs |
-| 2 | `--from` records a real reservation, a conversation OFF and a completed Compact now in state v1. v1.1.0 and later accept Compact now as a durable operation and record it |
-| 3 | Update to `--to` at the expected revision: the state stays version 1, keeps OFF, and keeps the earlier compaction as a queryable operation: the recorded `manual` operation from v1.1.0 and later, or a migrated `legacy` operation from v1.0.2. A new Compact now of the same activity sends nothing; then Compact now of a fresh activity on `--to` compacts once. The reservation of the conversation opened before the update is held as `blocked` until an ordinary message resumes the session, which then earns a new reservation |
+| 2 | `--from` records a real reservation, a conversation OFF and the end of a Compact now in state v1. v1.1.0 and later accept Compact now as a durable operation and record it. It must compact once, except in a [measured release pair](#releases-that-cannot-compact) |
+| 3 | Update to `--to` at the expected revision: the state stays version 1, keeps OFF, and keeps the earlier Compact now as a queryable operation: the recorded `manual` operation from v1.1.0 and later, with the same ID and end, or a migrated `legacy` operation from v1.0.2. After a completed one, a new Compact now of the same activity sends nothing. Compact now of a fresh activity on `--to` then compacts once in its own session. The reservation of the conversation opened before the update is held as `blocked` until an ordinary message resumes the session, which then earns a new reservation |
 | 4 | All native simulation scenarios (`tests/simulation/scenarios.mjs`) against the updated install |
-| 5 | Rollback to `--from` reads the state, keeps OFF, shows both compacted activities as completed, so its timer will not repeat them, and sends nothing |
-| 6 | Update to `--to` again keeps OFF and the compaction history without replay: v1.1.0 and later keep their operations; history v1.0.2 dropped comes back as `legacy` operations that still guard their activities |
+| 5 | Rollback to `--from` reads the state, keeps OFF, shows each earlier Compact now with the end it had, and sends nothing. A completed activity stays completed, so its timer will not repeat it |
+| 6 | Update to `--to` again keeps OFF and both Compact now histories without replay: v1.1.0 and later keep their operations; history v1.0.2 dropped comes back as `legacy` operations that still guard their activities |
 | 7 | The plugin log, read from each daemon before it is replaced and checked whole (as far as Paseo's in-memory log shows; see “Reports and failure handling” in `docs/testing.md`), holds exactly the reports the scenarios declared |
 
 Items 5 and 6 check that the update is reversible: the earlier release reads the state this version writes. Automation is off during the rollback so that a scenario reservation falling due there cannot be mistaken for a replay.
+
+### Releases that cannot compact
+
+A released `--from` can be unable to compact on a newer Paseo. The run accepts that only for a pair measured beforehand and listed in `compaction-history.mjs`, by the release's verified commit and the exact Paseo version. The request must then have expired before it was sent, with no model request, `/compact` message or compaction. The later items must keep showing it as expired. The report names the limitation under `compactions`. Any other pair must compact, and Compact now on `--to` always must.
+
+| Release | Paseo | Outcome |
+|---|---|---|
+| v1.3.2 | 0.23.0 | An accepted Compact now expires unsent |
 
 ## Desktop app
 
@@ -112,9 +120,16 @@ The run keeps the app at the version under test and its UI readable:
 
 The report adds the Electron and bundled Node versions, the daemon executable and screenshots.
 
+It also keeps what is needed to compare a cold start with a reload, without the app's text, paths or stored data:
+
+- `renderer` counts each launch's window errors, warnings and failed requests by kind, with the first and last time.
+- `observations` records the profile before each launch and after the app closes, and the window before and after items 6 and 7 look for the last compaction. A failed check adds the window, the profile and the daemon at that moment. The daemon's answers do not show what the window displayed.
+
+These observations never pass or fail an item.
+
 ## Android app
 
-`tests/e2e/android.mjs` runs the released **Paseo Android app** in a fresh emulator. The app connects by **Direct connection** to an isolated daemon on this host, where the plugin is installed from GitHub at `--to`. Paseo sends the plugin's client bundle to every connected app, so the plugin's controls run natively there: React Native views on Hermes. That includes the operation-ID fallback in `client/conversation/operation-id.ts`, which browsers never take. uiautomator drives the app. It finds the plugin's controls by their test IDs, which the app exposes as `resource-id`, and the pill by its title, its content description; the daemon's state is the evidence. From Paseo 0.19 the app first asks to approve the plugin, and the run approves it.
+`tests/e2e/android.mjs` runs the released **Paseo Android app** in a fresh emulator. The app connects by **Direct connection**, which newer versions keep under **Connect manually**, to an isolated daemon on this host, where the plugin is installed from GitHub at `--to`. Paseo sends the plugin's client bundle to every connected app, so the plugin's controls run natively there: React Native views on Hermes. That includes the operation-ID fallback in `client/conversation/operation-id.ts`, which browsers never take. uiautomator drives the app. It finds the plugin's controls by their test IDs, which the app exposes as `resource-id`, and the pill by its title, its content description; the daemon's state is the evidence. From Paseo 0.19 the app first asks to approve the plugin, and the run approves it.
 
 Requirements:
 
@@ -132,7 +147,7 @@ The run boots a fresh emulator of its own, leaves your other AVDs alone, and sto
 
 The default image is Google's image for automated tests, which is lighter and steadier than the full `google_apis` image; `--system-image` takes another one. The run answers Android's own error dialogs, and fails when one says the Paseo app crashed.
 
-On a busy host the emulator can be too slow and a step can time out; run it again when the host is quieter.
+On a busy host the emulator can be too slow and a step can time out; run it again when the host is quieter. A timeout caused by `ScreenUnread` means the device gave no screen to read, not that a control was missing.
 
 | # | Item |
 |---|---|

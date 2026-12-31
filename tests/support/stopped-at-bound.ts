@@ -12,13 +12,13 @@ import { fileURLToPath } from "node:url";
 import { host, pending } from "../../server/runtime/deadline";
 import { createObserver } from "../../server/observer/observer";
 import { createModFaultIntake } from "../../server/observer/mod-faults";
-import { createScheduler } from "../../server/reservation/scheduler";
 import { createCachedStore, createStore } from "../../server/state/store";
 import { systemFiles } from "../../server/runtime/files";
 import { diskOf } from "./recorded-files";
 import { DEFAULT_SETTINGS } from "../../shared/settings";
 import { cleanupScope } from "./scope";
 import { testReporter } from "./report";
+import { schedulerWithCaller } from "./requests";
 import { fakeTimers } from "./timers";
 import { present } from "./present";
 import { claudeOpenRequest } from "./open-request";
@@ -40,9 +40,9 @@ test("holds what a unit test acquires until the runner's bound stops it", async 
   // The launch was set up before anything is cleaned up.
   assert.equal(opened.kind, "opened");
   const store = createCachedStore(createStore(join(await scope.folder("compact-bound-store-"), "state.json"), diskOf(systemFiles)), reporter);
-  const scheduler = createScheduler({
+  const scheduler = schedulerWithCaller({
     store, now, timers: fakeTimers(), settings: async () => ({ ...DEFAULT_SETTINGS, enabled: false }),
-    gateway: { list: async () => {}, refresh: () => pending(host("agent"), Promise.resolve(null)), compact: async () => ({ status: "completed", reason: "completed", detail: "" }),
+    gateway: { list: () => pending(host("list"), Promise.resolve()), refresh: () => pending(host("agent"), Promise.resolve(null)), compact: async () => ({ status: "completed", reason: "completed", detail: "" }),
       automatic: async () => ({ status: "completed", reason: "completed", detail: "" }) },
     reporter,
   });

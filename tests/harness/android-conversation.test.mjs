@@ -7,7 +7,7 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
 import { ApprovalStuck, UnexpectedApproval, connectAndroidConversation } from '../e2e/android-conversation.mjs';
-import { AppCrashed, allNodes, nodeById, pillOf, uiTree } from '../e2e/android-ui.mjs';
+import { AppCrashed, ScreenUnread, allNodes, nodeById, pillOf, uiTree } from '../e2e/android-ui.mjs';
 import { CommandFailed } from '../simulation/process-tree.mjs';
 import { WaitTimedOut, pause } from '../simulation/scope.mjs';
 import { PluginApprovalError } from '../simulation/ui.mjs';
@@ -26,7 +26,7 @@ const NEXT_READ = READ + 150;
 const edges = ms => [[ms, ms], [ms - 1, ms - 1 + NEXT_READ]];
 const dump = name => readFile(new URL(`../fixtures/android/${name}.xml`, import.meta.url), 'utf8');
 const node = (attributes, children = '') => `<node ${Object.entries(attributes).map(([name, value]) => `${name}="${value}"`).join(' ')}>${children}</node>`;
-const app = (id, more) => node({ package: 'sh.paseo', class: 'c', 'resource-id': id, ...more });
+const app = (id, more, children) => node({ package: 'sh.paseo', class: 'c', 'resource-id': id, ...more }, children);
 const sheet = await dump('paseo-0.21.1-sheet-over-new-chat');
 const SCREENS = {
   // The connection form, which no dump was kept of.
@@ -34,6 +34,10 @@ const SCREENS = {
   form: app('', { text: 'Host', bounds: '[0,0][10,10]' }) + app('', { class: 'android.widget.EditText', 'content-desc': 'Host', bounds: '[0,20][10,30]' }) +
     app('', { text: 'Port', bounds: '[0,40][10,50]' }) + app('', { class: 'android.widget.EditText', 'content-desc': 'Port', bounds: '[0,60][10,70]' }) +
     app('', { text: 'Connect', bounds: '[0,80][10,90]' }),
+  // Paseo 0.23's welcome and the menu its button opens, from that release's
+  // source: the menu's title reads like the button, and the welcome stays
+  // behind the menu. No dump was kept of either.
+  welcome: app('welcome-scan-qr', { text: 'Scan QR code', bounds: '[0,0][100,10]' }) + app('welcome-connect-manually', { text: 'Connect manually', bounds: '[0,20][100,30]' }),
   // The app before its header shows, another app, and no window at all.
   connecting: app('splash', { bounds: '[0,0][10,10]' }),
   otherApp: node({ package: 'com.android.launcher3', 'content-desc': 'Paseo', bounds: '[0,0][10,10]' }),
@@ -51,6 +55,24 @@ const SCREENS = {
   stalledOverSheet: sheet + await dump('system-ui-not-responding'),
   crashed: await dump('paseo-crashed'),
 };
+const behindMenu = SCREENS.welcome + app('add-host-method-modal', { bounds: '[0,40][100,100]' }, app('', { text: 'Connect manually', bounds: '[0,40][100,50]' }));
+const pairLink = app('add-host-method-pair-link', { text: 'Paste invite link', bounds: '[0,80][100,90]' });
+Object.assign(SCREENS, {
+  menuWithoutDirect: behindMenu + pairLink,
+  manualMenu: behindMenu + pairLink + app('add-host-method-direct', { text: 'Direct connection', bounds: '[0,60][100,70]' }),
+  // The menu's rows twice over, as while one sheet replaces another.
+  menuTwice: behindMenu + (pairLink + app('add-host-method-direct', { text: 'Direct connection', bounds: '[0,60][100,70]' })).repeat(2),
+  // What the shell prints when the device ends the dump for want of memory.
+  killed: 'Killed \n',
+  busy: 'ERROR: could not get idle state.',
+  // More than one control a tap could mean, and the same words in another app.
+  twoDirect: SCREENS.start + app('', { text: 'Direct connection', bounds: '[0,20][11,30]' }),
+  directAndManual: SCREENS.start + app('', { text: 'Connect manually', bounds: '[0,20][100,30]' }),
+  otherAppsDirect: SCREENS.connecting + node({ package: 'com.android.launcher3', text: 'Direct connection', bounds: '[0,0][11,10]' }),
+  // A button with its label inside, as React Native gives it: one control.
+  labelledButton: app('', { class: 'android.widget.Button', 'content-desc': 'Direct connection', bounds: '[0,0][11,10]' },
+    app('', { text: 'Direct connection', bounds: '[2,2][9,8]' })),
+});
 const subject = { plugin: 'auto-compact-for-claude', host: 'srv_BBLsqN179e6i' };
 const ROW = 'sidebar-workspace-row-srv_m323b0faaNue:wks_81643649eb3d7595';
 const OLD_ROW = 'sidebar-workspace-row-srv_soDGYzAacNbU:wks_56928229fae3784b';
@@ -77,6 +99,9 @@ const approval = [['plugin-execution-approval-allow', 551, 1810, 1017, 1925]];
 const stalled = [['android:id/aerr_wait', 70, 1332, 1010, 1458]];
 const targets = {
   start: [['Direct connection', 0, 0, 11, 10]],
+  welcome: [['Scan QR code', 0, 0, 100, 10], ['Connect manually', 0, 20, 100, 30]],
+  manualMenu: [['Direct in menu', 0, 60, 100, 70], ['Paste invite link', 0, 80, 100, 90]],
+  labelledButton: [['Direct connection', 0, 0, 11, 10]],
   form: [['Host field', 0, 20, 10, 30], ['Port field', 0, 60, 10, 70], ['Connect', 0, 80, 10, 90]],
   newChat: menu, conversation: menu,
   // The clickable child takes the tap before its enclosing row.
@@ -177,6 +202,65 @@ test('the app connects through its form, and the conversation is open once its p
     assert.equal(at - reads[1], opens);
     assert.deepEqual(f.trail, { systemDialogs: [], pluginApprovals: [] });
   }
+});
+
+test('a welcome that keeps Direct connection in a menu is opened once, however long it lingers', async () => {
+  const f = setup();
+  f.device.screen = 'welcome';
+  f.device.on['tap Connect manually'] = () => {
+    f.device.screen = f.until(10 * S, 'welcome', () => { f.device.screen = f.until(5 * S, 'menuWithoutDirect', () => 'manualMenu'); return 'menuWithoutDirect'; });
+  };
+  f.device.on['tap Direct in menu'] = () => { f.device.screen = f.until(5 * S, 'manualMenu', () => 'form'); };
+  assert.equal(await f.ended(f.connect()), null);
+  assert.deepEqual(f.names(), ['launch', 'tap Connect manually', 'tap Direct in menu', ...FORM.slice(2)]);
+});
+
+test('a menu without Direct connection fails the connection: nothing else is tapped or typed', async () => {
+  const f = setup();
+  f.device.screen = 'welcome';
+  f.device.on['tap Connect manually'] = () => { f.device.screen = 'menuWithoutDirect'; };
+  assertSame(await f.ended(f.connect()), anInstanceOf(WaitTimedOut, { timeout: 120 * S, cause: undefined }));
+  assert.deepEqual(f.names(), ['launch', 'tap Connect manually']);
+});
+
+test('nothing is tapped unless one control in front is meant, by its ID or its label', async () => {
+  for (const screen of ['menuWithoutDirect', 'menuTwice', 'twoDirect', 'directAndManual', 'otherAppsDirect']) {
+    const f = setup();
+    f.device.screen = screen;
+    assertSame(await f.ended(f.connect()), anInstanceOf(WaitTimedOut, { timeout: 120 * S, cause: undefined }));
+    assert.deepEqual(f.names(), ['launch'], screen);
+  }
+  const f = setup();
+  f.device.screen = 'labelledButton';
+  assert.equal(await f.ended(f.connect()), null);
+  assert.deepEqual(f.names(), FORM);
+});
+
+test('a menu button adb refuses to tap fails the connection: it is not tapped again', async () => {
+  const f = setup();
+  const failure = refused();
+  f.device.screen = 'welcome';
+  f.device.on['tap Connect manually'] = () => { throw failure; };
+  assert.equal(await f.ended(f.connect()), failure);
+  assert.deepEqual(f.names(), ['launch', 'tap Connect manually']);
+});
+
+test('a wait that ends without a screen to read says so, and one that read the screen blames the missing control', async () => {
+  const timedOut = cause => anInstanceOf(WaitTimedOut, { timeout: 120 * S, cause });
+  for (const [screen, output] of [['killed', 'killed'], ['nothing', 'no-root'], ['busy', 'other']]) {
+    const f = setup();
+    f.device.screen = screen;
+    assertSame(await f.ended(f.connect()), timedOut(anInstanceOf(ScreenUnread, { output })));
+    assert.deepEqual(f.names(), ['launch']);
+  }
+  const later = setup();
+  later.device.screen = later.until(60 * S, 'killed', () => 'connecting');
+  assertSame(await later.ended(later.connect()), timedOut(undefined));
+  // Dumps the device kills now and then are waited out.
+  const passing = setup();
+  passing.device.screen = passing.until(30 * S, 'killed', () => 'start');
+  assert.equal(await passing.ended(passing.connect()), null);
+  assert.deepEqual(passing.names(), FORM);
 });
 
 test('a form field adb refuses to tap fails the connection: it is not tapped again', async () => {

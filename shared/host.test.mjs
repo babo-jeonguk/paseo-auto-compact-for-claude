@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { hostDisconnected } from "./host.ts";
+import { accessDenied, hostDisconnected } from "./host.ts";
 import { agentDirectory } from "../tests/support/agent-directory.mjs";
 import { cleanupScope } from "../tests/support/scope.ts";
 
@@ -84,4 +84,34 @@ for (const wording of ["Daemon client closed", "Paseo host is disconnected: stat
 test("the app's other plain errors are not host conditions", () => {
   for (const wording of ["Paseo client is released: srv_x", "Subscription released", "Plugin has stopped"])
     assert.equal(hostDisconnected(new Error(wording)), false, wording);
+});
+
+// How a refusal for lack of access reaches the plugin: Paseo's own reply, and
+// the plugin server's, of which Paseo keeps the message behind its own words.
+for (const { reason, error, code, denied } of [
+  { reason: "Paseo's access refusal", error: "Directory refused", code: "access_denied", denied: true },
+  { reason: "the plugin server's access refusal", error: "Request failed: AUTO_COMPACT_ACCESS_DENIED", code: "handler_error", denied: true },
+  { reason: "another handler failure", error: "Request failed: Directory refused", code: "handler_error", denied: false },
+  { reason: "a handler failure that only ends with the refusal", error: "Request failed: ENOENT AUTO_COMPACT_ACCESS_DENIED", code: "handler_error", denied: false },
+  { reason: "the refusal's words under another code", error: "AUTO_COMPACT_ACCESS_DENIED", code: "invalid_input", denied: false },
+]) {
+  test(`${reason} ${denied ? "says" : "does not say"} the account has no access`, async t => {
+    const daemon = agentDirectory(cleanupScope(t));
+    await daemon.connect();
+    const read = daemon.paseo.agents.list({});
+    const request = await daemon.list(0);
+    const rejected = assert.rejects(read, failure => {
+      assert.equal(accessDenied(failure), denied);
+      assert.equal(accessDenied(Object.assign(new Error("Subscription refused", { cause: failure }), { code: "forbidden" })), denied);
+      return true;
+    });
+    request.emit("rpc_error", { requestId: request.requestId, error, code });
+    await rejected;
+  });
+}
+
+test("an error that is no reply to a request does not say the account has no access", () => {
+  assert.equal(accessDenied(Object.assign(new Error("AUTO_COMPACT_ACCESS_DENIED"), { code: "access_denied" })), false);
+  assert.equal(accessDenied(Object.assign(new Error("refused"), { code: "forbidden" })), false);
+  assert.equal(accessDenied("AUTO_COMPACT_ACCESS_DENIED"), false);
 });

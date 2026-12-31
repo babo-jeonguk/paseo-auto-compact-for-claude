@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   useRpc,
@@ -20,6 +20,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { compactSettings } from "../../shared/settings";
+import { isDenied, NO_ACCESS } from "../common/access";
 import { listRpc } from "../../shared/rpc";
 import { useReport } from "../common/report";
 import { settingsFields } from "./settings-fields";
@@ -207,13 +208,42 @@ export function CompactSettingsScreen({ theme, host }: PluginSurfaceProps) {
     live,
     active,
   }));
-  const providers = [...(query.data?.providers ?? [])].sort(
+  // A cached list or settings value does not prove who opened this view.
+  const answer = query.isFetchedAfterMount && !query.isError ? query.data : undefined;
+  const denied = isDenied(answer);
+  const listing = denied ? undefined : answer;
+  const manager = !!listing || (denied && answer.manage);
+  const [verified, setVerified] = useState<typeof list | null>(null);
+  const latest = useRef({ settings, report, query });
+  latest.current = { settings, report, query };
+  const lastList = useRef(list);
+  useEffect(() => {
+    setVerified(null);
+    if (!active) return;
+    const changed = lastList.current !== list;
+    lastList.current = list;
+    let current = true;
+    const verify = async () => {
+      // The host key survives a change of RPC context. Obtain a new answer
+      // there before relying on the independent settings read.
+      if (changed) {
+        const fresh = await latest.current.query.refetch();
+        if (!current || fresh.isError || !fresh.data || (isDenied(fresh.data) && !fresh.data.manage)) return;
+      }
+      if (!manager) return;
+      await latest.current.settings.reload();
+      if (current) setVerified(() => list);
+    };
+    verify().catch((error: unknown) => latest.current.report("settings reload", error));
+    return () => { current = false; };
+  }, [active, manager, list, host.id]);
+  const providers = [...(listing?.providers ?? [])].sort(
     (a, b) =>
       Number(b.id === "claude") - Number(a.id === "claude") ||
       a.label.localeCompare(b.label)
   );
   const pending = new Map<string, number>();
-  for (const row of query.data?.rows ?? [])
+  for (const row of listing?.rows ?? [])
     if (row.status === "scheduled" && row.enabled)
       pending.set(row.provider, (pending.get(row.provider) ?? 0) + 1);
   return (
@@ -227,7 +257,21 @@ export function CompactSettingsScreen({ theme, host }: PluginSurfaceProps) {
       }}
       keyboardShouldPersistTaps="handled"
     >
-      {settings.status === "ready" ? (
+      {!manager && (denied || query.isError) ? (
+        <SettingsSection title="Settings">
+          <SettingsCard>
+            <SettingsAction
+              label={denied ? NO_ACCESS : "Couldn’t load settings"}
+              actionLabel="Retry"
+              onPress={() => {
+                query.refetch().catch(error => report("settings providers", error));
+              }}
+            />
+          </SettingsCard>
+        </SettingsSection>
+      ) : !manager || verified !== list || !active ? (
+        <Text style={{ color: theme.colors.foreground }}>Loading settings…</Text>
+      ) : settings.status === "ready" ? (
         <View style={{ gap: 16 }}>
           <SettingsSection title="Automation">
             <SettingsCard>
@@ -264,9 +308,9 @@ export function CompactSettingsScreen({ theme, host }: PluginSurfaceProps) {
           </SettingsSection>
           <SettingsSection title="Claude">
             <SettingsCard>
-              {query.isError && !query.data ? (
+              {denied ? (
                 <SettingsAction
-                  label="Couldn’t load providers"
+                  label={NO_ACCESS}
                   actionLabel="Retry"
                   onPress={() => {
                     query.refetch().catch(error => report("settings providers", error));

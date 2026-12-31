@@ -115,8 +115,7 @@ export function fakeHarnessClock(wallStart = 1_800_000_000_000) {
 // Timers whose handles take the forms a wait must still clear by: an
 // opaque `Timers` may return no handle at all, or reuse a retired one. The
 // handles `fakeTimers()` returns are distinct objects, so it cannot show
-// either. Neither moves time, so each reads a time that stays at 0; a test
-// fires a numbered timer itself.
+// either. A test fires a numbered timer itself, advancing to its due time.
 export function undefinedHandleTimers() {
   const cleared: unknown[] = [];
   return {
@@ -131,27 +130,29 @@ export function undefinedHandleTimers() {
 
 // Numbered handles, the lowest free one reused, as some timer implementations do.
 export function reusedHandleTimers() {
-  const due = new Map<number, () => void>();
-  const arm = (callback: () => void) => {
+  let time = 0;
+  const due = new Map<number, { at: number; callback: () => void }>();
+  const arm = (callback: () => void, ms: number) => {
     let id = 1;
     while (due.has(id)) id++;
-    due.set(id, callback);
+    due.set(id, { at: time + ms, callback });
     return id;
   };
   return {
-    setTimeout(callback: () => void, _ms: number): unknown { return arm(callback); },
+    setTimeout(callback: () => void, ms: number): unknown { return arm(callback, ms); },
     clearTimeout(handle: unknown) { due.delete(handle as number); },
     // An interval takes a number from the same pool; `fire` runs it once and
     // retires it, as these handles are only cleared, never moved on.
-    setInterval(callback: () => void, _ms: number): unknown { return arm(callback); },
+    setInterval(callback: () => void, ms: number): unknown { return arm(callback, ms); },
     clearInterval(handle: unknown) { due.delete(handle as number); },
-    now: () => 0,
+    now: () => time,
     get pending() { return due.size; },
     fire(id: number) {
-      const callback = due.get(id);
-      if (!callback) throw new Error(`No timer ${id} is pending`);
+      const timer = due.get(id);
+      if (!timer) throw new Error(`No timer ${id} is pending`);
       due.delete(id);
-      callback();
+      time = Math.max(time, timer.at);
+      timer.callback();
     },
   };
 }

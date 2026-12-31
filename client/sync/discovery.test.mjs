@@ -14,14 +14,17 @@ import { assertSame } from "../../tests/support/same.ts";
 import { cleanupScope } from "../../tests/support/scope.ts";
 import { fakeTimers } from "../../tests/support/timers.ts";
 import { waitAll } from "../../server/runtime/group.ts";
+import { accessDenied } from "../../shared/host.ts";
 
 async function discovery(scope, options) {
   const daemon = agentDirectory(scope, options);
+  if (options?.configRefused) daemon.refuseConfig();
   await daemon.connect();
   const signal = changes();
   const timers = fakeTimers();
   const cadence = createSessionSignals(timers);
   const pills = new Map();
+  const modes = new Map();
   const reports = [];
   const registrationChanges = [];
   const disconnects = [];
@@ -37,14 +40,16 @@ async function discovery(scope, options) {
   const report = (subject, error) => { reports.push({ subject, error }); signal.changed(); };
   const installation = installDiscovery({
     paseo: daemon.paseo,
-    register: ({ id }, workspaceId) => {
+    register: ({ id }, workspaceId, mode) => {
       if (brokenAgent?.id === id) throw brokenAgent.error;
       pills.set(id, workspaceId);
+      modes.set(id, mode);
       registrationChanges.push([id, workspaceId]);
       signal.changed();
       return { remove() {
         if (brokenRemoval?.id === id) throw brokenRemoval.error;
         pills.delete(id);
+        modes.delete(id);
         registrationChanges.push([id, null]);
         signal.changed();
       } };
@@ -67,7 +72,7 @@ async function discovery(scope, options) {
   });
   const surface = active => { for (const listener of surfaceListeners) listener(active); };
   return {
-    ...daemon, ...installation, pills, registrationChanges, reports, disconnects, reconnects, timers, signal, report,
+    ...daemon, ...installation, pills, modes, registrationChanges, reports, disconnects, reconnects, timers, signal, report,
     breakRegistration(id, error) { brokenAgent = { id, error }; },
     repairRegistration() { brokenAgent = undefined; },
     breakRemoval(id, error) { brokenRemoval = { id, error }; },
@@ -130,6 +135,26 @@ test("a plain list and local listener do not receive agent updates without a str
   assert.equal((await read).entries[0]?.agent.id, "a");
   daemon.upsert("unowned", agent("b"));
   assert.deepEqual(updates, []);
+});
+
+test("a closed Claude conversation keeps its result pill across reopening and loses it on archive", async t => {
+  const scope = cleanupScope(t);
+  const fixture = await discovery(scope);
+  await open(fixture, [agent("a", { status: "closed" }), agent("b")]);
+  await fixture.signal.until(() => fixture.pills.has("b"));
+  assert.equal(fixture.pills.get("a"), "w");
+  assert.equal(fixture.modes.get("a"), "closed");
+  const status = mountStatus(scope, fixture, "a");
+  await status.until(() => status.result.isSuccess);
+  for (const [index, next] of ["idle", "closed"].entries()) {
+    fixture.upsert("live", agent("a", { status: next }));
+    await status.until(() => status.reads.length === index + 2 && !status.result.isFetching);
+    assert.equal(fixture.pills.get("a"), "w");
+    assert.equal(fixture.modes.get("a"), next === "idle" ? "live" : "closed");
+  }
+  fixture.upsert("live", agent("a", { status: "closed", archivedAt: "2026-01-01" }));
+  await fixture.signal.until(() => !fixture.pills.has("a"));
+  assert.deepEqual(fixture.reports, []);
 });
 
 test("one stream adds, moves and removes pills and mounted status reads only its conversation", async t => {
@@ -289,6 +314,71 @@ test("a terminal restore error retires the stream and the next visible refresh r
   fixture.upsert("replacement", agent("current"));
   await fixture.signal.until(() => fixture.pills.has("current"));
   assert.deepEqual([...fixture.pills.keys()], ["new", "current"]);
+});
+
+test("a manager without configuration access sees built-in Claude until the directory refuses access", async t => {
+  const fixture = await discovery(cleanupScope(t), { configRefused: true });
+  await open(fixture, [agent("profile", { provider: "custom" }), agent("builtin")]);
+  await fixture.signal.until(() => fixture.pills.has("builtin"));
+  assert.deepEqual([...fixture.pills.keys()], ["builtin"]);
+  fixture.focus();
+  fixture.failList(await fixture.list(1), "access_denied");
+  await fixture.signal.until(() => fixture.pills.size === 0);
+});
+
+for (const refused of ["open", "restored stream", "refresh"]) {
+  test(`a ${refused} refused for lack of access takes the pills away quietly, and access given later brings them back`, async t => {
+    const fixture = await discovery(cleanupScope(t));
+    await open(fixture, [agent("a")]);
+    await fixture.signal.until(() => fixture.pills.has("a"));
+    let next = 1;
+    if (refused === "refresh") fixture.focus();
+    else {
+      fixture.disconnect();
+      await fixture.connect();
+    }
+    if (refused === "open") {
+      // The restored stream fails, so the next refresh opens another.
+      fixture.failList(await fixture.list(next++));
+      fixture.page(await fixture.list(next++), [agent("a"), agent("b")]);
+      await fixture.signal.until(() => fixture.pills.has("b"));
+      fixture.focus();
+    }
+    // The client's reporter leaves refusals out (its own test).
+    const defects = () => fixture.reports.filter(({ error }) => !accessDenied(error)).length;
+    const reported = defects();
+    fixture.failList(await fixture.list(next++), "access_denied");
+    await fixture.signal.until(() => fixture.pills.size === 0);
+    fixture.focus();
+    const again = await fixture.list(next);
+    // A lost stream is opened again. A plain read here would be a fallback
+    // made at once for the refused one.
+    assert.deepEqual(again.subscribe, refused === "refresh" ? undefined : {});
+    fixture.page(again, [agent("a")], refused === "refresh" ? {} : { subscriptionId: "allowed" });
+    await fixture.signal.until(() => fixture.pills.has("a"));
+    assert.equal(defects(), reported, "a refusal is no defect");
+  });
+}
+
+test("a pill whose removal failed when access ended is removed by the next refresh, or by the stop", async t => {
+  for (const retry of ["refresh", "stop"]) {
+    const fixture = await discovery(cleanupScope(t));
+    await open(fixture, [agent("a"), agent("b")]);
+    await fixture.signal.until(() => fixture.pills.has("b"));
+    const failure = new Error("removal failed");
+    fixture.breakRemoval("a", failure);
+    fixture.focus();
+    fixture.failList(await fixture.list(1), "access_denied");
+    await fixture.signal.until(() => !fixture.pills.has("b") && fixture.reports.some(({ error }) => error === failure));
+    assert.deepEqual([...fixture.pills.keys()], ["a"]);
+    fixture.repairRemoval();
+    if (retry === "stop") await fixture.stop();
+    else {
+      fixture.focus();
+      fixture.failList(await fixture.list(2), "access_denied");
+    }
+    await fixture.signal.until(() => fixture.pills.size === 0);
+  }
 });
 
 test("stopping before open completes aborts it and the SDK releases a late accepted stream", async t => {

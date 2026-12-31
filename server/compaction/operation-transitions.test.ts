@@ -44,10 +44,13 @@ function draftOf(...operations: StoredOperation[]) {
 // The same, after its worker claimed the operation, with the clock at `time`.
 function claimed(fields: Partial<StoredOperation> = {}, time = 1000) {
   const f = draftOf(operation(fields));
-  f.transitions.claim(f.state, "op", undefined);
+  f.transitions.claim(f.state, "op", undefined, held);
   f.at(time);
   return f;
 }
+
+// This worker can send whatever it claims.
+const held = () => true;
 
 // Changes the draft's record in every nested part: what a method gave stays as it was.
 function assertDetached(given: StoredOperation, stored: StoredOperation) {
@@ -77,7 +80,7 @@ test("a claim leaves alone what is missing, finished or waiting for its retry", 
     { name: "marked with a retry not due", operations: [operation({ nextAttemptAt: 1001, evidence: { dispatchStartedAt: 900 } })], readings: 1 },
   ]) {
     const f = draftOf(...operations), before = f.copy();
-    assert.deepEqual(f.transitions.claim(f.state, "op", undefined), { kind: "none" }, name);
+    assert.deepEqual(f.transitions.claim(f.state, "op", undefined, held), { kind: "none" }, name);
     assert.deepEqual(f.state, before, name);
     assert.equal(f.clock.readings, readings, name);
   }
@@ -93,7 +96,7 @@ test("a claim of unsent work takes it from any worker and counts the attempt", (
     const automatic = { kind: "automatic", deliveryExpiresAt: 9000, reservationEndedAt: 500 } as const;
     const f = draftOf(operation({ ...automatic, ...fields }));
     const before = f.record();
-    const claim = f.transitions.claim(f.state, "op", undefined);
+    const claim = f.transitions.claim(f.state, "op", undefined, held);
     assert(claim.kind === "prepare", name);
     const { id, agentId, kind, revision, target, sendBy, deliveryExpiresAt, reservationEndedAt } = claim.request;
     assert.deepEqual({ id, agentId, kind, revision, target, sendBy, deliveryExpiresAt, reservationEndedAt },
@@ -109,7 +112,7 @@ test("a claim of unsent work takes it from any worker and counts the attempt", (
 test("a claim of marked work inspects it as stored", () => {
   const f = draftOf(operation({ state: "observing", owner: "earlier", attempt: 2, evidence: { native, dispatchStartedAt: 0 } }));
   const before = f.record();
-  const claim = f.transitions.claim(f.state, "op", undefined);
+  const claim = f.transitions.claim(f.state, "op", undefined, held);
   assert(claim.kind === "inspect");
   assert.deepEqual(claim.record, f.find());
   assert.deepEqual(f.record(), { ...before, updatedAt: 1000 });
@@ -124,12 +127,12 @@ test("a remembered ending is finished whatever the record's phase, and counts no
     { name: "marked", stored: operation({ state: "observing", evidence: { dispatchStartedAt: 900 } }) },
   ]) {
     const f = draftOf(stored), before = f.record();
-    assert.deepEqual(f.transitions.claim(f.state, "op", completed), { kind: "finish", ending: completed }, name);
+    assert.deepEqual(f.transitions.claim(f.state, "op", completed, held), { kind: "finish", ending: completed }, name);
     assert.deepEqual(f.record(), { ...before, updatedAt: 1000 }, name);
     assert.equal(typeof f.find().owner, "string", name);
   }
   const f = draftOf(finished()), before = f.copy();
-  assert.deepEqual(f.transitions.claim(f.state, "op", "expired"), { kind: "finish", ending: "expired" });
+  assert.deepEqual(f.transitions.claim(f.state, "op", "expired", held), { kind: "finish", ending: "expired" });
   assert.deepEqual(f.state, before, "a record already finished is not claimed");
   assert.equal(f.clock.readings, 0);
 });
@@ -148,12 +151,12 @@ test("a retry is waited for only before it is due, before the deadline and witho
 
 test("a worker whose operation another one claimed changes nothing", () => {
   const f = claimed();
-  createOperationTransitions(f.now).claim(f.state, "op", undefined);
+  createOperationTransitions(f.now).claim(f.state, "op", undefined, held);
   const before = f.copy();
   assert.throws(() => f.transitions.checkpoint(f.state, "op", { boundary: true }), expiredFor("op"));
   assert.throws(() => f.transitions.mark(f.state, "op", {}, unabandoned), expiredFor("op"));
-  assert.deepEqual(f.transitions.afterFault(f.state, "op", new Refusal("busy", "session_busy")), { kind: "not-classified" });
-  assert.deepEqual(f.transitions.afterFault(f.state, "op", undefined), { kind: "not-classified" });
+  assert.deepEqual(f.transitions.afterFault(f.state, "op", new Refusal("busy", "session_busy"), () => true), { kind: "not-classified" });
+  assert.deepEqual(f.transitions.afterFault(f.state, "op", undefined, () => true), { kind: "not-classified" });
   assert.equal(f.transitions.finish(f.state, "op", completed), null);
   assert.deepEqual(f.state, before);
 });
@@ -163,7 +166,7 @@ test("a missing or finished operation takes no evidence, marker or retry", () =>
     const before = f.copy();
     assert.throws(() => f.transitions.checkpoint(f.state, "op", {}), expiredFor("op"));
     assert.throws(() => f.transitions.mark(f.state, "op", {}, unabandoned), expiredFor("op"));
-    assert.deepEqual(f.transitions.afterFault(f.state, "op", undefined), { kind: "not-classified" });
+    assert.deepEqual(f.transitions.afterFault(f.state, "op", undefined, () => true), { kind: "not-classified" });
     assert.deepEqual(f.state, before);
   }
 });
@@ -241,7 +244,7 @@ test("a marker is refused at the send deadline, and once the attempt was abandon
 
 test("a fault after the marker is not the worker's to expire or retry", () => {
   const f = claimed({ evidence: { dispatchStartedAt: 0 } }, SEND_BY), before = f.copy();
-  assert.deepEqual(f.transitions.afterFault(f.state, "op", new Refusal("busy", "session_busy")), { kind: "not-classified" });
+  assert.deepEqual(f.transitions.afterFault(f.state, "op", new Refusal("busy", "session_busy"), () => true), { kind: "not-classified" });
   assert.deepEqual(f.state, before);
   assert.equal(f.clock.readings, 0);
 });
@@ -249,9 +252,9 @@ test("a fault after the marker is not the worker's to expire or retry", () => {
 test("a refusal comes before expiry, and expiry before a retry", () => {
   const refusal = new Refusal("busy", "session_busy");
   const f = claimed({}, SEND_BY), before = f.copy();
-  assertSame({ ...f.transitions.afterFault(f.state, "op", refusal) }, { kind: "refused", refusal });
+  assertSame({ ...f.transitions.afterFault(f.state, "op", refusal, () => true) }, { kind: "refused", refusal });
   assert.equal(f.clock.readings, 0);
-  assert.deepEqual(f.transitions.afterFault(f.state, "op", undefined), { kind: "expired" });
+  assert.deepEqual(f.transitions.afterFault(f.state, "op", undefined, () => true), { kind: "expired" });
   assert.deepEqual(f.state, before, "the ending is saved apart from the decision");
 });
 
@@ -262,9 +265,9 @@ test("unsent work expires at its send deadline, or once its delivery window has 
   assert.equal(expiredUnsent({ sendBy: 2000, deliveryExpiresAt: 1500 }, 1501), true);
   assert.equal(expiredUnsent({}, 0), true, "a record without a send deadline has passed it");
   const inWindow = claimed({ deliveryExpiresAt: 1500 }, 1500);
-  assert.equal(inWindow.transitions.afterFault(inWindow.state, "op", undefined).kind, "retry");
+  assert.equal(inWindow.transitions.afterFault(inWindow.state, "op", undefined, () => true).kind, "retry");
   const past = claimed({ deliveryExpiresAt: 1500 }, 1501);
-  assert.equal(past.transitions.afterFault(past.state, "op", undefined).kind, "expired");
+  assert.equal(past.transitions.afterFault(past.state, "op", undefined, () => true).kind, "expired");
 });
 
 test("a fault before the marker gives the request back for a retry, never past the send deadline", () => {
@@ -274,7 +277,7 @@ test("a fault before the marker gives the request back for a retry, never past t
     { attempt: 0, time: SEND_BY - 500, due: SEND_BY },
   ]) {
     const f = claimed({ attempt, evidence: { native } }, time), before = f.record();
-    assert.deepEqual(f.transitions.afterFault(f.state, "op", undefined), { kind: "retry", at: due });
+    assert.deepEqual(f.transitions.afterFault(f.state, "op", undefined, () => true), { kind: "retry", at: due });
     assert.deepEqual(f.find(), { ...before, state: "requested", nextAttemptAt: due, updatedAt: time });
     assert.equal(f.clock.readings, 1);
     f.othersUntouched();

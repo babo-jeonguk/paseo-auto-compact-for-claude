@@ -1,25 +1,16 @@
-import { createHash } from "node:crypto";
-import { operationPending, type CompactTarget } from "../../shared/rpc";
-import { deadlineOf, readable, refusalReason, samePreparation, sendByOf, unchanged, type AttemptEvidence, type CompactOutcome,
+import { operationPending } from "../../shared/rpc";
+import { deadlineOf, readable, refusalReason, samePreparation, sendByOf, unchanged, type AttemptEvidence, type CallerGateway, type CompactOutcome,
   type ExecutionContext, type Gateway, type InspectionRead, type LeftoverRequest, type Observation,
   type State, type StateStore, type StoredOperation } from "../state/model";
 import type { Settings } from "../../shared/settings";
-import { createLifetime, INSPECT_TIMEOUT_MS, local, mapped, pending, readWithin, Stopped, waitEnded, type Pending,
+import { createLifetime, INSPECT_TIMEOUT_MS, local, mapped, pending, readUntil, elapsedEnd, WindowEnded, Stopped, waitEnded, type Pending,
   type Timers } from "../runtime/deadline";
 import { waitAll } from "../runtime/group";
 import { createOperationFailures } from "./operation-failures";
 import { createOperationTransitions, expiredUnsent, inspectionRecord, MAX_RETRY_DELAY_MS, pendingRetryAt,
   type Ending } from "./operation-transitions";
 import { automaticBlock } from "./policy";
-import { operationSubject, type Reporter } from "../runtime/report";
-
-export function inputFingerprint(agentId: string, revision: string, target?: CompactTarget) {
-  // Preserve omitted legacy target as part of caller intent. Never re-fingerprint
-  // using a refreshed session when the caller retries a lost acknowledgement.
-  return createHash("sha256").update(JSON.stringify([
-    "manual", agentId, revision, target ? [target.sessionId, target.activityKey] : null,
-  ])).digest("hex");
-}
+import { operationSubject, type AccountDenied, type Reporter } from "../runtime/report";
 
 // The plugin's settings could not be read before sending: a fault the worker
 // retries until the send deadline.
@@ -45,9 +36,29 @@ export function leftoverRetirement(request: LeftoverRequest, operation: StoredOp
   return { sent: operation.evidence?.dispatchStartedAt !== undefined };
 }
 
+// What a submission came to: the operation finished meanwhile, Paseo refused
+// the caller, before or at the send, or the outcome is still to be observed.
+export type Submitted =
+  | { kind: "finished"; operation: StoredOperation }
+  | { kind: "refused"; error: AccountDenied }
+  | { kind: "observed" };
+const OBSERVED: Submitted = { kind: "observed" };
+// One accepted Compact now, from before its record is saved until its command
+// is submitted. It holds the only connection that may send the request, so a
+// request without one, such as an earlier instance's, is never sent.
+export interface Submission {
+  // Resolves once the request needs its caller no longer.
+  readonly settled: Promise<Submitted>;
+  // Ends the submission. Work not yet marked as possibly sent never is.
+  withdraw(): void;
+}
+
 // This module owns execution/recovery; the scheduler supplies its one state
 // transaction queue, so claims, checkpoints and completions of concurrent
 // conversations cannot race.
+// What sending a request on its caller's connection takes.
+type Sender = Pick<CallerGateway, "refresh" | "compact">;
+
 export function createOperationWorker(options: {
   store: StateStore;
   update<T>(change: (state: State) => T): Promise<T>;
@@ -93,7 +104,8 @@ export function createOperationWorker(options: {
       if (!waitEnded(error)) report(error);
     };
     try {
-      await window(gateway.release(operation), INSPECT_TIMEOUT_MS, fault);
+      const end = timers.now() + INSPECT_TIMEOUT_MS;
+      await window(gateway.release(operation), end, fault);
     } catch (error) { fault(error); }
   };
   // Outcomes whose terminal write failed; they are written again, never re-earned.
@@ -111,6 +123,21 @@ export function createOperationWorker(options: {
   // One retry wake-up per operation: another conversation's fault cannot cancel
   // or delay this operation's retry.
   const retries = new Map<string, unknown>();
+  // The submissions whose callers are still waiting, keyed by operation.
+  const submissions = new Map<string, { caller: Sender; until: number; settle(submitted: Submitted): void }>();
+  // Admits request `id` before its record can be read, so that no pass finds
+  // it without its caller. `until` is on the elapsed clock.
+  function admit(id: string, caller: Sender, until: number): Submission {
+    let settle: (submitted: Submitted) => void = () => {};
+    const settled = new Promise<Submitted>(resolve => {
+      settle = submitted => { submissions.delete(id); resolve(submitted); };
+    });
+    submissions.set(id, { caller, until, settle });
+    return { settled, withdraw: () => settle(OBSERVED) };
+  }
+  // Only automatic work is the plugin's own to send.
+  const sendable = (record: Pick<StoredOperation, "id" | "kind">) => record.kind === "automatic" ||
+    timers.now() < (submissions.get(record.id)?.until ?? -Infinity);
   // `owner` takes a failure of the terminal write that outlived its wait, and
   // `fault` a failure of the release, both the run's.
   async function finish(id: string, ending: Ending, owner: (error: unknown) => void, fault: (error: unknown) => void) {
@@ -119,6 +146,7 @@ export function createOperationWorker(options: {
     outcomes.delete(id);
     found.delete(id);
     failures.terminalWriteReturned(id, finished && ending === "expired" ? "expired" : "forget");
+    submissions.get(id)?.settle(finished ? { kind: "finished", operation: finished } : OBSERVED);
     if (finished) await release(finished, fault);
   }
   // One owner of this worker's retry wake-ups. A retry saved by a worker that
@@ -180,12 +208,9 @@ export function createOperationWorker(options: {
       const inspect = gateway.inspect;
       if (inspect && (connected || operation.evidence?.boundary || last)) {
         const inspectUntil = timers.now() + INSPECT_TIMEOUT_MS;
-        const timeLeft = () => inspectUntil - timers.now();
         const read: InspectionRead = async work => {
-          if (timeLeft() <= 0) return null;
           try {
-            const value = await window(begin(work), timeLeft(), late);
-            return timeLeft() > 0 ? value : null;
+            return await readUntil(work, inspectUntil, timers, late, lifetime.signal, Infinity);
           } catch (error) {
             if (!waitEnded(error)) reportError(error);
             return null;
@@ -201,7 +226,7 @@ export function createOperationWorker(options: {
         { status: "unknown", reason: "unconfirmed", detail: "Compaction deadline passed without matching completion evidence; no automatic retry" });
     }
     try {
-      {
+      if (candidate.evidence?.dispatchStartedAt !== undefined || sendable(candidate)) {
         const at = now();
         const due = pendingRetryAt(candidate, outcomes.has(candidate.id), at);
         if (due !== null) {
@@ -214,7 +239,7 @@ export function createOperationWorker(options: {
         // Expiry and retained local outcomes can progress even before host attach.
         if (!connected && !outcomes.has(candidate.id) && !candidate.evidence?.boundary && at < deadlineOf(candidate)) return;
       }
-      const claim = await update(state => transitions.claim(state, candidate.id, outcomes.get(candidate.id)), late);
+      const claim = await update(state => transitions.claim(state, candidate.id, outcomes.get(candidate.id), sendable), late);
       if (claim.kind === "none") return;
       claimed = true;
       if (claim.kind === "finish") return await finishRun(candidate.id, claim.ending);
@@ -223,17 +248,24 @@ export function createOperationWorker(options: {
         return;
       }
       const operation = claim.request;
+      const submission = submissions.get(operation.id);
+      // The caller may have gone since the claim.
+      if (!sendable(operation)) return await finishRun(operation.id, "expired");
+      const conversations = submission?.caller ?? gateway;
       // Sending must start by this time; observation then has its own deadline.
       const sendBy = sendByOf(operation);
       const at = now();
       if (expiredUnsent(operation, at)) return await finishRun(operation.id, "expired");
+      const sendUntil = () => operation.kind === "automatic" ? Infinity
+        : submission && submissions.get(operation.id) === submission ? submission.until : -Infinity;
+      const preMarkerEnd = () => Math.min(elapsedEnd(sendBy, now, timers), sendUntil());
       const read = <T>(work: () => Pending<T>) =>
-        readWithin(lifetime.read(work), sendBy - now(), timers, late, lifetime.signal);
+        readUntil(work, preMarkerEnd(), timers, late, lifetime.signal);
       // Reading nothing is not evidence of change: an unreadable host, observer
       // or setting is thrown as a fault and retried; only a reading that shows a
       // change ends the attempt.
       const [agent, config] = await waitAll([
-        read(() => mapped(gateway.refresh(operation.agentId), readable)),
+        read(() => mapped(conversations.refresh(operation.agentId), readable)),
         read(() => pending(local("settings"), settings())),
       ]);
       if (!config) throw new SettingsUnavailable();
@@ -249,12 +281,12 @@ export function createOperationWorker(options: {
           automaticBlock({ agentId: operation.agentId, endedAt: operation.reservationEndedAt,
             settings: latest, disabled: state.disabled, now: at, agent }) === null;
       };
-      // How this request is sent. Automatic work goes through the gateway's
-      // observer-aware dispatch, guarded by the same policy the scheduler used.
-      const send = operation.kind !== "automatic"
-        ? (target: Observation, execution: ExecutionContext) => gateway.compact(target.agentId, target, execution)
-        : (target: Observation, execution: ExecutionContext) => gateway.automatic(target,
-          { expiresAt: Math.min(operation.deliveryExpiresAt ?? Infinity, sendBy), allowed }, execution);
+      // How this request is sent: a manual one on its caller's connection, and
+      // automatic work on the plugin's own, guarded by the same policy the
+      // scheduler used.
+      const send = (target: Observation, execution: ExecutionContext) => submission
+        ? submission.caller.compact(target.agentId, target, execution)
+        : gateway.automatic(target, { expiresAt: Math.min(operation.deliveryExpiresAt ?? Infinity, sendBy), allowed }, execution);
       if (!agent?.eligible)
         return await finishRun(operation.id,
           { status: "failed", reason: "conversation_unavailable", detail: "Session, activity or policy changed before dispatch" });
@@ -270,7 +302,10 @@ export function createOperationWorker(options: {
       let observeUntil: number | null = null;
       const checkpoint = async (evidence: AttemptEvidence) => {
           found.set(operation.id, evidence);
-          await update(state => transitions.checkpoint(state, operation.id, evidence), late);
+          await update(state => {
+            if (observeUntil === null && timers.now() >= sendUntil()) throw new WindowEnded();
+            return transitions.checkpoint(state, operation.id, evidence);
+          }, late);
       };
       const execution = {
         id: operation.id, sendBy: sendBy,
@@ -278,21 +313,28 @@ export function createOperationWorker(options: {
         // dispatch marker, so a stopped worker sends nothing. It reads no clock
         // itself: the gate's own time decides.
         current: (at: number) => live() && at < (observeUntil ?? sendBy),
+        sendUntil,
+        submitted: (refused?: AccountDenied) => submission?.settle(refused ? { kind: "refused", error: refused } : OBSERVED),
         fault: late,
         cleanupFault: reportError,
         checkpoint,
-        dispatch: async (evidence: AttemptEvidence, abandoned: AbortSignal) => {
-          observeUntil = await update(state =>
-            transitions.mark(state, operation.id, evidence, abandoned), late);
+        dispatch: async (evidence: AttemptEvidence, abandoned: AbortSignal, admitUntil: number) => {
+          observeUntil = await update(state => {
+            if (timers.now() >= Math.min(admitUntil, sendUntil())) throw new Stopped();
+            return transitions.mark(state, operation.id, evidence, abandoned);
+          }, late);
           return observeUntil;
         },
       };
       // Before the dispatch marker the gateway throws instead; see below.
+      if (timers.now() >= preMarkerEnd()) return await finishRun(operation.id, "expired");
       const outcome = await wait(send(agent, execution), late);
       if (outcome.status === "unknown") {
         const saved = (await wait(begin(() => store.read()), late)).operations.find(entry => entry.id === operation.id);
         if (saved?.evidence?.dispatchStartedAt !== undefined && !saved.evidence.invalidated) {
-          // Ambiguous delivery continues through evidence reconciliation.
+          // Ambiguous delivery continues through evidence reconciliation,
+          // which needs no caller.
+          submission?.settle(OBSERVED);
           if (now() < deadlineOf(saved)) return;
           return await reconcileMarked(saved);
         }
@@ -307,20 +349,27 @@ export function createOperationWorker(options: {
       // stored record, never on the copy taken at claim: work whose marker was
       // written during this run is not ours to expire, and is never resent.
       const caught = runFailures.caught(error);
-      const refusal = caught.refusal;
+      const { refusal, denial } = caught;
+      // A caller whose account Paseo refused hears that at once, whatever the
+      // record becomes.
+      if (denial) submissions.get(candidate.id)?.settle({ kind: "refused", error: denial });
       if (!claimed || outcomes.has(candidate.id)) return caught.conclude("report");
       const id = candidate.id;
       // A refusal among the causes is the classification itself.
       let next: ReturnType<typeof transitions.afterFault>;
       try {
-        next = await update(state => transitions.afterFault(state, id, refusal), late);
+        next = await update(state => transitions.afterFault(state, id, refusal, sendable), late);
       } catch (writeError) {
         // The classification is not known to be saved, so nothing carries the
         // run's cause on. If it did land, the next pass arms its wake-up.
         reportError(writeError);
         return caught.conclude("report");
       }
-      if (next.kind === "not-classified") return caught.conclude("report");
+      if (next.kind === "not-classified") {
+        // Marked, or no longer this worker's: nothing more is sent for it.
+        submissions.get(id)?.settle(OBSERVED);
+        return caught.conclude("report");
+      }
       try {
         if (next.kind === "refused") {
           caught.conclude("refused");
@@ -336,10 +385,11 @@ export function createOperationWorker(options: {
       runFailures.end();
     }
   }
-  return { reconcile, stop() {
+  return { reconcile, admit, stop() {
     lifetime.end();
     for (const timer of retries.values()) timers.clearTimeout(timer);
     retries.clear();
+    for (const submission of [...submissions.values()]) submission.settle(OBSERVED);
     failures.stop();
   },
   // Resolves once the runs in flight now have ended, including those a stopped

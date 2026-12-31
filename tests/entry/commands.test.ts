@@ -11,7 +11,7 @@ import { testReporter } from "../support/report";
 import { DEFAULT_SETTINGS } from "../../shared/settings";
 import { BLOCKED_REASONS, compactRpc, skipRpc, toggleRpc, undoSkipRpc, type CompactTarget } from "../../shared/rpc";
 import type { Job, StoredOperation } from "../../server/state/model";
-import { inputFingerprint } from "../../server/compaction/operations";
+import { manualIntent } from "../../server/state/operation-identity";
 
 // The plugin's wall clock in these tests, and the revision, session and
 // target the host fake's conversation "a" reads at (it has no observer, so no
@@ -102,16 +102,17 @@ test("a refused Compact now names its reason", async (t) => {
   assert.deepEqual([reply.code, reply.reason, reply.operation], ["blocked", "conversation_changed", null]);
 });
 
-test("an accepted Compact now returns its operation", async (t) => {
+test("an accepted Compact now that could not be sent returns its finished operation", async (t) => {
   const f = await plugin(t, "compact-command-now-accepted-");
   const reply = await f.compact(REVISION, OPERATION_ID);
-  assert.deepEqual([reply.code, reply.status, reply.operation?.id, reply.operation?.state],
-    ["accepted", "running", OPERATION_ID, "requested"]);
+  assert.deepEqual([reply.code, reply.status, reply.operation?.id, reply.operation?.result?.code],
+    ["accepted", "failed", OPERATION_ID, "failed_before_dispatch"]);
 });
 
 test("a retried Compact now returns its finished operation with the result's reason", async (t) => {
-  const finished: StoredOperation = { id: OPERATION_ID, agentId: "a", revision: REVISION, target: TARGET, kind: "manual",
-    state: "failed", createdAt: NOW - 30_000, updatedAt: NOW - 20_000, inputFingerprint: inputFingerprint("a", REVISION, TARGET),
+  const accepted = manualIntent({ agentId: "a", revision: REVISION, target: TARGET, key: OPERATION_ID });
+  const finished: StoredOperation = { ...accepted.identity, agentId: "a", revision: REVISION, target: TARGET, kind: "manual",
+    state: "failed", createdAt: NOW - 30_000, updatedAt: NOW - 20_000,
     result: { code: "failed_before_dispatch", message: "The conversation is busy", reason: "conversation_busy" } };
   const f = await plugin(t, "compact-command-now-retried-", { operations: [finished] });
   const reply = await f.compact(REVISION, OPERATION_ID);

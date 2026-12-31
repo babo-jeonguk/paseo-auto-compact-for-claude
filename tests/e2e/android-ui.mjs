@@ -48,6 +48,24 @@ export function uiTree(xml) {
   return root;
 }
 
+// A dump that holds no screen at all, so nothing can be said of what the device
+// shows. `output` says what came instead: `killed` when the device ended the
+// dump, `no-root` when it had no window to read, `other` for anything else.
+export class ScreenUnread extends Error {
+  name = 'ScreenUnread';
+
+  constructor(output) {
+    super(`The device gave no screen to read: ${output}`);
+    this.output = output;
+  }
+}
+
+// The ScreenUnread for a dump without a screen, or null when it held one.
+export function screenUnread(output, tree) {
+  if (tree.children.length > 0) return null;
+  return new ScreenUnread(/^\s*Killed\s*$/.test(output) ? 'killed' : output.includes('null root node') ? 'no-root' : 'other');
+}
+
 // Every node under `node`, depth first, in screen order.
 export function* allNodes(node) {
   for (const child of node.children) {

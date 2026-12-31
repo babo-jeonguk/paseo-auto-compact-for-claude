@@ -1,23 +1,25 @@
 import { randomUUID } from "node:crypto";
-import { createLifetime, host, INSPECT_TIMEOUT_MS, local, mapped, pending, readWithin, SEND_DEADLINE_MS, Stopped,
-  waitEnded, type Pending, type Timers } from "../runtime/deadline";
+import { ACCESS_CONFIRMED_MS, createLifetime, DeadlineExceeded, INSPECT_TIMEOUT_MS, local, mapped, MANUAL_REQUEST_MS, pending, readUntil, runUntil, SEND_DEADLINE_MS, staged, Stopped,
+  waitEnded, WindowEnded, type Pending, type Timers } from "../runtime/deadline";
 import type { Settings } from "../../shared/settings";
 import { operationPending, SESSION_RESUME_REQUIRED, type BlockedReason,
-  type CommandResult, type CompactReason, type CompactResult, type CompactTarget, type Row } from "../../shared/rpc";
-import { existingResult, publicOperation, targetOf, terminal, unchanged, unusableObserver, type Gateway, type Job, type Observation, type State, type StateStore,
+  type CommandResult, type CompactReason, type CompactResult, type CompactTarget, type Row, type SessionAnswer } from "../../shared/rpc";
+import { targetOf, terminal, unchanged, unusableObserver, type CallerGateway, type Gathered, type Gateway, type Job, type Observation, type Reached, type State, type StateStore,
   type StoredOperation } from "../state/model";
+import type { StateChanges } from "../state/state-changes";
+import { existingResult, lookup, manualIntent, publicOperation } from "../state/operation-identity";
 import { createObservedReplies, type ObservedTurn } from "./observed-replies";
-import { createOperationWorker, leftoverRetirement, inputFingerprint } from "../compaction/operations";
+import { createOperationWorker, leftoverRetirement, type Submission } from "../compaction/operations";
 import { recoverOperations } from "../compaction/operation-transitions";
 import { automaticHistory, compactNowHistory, syncJobs } from "../compaction/activity-history";
 import { automaticBlock, dueAt, DELIVERY_WINDOW_MS } from "../compaction/policy";
 import { createHistorySweep, HISTORY_SWEEP_INTERVAL_MS, type OperationReceipts } from "../compaction/retention";
 import { afterActivity, afterInspection, createReservationSkips, type InspectionDisposition, type SkipRequest } from "./reservation-skips";
-import { statusRow } from "./status-row";
+import { closedHistory, statusRow } from "./status-row";
 import { createGroup, failureOf, waitAll } from "../runtime/group";
 import { createQueue } from "../../shared/queue";
 import { MINUTE_MS, SECOND_MS } from "../../shared/units";
-import { conversationSubject, hostUnavailable, SubjectFailure, type Reporter } from "../runtime/report";
+import { accountDenial, AccountDenied, causesOf, conversationSubject, hostUnavailable, SubjectFailure, type Reporter } from "../runtime/report";
 
 // A failure is the plugin's own stop, or a conversation's stop inside its subject.
 const stopOnly = (failure: unknown): boolean =>
@@ -26,6 +28,11 @@ const stopOnly = (failure: unknown): boolean =>
 // What a collection that met failures ends with: the plugin's own stop when
 // that is all it met, else every failure, even beside a stop.
 const delivered = (failures: unknown[]): unknown => failures.every(stopOnly) ? new Stopped() : failureOf(failures);
+// Starts `work` the first time it is asked for, and gives that one from then on.
+const once = <T>(work: () => T): (() => T) => {
+  let started: { value: T } | undefined;
+  return () => (started ??= { value: work() }).value;
+};
 const UNAVAILABLE = "This conversation is unavailable for compaction";
 const POLICY_CHANGED = "Automation policy or idle delay changed before dispatch";
 const LATE_DURING_INSPECTION = "Delivery window passed during inspection";
@@ -56,6 +63,18 @@ export type ObservationScope =
   | { kind: "periodic" }
   | { kind: "full" };
 
+// What one attempt of a request reads of a conversation beside its access.
+type Attempt = {
+  // The conversation as Paseo answers: the one just confirmed, where there is one.
+  reach(reached: Reached | undefined): Promise<Reached | null>;
+  observe(reached: Reached): Promise<Observation>;
+  shown(reached: Reached): Promise<boolean>;
+  // Read once, however often the attempt asks.
+  settings(): Promise<Settings | null>;
+  // Whether there is time to read anything more.
+  open(): boolean;
+};
+
 export function createScheduler(options: {
   store: StateStore;
   gateway: Gateway;
@@ -66,6 +85,8 @@ export function createScheduler(options: {
   // Removes launch folders that are no longer needed (the observer's pruneLaunches).
   pruneLaunches?: () => Promise<void>;
   timers: Timers;
+  // Where the changes that saves make are heard.
+  changes: Pick<StateChanges, "subscribe">;
 }) {
   const { gateway, timers } = options;
   // Bounds and intervals the scheduler computes ahead run on elapsed time.
@@ -84,37 +105,38 @@ export function createScheduler(options: {
   const reportAs = (subject: string) => (error: unknown) => report(subject, error);
   // An observation's observer reading is the scheduler's to report as soon as
   // the raw read lands, even after a bounded wait on it ended.
-  const intake = (observation: Pending<Observation | null>): Pending<Observation | null> =>
+  // `told` holds the faults an earlier observation from the same reading reported.
+  const intake = <T extends Observation | null>(observation: Pending<T>, told = new Set<unknown>()): Pending<T> =>
     mapped(observation, agent => {
-      if (agent?.observer?.kind === "fault")
+      if (agent?.observer?.kind === "fault" && !told.has(agent.observer.error)) {
+        told.add(agent.observer.error);
         report(conversationSubject(agent.agentId), agent.observer.error);
+      }
       return agent;
     });
   const lifetime = createLifetime(timers, reportAs("scheduler"));
-  const { live, wait, begin, read, watch, window } = lifetime;
+  const { live, wait, begin, window } = lifetime;
   // Every write passes through syncJobs, the only writer of jobs' attempt fields.
   // A stopped scheduler cannot write: it would put back state that a newer
   // instance has replaced since this one read it. A write in progress is not
   // cut short: its transaction holds the queue until the write itself ends, so
   // the next writer waits for it, while the transaction's caller stops waiting.
+  async function save(state: State, admit?: () => void) {
+    syncJobs(state);
+    if (!live()) throw new Stopped();
+    admit?.();
+    await options.store.write(state);
+  }
   const store: StateStore = {
     read: () => wait(begin(() => options.store.read()), error => report("state", error)),
-    write: async state => {
-      if (!live()) throw new Stopped();
-      await options.store.write(syncJobs(state));
-    },
+    write: state => save(state),
   };
-  const settings = async () => {
-    return watch(pending(local("settings"), begin(() => options.settings())), INSPECT_TIMEOUT_MS,
-      error => report("settings", error));
-  };
-  // A rejection that arrives after the read's bound is reported under the
-  // conversation it concerns.
-  const refresh = (id: string) => {
-    const subject = conversationSubject(id);
-    return watch(intake(read(() => gateway.refresh(id))), INSPECT_TIMEOUT_MS,
-      error => report(subject, error));
-  };
+  const settingsRead = () => pending(local("settings"), begin(() => options.settings()));
+  // The plugin's own reads each have one read's limit. A rejection that arrives
+  // after it is reported under what the read concerns.
+  const settings = () => readUntil(settingsRead, Infinity, timers, reportAs("settings"), lifetime.signal);
+  const refresh = (id: string) =>
+    readUntil(() => intake(gateway.refresh(id)), Infinity, timers, reportAs(conversationSubject(id)), lifetime.signal);
   const now = options.now;
   const skips = createReservationSkips(now, randomUUID);
   const receiptFiles = options.receipts;
@@ -125,6 +147,16 @@ export function createScheduler(options: {
   };
   const sweepHistory = createHistorySweep({ store, receipts, now, elapsed });
   const queue = createQueue();
+  // The transactions handed to the queue that have not ended yet, whether or
+  // not their callers still wait.
+  let unfinished = 0;
+  const transact = <T>(fn: () => Promise<T>): Promise<T> => {
+    unfinished++;
+    return queue.run(async () => {
+      try { return await fn(); }
+      finally { unfinished--; }
+    });
+  };
   // Launch pruning has its own hourly clock in elapsed time: it runs outside
   // the state queue, and a failure is reported without bringing the next
   // pruning forward.
@@ -140,14 +172,165 @@ export function createScheduler(options: {
   // The state queue. A transaction's caller waits on the lifetime, so one
   // queued behind a held transaction ends at once on stop; the queue itself
   // follows the transaction, whose reads and writes then refuse.
-  const serialize = <T>(fn: () => Promise<T>): Promise<T> => wait(queue.run(fn));
-  // A request's own state read, waited on for at most one read's bound: the
-  // reads a status or list request combines each end within it, so the request
-  // fails within it too. The read itself still holds the queue until it ends.
-  const readState = async () => {
-    return watch(pending(local("state"), queue.run(() => store.read())), INSPECT_TIMEOUT_MS,
-      error => report("state", error));
+  const serialize = <T>(fn: () => Promise<T>): Promise<T> => wait(transact(fn));
+  // One request of `caller`, which has until `end` on the elapsed clock and
+  // however long it takes when Paseo sets no end. It owns all its time: every
+  // read, turn and wait of the request is made here, so none can start a clock
+  // of its own, start late or give out what comes too late.
+  const createRequest = (caller: CallerGateway, end: number, stop = lifetime.signal) => {
+    const { authority } = caller;
+    let submission: Submission | undefined;
+    // Asked before each next step, and before anything is given out. Returns the
+    // time it answered for, which whatever else that step decides goes by.
+    const proceed = () => {
+      const at = elapsed();
+      if (!live() || stop.aborted) throw new Stopped();
+      if (at >= end) throw new WindowEnded();
+      return at;
+    };
+    const readFor = <T>(subject: string, work: () => Pending<T>): Promise<T> =>
+      readUntil(work, end, timers, reportAs(subject), stop);
+    // The account's access to a conversation, asked of Paseo. Anything but the
+    // conversation itself ends the request: a host that fails to answer has not
+    // allowed it. An earlier host tells the plugin of no account to ask for, so
+    // nothing is asked and nothing expires.
+    const accessTo = (agentId: string, need: "read" | "write") => {
+      const checks = (authority?.checks(agentId, need) ?? [])
+        .map(start => ({ start, at: -Infinity, reached: undefined as Reached | void }));
+      const expired = (at: number) => checks.filter(check => at - check.at > ACCESS_CONFIRMED_MS);
+      return {
+        expired: (at: number) => expired(at).length > 0,
+        // Asks for what has expired. Gives the conversation as last answered.
+        async confirm(): Promise<Reached | undefined> {
+          for (;;) {
+            const stale = expired(proceed());
+            if (!stale.length) return checks.find(check => check.reached)?.reached ?? undefined;
+            await waitAll(stale.map(async check => {
+              check.reached = await readFor(conversationSubject(agentId), check.start);
+              check.at = elapsed();
+            }));
+          }
+        },
+      };
+    };
+    // Where the host confirms no account, the conversation is looked up here, and
+    // that lookup and what is read after it have one read's time together.
+    const attemptOn = (agentId: string): Attempt => {
+      const subject = conversationSubject(agentId), gathered: Gathered = {}, faults = new Set<unknown>();
+      let lookupEnd: number | undefined;
+      const read = <T>(about: string, work: () => Pending<T>): Promise<T> =>
+        runUntil(work, end, lookupEnd ?? elapsed() + INSPECT_TIMEOUT_MS, timers, reportAs(about), stop);
+      const lookup = once(() => {
+        lookupEnd = elapsed() + INSPECT_TIMEOUT_MS;
+        return read(subject, () => caller.reach(agentId));
+      });
+      return {
+        reach: async (reached: Reached | undefined) => reached ?? lookup(),
+        observe: (reached: Reached) => read(subject, () => intake(reached.observe(gathered), faults)),
+        shown: (reached: Reached) => read(subject, () => reached.shown(gathered)),
+        settings: once(() => read("settings", settingsRead)),
+        open: () => live() && !stop.aborted && elapsed() < Math.min(end, lookupEnd ?? Infinity),
+      };
+    };
+    const turn = async <R>(fn: () => Promise<R>): Promise<R> => {
+      proceed();
+      return window(serialize(async () => { proceed(); return fn(); }), end, reportAs("state"));
+    };
+    const stateInTurn = async () => {
+      const state = await store.read();
+      const draft = { ...state, jobs: state.jobs.map(job => ({ ...job })), operations: [...state.operations] };
+      return { state: draft, at: proceed() };
+    };
+    // The one way a request changes or gives out what is stored of a
+    // conversation: `work` runs in the state queue, on access confirmed when its
+    // turn came and on what `look` saw of the conversation confirmed then. The
+    // queue never waits on Paseo for this, so a request that had to wait for its
+    // turn, or for the state, starts over: nothing it read before is used.
+    const decide = async <S, T>(agentId: string, need: "read" | "write",
+      looking: (attempt: Attempt) => (reached: Reached | undefined) => Promise<S>,
+      work: (state: State, seen: S) => Promise<T>): Promise<T> => {
+      for (;;) {
+        const waiting = unfinished > 0;
+        const access = accessTo(agentId, need), look = looking(attemptOn(agentId));
+        let reached = await access.confirm();
+        if (!waiting) {
+          let seen = await look(reached);
+          // Reading can outlast the access. What was read then stands, and the
+          // conversation is looked at as Paseo answers now.
+          while (access.expired(proceed())) {
+            reached = await access.confirm();
+            seen = await look(reached);
+          }
+          if (unfinished === 0) {
+            const done = await turn(async () => {
+              const { state, at } = await stateInTurn();
+              return access.expired(at) ? null : { value: await work(state, seen) };
+            });
+            if (done) return done.value;
+            continue;
+          }
+        }
+        await turn(async () => {});
+      }
+    };
+    // The same for work that needs nothing of the conversation but access to it.
+    const atState = async <T>(agentId: string, need: "read" | "write", work: (state: State) => Promise<T>): Promise<T> =>
+      authority ? decide(agentId, need, () => async () => {}, work) : turn(async () => work((await stateInTurn()).state));
+    // Which of these conversations the account may read, all at one moment: an
+    // answer Paseo gave for one is asked for again when the others took so long
+    // that it no longer counts.
+    const readable = async (agentIds: readonly string[]): Promise<ReadonlySet<string>> => {
+      const confirmed = new Map(agentIds.map(id => [id, accessTo(id, "read")]));
+      for (;;) {
+        const at = proceed();
+        const stale = [...confirmed].filter(([, access]) => access.expired(at));
+        if (!stale.length) return new Set(confirmed.keys());
+        await waitAll(stale.map(async ([id, access]) => {
+          try {
+            await access.confirm();
+          } catch (error) {
+            // Only this conversation is out of reach. What else failed is no
+            // answer about it.
+            const faults = causesOf(error).filter(cause => !(cause instanceof AccountDenied));
+            if (faults.length) throw new SubjectFailure(conversationSubject(id), failureOf(faults));
+            confirmed.delete(id);
+          }
+        }));
+      }
+    };
+    return {
+      caller, end, accessTo, attemptOn, decide, atState, readable,
+      settings: () => readFor("settings", settingsRead),
+      // The state as it is, for a read that says nothing of a conversation yet or
+      // is confirmed afterwards. The read holds the queue until it ends, and is
+      // not started once its turn comes too late.
+      state: () => readFor("state", () => staged(local("state"), at => transact(async () => {
+        at(local("state"));
+        return store.read();
+      }))),
+      providers: () => begin(() => caller.providers(call => readFor("list", call))),
+      // Sending on the caller's connection starts and is answered in the
+      // request's time; the stored deadline is that end on the wall clock.
+      commit: (state: State) => save(state, proceed),
+      reserve: async (state: State, operation: StoredOperation) => {
+        await save(state, () => {
+          const latest = now() + (end - proceed());
+          operation.sendBy = Math.min(operation.createdAt + SEND_DEADLINE_MS.manual, latest);
+          submission = worker.admit(operation.id, caller, end);
+          proceed();
+        });
+        if (!submission) throw new Stopped();
+        return submission;
+      },
+      withdraw: () => submission?.withdraw(),
+      // How the submission ended, or null when the request ended first.
+      submitted: (submission: Submission) => window(submission.settled, end).catch((error: unknown) => {
+        if (error instanceof WindowEnded) return null;
+        throw error;
+      }),
+    };
   };
+  type Request = ReturnType<typeof createRequest>;
   let nextFullScanAt = -Infinity;
   const observed = createObservedReplies();
   // What a pass's own failures are logged under.
@@ -161,6 +344,7 @@ export function createScheduler(options: {
     serialize(async () => {
       const state = await store.read();
       if (observed.apply(state, entries)) await store.write(state);
+      return state;
     });
   function planFor(scope: ObservationScope): Plan {
     const plan = newPlan();
@@ -183,11 +367,10 @@ export function createScheduler(options: {
   };
   // The observations a listing hands over, collected for the observation pass
   // and the Settings list alike. Each read is waited on within the bound its
-  // user gives (`boundOf`, asked at handover). A failure met before the
+  // user gives. A failure met before the
   // collection completes is delivered with it, under the work it belongs to; one
-  // that arrives later, even of a read handed over after completion, is reported
-  // as it arrives.
-  function collector(boundOf: () => number, listingSubject: string) {
+  // that arrives later is reported as it arrives.
+  function collector(end: number, listingSubject: string) {
     const reads: Promise<Observation | null>[] = [];
     const failures: unknown[] = [];
     let completed = false;
@@ -202,15 +385,16 @@ export function createScheduler(options: {
       else failures.push(error);
     };
     return {
-      observe(agentId: string, observation: Pending<Observation | null>) {
+      observe(agentId: string, start: () => Pending<Observation | null>) {
         const subject = conversationSubject(agentId);
-        reads.push(readWithin(intake(observation), boundOf(), timers, error => fail(subject, error), lifetime.signal)
+        reads.push(readUntil(() => intake(start()), end, timers, error => fail(subject, error), lifetime.signal)
           .catch((error: unknown) => { fail(subject, error); return null; }));
       },
       // Whether the listing itself completed.
-      async listing(work: Promise<void>) {
+      async listing(start: () => Pending<void>) {
         try {
-          await watch(pending(host("list"), work), boundOf(), failListing);
+          const operationEnd = end === Infinity ? elapsed() + INSPECT_TIMEOUT_MS : end;
+          await runUntil(start, end, operationEnd, timers, failListing, lifetime.signal);
           return true;
         } catch (error) {
           failListing(error);
@@ -230,16 +414,17 @@ export function createScheduler(options: {
     const finish = observed.beginPass();
     // Each conversation's read is bounded on its own, so one conversation's
     // timeout does not hide another's result.
-    const collection = collector(() => INSPECT_TIMEOUT_MS, OBSERVATION);
+    const collection = collector(Infinity, OBSERVATION);
     // Each observation is handled at handover: its bounded wait keeps the raw
     // read in the group until it ends, and its failure joins this pass.
-    const observe = (agentId: string, observation: Pending<Observation | null>) =>
-      collection.observe(agentId, { result: group.track(observation.result), step: observation.step });
+    const held = <T>(work: Pending<T>): Pending<T> => ({ ...work, result: group.track(work.result) });
+    const observe = (agentId: string, start: () => Pending<Observation | null>) =>
+      collection.observe(agentId, () => held(start()));
     let listed = true;
     if (plan.full) {
       // A listing page that fails or times out records nothing of this scan, but
       // observations it already handed over still deliver their failures.
-      listed = await collection.listing(group.track(begin(() => gateway.list((agentId, observation) => observe(agentId, observation)))));
+      listed = await collection.listing(() => held(gateway.list(observe)));
     } else {
       const ids = new Set(plan.agentIds);
       if (plan.attention) {
@@ -253,7 +438,7 @@ export function createScheduler(options: {
       if (ids.size === 0) return;
       // Paseo cannot list agents by ID, so conversations that need attention
       // are read one by one instead of paging the whole directory.
-      for (const id of ids) observe(id, read(() => gateway.refresh(id)));
+      for (const id of ids) observe(id, () => gateway.refresh(id));
     }
     const { agents, failures } = await collection.complete();
     // What the reads met is logged before the save, which a stuck disk can hold
@@ -278,7 +463,7 @@ export function createScheduler(options: {
     elapsed() < flight.startedAt + FULL_SCAN_INTERVAL_MS;
   async function landed(last: Flight) {
     try {
-      await window(last.group.idle(), last.startedAt + FULL_SCAN_INTERVAL_MS - elapsed());
+      await window(last.group.idle(), last.startedAt + FULL_SCAN_INTERVAL_MS);
     } catch (error) {
       // The bound's own end is the expected end of the hold; anything else is a
       // defect of the pass.
@@ -372,20 +557,12 @@ export function createScheduler(options: {
     return statusRow(agent, state, config, gateway, skips);
   }
 
-  async function reserve(job: Job, state: State, operation: StoredOperation) {
-    job.operationId = operation.id;
-    state.operations.push(operation);
-    await store.write(state);
-  }
-  function newOperation(job: Job, agent: Observation, kind: "manual" | "automatic", at: number,
-    options: { id?: string; fingerprint?: string | null; deliveryExpiresAt?: number } = {}): StoredOperation {
-    const { id = randomUUID(), fingerprint = null, deliveryExpiresAt } = options;
-    // The delivery window limits when sending may start, not how long it is observed.
-    const deadline = at + SEND_DEADLINE_MS[kind];
-    return { id, agentId: job.agentId, revision: job.revision, kind,
+  // `sendBy` limits when sending may start, not how long it is observed.
+  function newOperation(job: Job, agent: Observation, kind: "manual" | "automatic", at: number, sendBy: number,
+    { identity, deliveryExpiresAt }: { identity?: ReturnType<typeof manualIntent>["identity"]; deliveryExpiresAt?: number }): StoredOperation {
+    return { ...identity ?? { id: randomUUID(), inputFingerprint: null }, agentId: job.agentId, revision: job.revision, kind,
       target: targetOf(agent),
-      inputFingerprint: fingerprint, state: "requested", createdAt: at, updatedAt: at, result: null,
-      sendBy: deliveryExpiresAt === undefined ? deadline : Math.min(deadline, deliveryExpiresAt),
+      state: "requested", createdAt: at, updatedAt: at, result: null, sendBy,
       ...(deliveryExpiresAt === undefined ? {} : { deliveryExpiresAt }),
       reservationEndedAt: job.endedAt, attempt: 0 };
   }
@@ -517,8 +694,9 @@ export function createScheduler(options: {
               job.operationId = attempted;
               changed = true;
             } else {
-              const operation = newOperation(job, outcome.agent, "automatic", at, {
-                deliveryExpiresAt: dueAt(job.endedAt, outcome.config) + DELIVERY_WINDOW_MS });
+              const deliveryExpiresAt = dueAt(job.endedAt, outcome.config) + DELIVERY_WINDOW_MS;
+              const operation = newOperation(job, outcome.agent, "automatic", at,
+                Math.min(at + SEND_DEADLINE_MS.automatic, deliveryExpiresAt), { deliveryExpiresAt });
               job.operationId = operation.id;
               state.operations.push(operation);
               changed = true;
@@ -549,37 +727,327 @@ export function createScheduler(options: {
   // Conversation controls remain available below the automatic token threshold.
   // Only the state read is queued: host reads and readiness checks run outside
   // the queue so one slow conversation cannot delay another's state changes.
-  // A status read also records the reply it sees, in its own transaction.
-  async function session(agentId: string) {
+  // A status read also records the reply it sees, in its own transaction. Where
+  // the plugin has access of its own, it reads and records the reply itself: an
+  // account's access is no ground to schedule anything. A closed conversation has
+  // no row: its history is all that is given, while the host says it is closed.
+  async function status(request: Request, agentId: string, unread?: { error: unknown }): Promise<SessionAnswer> {
+    // One place in the order of reads, however often this one has to start over.
     const finish = observed.beginStatus(agentId);
-    const [state, config, agent] = await waitAll([
-      readState(),
-      settings(),
-      refresh(agentId),
-    ]);
-    const entries = finish(agent);
-    if (entries.length) await observedTurns(entries);
-    const current = entries.length ? await serialize(() => store.read()) : state;
-    return rowOf(agent, current, config);
+    const looking = (attempt: Attempt) => async (reached: Reached | undefined) => {
+      const seen = await withSettings(attempt, unread ? Promise.reject<never>(unread.error) : attempt.reach(reached));
+      return { ...seen, shown: !!seen.reached?.closed && await attempt.shown(seen.reached) };
+    };
+    type Seen = Awaited<ReturnType<ReturnType<typeof looking>>>;
+    const answer = async ({ agent, config, shown }: Seen, state: State): Promise<SessionAnswer> => {
+      if (shown) return { row: null, closedHistory: closedHistory(agentId, state) };
+      const row = await rowOf(agent, state, config);
+      return row ? { row } : { row };
+    };
+    if (request.caller.authority) {
+      const { given, missing } = await request.decide(agentId, "read", looking, async (state, seen) =>
+        ({ given: await answer(seen, state), missing: observed.missing(state, finish(seen.agent)) }));
+      if (missing) observe({ kind: "agent", agentId }).catch(reportAs(OBSERVATION));
+      return given;
+    }
+    const look = () => looking(request.attemptOn(agentId))(undefined);
+    const waiting = unfinished > 0;
+    const [state, first] = await waitAll([request.state(), look()]);
+    // The conversation may have changed while the state was waited for. Looking
+    // once more is enough: what is seen now is newer than the state.
+    const seen = waiting ? await look() : first;
+    const entries = finish(seen.agent);
+    if (!entries.length) return answer(seen, state);
+    // Recording waits for no other turn, during which the conversation could
+    // change again: when the queue is taken, a pass of its own looks and records.
+    if (unfinished === 0) return answer(seen, await observedTurns(entries));
+    if (observed.missing(state, entries)) observe({ kind: "agent", agentId }).catch(reportAs(OBSERVATION));
+    return answer(seen, state);
+  }
+  // A conversation and, unless it is closed or not found, the settings its
+  // answer needs, read side by side with its observation. Every failure is told,
+  // also the settings' beside a conversation that could not be reached.
+  async function withSettings(attempt: Attempt, reaching: Promise<Reached | null>) {
+    const reached = await reaching.catch(async (error: unknown) => {
+      if (stopOnly(error) || !attempt.open()) throw error;
+      const [, none] = await waitAll([attempt.settings(), Promise.reject<never>(error)]);
+      return none;
+    });
+    if (!reached) return { reached, agent: null, config: null };
+    const [config, agent] = await waitAll([reached.closed ? null : attempt.settings(), attempt.observe(reached)]);
+    return { reached, agent, config };
   }
   // The row a screen shows for a conversation: none for one that cannot be
   // read or is not eligible.
   const rowOf = (agent: Observation | null, state: State, config: Settings | null) =>
     agent?.eligible ? view(agent, state, config) : null;
+  // Reads of the conversation a change is asked for. A failure is no evidence
+  // against the change: null is read, and `failed` hears of it.
+  const readForChange = <T>(reading: Promise<T>, failed: (error: unknown) => void) =>
+    reading.catch((error: unknown) => {
+      // A refused account may not change what it may not read, whatever else
+      // failed beside the refusal.
+      if (accountDenial(error) || causesOf(error).some(cause => cause instanceof Stopped)) throw error;
+      failed(error);
+      return null;
+    });
+  const CLOSED: CommandResult = { changed: false, refusal: "conversation_closed", row: null };
+  type SeenForSkip = { reached: Reached | null; agent: Observation | null; config: Settings | null };
   // The store half of skip and undo skip: judge the request against the job
   // stored now, and save the job it leaves.
-  const changeSkip = (agentId: string, request: SkipRequest, agent: Observation | null, config: Settings | null) =>
-    serialize(async (): Promise<CommandResult> => {
-      const state = await store.read();
+  const changeSkip = (request: Request, agentId: string, asked: SkipRequest,
+    looking: (attempt: Attempt) => (reached: Reached | undefined) => Promise<SeenForSkip>) =>
+    request.decide(agentId, "write", looking, async (state, { reached, agent, config }): Promise<CommandResult> => {
+      if (reached?.closed) return CLOSED;
       const index = state.jobs.findIndex(job => job.agentId === agentId &&
-        (request.kind === "undo" || job.revision === request.revision));
-      const result = skips.command(state.jobs[index], request, agent, config);
+        (asked.kind === "undo" || job.revision === asked.revision));
+      const result = skips.command(state.jobs[index], asked, agent, config);
       if (!result.changed)
         return { changed: false, refusal: result.refusal, row: await rowOf(agent, state, config) };
       state.jobs[index] = result.job;
-      await store.write(state);
+      await request.commit(state);
       return { changed: true, row: await rowOf(agent, state, config) };
     });
+
+  // A request that came now, whose time runs from here whatever it turns out to
+  // ask. Paseo ends an account's request; an earlier host's ends with its reads.
+  const arrival = (caller: CallerGateway) => {
+    const cameAt = elapsed();
+    const within = (milliseconds: number) => createRequest(caller, cameAt + milliseconds);
+    return { within, ordinary: () => within(caller.authority ? MANUAL_REQUEST_MS : Infinity) };
+  };
+  const requests = (caller: CallerGateway) => answers(caller, arrival(caller));
+  // What one request may ask, answered from what `caller`, the connection of
+  // the account that made it, can read and send.
+  const answers = (caller: CallerGateway, { within, ordinary }: ReturnType<typeof arrival>) => ({
+    session: async (agentId: string) => {
+      const { authority } = caller;
+      return { ...await status(ordinary(), agentId), ...authority ? { access: { write: authority.write } } : {} };
+    },
+    list: async () => {
+      const request = within(INSPECT_TIMEOUT_MS);
+      const collection = collector(request.end, "list");
+      const collected = (async () => {
+        await collection.listing(() => caller.list(collection.observe));
+        const { agents, failures } = await collection.complete();
+        // The list fails with its conversations' causes, which the caller logs.
+        if (failures.length) throw delivered(failures);
+        return agents;
+      })();
+      const [providers, state, config, agents] = await waitAll([request.providers(), request.state(), request.settings(), collected]);
+      const shown = agents.filter((agent) =>
+        agent.eligible && (agent.tokens === null || !config || agent.tokens >= config.threshold));
+      const rows = await waitAll(shown.map(agent => view(agent, state, config)));
+      // Last, so that nothing else is waited for between Paseo's word on what
+      // the account may read and the answer.
+      const readable = await request.readable(rows.map(row => row.agentId));
+      return { rows: rows.filter(row => readable.has(row.agentId)), providers, automaticDispatch: true };
+    },
+    toggle: async (agentId: string, enabled: boolean): Promise<CommandResult> => {
+      const request = ordinary();
+      let unread: { error: unknown } | undefined;
+      const closed = await request.decide(agentId, "write", attempt => async reached => {
+        unread = undefined;
+        return (await readForChange(attempt.reach(reached), error => { unread = { error }; }))?.closed === true;
+      }, async (state, closed) => {
+        if (closed) return true;
+        state.disabled = state.disabled.filter((id) => id !== agentId);
+        if (!enabled) state.disabled.push(agentId);
+        await request.commit(state);
+        return false;
+      });
+      if (closed) return CLOSED;
+      try {
+        // A conversation that could not be read is not read again for its row:
+        // the answer has that failure.
+        return { changed: true, row: (await status(request, agentId, unread)).row };
+      } catch (error) {
+        // The change is saved. Reading it back may take longer than the request
+        // has, which is no reason to say that it failed.
+        if (!causesOf(error).every(cause => cause instanceof DeadlineExceeded)) throw error;
+        report(conversationSubject(agentId), error);
+        return { changed: true, row: null };
+      }
+    },
+    // The conversation's changes, for as long as the account may read it. The
+    // subscription outlasts any one request, so each event is confirmed anew.
+    conversationEvents: async (agentId: string, { push, signal }:
+      { push(event: { agentId: string; revision: number }): Promise<void>; signal: AbortSignal }): Promise<void> => {
+      if (signal.aborted || !live()) return;
+      const closing = new AbortController(), stop = closing.signal;
+      const close = () => closing.abort();
+      signal.addEventListener("abort", close);
+      lifetime.signal.addEventListener("abort", close);
+      try {
+        const confirmed = () => createRequest(caller, elapsed() + INSPECT_TIMEOUT_MS, stop).accessTo(agentId, "read").confirm();
+        try { await confirmed(); }
+        catch (error) {
+          if (stop.aborted && stopOnly(error)) return;
+          throw error;
+        }
+        if (stop.aborted) return;
+        // Events confirm side by side, so one can still be confirmed after another
+        // has ended the subscription.
+        let open = true, revision = 0;
+        try {
+          await options.changes.subscribe({ agentId }, { signal: stop, push: async () => {
+            if (!open || stop.aborted) return;
+            try {
+              try { await confirmed(); }
+              catch (error) {
+                if (open && !stop.aborted) throw error;
+                if (!stopOnly(error)) reportAs(conversationSubject(agentId))(error);
+                return;
+              }
+              if (open && !stop.aborted) await push({ agentId, revision: revision++ });
+            } catch (error) {
+              open = false;
+              throw error;
+            }
+          } });
+        } finally { open = false; }
+      } finally {
+        close();
+        signal.removeEventListener("abort", close);
+        lifetime.signal.removeEventListener("abort", close);
+      }
+    },
+    // An operation of another conversation than the one named is not found, as
+    // one that does not exist.
+    operation: async (operationId: string, agentId?: string) => {
+      const request = ordinary();
+      const named = agentId ?? lookup((await request.state()).operations, operationId)?.agentId;
+      if (named === undefined) return { operation: null };
+      // Access is confirmed for that conversation alone, so what the ID means
+      // now has to be an operation of it still.
+      const operation = await request.atState(named, "read", async state => lookup(state.operations, operationId, agentId));
+      return { operation: operation?.agentId === named ? publicOperation(operation) : null };
+    },
+    skip: async (agentId: string, revision: string): Promise<CommandResult> => {
+      const request = ordinary();
+      return changeSkip(request, agentId, { kind: "skip", revision }, attempt => {
+        // A part that failed is told once and not read again in this attempt.
+        const failed = reportAs(conversationSubject(agentId));
+        const settings = once(() => attempt.settings().catch((error: unknown) => {
+          if (stopOnly(error)) throw error;
+          report("settings", error);
+          return null;
+        }));
+        let unread = false;
+        return async given => {
+          const reached = await readForChange(attempt.reach(given), failed);
+          if (reached?.closed || !reached && !attempt.open()) return { reached, agent: null, config: null };
+          const [config, agent] = await waitAll([settings(), !reached || unread ? null
+            : readForChange(attempt.observe(reached), error => { unread = true; failed(error); })]);
+          return { reached, agent, config };
+        };
+      });
+    },
+    undoSkip: async (agentId: string, revision: string, skipId: string): Promise<CommandResult> => {
+      const request = ordinary();
+      return changeSkip(request, agentId, { kind: "undo", revision, skipId },
+        attempt => reached => withSettings(attempt, attempt.reach(reached)));
+    },
+    compactNow: async (agentId: string, revision: string, operationId: string = randomUUID(),
+      target?: CompactTarget): Promise<CompactResult> => {
+      const request = within(MANUAL_REQUEST_MS);
+      const intent = manualIntent({ agentId, revision, target, key: operationId });
+      // Answers that depend only on stored state. Both phases check them: a
+      // request may be saved while this one runs its external reads.
+      const storedAnswer = (state: State) => {
+        const prior = intent.retained(state.operations);
+        if (prior === "conflict") return { status: "blocked" as const, detail: "Operation ID was already used with different input",
+          operationId: null, operation: null, code: "idempotency_conflict" as const };
+        if (prior) return existingResult(prior);
+        const existing = pendingOf(state, agentId);
+        return existing ? existingResult(existing) : null;
+      };
+      const early = await request.atState(agentId, "write", async state => storedAnswer(state));
+      if (early) return early;
+      type CompactAnswer = NonNullable<ReturnType<typeof storedAnswer>> |
+        NonNullable<ReturnType<typeof compactNowHistory>> |
+        { status: "blocked"; detail: string; reason: CompactReason; operationId: null; operation: null; code: "blocked" };
+      // A blocked answer names its reason and its detail together, one object
+      // per condition.
+      const blockedAnswer = (answer: { reason: CompactReason; detail: string }): CompactAnswer =>
+        ({ status: "blocked" as const, operationId: null, operation: null, code: "blocked" as const, ...answer });
+      try {
+        // Host and observer reads stay outside the state queue: one conversation's
+        // slow inspection must not delay another conversation's state changes.
+        const looking = (attempt: Attempt) => (reached: Reached | undefined) => withSettings(attempt, attempt.reach(reached));
+        const prepared = await request.decide(agentId, "write", looking, async (state, { reached, agent, config }): Promise<{ result: CompactAnswer } | { operation: StoredOperation; submission: Submission }> => {
+          const answered = storedAnswer(state);
+          if (answered) return { result: answered };
+          // First, which activity the request is about: without it nothing can be answered.
+          if (!agent || reached?.closed) return { result: blockedAnswer({ reason: "conversation_unavailable", detail: UNAVAILABLE }) };
+          const unidentified = agent.observer?.kind === "torn"
+            ? { reason: "observer_unreadable" as const, detail: "Claude observer status unavailable. Try again" }
+            : agent.observer?.kind === "fault"
+            ? { reason: "observer_fault" as const, detail: "Claude observer status unavailable. Try again" }
+            : agent.revision !== revision
+            ? { reason: "conversation_changed" as const, detail: "The conversation changed. Refresh and try again" }
+            : target && !unchanged({ revision, target }, agent)
+            ? { reason: "conversation_changed" as const, detail: "The conversation session or activity changed. Refresh and try again" }
+            : null;
+          if (unidentified) return { result: blockedAnswer(unidentified) };
+          // Then what already happened to that activity. History sends nothing, so
+          // it is answered whatever the live state, such as a session that must
+          // resume first.
+          const history = compactNowHistory(state, agent);
+          if (history) return { result: history };
+          // Last, whether sending may start now. An explicit request is independent
+          // of automation switches, like the threshold.
+          const refused = !config
+            ? { reason: "settings_unreadable" as const, detail: "Compact settings could not be read" }
+            : !agent.eligible
+            ? { reason: "conversation_unavailable" as const, detail: UNAVAILABLE }
+            : agent.resumeRequired
+            ? { reason: "resume_required" as const, detail: SESSION_RESUME_REQUIRED }
+            : !agent.idle
+            ? { reason: "conversation_busy" as const, detail: "The conversation is busy. Wait until it finishes" }
+            : null;
+          if (refused) return { result: blockedAnswer(refused) };
+          const at = now();
+          const job: Job = {
+            agentId,
+            revision,
+            endedAt: at,
+            status: "scheduled",
+            detail: "Explicit manual request",
+            ...(agent.activityKey ? { activityKey: agent.activityKey } : {}),
+            ...(agent.sessionId ? { sessionId: agent.sessionId } : {}),
+          };
+          state.jobs = [
+            ...state.jobs.filter((entry) => entry.agentId !== agentId),
+            job,
+          ];
+          const operation = newOperation(job, agent, "manual", at, at, { identity: intent.identity });
+          job.operationId = operation.id;
+          state.operations.push(operation);
+          return { operation, submission: await request.reserve(state, operation) };
+        });
+        if ("result" in prepared) return prepared.result;
+        // The command is sent on this request's connection, which Paseo closes
+        // with the answer, so the answer waits until it is submitted. A
+        // compaction can outlast any request: its outcome is polled for.
+        worker.reconcile().catch(reportAs("operations"));
+        const ended = await request.submitted(prepared.submission);
+        if (ended?.kind === "finished") return { ...existingResult(ended.operation), code: "accepted" as const };
+        // The caller hears of the refusal, and the operation stays observed.
+        if (ended?.kind === "refused") throw ended.error;
+        const accepted = publicOperation(prepared.operation);
+        return {
+          status: "running" as const,
+          detail: "Compaction requested; waiting for completed compaction boundary",
+          operationId: accepted.id, operation: accepted, code: "accepted" as const,
+        };
+      } finally {
+        // However the request ends, a save still in progress included, nothing
+        // is sent for it afterwards.
+        request.withdraw();
+      }
+    },
+  });
 
   return {
     ready,
@@ -604,156 +1072,7 @@ export function createScheduler(options: {
           await store.write(state);
         }
       }),
-    session,
-    list: async () => {
-      // The listing and every observation it hands over share one deadline,
-      // so a page that answers late cannot extend the list.
-      const deadline = elapsed() + INSPECT_TIMEOUT_MS;
-      const collection = collector(() => deadline - elapsed(), "list");
-      const collected = (async () => {
-        await collection.listing(begin(() => gateway.list((agentId, observation) => collection.observe(agentId, observation))));
-        const { agents, failures } = await collection.complete();
-        // The list fails with its conversations' causes, which the caller logs.
-        if (failures.length) throw delivered(failures);
-        return agents;
-      })();
-      const [state, config, agents] = await waitAll([readState(), settings(), collected]);
-      return waitAll(
-        agents
-          .filter(
-            (agent) =>
-              agent.eligible &&
-              (agent.tokens === null ||
-                !config ||
-                agent.tokens >= config.threshold)
-          )
-          .map((agent) => view(agent, state, config))
-      );
-    },
-    toggle: async (agentId: string, enabled: boolean): Promise<CommandResult> => {
-      await serialize(async () => {
-        const state = await store.read();
-        state.disabled = state.disabled.filter((id) => id !== agentId);
-        if (!enabled) state.disabled.push(agentId);
-        await store.write(state);
-      });
-      return { changed: true as const, row: await session(agentId) };
-    },
-    skip: async (agentId: string, revision: string): Promise<CommandResult> => {
-      const [agent, config] = await waitAll([
-        refresh(agentId).catch((error: unknown) => {
-          if (stopOnly(error)) throw error;
-          report(conversationSubject(agentId), error);
-          return null;
-        }),
-        settings().catch((error: unknown) => {
-          if (stopOnly(error)) throw error;
-          report("settings", error);
-          return null;
-        }),
-      ]);
-      return changeSkip(agentId, { kind: "skip", revision }, agent, config);
-    },
-    undoSkip: async (agentId: string, revision: string, skipId: string): Promise<CommandResult> => {
-      const [config, agent] = await waitAll([settings(), refresh(agentId)]);
-      return changeSkip(agentId, { kind: "undo", revision, skipId }, agent, config);
-    },
-    operation: (operationId: string) => serialize(async () => {
-      const operation = (await store.read()).operations.find(entry => entry.id === operationId);
-      return operation ? publicOperation(operation) : null;
-    }),
-    compactNow: async (agentId: string, revision: string, operationId: string = randomUUID(),
-      target?: CompactTarget): Promise<CompactResult> => {
-      const fingerprint = inputFingerprint(agentId, revision, target);
-      // Answers that depend only on stored state. Both phases check them: a
-      // request may be saved while this one runs its external reads.
-      const storedAnswer = (state: State) => {
-        const prior = state.operations.find(entry => entry.id === operationId);
-        if (prior) return prior.inputFingerprint === fingerprint
-          ? existingResult(prior)
-          : { status: "blocked" as const, detail: "Operation ID was already used with different input",
-              operationId: null, operation: null, code: "idempotency_conflict" as const };
-        const existing = pendingOf(state, agentId);
-        return existing ? existingResult(existing) : null;
-      };
-      const early = await serialize(async () => storedAnswer(await store.read()));
-      if (early) return early;
-      // Host and observer reads stay outside the state queue: one conversation's
-      // slow inspection must not delay another conversation's state changes.
-      const [config, agent] = await waitAll([settings(), refresh(agentId)]);
-      type CompactAnswer = NonNullable<ReturnType<typeof storedAnswer>> |
-        NonNullable<ReturnType<typeof compactNowHistory>> |
-        { status: "blocked"; detail: string; reason: CompactReason; operationId: null; operation: null; code: "blocked" };
-      // A blocked answer names its reason and its detail together, one object
-      // per condition.
-      const blockedAnswer = (answer: { reason: CompactReason; detail: string }): CompactAnswer =>
-        ({ status: "blocked" as const, operationId: null, operation: null, code: "blocked" as const, ...answer });
-      const prepared = await serialize(async (): Promise<
-        { result: CompactAnswer } | { job: Job; agent: Observation; operation: StoredOperation }
-      > => {
-        const state = await store.read();
-        const answered = storedAnswer(state);
-        if (answered) return { result: answered };
-        // First, which activity the request is about: without it nothing can be answered.
-        if (!agent) return { result: blockedAnswer({ reason: "conversation_unavailable", detail: UNAVAILABLE }) };
-        const unidentified = agent.observer?.kind === "torn"
-          ? { reason: "observer_unreadable" as const, detail: "Claude observer status unavailable. Try again" }
-          : agent.observer?.kind === "fault"
-          ? { reason: "observer_fault" as const, detail: "Claude observer status unavailable. Try again" }
-          : agent.revision !== revision
-          ? { reason: "conversation_changed" as const, detail: "The conversation changed. Refresh and try again" }
-          : target && !unchanged({ revision, target }, agent)
-          ? { reason: "conversation_changed" as const, detail: "The conversation session or activity changed. Refresh and try again" }
-          : null;
-        if (unidentified) return { result: blockedAnswer(unidentified) };
-        // Then what already happened to that activity. History sends nothing, so
-        // it is answered whatever the live state, such as a session that must
-        // resume first.
-        const history = compactNowHistory(state, agent);
-        if (history) return { result: history };
-        // Last, whether sending may start now. An explicit request is independent
-        // of automation switches, like the threshold.
-        const refused = !config
-          ? { reason: "settings_unreadable" as const, detail: "Compact settings could not be read" }
-          : !agent.eligible
-          ? { reason: "conversation_unavailable" as const, detail: UNAVAILABLE }
-          : agent.resumeRequired
-          ? { reason: "resume_required" as const, detail: SESSION_RESUME_REQUIRED }
-          : !agent.idle
-          ? { reason: "conversation_busy" as const, detail: "The conversation is busy. Wait until it finishes" }
-          : null;
-        if (refused) return { result: blockedAnswer(refused) };
-        const at = now();
-        const job: Job = {
-          agentId,
-          revision,
-          endedAt: at,
-          operationId,
-          status: "scheduled",
-          detail: "Explicit manual request",
-          ...(agent.activityKey ? { activityKey: agent.activityKey } : {}),
-          ...(agent.sessionId ? { sessionId: agent.sessionId } : {}),
-        };
-        state.jobs = [
-          ...state.jobs.filter((entry) => entry.agentId !== agentId),
-          job,
-        ];
-        const operation = newOperation(job, agent, "manual", at, { id: operationId, fingerprint });
-        await reserve(job, state, operation);
-        return { job, agent, operation };
-      });
-      if ("result" in prepared) return prepared.result;
-      // Paseo plugin RPCs have a shorter deadline than a real Claude
-      // compaction can take. Persist running before acknowledging the request,
-      // then let the existing session polling observe the final outcome.
-      worker.reconcile().catch(reportAs("operations"));
-      return {
-        status: "running" as const,
-        detail: "Compaction requested; waiting for completed compaction boundary",
-        operationId: prepared.operation.id,
-        operation: publicOperation(prepared.operation), code: "accepted" as const,
-      };
-    },
+    requests,
     // A tick starts reconciliation, then inspects and reserves without waiting
     // for other work. It waits only for the runs it started, so `await tick()`
     // still means "sent". Automatic reservations are per conversation: another

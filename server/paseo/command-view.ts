@@ -2,7 +2,7 @@ import type { PluginHookEvents } from "@getpaseo/plugin/server";
 import type { GatewayTimelineEvent, GatewayTimelinePage, TimelineItem } from "./host";
 
 type End = PluginHookEvents["agent.turn.after"];
-// The command's turn on one history page, and whether that page shows its
+// The command's turn in the recent history, and whether that history shows its
 // completed compaction.
 type CommandPin = Readonly<{ turnId: string; boundary: boolean }>;
 // What is proved now. `epoch` counts the live views lost so far, so two equal
@@ -13,10 +13,10 @@ type CommandView = {
   timeline(event: GatewayTimelineEvent["event"], armed: boolean): void;
   // A turn's end since the command may be sent: whether it is known as the command's.
   ended(event: Pick<End, "turnId" | "outcome">): boolean;
-  // A history page that was read, with the epoch from just before its read.
-  // False when a view was lost meanwhile: the page then describes neither the
-  // current boundary nor the current session. A failed read is not a page.
-  acceptPage(epochAtStart: number, command: CommandPin | null): boolean;
+  // The recent history that was read, with the epoch from just before its read.
+  // False when a view was lost meanwhile: the history then describes neither
+  // the current boundary nor the current session. A failed read is no history.
+  acceptHistory(epochAtStart: number, command: CommandPin | null): boolean;
   // A new value each time: one read before an await can be out of date after it.
   read(): Reading;
 };
@@ -25,9 +25,9 @@ type CommandView = {
 const commandBoundary = (item: TimelineItem, turnId: string | null | undefined, commandTurn: string | null) =>
   item.type === "compaction" && item.status === "completed" && item.trigger === "manual" &&
   commandTurn !== null && turnId === commandTurn;
-// What a history page proves about the /compact sent with message ID `id`.
+// What the recent history proves about the /compact sent with message ID `id`.
 // History is evidence only when that caller-known ID pins the command's turn;
-// a bounded page can miss old work, so a missing command (null) is never proof
+// bounded history can miss old work, so a missing command (null) is never proof
 // of non-delivery. Other input around the command proves nothing either way:
 // Paseo 0.16.2 and later deliver a steered message after the compaction, and
 // any input that did stop it shows as Claude's failure or the turn's outcome.
@@ -72,10 +72,10 @@ export function createCommandView(id: string): CommandView {
       if (event.outcome.kind !== "completed") failedTurns.add(event.turnId);
       return commandTurns.has(event.turnId);
     },
-    acceptPage(epochAtStart, command) {
-      // The request ID identifies its turn even on a page superseded during the read.
+    acceptHistory(epochAtStart, command) {
+      // The request ID identifies its turn even in history superseded during the read.
       if (command) commandTurns.add(command.turnId);
-      // Only a current page describes the active boundary and session.
+      // Only current history describes the active boundary and session.
       if (epoch !== epochAtStart) return false;
       pinned = command;
       return true;

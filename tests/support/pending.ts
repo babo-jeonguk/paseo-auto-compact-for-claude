@@ -6,7 +6,7 @@ import type { Gateway, Observation } from "../../server/state/model";
 // the read with its part.
 type Read<T> = Promise<T> | Pending<T>;
 export type RefreshFake = (agentId: string) => Read<Observation | null>;
-export type ListFake = (observe: (agentId: string, observation: Read<Observation>) => void) => Promise<void>;
+export type ListFake = (observe: (agentId: string, start: () => Read<Observation>) => void) => Promise<void>;
 type Recorded = (name: string, fake: (agentId: string) => Promise<Observation | null>) => (agentId: string) => Promise<Observation | null>;
 
 const read = <T>(step: Step, given: Read<T>): Pending<T> => "step" in given ? given : pending(step, given);
@@ -14,9 +14,9 @@ const read = <T>(step: Step, given: Read<T>): Pending<T> => "step" in given ? gi
 export const refreshOf = (record: Recorded, fake: RefreshFake): Gateway["refresh"] => agentId => {
   let made = pending<Observation | null>(host("agent"), Promise.resolve(null));
   const result = record("refresh", id => { made = read(host("agent"), fake(id)); return made.result; })(agentId);
-  return { result, step: () => made.step() };
+  return { result, step: () => made.step(), endsWhen: over => made.endsWhen(over) };
 };
 // A listed conversation's read is the observer's alone, since the listing
-// already read the host.
+// already read the host. A plain promise stands for the listing's own part.
 export const listOf = (fake: ListFake): Gateway["list"] => observe =>
-  fake((agentId, observation) => observe(agentId, read(local("observer"), observation)));
+  pending(host("list"), fake((agentId, start) => observe(agentId, () => read(local("observer"), start()))));

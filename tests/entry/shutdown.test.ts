@@ -4,7 +4,6 @@ import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createDurableWrites } from "../../server/runtime/durable";
 import { systemFiles, type Files } from "../../server/runtime/files";
-import { createScheduler } from "../../server/reservation/scheduler";
 import { host, pending, Stopped } from "../../server/runtime/deadline";
 import { createCachedStore, createStore } from "../../server/state/store";
 import { deadlineOf, type CompactOutcome, type Gateway, type Observation, type State } from "../../server/state/model";
@@ -12,6 +11,7 @@ import { DEFAULT_SETTINGS } from "../../shared/settings";
 import { HISTORY_RETENTION_MS } from "../../server/compaction/retention";
 import { cleanupScope, type CleanupScope } from "../support/scope";
 import { testReporter, type TestReporter } from "../support/report";
+import { schedulerWithCaller, type TestGateway } from "../support/requests";
 import { changes } from "../support/changes";
 import { drainer } from "../support/drained";
 import { fakeTimers } from "../support/timers";
@@ -32,14 +32,14 @@ const agent = { agentId: "a", title: null, workspace: "/work", provider: "claude
   revision: new Date(1_000_000).toISOString(), tokens: 210_000, eligible: true, idle: true, sessionId: "native-a" } satisfies Observation;
 const native = { id: "op", launchId: "launch", generation: "generation", sessionId: "native-a", revision: 1 };
 
-function instance(scope: CleanupScope, path: string, files: Files = systemFiles, gateway: Partial<Gateway> = {},
-  reporter: TestReporter = testReporter(scope), options: Partial<Parameters<typeof createScheduler>[0]> = {}) {
+function instance(scope: CleanupScope, path: string, files: Files = systemFiles, gateway: Partial<TestGateway> = {},
+  reporter: TestReporter = testReporter(scope), options: Partial<Parameters<typeof schedulerWithCaller>[0]> = {}) {
   const writes = createDurableWrites(files);
-  const scheduler = createScheduler({
+  const { compact = async () => ({ status: "completed" as const, reason: "completed" as const, detail: "done" }) } = gateway;
+  const scheduler = schedulerWithCaller({
     store: createCachedStore(createStore(path, { files, writes }), reporter),
-    gateway: { list: async () => {}, refresh: () => pending(host("agent"), Promise.resolve(structuredClone(agent))),
-      compact: async () => ({ status: "completed", reason: "completed", detail: "done" }),
-      automatic: async () => ({ status: "completed", reason: "completed", detail: "done" }), ...gateway },
+    gateway: { list: () => pending(host("list"), Promise.resolve()), refresh: () => pending(host("agent"), Promise.resolve(structuredClone(agent))),
+      automatic: async () => ({ status: "completed", reason: "completed", detail: "done" }), ...gateway, compact },
     settings: async () => ({ ...DEFAULT_SETTINGS }),
     now: () => 1_000_000,
     timers: fakeTimers(),
@@ -112,18 +112,18 @@ for (const save of ["checkpoint", "marker"] as const) for (const phase of ["issu
         held = phase === "issued" ? holdRename(path) : holdWrite(path);
         armed.changed();
         const evidence = { native: { ...native, id: execution.id } };
-        saveEnded = await (save === "marker" ? execution.dispatch(evidence, new AbortController().signal)
+        saveEnded = await (save === "marker" ? execution.dispatch(evidence, new AbortController().signal, Infinity)
           : execution.checkpoint(evidence)).then(() => "saved", (error: unknown) => error);
         return { status: "unknown", reason: "unconfirmed", detail: "stopped" };
       },
     });
     await old.scheduler.ready;
-    const accepted = await old.scheduler.compactNow("a", agent.revision, "op");
-    assert.equal(accepted.status, "running");
+    const request = old.scheduler.compactNow("a", agent.revision, "op");
     await armed.until(() => held !== undefined);
     const hold = present(held, "the save's hold");
     await hold.reached;
     const stopping = old.stop();
+    await assert.rejects(request, Stopped);
     hold.release();
     await stopping;
     assert.ok(saveEnded instanceof Stopped, `the stopped worker's wait on its save ends with the stop, not ${String(saveEnded)}`);
@@ -157,18 +157,19 @@ function sendingGateway({ now = () => 1_000_000, beforeMarker = () => {},
 { now?: () => number; beforeMarker?: () => void; outcome?: () => CompactOutcome } = {}) {
   const signal = changes();
   const seen = { attempts: 0, sends: 0, marker: null as unknown, released: [] as string[] };
-  const compact: Gateway["compact"] = async (_agentId, _expected, execution) => {
+  const compact: TestGateway["compact"] = async (_agentId, _expected, execution) => {
     seen.attempts++;
     beforeMarker();
     signal.changed();
     try {
-      await execution.dispatch({ native: { ...native, id: execution.id } }, new AbortController().signal);
+      await execution.dispatch({ native: { ...native, id: execution.id } }, new AbortController().signal, Infinity);
       seen.marker = "saved";
     } catch (error) {
       seen.marker = error;
       throw error;
     } finally { signal.changed(); }
     if (execution.current(now())) seen.sends++;
+    execution.submitted();
     return outcome();
   };
   const release: NonNullable<Gateway["release"]> = async operation => { seen.released.push(operation.id); };
@@ -186,7 +187,7 @@ test("a marker that was saved is followed by its one send even when its temporar
   const reporter = testReporter(scope);
   const old = instance(scope, path, files, sending.gateway, reporter);
   await old.scheduler.ready;
-  await old.scheduler.compactNow("a", agent.revision, "op");
+  const request = old.scheduler.compactNow("a", agent.revision, "op");
   await sending.until(() => removal !== undefined);
   const held = present(removal, "the marker's removal hold");
   await held.reached;
@@ -196,6 +197,7 @@ test("a marker that was saved is followed by its one send even when its temporar
   held.fail(failure);
   await sending.until(() => sending.seen.marker !== null);
   assert.equal(sending.seen.marker, "saved");
+  assert.equal((await request).code, "accepted");
   await old.scheduler.toggle("other", false);
   await old.scheduler.tick();
   assert.deepEqual({ attempts: sending.seen.attempts, sends: sending.seen.sends }, { attempts: 1, sends: 1 });
@@ -323,11 +325,11 @@ for (const landing of ["saved", "unknown"] as const) {
         save.arm();
         throw fault;
       }
-      await execution.dispatch({}, new AbortController().signal);
+      await execution.dispatch({}, new AbortController().signal, Infinity);
       return { status: "completed", reason: "completed", detail: "done" };
     } }, reporter, { now: clock.now, timers: clock.timers });
     await only.scheduler.ready;
-    await only.scheduler.compactNow("a", agent.revision, "op");
+    const request = only.scheduler.compactNow("a", agent.revision, "op");
     if (landing === "saved") {
       await clock.until(() => reporter.reports.length > 0);
       reporter.assertReports([{ subject: "state", error: save.failure }], "the attempt's own fault goes on to the retry");
@@ -345,6 +347,7 @@ for (const landing of ["saved", "unknown"] as const) {
     await clock.to(clock.elapsedAt(saved));
     assert.deepEqual(attempts, [1_000_000, saved]);
     assert.equal((await requestOf(path)).state, "succeeded");
+    assert.equal((await request).operationId, "op", "the request waited for its retry");
   });
 }
 
@@ -358,12 +361,13 @@ test("a stop while a saved marker's temporary file is removed sends nothing, and
   const reporter = testReporter(scope);
   const old = instance(scope, path, files, sending.gateway, reporter);
   await old.scheduler.ready;
-  await old.scheduler.compactNow("a", agent.revision, "op");
+  const request = old.scheduler.compactNow("a", agent.revision, "op");
   await sending.until(() => removal !== undefined);
   const held = present(removal, "the marker's removal hold");
   await held.reached;
   let stopped = false;
   const stopping = old.stop().then(() => { stopped = true; });
+  await assert.rejects(request, Stopped);
   await sending.until(() => sending.seen.marker !== null);
   assert.ok(sending.seen.marker instanceof Stopped, `the save's caller stops waiting, not ${String(sending.seen.marker)}`);
   await drained();
