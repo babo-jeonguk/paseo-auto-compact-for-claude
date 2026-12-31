@@ -1,6 +1,6 @@
 {
   "name": "paseo-auto-compact-for-claude",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "private": true,
   "type": "module",
   "description": "Schedule compaction of large idle Claude conversations in Paseo",

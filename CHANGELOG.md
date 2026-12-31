@@ -2,6 +2,22 @@
 
 All notable user-facing changes to Auto Compact for Claude are documented in this file.
 
+## 1.3.3 - 2026-12-31
+
+### Added
+
+- Added support for Paseo 0.23, where `v1.3.2` could schedule a compaction but not send it; managing the plugin there requires permission to manage the host, and an account with read-only access to a conversation sees its status and results without the actions (#134)
+- Added the last retained compaction result to the Auto Compact panel of a closed conversation; viewing it leaves the session closed (#134)
+
+### Changed
+
+- Changed compaction on Paseo 0.19 or later to yield to messages waiting in Paseo’s queue: Compact now answers that the conversation is busy, and a due automatic compaction isn’t sent; messages held after Stop don’t count (#130)
+- Changed a Compact now that was accepted but not yet sent to expire when its request ends or the plugin restarts, instead of being sent later (#134)
+
+### Fixed
+
+- Fixed `/compact` being sent to a conversation that became ineligible while the compaction was being prepared (#130)
+
 ## 1.3.2 - 2026-12-27
 
 ### Added
