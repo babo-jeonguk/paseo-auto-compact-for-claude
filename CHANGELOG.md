@@ -12,8 +12,8 @@ All notable user-facing changes to Auto Compact for Claude are documented in thi
 
 ### Changed
 
-- Changed compaction on Paseo 0.19 or later to check Paseo’s message queue before sending: while a message is waiting there, a new Compact now is refused as busy and a due automatic compaction isn’t sent; messages held after Stop don’t count (#130)
-- Changed a Compact now whose sending hasn’t started to expire when its request ends or the plugin restarts, instead of being sent later (#134)
+- Changed compaction on Paseo 0.19 or later to check Paseo’s message queue before sending, and not to send a new compaction when that check finds a waiting message; messages held after Stop don’t count (#130)
+- Changed a Compact now that is still confirmed unsent to expire when its request ends or the plugin restarts, instead of being sent later (#134)
 
 ### Fixed
 
