@@ -1580,8 +1580,9 @@ return () => undefined;
       const b = await openAccount(f, scope, accounts.b);
       // Keep earlier conversations out of this window.
       const disabledProviders = [...new Set([...original.disabledProviders, 'claude', 'claude-env'])];
-      // Leave room for A's cold first turn and both transcripts before B is due.
-      await f.settings({ enabled: true, idleMinutes: 2, disabledProviders });
+      // Keep the long delay until both native turns have closed and B is disabled.
+      const setupMinutes = 50;
+      await f.settings({ enabled: true, idleMinutes: setupMinutes, disabledProviders });
       const start = model.requests.length;
       // B must have had a chance to compact by the time we check A's result.
       const held = await reserveAccount(f, b);
@@ -1591,8 +1592,9 @@ return () => undefined;
       await checkAccount(f, active, held, 0);
       await checkAccount(f, held, active, 0);
       // An unrecognized request (including the default account) must fail the comparison.
-      const requests = () => model.requests.slice(start).map(r => r.account);
-      assert.deepEqual(requests(), ['b', 'a']);
+      const requests = () => model.requests.slice(start).map(r => [r.account, r.compaction]);
+      const replies = [['b', false], ['a', false]];
+      assert.deepEqual(requests(), replies);
 
       const disabled = [...disabledProviders, b.provider];
       await f.settings({ disabledProviders: disabled });
@@ -1603,23 +1605,32 @@ return () => undefined;
       assert.equal(off.status, 'disabled');
       assert.equal((await scheduled(f, active.id)).dueAt, active.dueAt);
 
+      // Idle time starts at turn end. Leave at least a minute for A from
+      // here, even if reading the transcripts took most of the first minute.
+      const endedAt = active.dueAt - setupMinutes * MINUTE_MS;
+      const idleMinutes = 1 + Math.ceil((f.clock.wallNow() - endedAt) / MINUTE_MS);
+      assert(idleMinutes < setupMinutes);
+      await f.settings({ idleMinutes });
+      const dueAt = (await scheduled(f, active.id)).dueAt;
+      assert.equal(dueAt, endedAt + idleMinutes * MINUTE_MS);
       const result = await waitFor(async () => {
         const row = await f.row(active.id);
         return row.status === 'completed' && row.operationId ? row : null;
       }, 'automatic compaction on account A', MINUTE_MS + AUTOMATIC_MS, f.waits);
-      assert(f.clock.wallNow() >= held.dueAt);
+      // Both deadlines shifted by the same amount. B's opportunity has passed.
+      assert(f.clock.wallNow() >= held.dueAt - (setupMinutes - idleMinutes) * MINUTE_MS);
       const outcome = await settledAgainstEvidence(f, active.id, result.operationId);
       assert.equal(outcome.outcome, 'succeeded');
       const { operation } = await f.rpc('operation', { operationId: result.operationId });
       assert.equal(operation.kind, 'automatic');
       assert.equal(operation.agentId, active.id);
-      assert(operation.createdAt >= active.dueAt, 'the automatic request began when A was due');
+      assert(operation.createdAt >= dueAt, 'the automatic request began when A was due');
       await checkAccount(f, active, held, 1);
       await checkAccount(f, held, active, 0);
       assert.equal((await f.row(held.id)).status, 'disabled');
-      assert.deepEqual(requests(), ['b', 'a', 'a']);
+      assert.deepEqual(requests(), [...replies, ['a', true]]);
       const summary = model.requests[start + 2];
-      assert(summary.compaction && summary.at >= operation.createdAt);
+      assert(summary.at >= operation.createdAt);
     },
   },
 ];
