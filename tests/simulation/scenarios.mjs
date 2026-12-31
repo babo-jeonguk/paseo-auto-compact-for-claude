@@ -102,34 +102,43 @@ const repliesTo = request => row =>
 const replied = (f, id, request, label) =>
   waitFor(async () => (await f.timeline(id)).some(repliesTo(request)), label, STEP_MS, f.waits);
 
-async function reserveAccount(f, scope, account) {
+async function openAccount(f, scope, account) {
   const id = await f.agent(account.provider);
   scope.add('disable ' + account.provider, () => f.rpc('toggle', { agentId: id, enabled: false }));
-  const marker = randomUUID();
+  return { ...account, id, marker: randomUUID() };
+}
+
+async function reserveAccount(f, account) {
+  const { id, marker } = account;
   await f.turn(id, marker + ': reply without tools.');
   const { dueAt } = await scheduled(f, id);
   const sessionId = (await f.refresh(id)).persistence.sessionId;
   assert(sessionId);
-  const conversation = { id, sessionId, marker, dueAt };
-  await checkAccount(f, account, conversation, 0);
-  return conversation;
+  const ledger = await f.ledger(id);
+  assert.equal(ledger.sessionId, sessionId);
+  assert(ledger.ordinaryEndedAt && ledger.ordinaryEndedAt < dueAt);
+  return { ...account, sessionId, dueAt };
 }
 
-async function checkAccount(f, account, { id, sessionId, marker }, compactions) {
+async function checkAccount(f, account, peer, compactions) {
+  const { id, sessionId, marker } = account;
   const agent = await f.refresh(id);
   assert.equal(agent.provider, account.provider);
   assert.equal(agent.persistence.sessionId, sessionId);
   const ledger = await f.ledger(id);
   assert.equal(ledger.sessionId, sessionId);
   const path = await realpath(ledger.transcriptPath);
-  const inside = relative(await realpath(join(account.dir, 'projects')), path);
+  const projects = await realpath(join(account.dir, 'projects'));
+  assert.notEqual(projects, await realpath(join(peer.dir, 'projects')));
+  const inside = relative(projects, path);
   assert(!isAbsolute(inside) && !inside.startsWith('..'), 'transcript belongs to ' + account.provider);
   assert.equal(basename(path), sessionId + '.jsonl');
-  assert((await readFile(path, 'utf8')).includes(marker), 'the transcript contains this conversation’s turn');
+  const transcript = await readFile(path, 'utf8');
+  assert(transcript.includes(marker) && !transcript.includes(peer.marker), 'each transcript has only its own turn');
   const rows = await f.timeline(id);
   assert.equal(rows.filter(row => row.item.type === 'user_message' && row.item.text === '/compact').length, compactions);
-  assert.equal(boundaries(rows).length, compactions);
-  if (!compactions) assert(!rows.some(row => row.item.type === 'compaction'));
+  if (compactions) assert.equal(boundaries(rows).length, compactions);
+  else assert(!rows.some(row => row.item.type === 'compaction'));
   assert.equal((await f.observerFiles(id).receiptNames()).length, compactions);
 }
 
@@ -1565,41 +1574,52 @@ return () => undefined;
       if (!accounts)
         return { skipped: 'Claude account directories require stable Paseo 0.23 or later' };
 
-      const { a, b } = accounts;
       const original = await f.settings();
       scope.add('restore automation', () => f.settings(original));
-      // Keep earlier conversations out of this one-minute window.
+      const a = await openAccount(f, scope, accounts.a);
+      const b = await openAccount(f, scope, accounts.b);
+      // Keep earlier conversations out of this window.
       const disabledProviders = [...new Set([...original.disabledProviders, 'claude', 'claude-env'])];
-      await f.settings({ enabled: true, idleMinutes: 1, disabledProviders });
+      // Leave room for A's cold first turn and both transcripts before B is due.
+      await f.settings({ enabled: true, idleMinutes: 2, disabledProviders });
       const start = model.requests.length;
       // B must have had a chance to compact by the time we check A's result.
-      const held = await reserveAccount(f, scope, b);
-      const active = await reserveAccount(f, scope, a);
+      const held = await reserveAccount(f, b);
+      const active = await reserveAccount(f, a);
       assert.notEqual(active.sessionId, held.sessionId);
       assert(held.dueAt <= active.dueAt);
-      const requests = () => model.requests.slice(start).filter(r => r.account).map(r => r.account);
+      await checkAccount(f, active, held, 0);
+      await checkAccount(f, held, active, 0);
+      // An unrecognized request (including the default account) must fail the comparison.
+      const requests = () => model.requests.slice(start).map(r => r.account);
       assert.deepEqual(requests(), ['b', 'a']);
 
       const disabled = [...disabledProviders, b.provider];
       await f.settings({ disabledProviders: disabled });
-      assert.deepEqual((await f.settings()).disabledProviders, disabled);
+      assert(f.clock.wallNow() < held.dueAt, 'disabled B before either reservation matured');
+      assert.deepEqual(new Set((await f.settings()).disabledProviders), new Set(disabled));
       const off = await f.row(held.id);
       assert.equal(off.enabled, true);
       assert.equal(off.status, 'disabled');
       assert.equal((await scheduled(f, active.id)).dueAt, active.dueAt);
-      assert(f.clock.wallNow() < held.dueAt, 'disabled B before either reservation matured');
 
       const result = await waitFor(async () => {
         const row = await f.row(active.id);
         return row.status === 'completed' && row.operationId ? row : null;
-      }, 'automatic compaction on account A', AUTOMATIC_MS, f.waits);
+      }, 'automatic compaction on account A', MINUTE_MS + AUTOMATIC_MS, f.waits);
       assert(f.clock.wallNow() >= held.dueAt);
       const outcome = await settledAgainstEvidence(f, active.id, result.operationId);
       assert.equal(outcome.outcome, 'succeeded');
-      await checkAccount(f, a, active, 1);
-      await checkAccount(f, b, held, 0);
+      const { operation } = await f.rpc('operation', { operationId: result.operationId });
+      assert.equal(operation.kind, 'automatic');
+      assert.equal(operation.agentId, active.id);
+      assert(operation.createdAt >= active.dueAt, 'the automatic request began when A was due');
+      await checkAccount(f, active, held, 1);
+      await checkAccount(f, held, active, 0);
       assert.equal((await f.row(held.id)).status, 'disabled');
       assert.deepEqual(requests(), ['b', 'a', 'a']);
+      const summary = model.requests[start + 2];
+      assert(summary.compaction && summary.at >= operation.createdAt);
     },
   },
 ];
