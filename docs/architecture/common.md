@@ -4,7 +4,7 @@
 
 ## Features
 
-- Formats token counts, identifies host disconnections and coordinates refresh timing with surface visibility.
+- Formats token counts, interprets host access errors and coordinates refresh timing with surface visibility.
 - Routes [client defects](../../client/common/report.ts) through the reporter installed by the client entry.
 
 ## Relationships

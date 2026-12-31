@@ -4,7 +4,7 @@
 
 ## Features
 
-- Combines Paseo agent status with Claude activity to check [eligibility](../runtime.md#compatibility) and readiness before dispatch.
+- Distinguishes the requesting account from the plugin service when reading agents or sending commands under [host access rules](../runtime.md#access).
 - Uses Paseo’s agent send API for `/compact` with the operation ID as message ID. Tracks command boundaries in the live timeline and recent history.
 
 ## Relationships

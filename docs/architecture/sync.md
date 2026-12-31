@@ -9,6 +9,6 @@
 
 ## Relationships
 
-- **[Server entry](server.md)** — Subscribes to state changes through [state events](../../client/sync/state-events.ts).
+- **[Server entry](server.md)** — Opens state and conversation subscriptions through [state events](../../client/sync/state-events.ts).
 - **[Client utilities](common.md)** — Requests refresh delays and reports subscription or refresh failures.
 - **[Shared contracts](shared.md)** — Checks provider identity and eligibility before offering controls.
