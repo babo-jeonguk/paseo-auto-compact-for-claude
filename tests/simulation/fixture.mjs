@@ -11,6 +11,7 @@ import { MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 import { useConversations } from './check-conversations.mjs';
 import { daemonOwner } from './daemon.mjs';
 import { suiteObserverFiles } from './observer-files.mjs';
+import { compareStableVersions, isExactStableVersion } from './paseo-versions.mjs';
 import { peerGone } from './peer-gone.mjs';
 import { runCommand, stopTree } from './process-tree.mjs';
 import { bounded, waitFor } from './scope.mjs';
@@ -147,6 +148,26 @@ export function accepting(url, WebSocket, signal) {
       else settle(reject, error);
     });
   });
+}
+
+// Add both accounts to the same running daemon, home and workspace.
+async function installClaudeAccounts(root, client, baseUrl) {
+  const accounts = {}, providers = {};
+  for (const name of ['a', 'b']) {
+    const provider = 'sim-claude-' + name;
+    const dir = join(root, provider);
+    await mkdir(dir);
+    // Custom directories clear ambient auth. Only the profile itself
+    // supplies this synthetic marker to the loopback model.
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({
+      env: { ANTHROPIC_API_KEY: 'synthetic-loopback-' + name },
+    }));
+    providers[provider] = { extends: 'claude', label: provider,
+      instanceSettings: { configDir: { mode: 'custom', path: dir }, baseUrl } };
+    accounts[name] = { provider, dir };
+  }
+  await client.patchDaemonConfig({ providers });
+  return accounts;
 }
 
 // `scope` is the run's scope the fixture registers its releases with. Each
@@ -424,6 +445,10 @@ export async function startFixture({ scope, root, install, cliPackage, appVersio
     ledger(id) {
       return waitFor(disk.observerFiles(id).currentLedgerOnce, `the whole ledger of ${id}`, TORN_MS,
         { retry: torn, signal: run.signal, clock: run.clock, owner: run });
+    },
+    async installClaudeAccounts() {
+      if (!isExactStableVersion(appVersion) || compareStableVersions(appVersion, '0.23.0') < 0) return null;
+      return installClaudeAccounts(root, client, model.url);
     },
     async claudeSettings(values) { await writeFile(join(claude, 'settings.json'), JSON.stringify(values)); },
     // A daemon this fixture started keeps its plugin log in memory, so its log is read

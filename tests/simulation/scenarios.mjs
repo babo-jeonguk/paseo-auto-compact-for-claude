@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { access, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { matchPluginReports, PLUGIN, stderrOf } from '../e2e/common.mjs';
 import { useConversations } from './check-conversations.mjs';
 import { notYetWritten, pause, torn, waitFor } from './fixture.mjs';
@@ -101,6 +101,37 @@ const repliesTo = request => row =>
   row.item.type === 'assistant_message' && row.item.text.includes(`SIMULATION_REPLY_${request.requestId}:`);
 const replied = (f, id, request, label) =>
   waitFor(async () => (await f.timeline(id)).some(repliesTo(request)), label, STEP_MS, f.waits);
+
+async function reserveAccount(f, scope, account) {
+  const id = await f.agent(account.provider);
+  scope.add('disable ' + account.provider, () => f.rpc('toggle', { agentId: id, enabled: false }));
+  const marker = randomUUID();
+  await f.turn(id, marker + ': reply without tools.');
+  const { dueAt } = await scheduled(f, id);
+  const sessionId = (await f.refresh(id)).persistence.sessionId;
+  assert(sessionId);
+  const conversation = { id, sessionId, marker, dueAt };
+  await checkAccount(f, account, conversation, 0);
+  return conversation;
+}
+
+async function checkAccount(f, account, { id, sessionId, marker }, compactions) {
+  const agent = await f.refresh(id);
+  assert.equal(agent.provider, account.provider);
+  assert.equal(agent.persistence.sessionId, sessionId);
+  const ledger = await f.ledger(id);
+  assert.equal(ledger.sessionId, sessionId);
+  const path = await realpath(ledger.transcriptPath);
+  const inside = relative(await realpath(join(account.dir, 'projects')), path);
+  assert(!isAbsolute(inside) && !inside.startsWith('..'), 'transcript belongs to ' + account.provider);
+  assert.equal(basename(path), sessionId + '.jsonl');
+  assert((await readFile(path, 'utf8')).includes(marker), 'the transcript contains this conversation’s turn');
+  const rows = await f.timeline(id);
+  assert.equal(rows.filter(row => row.item.type === 'user_message' && row.item.text === '/compact').length, compactions);
+  assert.equal(boundaries(rows).length, compactions);
+  if (!compactions) assert(!rows.some(row => row.item.type === 'compaction'));
+  assert.equal((await f.observerFiles(id).receiptNames()).length, compactions);
+}
 
 export const scenarios = [
   {
@@ -1525,6 +1556,50 @@ return () => undefined;
       assert(!loggedPrompts.some(entry => entry.text.includes('/compact')),
         `non-Claude provider must never receive /compact: ${JSON.stringify(loggedPrompts)}`);
       return { otherPrompts: loggedPrompts.length };
+    },
+  },
+  {
+    name: 'two Claude accounts keep separate transcripts and only the enabled provider compacts',
+    async run({ fixture: f, model }, { scope }) {
+      const accounts = await f.installClaudeAccounts();
+      if (!accounts)
+        return { skipped: 'Claude account directories require stable Paseo 0.23 or later' };
+
+      const { a, b } = accounts;
+      const original = await f.settings();
+      scope.add('restore automation', () => f.settings(original));
+      // Keep earlier conversations out of this one-minute window.
+      const disabledProviders = [...new Set([...original.disabledProviders, 'claude', 'claude-env'])];
+      await f.settings({ enabled: true, idleMinutes: 1, disabledProviders });
+      const start = model.requests.length;
+      // B must have had a chance to compact by the time we check A's result.
+      const held = await reserveAccount(f, scope, b);
+      const active = await reserveAccount(f, scope, a);
+      assert.notEqual(active.sessionId, held.sessionId);
+      assert(held.dueAt <= active.dueAt);
+      const requests = () => model.requests.slice(start).filter(r => r.account).map(r => r.account);
+      assert.deepEqual(requests(), ['b', 'a']);
+
+      const disabled = [...disabledProviders, b.provider];
+      await f.settings({ disabledProviders: disabled });
+      assert.deepEqual((await f.settings()).disabledProviders, disabled);
+      const off = await f.row(held.id);
+      assert.equal(off.enabled, true);
+      assert.equal(off.status, 'disabled');
+      assert.equal((await scheduled(f, active.id)).dueAt, active.dueAt);
+      assert(f.clock.wallNow() < held.dueAt, 'disabled B before either reservation matured');
+
+      const result = await waitFor(async () => {
+        const row = await f.row(active.id);
+        return row.status === 'completed' && row.operationId ? row : null;
+      }, 'automatic compaction on account A', AUTOMATIC_MS, f.waits);
+      assert(f.clock.wallNow() >= held.dueAt);
+      const outcome = await settledAgainstEvidence(f, active.id, result.operationId);
+      assert.equal(outcome.outcome, 'succeeded');
+      await checkAccount(f, a, active, 1);
+      await checkAccount(f, b, held, 0);
+      assert.equal((await f.row(held.id)).status, 'disabled');
+      assert.deepEqual(requests(), ['b', 'a', 'a']);
     },
   },
 ];
