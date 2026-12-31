@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { access, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { matchPluginReports, PLUGIN, stderrOf } from '../e2e/common.mjs';
 import { useConversations } from './check-conversations.mjs';
 import { notYetWritten, pause, torn, waitFor } from './fixture.mjs';
@@ -101,6 +101,46 @@ const repliesTo = request => row =>
   row.item.type === 'assistant_message' && row.item.text.includes(`SIMULATION_REPLY_${request.requestId}:`);
 const replied = (f, id, request, label) =>
   waitFor(async () => (await f.timeline(id)).some(repliesTo(request)), label, STEP_MS, f.waits);
+
+async function openAccount(f, scope, account) {
+  const id = await f.agent(account.provider);
+  scope.add('disable ' + account.provider, () => f.rpc('toggle', { agentId: id, enabled: false }));
+  return { ...account, id, marker: randomUUID() };
+}
+
+async function reserveAccount(f, account) {
+  const { id, marker } = account;
+  await f.turn(id, marker + ': reply without tools.');
+  const { dueAt } = await scheduled(f, id);
+  const sessionId = (await f.refresh(id)).persistence.sessionId;
+  assert(sessionId);
+  const ledger = await f.ledger(id);
+  assert.equal(ledger.sessionId, sessionId);
+  assert(ledger.ordinaryEndedAt && ledger.ordinaryEndedAt < dueAt);
+  return { ...account, sessionId, dueAt };
+}
+
+async function checkAccount(f, account, peer, compactions) {
+  const { id, sessionId, marker } = account;
+  const agent = await f.refresh(id);
+  assert.equal(agent.provider, account.provider);
+  assert.equal(agent.persistence.sessionId, sessionId);
+  const ledger = await f.ledger(id);
+  assert.equal(ledger.sessionId, sessionId);
+  const path = await realpath(ledger.transcriptPath);
+  const projects = await realpath(join(account.dir, 'projects'));
+  assert.notEqual(projects, await realpath(join(peer.dir, 'projects')));
+  const inside = relative(projects, path);
+  assert(!isAbsolute(inside) && !inside.startsWith('..'), 'transcript belongs to ' + account.provider);
+  assert.equal(basename(path), sessionId + '.jsonl');
+  const transcript = await readFile(path, 'utf8');
+  assert(transcript.includes(marker) && !transcript.includes(peer.marker), 'each transcript has only its own turn');
+  const rows = await f.timeline(id);
+  assert.equal(rows.filter(row => row.item.type === 'user_message' && row.item.text === '/compact').length, compactions);
+  if (compactions) assert.equal(boundaries(rows).length, compactions);
+  else assert(!rows.some(row => row.item.type === 'compaction'));
+  assert.equal((await f.observerFiles(id).receiptNames()).length, compactions);
+}
 
 export const scenarios = [
   {
@@ -1525,6 +1565,72 @@ return () => undefined;
       assert(!loggedPrompts.some(entry => entry.text.includes('/compact')),
         `non-Claude provider must never receive /compact: ${JSON.stringify(loggedPrompts)}`);
       return { otherPrompts: loggedPrompts.length };
+    },
+  },
+  {
+    name: 'two Claude accounts keep separate transcripts and only the enabled provider compacts',
+    async run({ fixture: f, model }, { scope }) {
+      const accounts = await f.installClaudeAccounts();
+      if (!accounts)
+        return { skipped: 'Claude account directories require stable Paseo 0.23 or later' };
+
+      const original = await f.settings();
+      scope.add('restore automation', () => f.settings(original));
+      const a = await openAccount(f, scope, accounts.a);
+      const b = await openAccount(f, scope, accounts.b);
+      // Keep earlier conversations out of this window.
+      const disabledProviders = [...new Set([...original.disabledProviders, 'claude', 'claude-env'])];
+      // Keep the long delay until both native turns have closed and B is disabled.
+      const setupMinutes = 50;
+      await f.settings({ enabled: true, idleMinutes: setupMinutes, disabledProviders });
+      const start = model.requests.length;
+      // B must have had a chance to compact by the time we check A's result.
+      const held = await reserveAccount(f, b);
+      const active = await reserveAccount(f, a);
+      assert.notEqual(active.sessionId, held.sessionId);
+      assert(held.dueAt <= active.dueAt);
+      await checkAccount(f, active, held, 0);
+      await checkAccount(f, held, active, 0);
+      // An unrecognized request (including the default account) must fail the comparison.
+      const requests = () => model.requests.slice(start).map(r => [r.account, r.compaction]);
+      const replies = [['b', false], ['a', false]];
+      assert.deepEqual(requests(), replies);
+
+      const disabled = [...disabledProviders, b.provider];
+      await f.settings({ disabledProviders: disabled });
+      assert(f.clock.wallNow() < held.dueAt, 'disabled B before either reservation matured');
+      assert.deepEqual(new Set((await f.settings()).disabledProviders), new Set(disabled));
+      const off = await f.row(held.id);
+      assert.equal(off.enabled, true);
+      assert.equal(off.status, 'disabled');
+      assert.equal((await scheduled(f, active.id)).dueAt, active.dueAt);
+
+      // Idle time starts at turn end. Leave at least a minute for A from
+      // here, even if reading the transcripts took most of the first minute.
+      const endedAt = active.dueAt - setupMinutes * MINUTE_MS;
+      const idleMinutes = 1 + Math.ceil((f.clock.wallNow() - endedAt) / MINUTE_MS);
+      assert(idleMinutes < setupMinutes);
+      await f.settings({ idleMinutes });
+      const dueAt = (await scheduled(f, active.id)).dueAt;
+      assert.equal(dueAt, endedAt + idleMinutes * MINUTE_MS);
+      const result = await waitFor(async () => {
+        const row = await f.row(active.id);
+        return row.status === 'completed' && row.operationId ? row : null;
+      }, 'automatic compaction on account A', MINUTE_MS + AUTOMATIC_MS, f.waits);
+      // Both deadlines shifted by the same amount. B's opportunity has passed.
+      assert(f.clock.wallNow() >= held.dueAt - (setupMinutes - idleMinutes) * MINUTE_MS);
+      const outcome = await settledAgainstEvidence(f, active.id, result.operationId);
+      assert.equal(outcome.outcome, 'succeeded');
+      const { operation } = await f.rpc('operation', { operationId: result.operationId });
+      assert.equal(operation.kind, 'automatic');
+      assert.equal(operation.agentId, active.id);
+      assert(operation.createdAt >= dueAt, 'the automatic request began when A was due');
+      await checkAccount(f, active, held, 1);
+      await checkAccount(f, held, active, 0);
+      assert.equal((await f.row(held.id)).status, 'disabled');
+      assert.deepEqual(requests(), [...replies, ['a', true]]);
+      const summary = model.requests[start + 2];
+      assert(summary.at >= operation.createdAt);
     },
   },
 ];

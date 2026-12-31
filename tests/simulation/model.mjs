@@ -123,6 +123,11 @@ export async function startModel({ owner, clock, ports } = {}) {
       // Keep test diagnostics metadata-only, even though all inputs are synthetic.
       entry = { id, ttl: mode, answered: false, cancelled: false, at: arrivedAt,
         texts: userTexts.map(text => String(text).slice(0, 4000)) };
+      for (const account of ['a', 'b'])
+        if (req.headers['x-api-key'] === 'synthetic-loopback-' + account) {
+          entry.account = account;
+          entry.compaction = compaction;
+        }
       requests.push(entry);
       const made = entry;
       // A response that closed before it was written whole was cancelled.
