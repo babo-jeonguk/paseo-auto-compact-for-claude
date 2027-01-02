@@ -7,7 +7,7 @@ import { useConversations } from './check-conversations.mjs';
 import { notYetWritten, pause, torn, waitFor } from './fixture.mjs';
 import { commandTrace, completedBoundaries as boundaries, nativeOutcome } from './native-compaction-evidence.mjs';
 import { connectionProxy } from './proxy.mjs';
-import { messageQueue, providerSwitching, timelineRewind } from './paseo-versions.mjs';
+import { messageQueue, noProject, providerSwitching, timelineRewind } from './paseo-versions.mjs';
 import { DAY_MS, HOUR_MS, MINUTE_MS, SECOND_MS } from '../../shared/units.ts';
 
 // How long a scenario waits for one step of the daemon, Claude or the plugin
@@ -371,6 +371,7 @@ export const scenarios = [
   },
   {
     name: 'a No project conversation compacts by Compact now and then by its own timer',
+    capability: noProject,
     async run({ fixture: f }, { scope }) {
       const app = await f.connectNoProject();
       if (!app) return { skipped: 'plugins see No project conversations from stable Paseo 0.23.3' };
@@ -380,34 +381,41 @@ export const scenarios = [
       await f.settings({ idleMinutes: 50 });
       const { workspace } = await app.createWorkspace({ source: { kind: 'managed_directory' }, title: 'Auto Compact simulation' });
       assert.equal(workspace.projectId, null);
-      const { id } = await app.createAgent({ provider: 'claude', cwd: workspace.workspaceDirectory, workspaceId: workspace.id,
+      const agent = await app.createAgent({ provider: 'claude', cwd: workspace.workspaceDirectory, workspaceId: workspace.id,
         model: 'claude-sonnet-4-6[1m]', modeId: 'default', title: 'Auto Compact simulation' });
+      assert.equal(agent.workspaceId, workspace.id);
+      const { id } = agent;
       useConversations(id);
-      scope.add('disable the No project conversation', () => f.rpc('toggle', { agentId: id, enabled: false }));
+      // Every request about the conversation comes from the client that sees it.
+      const rpc = (name, input) => app.invokePluginRpc(PLUGIN, `auto-compact.${name}`, input);
+      const asApp = { waits: f.waits, row: async agentId => (await rpc('session', { agentId })).row };
+      scope.add('disable the No project conversation', () => rpc('toggle', { agentId: id, enabled: false }));
       const compactions = async () => boundaries((await app.fetchAgentTimeline(id, { limit: 200 })).entries).length;
       const completed = (operationId, label) => waitFor(async () => {
-        const { operation } = await f.rpc('operation', { operationId });
+        const { operation } = await rpc('operation', { operationId });
         return operation?.state === 'succeeded' ? operation : null;
       }, label, COMPACTION_MS, f.waits);
 
       // A request reads the conversation on its caller's connection.
       await app.sendMessage(id, 'NO_PROJECT_MANUAL: reply without tools.');
-      const row = await scheduled(f, id);
-      const accepted = await f.rpc('now', { agentId: id, revision: row.revision, target: row.target });
+      const row = await scheduled(asApp, id);
+      const accepted = await rpc('now', { agentId: id, revision: row.revision, target: row.target });
       assert.equal(accepted.status, 'running', JSON.stringify(accepted));
       await completed(accepted.operationId, 'No project Compact now');
       assert.equal(await compactions(), 1);
 
       // The timer has only the plugin's own connection.
-      await turnClosed(f, id);
+      await turnClosed(asApp, id);
       await f.settings({ idleMinutes: 1 });
       await app.sendMessage(id, 'NO_PROJECT_AUTOMATIC: reply without tools.');
-      await scheduled(f, id);
+      const reserved = await scheduled(asApp, id);
       const { operationId } = await waitFor(async () => {
-        const current = await f.row(id);
+        const current = await asApp.row(id);
         return current.operationId && current.operationId !== accepted.operationId ? current : null;
       }, 'No project automatic request', AUTOMATIC_MS, f.waits);
-      assert.equal((await completed(operationId, 'No project automatic compaction')).kind, 'automatic');
+      const automatic = await completed(operationId, 'No project automatic compaction');
+      assert.deepEqual([automatic.kind, automatic.revision, automatic.target], ['automatic', reserved.revision, reserved.target]);
+      assert(automatic.createdAt >= reserved.dueAt, 'the automatic request began when it was due');
       assert.equal(await compactions(), 2);
     },
   },
