@@ -9,7 +9,7 @@ export const paseoPackages = new Map([
   ['0.20.3', '@getpaseo/cli-0-20-3'],
   ['0.21.6', '@getpaseo/cli-0-21-6'],
   ['0.22.4', '@getpaseo/cli-0-22-4'],
-  ['0.23.0', '@getpaseo/cli-0-23-0'],
+  ['0.23.3', '@getpaseo/cli-0-23-3'],
 ]);
 
 // Stable versions among `versions`: those without a prerelease suffix. This
@@ -29,13 +29,15 @@ export function stablePaseoVersions() {
 export const timelineRewind = 'timeline rewind';
 export const providerSwitching = 'provider switching';
 export const messageQueue = 'message queue';
-const REQUIRED_SINCE = '0.19.0';
+export const noProject = 'No project conversations';
+// The first stable version whose run may not skip each check.
+const REQUIRED_SINCE = new Map([[timelineRewind, '0.19.0'], [providerSwitching, '0.19.0'], [messageQueue, '0.19.0'], [noProject, '0.23.3']]);
 
 export const isExactStableVersion = version => /^\d+\.\d+\.\d+$/.test(version);
 export const compareStableVersions = new Intl.Collator('en', { numeric: true }).compare;
 
 // These follow from the version, so a new pin needs no entry here.
 export function requiredPaseoChecks(version) {
-  return new Set(isExactStableVersion(version) && compareStableVersions(version, REQUIRED_SINCE) >= 0
-    ? [timelineRewind, providerSwitching, messageQueue] : []);
+  if (!isExactStableVersion(version)) return new Set();
+  return new Set([...REQUIRED_SINCE.keys()].filter(check => compareStableVersions(version, REQUIRED_SINCE.get(check)) >= 0));
 }

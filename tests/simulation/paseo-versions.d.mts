@@ -4,6 +4,7 @@ export declare function stablePaseoVersions(): string[];
 export declare const timelineRewind: 'timeline rewind';
 export declare const providerSwitching: 'provider switching';
 export declare const messageQueue: 'message queue';
+export declare const noProject: 'No project conversations';
 export declare function isExactStableVersion(version: string): boolean;
 export declare const compareStableVersions: (left: string, right: string) => number;
-export declare function requiredPaseoChecks(version: string): ReadonlySet<typeof timelineRewind | typeof providerSwitching | typeof messageQueue>;
+export declare function requiredPaseoChecks(version: string): ReadonlySet<typeof timelineRewind | typeof providerSwitching | typeof messageQueue | typeof noProject>;

@@ -51,7 +51,7 @@ npm run test:e2e -- --paseo 0.16.2 --to <branch, tag or commit>
 | `--from` | Release installed first and rolled back to (default `v1.3.2`). Use `v1.0.2` to check migration from state without operation history. |
 | `--to` | Ref under test (default `main`) |
 | `--source` | Plugin Git source (default `git:babo-jeonguk/paseo-auto-compact-for-claude`) |
-| `--min 1` | Skips the two scenarios that wait for real one-minute deadlines |
+| `--min 1` | Skips the automatic timer and overdue reservation scenarios, which wait for real one-minute deadlines |
 | `--claude` | Native Claude binary (default: the pinned one from `tests/simulation`) |
 | `--report-dir` | Results directory (default `test-results/e2e`) |
 
@@ -81,7 +81,7 @@ A released `--from` can be unable to compact on a newer Paseo. The run accepts t
 
 | Release | Paseo | Outcome |
 |---|---|---|
-| v1.3.2 | 0.23.0 | An accepted Compact now expires unsent |
+| v1.3.2 | 0.23.3 | An accepted Compact now expires unsent |
 
 ## Desktop app
 

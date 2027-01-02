@@ -8,11 +8,11 @@ import { waitFor } from '../simulation/scope.mjs';
 
 // Released pairs measured to end an accepted Compact now unsent. Each entry is
 // one commit on one Paseo version, both measured: any other pair must compact.
-// v1.3.2 sends on the connection of the request that asked, which Paseo 0.23.0
+// v1.3.2 sends on the connection of the request that asked, which Paseo 0.23.3
 // closes once the request is answered.
 const UNSENT = [
-  { limitation: 'v1.3.2 on Paseo 0.23.0 lets an accepted Compact now expire unsent',
-    revision: '778b088b7974d36e4a8fe01249eec71a21fcd09f', paseo: '0.23.0' },
+  { limitation: 'v1.3.2 on Paseo 0.23.3 lets an accepted Compact now expire unsent',
+    revision: '778b088b7974d36e4a8fe01249eec71a21fcd09f', paseo: '0.23.3' },
 ];
 
 // The accepted operation ended in a way its release is not known for.
