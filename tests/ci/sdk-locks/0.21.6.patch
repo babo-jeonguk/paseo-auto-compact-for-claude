@@ -1,5 +1,5 @@
 diff --git a/package-lock.json b/package-lock.json
-index 2c39f978579f284a6a75458cfb191772d18a3ce0..2dee9b33f462f8fe157c60f8a8a98f6c21991d40 100644
+index 6ea9df95c11b5a644e90605f003130ec390ef3d3..b23bb76772cab46990f6feb1e152af564a3c85e5 100644
 --- a/package-lock.json
 +++ b/package-lock.json
 @@ -12,5 +12,5 @@
@@ -141,7 +141,7 @@ index 2c39f978579f284a6a75458cfb191772d18a3ce0..2dee9b33f462f8fe157c60f8a8a98f6c
 +      "integrity": "sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==",
        "dev": true,
 diff --git a/package.json b/package.json
-index a0ee1b0e55ddc99ba65e5aeaf2811c30c75f050a..d63e98eeb6aa4fc3b51e2509fc427dd9b912398e 100644
+index 6afa354b7687a9fe01f3391ca980c65ab4cbe7b3..ebcdfbac115c7963ea3d5d20359df1350fdd9646 100644
 --- a/package.json
 +++ b/package.json
 @@ -47,5 +47,5 @@

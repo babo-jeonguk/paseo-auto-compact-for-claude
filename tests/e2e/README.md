@@ -81,7 +81,7 @@ A released `--from` can be unable to compact on a newer Paseo. The run accepts t
 
 | Release | Paseo | Outcome |
 |---|---|---|
-| v1.3.2 | 0.23.0 | An accepted Compact now expires unsent |
+| v1.3.2 | 0.23.3 | An accepted Compact now expires unsent |
 
 ## Desktop app
 

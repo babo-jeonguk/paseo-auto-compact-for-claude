@@ -12,8 +12,8 @@ import { trackedWorks } from '../support/tracked.ts';
 
 const WAIT_MS = 45_000;
 // v1.3.2 as its tag names it, on the Paseo its expiry was measured on.
-const MEASURED = { revision: '778b088b7974d36e4a8fe01249eec71a21fcd09f', status: 'verified', paseo: '0.23.0' };
-const ORDINARY = { revision: 'a'.repeat(40), status: 'verified', paseo: '0.23.0' };
+const MEASURED = { revision: '778b088b7974d36e4a8fe01249eec71a21fcd09f', status: 'verified', paseo: '0.23.3' };
+const ORDINARY = { revision: 'a'.repeat(40), status: 'verified', paseo: '0.23.3' };
 const rejected = sameAs(anInstanceOf(AssertionError));
 const op = (more = {}) => ({ id: 'op', agentId: 'a', revision: 'r1', target: { sessionId: 's1', activityKey: 'k1' }, kind: 'manual',
   state: 'succeeded', createdAt: 1, updatedAt: 2, result: { code: 'completed', message: 'done', reason: 'completed' },
