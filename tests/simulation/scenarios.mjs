@@ -409,12 +409,14 @@ export const scenarios = [
       await f.settings({ idleMinutes: 1 });
       await app.sendMessage(id, 'NO_PROJECT_AUTOMATIC: reply without tools.');
       const reserved = await scheduled(asApp, id);
+      assert.notEqual(reserved.revision, row.revision, 'the new reply is what is reserved');
       const { operationId } = await waitFor(async () => {
         const current = await asApp.row(id);
         return current.operationId && current.operationId !== accepted.operationId ? current : null;
       }, 'No project automatic request', AUTOMATIC_MS, f.waits);
       const automatic = await completed(operationId, 'No project automatic compaction');
-      assert.deepEqual([automatic.kind, automatic.revision, automatic.target], ['automatic', reserved.revision, reserved.target]);
+      assert.deepEqual([automatic.kind, automatic.agentId, automatic.revision, automatic.target],
+        ['automatic', id, reserved.revision, reserved.target]);
       assert(automatic.createdAt >= reserved.dueAt, 'the automatic request began when it was due');
       assert.equal(await compactions(), 2);
     },
