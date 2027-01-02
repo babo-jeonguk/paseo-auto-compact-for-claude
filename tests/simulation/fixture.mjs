@@ -349,13 +349,15 @@ export async function startFixture({ scope, root, install, cliPackage, appVersio
     // connection drops, as an app does. `via` routes it through a forwarding
     // proxy (proxy.mjs) at that URL, which reaches whichever daemon is ready;
     // one without `via` belongs to this daemon, and a restart refuses while it
-    // is open. The caller closes it.
-    async connect({ via } = {}) {
+    // is open. `capabilities` are what it tells the daemon it supports. The caller
+    // closes it.
+    async connect({ via, capabilities } = {}) {
       const target = currentTarget();
       const lookup = via ? () => currentTarget() : () => target;
       const candidate = newClient(lookup, { url: via ? `${via.replace(/^http/, 'ws')}/ws` : `ws://${target}/ws`,
         clientId: `auto-compact-simulation-${randomUUID()}`, connectTimeoutMs: CONNECT_TIMEOUT_MS,
-        reconnect: { enabled: true, baseDelayMs: RECONNECT_BASE_MS, maxDelayMs: RECONNECT_MAX_MS } });
+        reconnect: { enabled: true, baseDelayMs: RECONNECT_BASE_MS, maxDelayMs: RECONNECT_MAX_MS },
+        ...(capabilities && { capabilities }) });
       // A client through `via` is not one of this daemon's direct clients.
       if (via) return connected(candidate);
       // A direct client is counted before it connects, so a restart cannot pass
@@ -368,6 +370,13 @@ export async function startFixture({ scope, root, install, cliPackage, appVersio
         direct.delete(candidate);
       };
       return connected(candidate);
+    },
+    // A client that sees No project conversations, which Paseo shows only to one
+    // that says it supports them, as the app does. Null on a host that does not
+    // show them to plugins.
+    async connectNoProject() {
+      if (!isExactStableVersion(appVersion) || compareStableVersions(appVersion, '0.23.3') < 0) return null;
+      return fixture.connect({ capabilities: { projectless_workspaces: true } });
     },
     // The plugin's state-changed subscription on `on` (this fixture's client by
     // default), as a screen subscribes: every event it receives, in order.
